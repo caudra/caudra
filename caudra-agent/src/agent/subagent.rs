@@ -908,6 +908,7 @@ impl Subagent {
             self.stop_jobs().await;
             let _ = self.sub_event_tx.send(AgentEvent::QueueItemConsumed {
                 id,
+                message_id: None,
                 text: replacement.message.clone(),
                 images: replacement.images.clone(),
             });

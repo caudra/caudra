@@ -4746,6 +4746,7 @@ fn queue_item_consumed_pushes_deferred_user_message() {
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
             id: caudra_agent::QueueItemId::new(),
+            message_id: None,
             text: "queued".into(),
             images: Vec::new(),
         },
@@ -4770,6 +4771,7 @@ fn a_queued_prompt_keeps_its_pictures_when_the_agent_picks_it_up() {
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
             id: caudra_agent::QueueItemId::new(),
+            message_id: None,
             text: QUEUED_PROMPT.into(),
             images: vec![image.clone()],
         },
@@ -4836,6 +4838,7 @@ fn queue_item_consumed_marks_agent_streaming() {
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
             id: caudra_agent::QueueItemId::new(),
+            message_id: None,
             text: "restored".into(),
             images: Vec::new(),
         },
@@ -7013,6 +7016,7 @@ fn focused_running_subagent_composer_steers_at_the_child_queue() {
     app.update(subagent_msg_with_info(
         AgentEvent::QueueItemConsumed {
             id: queued[0].id,
+            message_id: None,
             text: STEER.into(),
             images: Vec::new(),
         },
@@ -13198,11 +13202,13 @@ fn consumed_batch_renders_separate_grouped_user_bubbles() {
         items: vec![
             caudra_agent::QueueConsumedItem {
                 id: caudra_agent::QueueItemId::new(),
+                message_id: None,
                 text: "first".into(),
                 images: Vec::new(),
             },
             caudra_agent::QueueConsumedItem {
                 id: caudra_agent::QueueItemId::new(),
+                message_id: None,
                 text: "second".into(),
                 images: Vec::new(),
             },
@@ -13581,6 +13587,7 @@ fn a_consumed_task_replacement_marks_the_cancelled_turn_before_its_prompt() {
     app.update(subagent_msg_with_info(
         AgentEvent::QueueItemConsumed {
             id,
+            message_id: None,
             text: TASK_REPLACEMENT.into(),
             images: Vec::new(),
         },
@@ -13638,6 +13645,7 @@ fn agent_guidance_waits_in_the_task_queue_until_consumed() {
     app.update(subagent_msg_with_info(
         AgentEvent::QueueItemConsumed {
             id,
+            message_id: None,
             text: AGENT_GUIDANCE.into(),
             images: Vec::new(),
         },

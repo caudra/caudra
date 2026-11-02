@@ -689,6 +689,7 @@ impl AgentLoop {
                 if !displayed {
                     let _ = event_tx.send(AgentEvent::QueueItemConsumed {
                         id,
+                        message_id: input.message_id,
                         text,
                         images: input.images.clone(),
                     });
@@ -735,6 +736,7 @@ impl AgentLoop {
             };
             consumed.push(caudra_agent::QueueConsumedItem {
                 id,
+                message_id: input.message_id,
                 text,
                 images: input.images.clone(),
             });

@@ -500,6 +500,7 @@ pub fn run(
             | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::QueueItemConsumed { .. }
             | AgentEvent::QueueBatchConsumed { .. }
+            | AgentEvent::QueueItemRemoved { .. }
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::QueueDrained
             | AgentEvent::Compacting

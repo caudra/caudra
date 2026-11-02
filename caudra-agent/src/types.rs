@@ -3405,12 +3405,17 @@ pub enum AgentEvent {
     },
     QueueItemConsumed {
         id: crate::QueueItemId,
+        message_id: Option<CaudraId>,
         text: String,
         #[serde(skip)]
         images: Vec<ImageSource>,
     },
     QueueBatchConsumed {
         items: Vec<QueueConsumedItem>,
+    },
+    QueueItemRemoved {
+        id: crate::QueueItemId,
+        message_id: Option<CaudraId>,
     },
     /// The agent queued guidance on a running task's steering queue, which a
     /// task chat shows as waiting until the task consumes it. With
@@ -3594,6 +3599,7 @@ impl From<DecisionNote> for AgentEvent {
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueConsumedItem {
     pub id: crate::QueueItemId,
+    pub message_id: Option<CaudraId>,
     pub text: String,
     #[serde(skip)]
     pub images: Vec<ImageSource>,

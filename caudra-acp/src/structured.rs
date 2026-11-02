@@ -342,6 +342,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::CompactionDone { .. }
         | AgentEvent::QueueItemConsumed { .. }
         | AgentEvent::QueueBatchConsumed { .. }
+        | AgentEvent::QueueItemRemoved { .. }
         | AgentEvent::QueueDrained
         | AgentEvent::TaskGuidanceQueued { .. }
         | AgentEvent::BatchProgress(_)

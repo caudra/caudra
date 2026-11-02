@@ -68,6 +68,7 @@ workspace-hack.workspace = true
 windows-sys = { workspace = true }
 
 [dev-dependencies]
+caudra-acp = { workspace = true, features = ["test-support"] }
 caudra-terminal-host = { workspace = true, features = ["test-support"] }
 caudra-agent = { workspace = true, features = ["test-support"] }
 caudra-storage = { workspace = true, features = ["test-support"] }

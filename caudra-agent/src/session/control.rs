@@ -110,6 +110,8 @@ pub enum ControlError {
     StaleTask,
     #[error("The queue changed from revision {expected} to {actual}")]
     StaleQueue { expected: u64, actual: u64 },
+    #[error("Queued prompt {id} is being edited")]
+    QueueEditing { id: QueueItemId },
     #[error("{0}")]
     Failed(String),
     #[error(transparent)]
@@ -752,6 +754,7 @@ pub enum QueueLane {
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueEntrySnapshot {
     pub id: QueueItemId,
+    pub message_id: Option<CaudraId>,
     pub lane: QueueLane,
     pub controller: Option<Controller>,
     pub summary: String,
@@ -767,7 +770,13 @@ pub struct QueueListing {
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueWithdrawal {
     pub revision: u64,
-    pub removed: Vec<QueueItemId>,
+    pub removed: Vec<QueueRemoval>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueueRemoval {
+    pub id: QueueItemId,
+    pub message_id: Option<CaudraId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -813,6 +822,12 @@ pub enum QueueRequest {
         controller: Option<Controller>,
         reply: ControlReply<QueueOutcome>,
     },
+    Edit {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+        input: Box<AgentInput>,
+        reply: ControlReply<bool>,
+    },
     BeginEdit {
         id: QueueItemId,
         expected_revision: Option<u64>,
@@ -838,7 +853,7 @@ pub enum QueueRequest {
     Remove {
         id: QueueItemId,
         expected_revision: Option<u64>,
-        reply: ControlReply<bool>,
+        reply: ControlReply<Option<QueueRemoval>>,
     },
     SetAdmission {
         id: QueueItemId,
@@ -864,7 +879,10 @@ pub enum QueueRequest {
 impl QueueRequest {
     pub fn expected_revision(&self) -> Option<u64> {
         match self {
-            Self::BeginEdit {
+            Self::Edit {
+                expected_revision, ..
+            }
+            | Self::BeginEdit {
                 expected_revision, ..
             }
             | Self::FinishEdit {
@@ -899,10 +917,11 @@ impl QueueRequest {
             Self::WithdrawController { reply, .. } => reply.send(Err(error)),
             Self::Submit { reply, .. } => reply.send(Err(error)),
             Self::BeginEdit { reply, .. } => reply.send(Err(error)),
-            Self::FinishEdit { reply, .. }
+            Self::Remove { reply, .. } => reply.send(Err(error)),
+            Self::Edit { reply, .. }
+            | Self::FinishEdit { reply, .. }
             | Self::CancelEdit { reply, .. }
             | Self::Move { reply, .. }
-            | Self::Remove { reply, .. }
             | Self::SetAdmission { reply, .. }
             | Self::Hold { reply, .. } => reply.send(Err(error)),
             Self::Pause { reply, .. } | Self::SetDelivery { reply, .. } => reply.send(Err(error)),
@@ -946,6 +965,13 @@ pub enum QueueItem {
 }
 
 impl QueueItem {
+    pub fn message_id(&self) -> Option<CaudraId> {
+        match self {
+            Self::Message { input, .. } => input.message_id,
+            Self::Compact { .. } => None,
+        }
+    }
+
     pub fn run_id(&self) -> u64 {
         match self {
             Self::Message { run_id, .. } | Self::Compact { run_id } => *run_id,

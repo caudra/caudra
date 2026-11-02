@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use caudra_agent::autopilot::ActionName;
 use caudra_agent::session::control::{
-    Controller, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
+    Controller, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval,
 };
-use caudra_agent::{AgentInput, AgentMode};
+use caudra_agent::{AgentEvent, AgentInput, AgentMode};
 use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_marker};
 use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
@@ -134,6 +134,7 @@ struct HeldPrompt {
     id: QueueItemId,
     prompt: PendingPrompt,
     input: Option<Box<AgentInput>>,
+    editing: bool,
 }
 
 #[derive(Default)]
@@ -168,6 +169,7 @@ impl MessageQueue {
                 id: QueueItemId::new(),
                 prompt,
                 input: None,
+                editing: false,
             })
             .collect();
         self.clamp_focus();
@@ -192,9 +194,9 @@ impl MessageQueue {
             .map(|held| &held.prompt)
     }
 
-    fn take_held(&mut self, id: QueueItemId) -> Option<PendingPrompt> {
+    fn take_held(&mut self, id: QueueItemId) -> Option<HeldPrompt> {
         let index = self.held.iter().position(|held| held.id == id)?;
-        let prompt = self.held.remove(index).prompt;
+        let prompt = self.held.remove(index);
         self.held_changed();
         self.clamp_focus();
         Some(prompt)
@@ -248,8 +250,13 @@ impl MessageQueue {
         self.shared.as_ref().map_or(0, |s| s.len())
     }
 
-    pub(crate) fn remove_id(&mut self, id: QueueItemId) -> bool {
-        self.take_id(id).is_some() || self.take_held(id).is_some()
+    pub(crate) fn remove_id(&mut self, id: QueueItemId) -> Option<QueueRemoval> {
+        let message_id = if let Some(item) = self.take_id(id) {
+            item.message_id()
+        } else {
+            self.take_held(id)?.input.and_then(|input| input.message_id)
+        };
+        Some(QueueRemoval { id, message_id })
     }
 
     pub(crate) fn hold_item(&mut self, id: QueueItemId) -> bool {
@@ -285,6 +292,7 @@ impl MessageQueue {
                 controller,
             },
             input: prepared.then_some(input),
+            editing: false,
         });
         self.select(id);
         true
@@ -341,10 +349,11 @@ impl MessageQueue {
             .map_or_else(Vec::new, QueueSender::snapshot_entries);
         entries.extend(self.held.iter().map(|held| QueueEntrySnapshot {
             id: held.id,
+            message_id: held.input.as_ref().and_then(|input| input.message_id),
             lane: QueueLane::Held,
             controller: held.prompt.controller.clone(),
             summary: held.prompt.text.clone(),
-            editing: false,
+            editing: held.editing,
         }));
         entries
     }
@@ -360,17 +369,51 @@ impl MessageQueue {
             .map_or(vec![], QueueSender::pending_prompts)
     }
 
-    pub(crate) fn begin_edit(&self, id: QueueItemId) -> Option<InputState> {
-        if let Some(held) = self.held.iter().find(|held| held.id == id) {
-            return Some(InputState::new(
+    pub(crate) fn begin_edit(&mut self, id: QueueItemId) -> Option<InputState> {
+        if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
+            if held.editing {
+                return None;
+            }
+            held.editing = true;
+            let input = InputState::new(
                 InputDraft {
                     text: held.prompt.text.clone(),
                     paste_ranges: held.prompt.paste_ranges.clone(),
                 },
                 held.prompt.images.clone(),
-            ));
+            );
+            self.held_changed();
+            return Some(input);
         }
         self.shared.as_ref()?.begin_edit(id).map(Into::into)
+    }
+
+    pub(crate) fn edit_prepared(&mut self, id: QueueItemId, replacement: Box<AgentInput>) -> bool {
+        if replacement.message.trim().is_empty()
+            && replacement.images.is_empty()
+            && replacement.documents.is_empty()
+            && replacement.preamble.is_empty()
+            && replacement.prompt.is_none()
+        {
+            return false;
+        }
+        if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
+            if held.editing {
+                return false;
+            }
+            held.prompt.text.clone_from(&replacement.message);
+            held.prompt.images.clone_from(&replacement.images);
+            held.prompt.paste_ranges.clear();
+            match &mut held.input {
+                Some(input) => input.replace_content(*replacement),
+                None => held.input = Some(replacement),
+            }
+            self.held_changed();
+            return true;
+        }
+        self.shared
+            .as_ref()
+            .is_some_and(|shared| shared.edit_prepared(id, *replacement))
     }
 
     pub(crate) fn finish_edit(&mut self, id: QueueItemId, message: QueuedMessage) -> bool {
@@ -387,6 +430,7 @@ impl MessageQueue {
             held.prompt.text = message.text;
             held.prompt.images = message.images;
             held.prompt.paste_ranges = message.paste_ranges;
+            held.editing = false;
             self.held_changed();
             return true;
         }
@@ -395,12 +439,17 @@ impl MessageQueue {
             .is_some_and(|shared| shared.finish_edit(id, message))
     }
 
-    pub(crate) fn cancel_edit(&self, id: QueueItemId) -> bool {
-        self.held_prompt(id).is_some()
-            || self
-                .shared
-                .as_ref()
-                .is_some_and(|shared| shared.cancel_edit(id))
+    pub(crate) fn cancel_edit(&mut self, id: QueueItemId) -> bool {
+        if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
+            if held.editing {
+                held.editing = false;
+                self.held_changed();
+            }
+            return true;
+        }
+        self.shared
+            .as_ref()
+            .is_some_and(|shared| shared.cancel_edit(id))
     }
 
     pub(crate) fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
@@ -501,6 +550,27 @@ impl MessageQueue {
 }
 
 impl App {
+    pub(crate) fn edit_main_queue_item(
+        &mut self,
+        id: QueueItemId,
+        replacement: Box<AgentInput>,
+    ) -> bool {
+        let draft = self
+            .queue
+            .held
+            .iter()
+            .find(|held| held.id == id && held.input.is_none() && !held.editing)
+            .map(|held| held.prompt.clone());
+        let replacement = if let Some(draft) = draft {
+            let mut input = self.restored_submission(draft).input;
+            input.replace_content(*replacement);
+            input
+        } else {
+            replacement
+        };
+        self.queue.edit_prepared(id, replacement)
+    }
+
     pub(crate) fn warn_queue_input_loss(&mut self, id: QueueItemId) {
         self.main_chat().push(DisplayMessage::new(
             DisplayRole::Notice,
@@ -508,23 +578,34 @@ impl App {
         ));
     }
 
-    pub(crate) fn remove_main_queue_item(&mut self, id: QueueItemId) -> bool {
+    pub(crate) fn remove_main_queue_item(&mut self, id: QueueItemId) -> Option<QueueRemoval> {
         let removed = self.queue.remove_id(id);
-        if removed {
+        if let Some(removed) = &removed {
             self.finish_queue_removal(id);
+            if let Some(events) = &self.restore_event_tx {
+                events.try_send(AgentEvent::QueueItemRemoved {
+                    id,
+                    message_id: removed.message_id,
+                });
+            }
         }
         removed
     }
 
-    pub(crate) fn withdraw_controller_prompts(&mut self, controller: CaudraId) -> Vec<QueueItemId> {
+    pub(crate) fn withdraw_controller_prompts(
+        &mut self,
+        controller: CaudraId,
+    ) -> Vec<QueueRemoval> {
         self.queue
             .snapshot_entries()
             .into_iter()
-            .filter_map(|entry| {
-                (entry.controller.is_some_and(|owner| owner.id == controller)
-                    && self.remove_main_queue_item(entry.id))
-                .then_some(entry.id)
+            .filter(|entry| {
+                entry
+                    .controller
+                    .as_ref()
+                    .is_some_and(|owner| owner.id == controller)
             })
+            .filter_map(|entry| self.remove_main_queue_item(entry.id))
             .collect()
     }
 
@@ -856,9 +937,10 @@ impl App {
     }
 
     pub(super) fn delete_active_queue_item(&mut self, id: QueueItemId) -> bool {
-        let removed = if self.is_main_chat() {
-            self.queue.remove_id(id)
-        } else {
+        if self.is_main_chat() {
+            return self.remove_main_queue_item(id).is_some();
+        }
+        let removed = {
             let Some(task_id) = self.active_subagent_id().map(str::to_owned) else {
                 return false;
             };
@@ -2220,12 +2302,13 @@ fn update_pending(
 #[cfg(test)]
 mod tests {
     use caudra_agent::session::control::Controller;
-    use caudra_agent::{McpPromptRef, PromptAdmission};
+    use caudra_agent::{AgentMode, McpPromptRef, PromptAdmission};
     use caudra_providers::{DocumentSource, Message};
     use caudra_storage::id::CaudraId;
+    use caudra_storage::sessions::StoredMode;
     use test_case::test_case;
 
-    use super::{QueueItem, QueuedMessage, SubmitOutcome};
+    use super::{PendingPrompt, QueueItem, QueuedMessage, SubmitOutcome};
     use crate::agent::shared_queue;
     use crate::app::tests::test_app;
     use crate::app::{Mode, Status};
@@ -2238,6 +2321,95 @@ mod tests {
     const PROMPT: &str = "test:held";
     const EXPECTED_QUEUED: &str = "prepared input was not queued";
     const EXPECTED_MESSAGE: &str = "held input was not delivered";
+
+    #[test]
+    fn editing_a_restored_draft_uses_native_settings_and_its_held_mode() {
+        let mut app = test_app();
+        let (queue, _) = shared_queue::queue();
+        app.queue.set_shared(queue);
+        app.queue.hold(vec![PendingPrompt {
+            text: TEXT.into(),
+            images: Vec::new(),
+            paste_ranges: Vec::new(),
+            admission: PromptAdmission::Queue,
+            mode: Some(StoredMode::Build),
+            controller: None,
+        }]);
+        let id = app.queue.held[0].id;
+        let mut replacement = app.build_agent_input(&QueuedMessage {
+            text: EDITED.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        });
+        replacement.fast = !app.state.fast;
+        replacement.message_id = Some(CaudraId::generate());
+        assert!(app.edit_main_queue_item(id, Box::new(replacement)));
+        let input = app.queue.held[0].input.as_ref().unwrap();
+        assert_eq!(input.mode, AgentMode::Build);
+        assert_eq!(input.fast, app.state.fast);
+        assert!(input.message_id.is_none());
+        assert_eq!(input.message, EDITED);
+    }
+
+    #[test_case(false; "with_text")]
+    #[test_case(true; "document_only")]
+    fn one_shot_edit_replaces_held_content_without_reassigning_its_identity(document_only: bool) {
+        let mut app = test_app();
+        app.state.mode = Mode::Build;
+        app.status = Status::Streaming;
+        let (queue, receiver) = shared_queue::queue();
+        app.queue.set_shared(queue);
+        let message = QueuedMessage {
+            text: TEXT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        };
+        let mut input = app.build_agent_input(&message);
+        input.message_id = Some(app.state.session.id);
+        let original = input.clone();
+        let controller = Controller {
+            id: CaudraId::generate(),
+            label: CONTROLLER.into(),
+        };
+        let SubmitOutcome::Queued(Some(receipt)) = app.submit_prepared_prompt(
+            Box::new(input),
+            PromptAdmission::Queue,
+            Some(controller.clone()),
+        ) else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        assert!(app.queue.hold_item(receipt.id));
+        let mut replacement = original.clone();
+        replacement.message = if document_only {
+            String::new()
+        } else {
+            EDITED.into()
+        };
+        replacement.message_id = Some(CaudraId::generate());
+        replacement.fast = !original.fast;
+        replacement.documents.push(DocumentSource {
+            url: DOCUMENT.into(),
+            filename: Some(DOCUMENT.into()),
+            page_count: 1,
+            stored: None,
+            data: Some(DOCUMENT_DATA.into()),
+        });
+        let expected = replacement.clone();
+        assert!(app.queue.edit_prepared(receipt.id, Box::new(replacement)));
+        assert!(receiver.claim_idle(app.run_id).is_empty());
+        let held = &app.queue.held[0];
+        assert_eq!(held.id, receipt.id);
+        assert_eq!(held.prompt.controller.as_ref(), Some(&controller));
+        assert_eq!(held.prompt.text, expected.message);
+        let input = held.input.as_ref().unwrap();
+        assert_eq!(input.message_id, original.message_id);
+        assert_eq!(input.fast, original.fast);
+        assert_eq!(input.documents, expected.documents);
+    }
 
     #[test_case(false; "held")]
     #[test_case(true; "edited_while_held")]

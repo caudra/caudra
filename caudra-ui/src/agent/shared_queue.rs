@@ -495,6 +495,35 @@ impl QueueControl for QueueSender {
 }
 
 impl QueueSender {
+    pub(crate) fn edit_prepared(&self, id: QueueItemId, replacement: AgentInput) -> bool {
+        if self
+            .queue
+            .begin_edit(id, |item| {
+                matches!(item, QueueItem::Message { .. }).then_some(())
+            })
+            .is_none()
+        {
+            return false;
+        }
+        self.queue.finish_edit(id, |item| {
+            if let QueueItem::Message {
+                text,
+                image_count,
+                paste_ranges,
+                input,
+                prepared,
+                ..
+            } = item
+            {
+                text.clone_from(&replacement.message);
+                *image_count = replacement.images.len();
+                paste_ranges.clear();
+                input.replace_content(replacement);
+                *prepared = true;
+            }
+        })
+    }
+
     pub(crate) fn snapshot_entries(&self) -> Vec<QueueEntrySnapshot> {
         self.queue.entries(|id, item, editing| {
             let (lane, controller, summary) = match item {
@@ -521,6 +550,7 @@ impl QueueSender {
             };
             QueueEntrySnapshot {
                 id,
+                message_id: item.message_id(),
                 lane,
                 controller,
                 summary,

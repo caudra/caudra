@@ -401,13 +401,16 @@ impl Chat {
             AgentEvent::CompactionDone { .. } => {
                 self.messages_panel.flush();
             }
-            AgentEvent::QueueItemConsumed { id, text, images } => {
+            AgentEvent::QueueItemConsumed {
+                id, text, images, ..
+            } => {
                 return ChatEventResult::QueueItemConsumed { id, text, images };
             }
             AgentEvent::QueueBatchConsumed { items } => {
                 return ChatEventResult::QueueBatchConsumed { items };
             }
             AgentEvent::QueueDrained
+            | AgentEvent::QueueItemRemoved { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
             | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::TaskGuidanceQueued { .. }

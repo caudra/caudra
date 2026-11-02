@@ -10,7 +10,7 @@ use crate::{AgentInput, CancelTrigger, ExtractedCommand, InterruptSource};
 static NEXT_QUEUE_ITEM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_QUEUE_REVISION: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QueueItemId(u64);
 
 impl QueueItemId {

@@ -251,6 +251,17 @@ pub struct AgentInput {
 }
 
 impl AgentInput {
+    /// Replaces user-authored content without changing admission identity or run settings.
+    pub fn replace_content(&mut self, input: Self) {
+        self.message = input.message;
+        self.images = input.images;
+        self.documents = input.documents;
+        self.mentions = input.mentions;
+        self.commits = input.commits;
+        self.preamble = input.preamble;
+        self.prompt = input.prompt;
+    }
+
     /// Whether the run this input starts has a session plan to work on.
     pub fn has_session_plan(&self) -> bool {
         self.mode.has_session_plan(self.plan.as_ref())

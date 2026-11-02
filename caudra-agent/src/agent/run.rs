@@ -4901,6 +4901,7 @@ impl<'h> Agent<'h> {
             ExtractedCommand::Interrupt(input, run_id, id) => {
                 self.event_tx.send(AgentEvent::QueueItemConsumed {
                     id,
+                    message_id: input.message_id,
                     text: input.message.clone(),
                     images: input.images.clone(),
                 })?;
@@ -4913,6 +4914,7 @@ impl<'h> Agent<'h> {
                         .iter()
                         .map(|queued| QueueConsumedItem {
                             id: queued.id,
+                            message_id: queued.input.message_id,
                             text: queued.input.message.clone(),
                             images: queued.input.images.clone(),
                         })

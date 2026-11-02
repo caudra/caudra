@@ -1040,13 +1040,25 @@ impl EventPump {
                     reply = Some(MessageCursor::new(id.to_string()));
                     continue;
                 }
-                AgentEvent::QueueItemConsumed { id, .. } => {
+                AgentEvent::QueueItemConsumed { id, message_id, .. } => {
+                    turn.consumed(message_id, run_id);
                     turn.consume_steers(&[id], run);
                     continue;
                 }
                 AgentEvent::QueueBatchConsumed { items } => {
+                    for item in &items {
+                        turn.consumed(item.message_id, run_id);
+                    }
                     let ids: Vec<_> = items.iter().map(|item| item.id).collect();
                     turn.consume_steers(&ids, run);
+                    continue;
+                }
+                AgentEvent::QueueItemRemoved { message_id, .. } => {
+                    if let PumpSource::Adopted { turns, .. } = &source
+                        && let Some(message_id) = message_id
+                    {
+                        locked(turns).withdrawn([message_id], &outbound);
+                    }
                     continue;
                 }
                 AgentEvent::UserDocumentsStored {
@@ -1307,11 +1319,13 @@ impl TurnOutput<'_> {
         else {
             return;
         };
-        if let Some((caller, prompt, echo, meta)) = locked(turns).admitted(group, run) {
-            self.outbound.turn_started(self.sid, &caller, &prompt);
-            self.echo(echo, Some(run), &meta);
-            return;
-        }
+        let (skips, meta) =
+            if let Some((caller, prompt, skips, meta)) = locked(turns).admitted(group, run) {
+                self.outbound.turn_started(self.sid, &caller, &prompt);
+                (skips, Some(meta))
+            } else {
+                (None, None)
+            };
         let snapshot = history.load_full();
         let items = snapshot
             .messages
@@ -1325,7 +1339,7 @@ impl TurnOutput<'_> {
                 {
                     if matches!(update, SessionUpdate::UserMessageChunk(_)) {
                         self.outbound
-                            .run_update(self.sid, Some(run), update, None, None);
+                            .run_update(self.sid, Some(run), update, meta.clone(), skips);
                     }
                 }
             }
@@ -1360,6 +1374,14 @@ impl TurnOutput<'_> {
             .map(|owed| (mem::take(&mut owed.echo), owed.identity.update_meta()));
         if let Some((echo, meta)) = echo {
             self.echo(echo, Some(run), &meta);
+        }
+    }
+
+    fn consumed(&self, message_id: Option<CaudraId>, run: u64) {
+        if let PumpSource::Adopted { turns, .. } = self.source
+            && let Some(message_id) = message_id
+        {
+            locked(turns).admitted(message_id, run);
         }
     }
 

@@ -584,6 +584,25 @@ impl SessionRuntime {
                 request.reject(ControlError::StaleQueue { expected, actual });
                 return;
             }
+            let id = match &request {
+                QueueRequest::Edit { id, .. }
+                | QueueRequest::Move { id, .. }
+                | QueueRequest::Remove { id, .. }
+                | QueueRequest::SetAdmission { id, .. }
+                | QueueRequest::Hold { id, .. } => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = id
+                && self
+                    .app
+                    .queue
+                    .snapshot_entries()
+                    .iter()
+                    .any(|entry| entry.id == id && entry.editing)
+            {
+                request.reject(ControlError::QueueEditing { id });
+                return;
+            }
         }
         match request {
             QueueRequest::List { reply } => reply.send(Ok(QueueListing {
@@ -661,6 +680,11 @@ impl SessionRuntime {
                     }
                 };
                 reply.send(Ok(result));
+            }
+            QueueRequest::Edit {
+                id, input, reply, ..
+            } => {
+                reply.send(Ok(self.app.edit_main_queue_item(id, input)));
             }
             QueueRequest::BeginEdit { id, reply, .. } => {
                 reply.send(Ok(self.app.queue.begin_edit(id).map(|input| {
@@ -2186,6 +2210,325 @@ mod tests {
         (runtime, ctx, receiver)
     }
 
+    #[cfg(unix)]
+    mod adopted_queue {
+        use std::future::Future;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use caudra_acp::{
+            AcpAccounts, AcpHost, AcpParams, AdoptedSession, SessionResources, SessionView,
+        };
+        use caudra_agent::{AgentEvent, AgentMode, DoneReason, Envelope, History};
+        use caudra_providers::{Message, Model};
+        use caudra_storage::id::{CaudraId, SessionRef};
+        use crossterm::event::KeyCode;
+        use futures_lite::{
+            future,
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        };
+        use serde_json::{Value, json};
+        use smol::{Async, Timer};
+        use test_case::test_case;
+
+        use super::{
+            Mode, Msg, QueueItem, REMOTE_PROMPT, REPLY_DEADLINE, SessionRuntime, SpawnCtx, key,
+            queue_runtime,
+        };
+
+        const INITIALIZE: u64 = 1;
+        const LOAD: u64 = 2;
+        const PROMPT: u64 = 3;
+        const LIST: u64 = 4;
+        const CANCEL: u64 = 5;
+        const MAX_LINE: usize = 1024 * 1024;
+        const MARKER: &str = "queue identity barrier";
+        const DEADLINE: &str = "adopted queue fixture did not settle";
+        const NO_SPAWN: &str = "the fixture only adopts sessions";
+        const EXPECTED_INPUT: &str = "expected one prepared input";
+        const END_TURN: &str = "end_turn";
+        const CANCELLED: &str = "cancelled";
+
+        enum Ending {
+            Remove,
+            Withdraw,
+            Consume,
+        }
+
+        struct Accounts(Model);
+
+        impl AcpAccounts for Accounts {
+            fn check(&self, _model: &Model) -> Result<(), String> {
+                Ok(())
+            }
+            fn default_model(&self) -> Result<Model, String> {
+                Ok(self.0.clone())
+            }
+            fn model_specs(&self) -> Vec<String> {
+                vec![self.0.spec()]
+            }
+        }
+
+        struct Client {
+            input: BufReader<Async<UnixStream>>,
+            output: Async<UnixStream>,
+            frames: Vec<Value>,
+        }
+
+        impl Client {
+            fn connect(host: &AcpHost) -> Self {
+                let (client, server) = UnixStream::pair().unwrap();
+                host.connect(
+                    BufReader::new(Async::new(server.try_clone().unwrap()).unwrap()),
+                    Async::new(server).unwrap(),
+                    MAX_LINE,
+                );
+                Self {
+                    input: BufReader::new(Async::new(client.try_clone().unwrap()).unwrap()),
+                    output: Async::new(client).unwrap(),
+                    frames: Vec::new(),
+                }
+            }
+
+            async fn send(&mut self, message: Value) {
+                let line = format!("{message}\n");
+                self.output.write_all(line.as_bytes()).await.unwrap();
+            }
+
+            async fn next(&mut self) -> Value {
+                let mut line = String::new();
+                assert_ne!(self.input.read_line(&mut line).await.unwrap(), 0);
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                self.frames.push(frame.clone());
+                frame
+            }
+
+            async fn response(&mut self, id: u64) -> Value {
+                loop {
+                    let frame = self.next().await;
+                    if frame["id"] == id {
+                        return frame;
+                    }
+                }
+            }
+        }
+
+        async fn service<T>(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            work: impl Future<Output = T>,
+        ) -> T {
+            future::race(work, async {
+                future::race(
+                    async {
+                        loop {
+                            let request = runtime.handles.control_rx.recv_async().await.unwrap();
+                            runtime.apply_control(request, ctx);
+                        }
+                    },
+                    async {
+                        Timer::after(REPLY_DEADLINE).await;
+                        panic!("{DEADLINE}");
+                    },
+                )
+                .await
+            })
+            .await
+        }
+
+        fn emit(runtime: &SessionRuntime, event: AgentEvent) {
+            runtime
+                .handles
+                .events
+                .publish(Envelope {
+                    event,
+                    run_id: runtime.app.run_id,
+                    subagent: None,
+                    workflow: None,
+                    task: None,
+                })
+                .unwrap();
+        }
+
+        #[test_case(Ending::Remove; "native_removal")]
+        #[test_case(Ending::Withdraw; "controller_withdrawal")]
+        #[test_case(Ending::Consume; "turn_consumption")]
+        fn held_resend_resolves_the_acp_prompt_once_by_message_identity(ending: Ending) {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.state.mode = Mode::Build;
+                runtime
+                    .handles
+                    .events
+                    .track_queue(runtime.handles.queue.revision());
+                let model = runtime.app.state.model.clone();
+                let host = AcpHost::without_discovery(
+                    AcpParams {
+                        model: model.clone(),
+                        timeouts: ctx.timeouts,
+                        thinking: runtime.app.state.thinking.clone(),
+                        system_prompt_profile_override: None,
+                        permission_mode: None,
+                        model_policy: Arc::clone(&ctx.model_policy),
+                        runtime_resolver: Arc::new(|_, _| Err(NO_SPAWN.into())),
+                        accounts: Arc::new(Accounts(model.clone())),
+                        stored_tools: Arc::default(),
+                        follow: None,
+                    },
+                    runtime.app.storage.clone(),
+                );
+                let sid = runtime.app.state.session.id;
+                let adopting = host.adopt(AdoptedSession {
+                    control: Arc::new(runtime.handles.session_control.clone()),
+                    events: runtime.handles.events.clone(),
+                    resources: SessionResources {
+                        session: SessionRef::from(sid),
+                        history: Arc::clone(&runtime.handles.history),
+                        storage: runtime.app.storage.clone(),
+                        permissions: Arc::clone(&runtime.app.permissions),
+                        answers: Arc::clone(&runtime.handles.answers),
+                        background: None,
+                        workflow: None,
+                        aside: None,
+                    },
+                    cwd: runtime.app.state.session.cwd.clone().into(),
+                    remote: false,
+                    model,
+                    mode: AgentMode::Build,
+                    thinking: runtime.app.state.thinking.clone(),
+                    fast: runtime.app.state.fast,
+                    mcp: None,
+                    runtime: SessionView {
+                        config: ctx.config.clone(),
+                        ..SessionView::default()
+                    },
+                });
+                let adoption = service(&mut runtime, &ctx, adopting).await.unwrap();
+                let mut client = Client::connect(&host);
+                client.send(json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})).await;
+                assert!(
+                    service(&mut runtime, &ctx, client.response(INITIALIZE))
+                        .await
+                        .get("error")
+                        .is_none()
+                );
+                client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": sid, "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
+                assert!(
+                    service(&mut runtime, &ctx, client.response(LOAD))
+                        .await
+                        .get("error")
+                        .is_none()
+                );
+                let message_id = CaudraId::generate();
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": REMOTE_PROMPT}], "_meta": {"caudra": {"messageId": message_id, "delivery": "queue"}}}})).await;
+                client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": sid}})).await;
+                let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
+                assert_eq!(listed["result"]["items"][0]["messageId"], json!(message_id));
+                let old_id = runtime.app.queue.snapshot_entries()[0].id;
+                assert!(runtime.app.queue.hold_item(old_id));
+                runtime.app.queue.select(old_id);
+                runtime.handle_native_input(Msg::Key(key(KeyCode::Char('.'))), &ctx);
+                runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx);
+                let entries = runtime.app.queue.snapshot_entries();
+                assert_eq!(entries.len(), 1);
+                let resent = &entries[0];
+                assert_ne!(resent.id, old_id);
+                assert_eq!(resent.message_id, Some(message_id));
+                let resent_id = resent.id;
+                match ending {
+                    Ending::Remove => {
+                        runtime.app.queue.select(resent_id);
+                        runtime.handle_native_input(Msg::Key(key(KeyCode::Delete)), &ctx);
+                    }
+                    Ending::Withdraw => {
+                        client.send(json!({"id": CANCEL, "method": "_caudra/session/cancel", "params": {"sessionId": sid}})).await;
+                    }
+                    Ending::Consume => {
+                        let claimed = receiver.claim_idle(runtime.app.run_id);
+                        let [(id, QueueItem::Message { input, .. })] = claimed.as_slice() else {
+                            panic!("{EXPECTED_INPUT}")
+                        };
+                        assert_eq!(*id, resent_id);
+                        assert_eq!(input.message_id, Some(message_id));
+                        emit(
+                            &runtime,
+                            AgentEvent::QueueItemConsumed {
+                                id: *id,
+                                message_id: input.message_id,
+                                text: input.message.clone(),
+                                images: input.images.clone(),
+                            },
+                        );
+                        let mut history =
+                            History::default().with_mirror(Arc::clone(&runtime.handles.history));
+                        history.push_in(Message::user(input.message.clone()), message_id);
+                        emit(
+                            &runtime,
+                            AgentEvent::UserExchangeAdmitted {
+                                group_id: message_id,
+                            },
+                        );
+                        emit(
+                            &runtime,
+                            AgentEvent::Done {
+                                reason: DoneReason::EndTurn,
+                                usage: Default::default(),
+                                num_turns: 1,
+                            },
+                        );
+                    }
+                }
+                let response = service(&mut runtime, &ctx, client.response(PROMPT)).await;
+                assert_eq!(
+                    response["result"]["stopReason"],
+                    if matches!(ending, Ending::Consume) {
+                        END_TURN
+                    } else {
+                        CANCELLED
+                    }
+                );
+                if matches!(ending, Ending::Withdraw) {
+                    assert!(
+                        service(&mut runtime, &ctx, client.response(CANCEL))
+                            .await
+                            .get("error")
+                            .is_none()
+                    );
+                }
+                assert!(runtime.app.queue.snapshot_entries().is_empty());
+                emit(
+                    &runtime,
+                    AgentEvent::QueueItemRemoved {
+                        id: resent_id,
+                        message_id: Some(message_id),
+                    },
+                );
+                emit(
+                    &runtime,
+                    AgentEvent::TextDelta {
+                        text: MARKER.into(),
+                    },
+                );
+                service(&mut runtime, &ctx, async {
+                    while client.next().await["params"]["update"]["content"]["text"] != MARKER {}
+                })
+                .await;
+                assert_eq!(
+                    client
+                        .frames
+                        .iter()
+                        .filter(|frame| frame["id"] == PROMPT)
+                        .count(),
+                    1
+                );
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+    }
+
     fn queue_submit(text: &str, reply: ControlReply<QueueOutcome>) -> SessionCommand {
         SessionCommand::Queue(QueueRequest::Submit {
             prompt: QueuePrompt::Draft(queued_message(text)),
@@ -2311,7 +2654,14 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert_eq!(withdrawn.removed, [owned]);
+        assert_eq!(
+            withdrawn
+                .removed
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [owned]
+        );
         assert!(withdrawn.revision > revision);
         let remaining = runtime.app.queue.snapshot_entries();
         for retained in [theirs, native, compact] {
@@ -2368,7 +2718,7 @@ mod tests {
                 .unwrap();
             let claimed = claimed.join().unwrap();
             assert_ne!(
-                withdrawn.removed.contains(&id),
+                withdrawn.removed.iter().any(|item| item.id == id),
                 claimed.iter().any(|(claimed, _)| *claimed == id)
             );
             assert!(runtime.app.queue.snapshot_entries().is_empty());
@@ -2453,6 +2803,218 @@ mod tests {
         assert_eq!(prompt.qualified_name, expected_prompt.qualified_name);
         assert_eq!(prompt.arguments, expected_prompt.arguments);
         assert_eq!(controller.as_ref().unwrap().label, EARLIER_TITLE);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "accepted")]
+    #[test_case(true; "stale")]
+    fn one_shot_prepared_queue_edit_preserves_admission_and_replaces_all_content(stale: bool) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        let mut original = runtime
+            .app
+            .build_agent_input(&queued_message(REMOTE_PROMPT));
+        original.message_id = Some(CaudraId::generate());
+        original.fast = true;
+        let identity = original.clone();
+        let controller = Controller {
+            id: CaudraId::generate(),
+            label: EARLIER_TITLE.into(),
+        };
+        let QueueOutcome::Queued(item) = runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::Submit {
+                        prompt: QueuePrompt::Prepared(Box::new(original)),
+                        admission: PromptAdmission::Queue,
+                        controller: Some(controller.clone()),
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap()
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        let revision = runtime.handles.queue.revision().get();
+        if stale {
+            assert!(runtime.app.queue.begin_edit(item.id).is_some());
+            assert!(
+                runtime
+                    .app
+                    .queue
+                    .finish_edit(item.id, queued_message(LOCAL_PROMPT))
+            );
+        }
+        let before = runtime.handles.queue.revision().get();
+        let mut replacement = identity.clone();
+        replacement.message = EDITED_PROMPT.into();
+        replacement.message_id = Some(CaudraId::generate());
+        replacement.mode = AgentMode::Build;
+        replacement.fast = false;
+        replacement.resume = !identity.resume;
+        replacement.documents.push(DocumentSource {
+            url: DOCUMENT_NAME.into(),
+            filename: Some(DOCUMENT_NAME.into()),
+            page_count: 1,
+            stored: None,
+            data: Some(DOCUMENT_DATA.into()),
+        });
+        replacement
+            .preamble
+            .push(Message::user(INPUT_PREAMBLE.into()));
+        replacement.prompt = Some(Box::new(McpPromptRef {
+            qualified_name: MCP_PROMPT.into(),
+            arguments: [(INPUT_TEXT.into(), REMOTE_PROMPT.into())].into(),
+        }));
+        let expected = replacement.clone();
+        let result = runtime.control(
+            |reply| {
+                SessionCommand::Queue(QueueRequest::Edit {
+                    id: item.id,
+                    expected_revision: Some(revision),
+                    input: Box::new(replacement),
+                    reply,
+                })
+            },
+            &ctx,
+        );
+        if stale {
+            assert!(
+                matches!(result, Err(ControlError::StaleQueue { expected, actual }) if expected == revision && actual == before)
+            );
+            assert_eq!(runtime.handles.queue.revision().get(), before);
+        } else {
+            assert!(matches!(result, Ok(true)));
+            assert!(runtime.handles.queue.revision().get() > revision);
+        }
+        let claimed = receiver.claim_idle(runtime.app.run_id);
+        let [
+            (
+                id,
+                QueueItem::Message {
+                    input,
+                    controller: returned,
+                    ..
+                },
+            ),
+        ] = claimed.as_slice()
+        else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        assert_eq!(*id, item.id);
+        assert_eq!(returned.as_ref(), Some(&controller));
+        assert_eq!(input.message_id, identity.message_id);
+        assert_eq!(input.mode, identity.mode);
+        assert_eq!(input.plan, identity.plan);
+        assert_eq!(input.fast, identity.fast);
+        assert_eq!(input.resume, identity.resume);
+        assert_eq!(input.thinking, identity.thinking);
+        if stale {
+            assert_eq!(input.message, LOCAL_PROMPT);
+            assert_eq!(input.documents, identity.documents);
+        } else {
+            assert_eq!(input.message, expected.message);
+            assert_eq!(input.documents, expected.documents);
+            assert_eq!(
+                serde_json::to_value(&input.preamble).unwrap(),
+                serde_json::to_value(&expected.preamble).unwrap()
+            );
+            assert_eq!(input.prompt.as_ref().unwrap().qualified_name, MCP_PROMPT);
+        }
+        runtime.handles.cancel();
+    }
+
+    enum EditingMutation {
+        Edit,
+        Move,
+        Remove,
+    }
+
+    #[test_case(false, EditingMutation::Edit; "shared_edit")]
+    #[test_case(false, EditingMutation::Move; "shared_move")]
+    #[test_case(false, EditingMutation::Remove; "shared_remove")]
+    #[test_case(true, EditingMutation::Edit; "held_edit")]
+    #[test_case(true, EditingMutation::Move; "held_move")]
+    #[test_case(true, EditingMutation::Remove; "held_remove")]
+    fn remote_queue_mutations_do_not_take_an_open_native_edit(
+        held: bool,
+        mutation: EditingMutation,
+    ) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        let QueueOutcome::Queued(item) = runtime
+            .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+            .unwrap()
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        if held {
+            assert!(runtime.app.queue.hold_item(item.id));
+        }
+        let before_edit = runtime.handles.queue.revision().get();
+        runtime.app.queue.select(item.id);
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx);
+        let revision = runtime.handles.queue.revision().get();
+        assert!(revision > before_edit);
+        assert!(runtime.app.queue.snapshot_entries()[0].editing);
+        let input = runtime
+            .app
+            .build_agent_input(&queued_message(EDITED_PROMPT));
+        let result = match mutation {
+            EditingMutation::Edit => runtime
+                .control(
+                    |reply| {
+                        SessionCommand::Queue(QueueRequest::Edit {
+                            id: item.id,
+                            expected_revision: Some(revision),
+                            input: Box::new(input),
+                            reply,
+                        })
+                    },
+                    &ctx,
+                )
+                .map(|_| ()),
+            EditingMutation::Move => runtime
+                .control(
+                    |reply| {
+                        SessionCommand::Queue(QueueRequest::Move {
+                            id: item.id,
+                            expected_revision: Some(revision),
+                            up: true,
+                            reply,
+                        })
+                    },
+                    &ctx,
+                )
+                .map(|_| ()),
+            EditingMutation::Remove => runtime
+                .control(
+                    |reply| {
+                        SessionCommand::Queue(QueueRequest::Remove {
+                            id: item.id,
+                            expected_revision: Some(revision),
+                            reply,
+                        })
+                    },
+                    &ctx,
+                )
+                .map(|_| ()),
+        };
+        assert!(matches!(result, Err(ControlError::QueueEditing { id }) if id == item.id));
+        assert_eq!(runtime.handles.queue.revision().get(), revision);
+        assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
+        runtime.app.input_box.set_input(LOCAL_PROMPT.into());
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx);
+        let listing = runtime.app.queue.snapshot_entries();
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0].summary, LOCAL_PROMPT);
+        assert!(!listing[0].editing);
+        if !held {
+            let claimed = receiver.claim_idle(runtime.app.run_id);
+            assert!(
+                matches!(claimed.as_slice(), [(_, QueueItem::Message { text, .. })] if text == LOCAL_PROMPT)
+            );
+        }
         runtime.handles.cancel();
     }
 
@@ -2806,6 +3368,7 @@ mod tests {
                     &ctx
                 )
                 .unwrap()
+                .is_some()
         );
         assert!(
             !runtime
@@ -2818,6 +3381,7 @@ mod tests {
                     &ctx
                 )
                 .unwrap()
+                .is_some()
         );
         assert!(runtime.app.queue.held_prompts().next().is_none());
         assert_eq!(runtime.app.queue.panel_entries()[0].id, local.id);

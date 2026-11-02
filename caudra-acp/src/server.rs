@@ -301,7 +301,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Discovery {
     Live,
-    #[cfg(all(test, unix))]
+    #[cfg(any(all(test, unix), feature = "test-support"))]
     Off,
 }
 
@@ -393,6 +393,18 @@ pub fn host(params: AcpParams, storage: StateDir, activity: Option<ActivitySink>
 }
 
 impl AcpHost {
+    #[cfg(feature = "test-support")]
+    pub fn without_discovery(params: AcpParams, storage: StateDir) -> Self {
+        Self::start(
+            params,
+            storage,
+            Discovery::Off,
+            CONNECTION_BUDGET_BYTES,
+            STOP_WITHIN,
+            None,
+        )
+    }
+
     pub(crate) fn start(
         params: AcpParams,
         storage: StateDir,

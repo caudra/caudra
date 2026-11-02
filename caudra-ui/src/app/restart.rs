@@ -569,6 +569,7 @@ mod tests {
             AgentEvent::QueueBatchConsumed {
                 items: vec![QueueConsumedItem {
                     id,
+                    message_id: None,
                     text: QUEUED_PROMPT.into(),
                     images: Vec::new(),
                 }],
@@ -576,6 +577,7 @@ mod tests {
         } else {
             AgentEvent::QueueItemConsumed {
                 id,
+                message_id: None,
                 text: QUEUED_PROMPT.into(),
                 images: Vec::new(),
             }

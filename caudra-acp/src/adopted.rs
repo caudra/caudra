@@ -7,9 +7,9 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::session::control::{
     CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, QueueOutcome, QueuePrompt,
-    QueueReceipt, QueueRefusal, QueueRequest, SessionCommand, SessionControl,
+    QueueRefusal, QueueRequest, SessionCommand, SessionControl,
 };
-use caudra_agent::{AgentInput, PromptAdmission, QueueItemId};
+use caudra_agent::{AgentInput, PromptAdmission};
 use caudra_storage::id::CaudraId;
 use flume::Receiver;
 use serde_json::json;
@@ -21,7 +21,7 @@ use crate::locked;
 use crate::outbound::{Caller, ConnectionId, Outbound};
 use crate::session::{SessionState, Submission};
 use crate::translate::{META_NAMESPACE, TurnSpend};
-use crate::turn::{Delivery, Echo, OwedPrompt, PromptDirective, PromptIdentity, TurnEnd};
+use crate::turn::{Delivery, OwedPrompt, PromptDirective, PromptIdentity, TurnEnd};
 
 const DUPLICATE_MESSAGE: &str = "a prompt with this message id is already pending";
 const ADMISSION_REFUSED: &str = "the session did not accept the prompt";
@@ -39,9 +39,8 @@ struct Prompt {
     caller: Caller,
     identity: PromptIdentity,
     controller: Controller,
-    echo: Echo,
+    skips: Option<ConnectionId>,
     run: Option<u64>,
-    item: Option<QueueItemId>,
 }
 
 impl Turns {
@@ -74,7 +73,7 @@ impl Turns {
         &mut self,
         group: CaudraId,
         run: u64,
-    ) -> Option<(Caller, String, Echo, Meta)> {
+    ) -> Option<(Caller, String, Option<ConnectionId>, Meta)> {
         let prompt = self
             .prompts
             .iter_mut()
@@ -83,7 +82,7 @@ impl Turns {
         Some((
             prompt.caller.clone(),
             prompt.identity.id.clone(),
-            mem::take(&mut prompt.echo),
+            prompt.skips,
             prompt.meta(),
         ))
     }
@@ -113,10 +112,20 @@ impl Turns {
         }
     }
 
-    fn withdrawn(&mut self, removed: &[QueueItemId], outbound: &Outbound) {
-        for prompt in self.prompts.extract_if(.., |prompt| {
-            prompt.item.is_some_and(|id| removed.contains(&id))
-        }) {
+    pub(crate) fn withdrawn(
+        &mut self,
+        removed: impl IntoIterator<Item = CaudraId>,
+        outbound: &Outbound,
+    ) {
+        for message_id in removed {
+            let Some(index) = self
+                .prompts
+                .iter()
+                .position(|prompt| prompt.run.is_none() && prompt.group == message_id)
+            else {
+                continue;
+            };
+            let prompt = self.prompts.remove(index);
             let response =
                 TurnSpend::default().into_response(StopReason::Cancelled, &prompt.identity);
             outbound.reply(prompt.caller, Ok(AgentResponse::PromptResponse(response)));
@@ -131,16 +140,11 @@ impl Turns {
     ) {
         let result = match outcome {
             Ok(
-                QueueOutcome::Queued(QueueReceipt { id, .. })
-                | QueueOutcome::Steered(QueueReceipt { id, .. })
-                | QueueOutcome::Started { id, .. }
-                | QueueOutcome::Replaced { id, .. },
-            ) => {
-                if let Some(prompt) = self.prompts.iter_mut().find(|prompt| prompt.group == group) {
-                    prompt.item = Some(id);
-                }
-                return;
-            }
+                QueueOutcome::Queued(_)
+                | QueueOutcome::Steered(_)
+                | QueueOutcome::Started { .. }
+                | QueueOutcome::Replaced { .. },
+            ) => return,
             Ok(QueueOutcome::Refused(reason)) => Err(refused(reason)),
             Err(error) => Err(error),
         };
@@ -210,7 +214,10 @@ pub(crate) fn cancel(
         let result = async {
             if let Some(withdrawal) = withdrawal {
                 let withdrawn = withdrawal.await?;
-                locked(&turns).withdrawn(&withdrawn.removed, &outbound);
+                locked(&turns).withdrawn(
+                    withdrawn.removed.iter().filter_map(|item| item.message_id),
+                    &outbound,
+                );
             }
             cancellation.await
         }
@@ -233,7 +240,10 @@ pub(crate) fn detach(state: &SessionState, turns: &SharedTurns, connection: Conn
     let outbound = state.outbound.clone();
     state.owner.dispatch(async move {
         match withdrawal.await {
-            Ok(withdrawn) => locked(&turns).withdrawn(&withdrawn.removed, &outbound),
+            Ok(withdrawn) => locked(&turns).withdrawn(
+                withdrawn.removed.iter().filter_map(|item| item.message_id),
+                &outbound,
+            ),
             Err(error) => {
                 warn!(%connection, %error, "detached controller prompts could not be withdrawn")
             }
@@ -260,7 +270,10 @@ pub(crate) fn withdraw_all(state: &SessionState, turns: &SharedTurns) -> Receive
     state.owner.dispatch(async move {
         for withdrawal in withdrawals {
             match withdrawal.await {
-                Ok(withdrawn) => locked(&turns).withdrawn(&withdrawn.removed, &outbound),
+                Ok(withdrawn) => locked(&turns).withdrawn(
+                    withdrawn.removed.iter().filter_map(|item| item.message_id),
+                    &outbound,
+                ),
                 Err(error) => {
                     warn!(%error, "withdrawn ACP session left controller prompts pending")
                 }
@@ -332,15 +345,14 @@ pub(crate) fn prompt(
             return Err(invalid_target(DUPLICATE_MESSAGE));
         }
         let controller = pending.controller(caller.connection);
-        let echo = state.echo(&caller, &input, directive.delivery);
+        let skips = directive.delivery.echo_skips(caller.connection);
         pending.prompts.push(Prompt {
             group,
             caller,
             identity: directive.identity,
             controller: controller.clone(),
-            echo,
+            skips,
             run: None,
-            item: None,
         });
         controller
     };
@@ -382,9 +394,8 @@ pub(crate) fn submit_retry(
             caller: owed.request,
             identity: owed.identity,
             controller: controller.clone(),
-            echo: owed.echo,
+            skips: owed.echo.skips,
             run: None,
-            item: None,
         });
         controller
     };
@@ -414,24 +425,30 @@ pub(crate) fn submit_retry(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use agent_client_protocol_schema::v1::RequestId;
-    use caudra_agent::session::control::{QueueReceipt, QueueWithdrawal, SessionRequest};
+    use caudra_agent::session::control::{
+        QueueListing, QueuePrompt, QueueReceipt, QueueRemoval, QueueWithdrawal, SessionRequest,
+    };
+    use caudra_agent::{AgentEvent, Envelope, History, Message, QueueItemId};
     use serde_json::Value;
     use test_case::test_case;
 
     use super::{
-        CancelOutcome, CancelTarget, ControlError, Controller, QueueItemId, QueueOutcome,
-        QueueRequest, SessionCommand, locked,
+        CancelOutcome, CancelTarget, ControlError, Controller, QueueOutcome, QueueRequest,
+        SessionCommand, locked,
     };
     use crate::dispatch::{SESSION_CANCEL, SESSION_CANCEL_FENCED};
     use crate::outbound::ConnectionId;
     use crate::owner::Owner;
+    use crate::prompt_queue::QUEUE_REMOVE;
     use crate::rename::SESSION_RENAME;
     use crate::rewind::SESSION_REWIND;
     use crate::server::{Hosting, Incoming};
     use crate::tasks::TASK_GUIDE;
     use crate::test_support::{
-        FRAME_TIMEOUT, PROMPT_ID, SECOND_PROMPT_ID, TestServer, control_request,
+        FRAME_TIMEOUT, PROMPT_ID, SECOND_PROMPT_ID, TestServer, control_request, no_server,
     };
     use caudra_storage::id::CaudraId;
     use flume::Receiver;
@@ -445,6 +462,90 @@ mod tests {
     const REWIND_ID: i64 = 83;
     const GUIDE_ID: i64 = 84;
     const TASK: &str = "task-7";
+    const EDITED: &str = "the owner edited this prompt";
+    const QUEUE_REVISION: u64 = 17;
+
+    #[test]
+    fn removing_an_adopted_queue_item_resolves_its_owed_prompt() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        let (_, item, message_id) =
+            accepted_prompt(&mut test, &requests, ConnectionId::TEST, PROMPT_ID, false);
+        test.server.handle_message(json!({"id": CANCEL_ID, "method": QUEUE_REMOVE, "params": {"sessionId": test.sid, "id": item, "expectedRevision": QUEUE_REVISION}}));
+        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Remove {
+            id,
+            expected_revision,
+            reply,
+        })) = control_request(&requests)
+        else {
+            panic!("expected queue removal");
+        };
+        assert_eq!(id, item);
+        assert_eq!(expected_revision, Some(QUEUE_REVISION));
+        reply.send(Ok(Some(QueueRemoval {
+            id: item,
+            message_id: Some(message_id),
+        })));
+        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::List { reply })) =
+            control_request(&requests)
+        else {
+            panic!("expected the current queue view");
+        };
+        let cancelled = test.awaited_message();
+        assert_eq!(cancelled["id"], PROMPT_ID);
+        assert_eq!(cancelled["result"]["stopReason"], "cancelled");
+        let Owner::Adopted { turns, .. } = &test.session().owner else {
+            unreachable!()
+        };
+        assert!(locked(turns).prompts.is_empty());
+        reply.send(Ok(QueueListing {
+            revision: QUEUE_REVISION + 1,
+            entries: Vec::new(),
+        }));
+        assert_eq!(test.awaited_message()["params"]["items"], json!([]));
+        let result = test.awaited_message();
+        assert_eq!(result["id"], CANCEL_ID);
+        assert_eq!(result["result"]["outcome"]["status"], "applied");
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn queued_prompt_echo_uses_admitted_history_after_an_owner_edit() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        let (controller, _, _) =
+            accepted_prompt(&mut test, &requests, ConnectionId::TEST, PROMPT_ID, false);
+        let Owner::Adopted {
+            resources,
+            turns,
+            events,
+            ..
+        } = &test.session().owner
+        else {
+            unreachable!()
+        };
+        let mut history = History::default().with_mirror(Arc::clone(&resources.history));
+        let group = locked(turns).prompts[0].group;
+        let events = events.clone();
+        history.push_in(Message::user(EDITED.into()), group);
+        test.session_mut().start_pump(no_server(), None);
+        events
+            .publish(Envelope {
+                event: AgentEvent::UserExchangeAdmitted { group_id: group },
+                run_id: RUN,
+                subagent: None,
+                workflow: None,
+                task: None,
+            })
+            .unwrap();
+        let echo = test.awaited_message();
+        assert_eq!(echo["params"]["update"]["content"]["text"], EDITED);
+        assert_eq!(echo["params"]["update"]["messageId"], group.to_string());
+        assert_eq!(
+            echo["params"]["_meta"]["caudra"]["controller"]["id"],
+            controller.id.to_string()
+        );
+    }
 
     fn settled(test: &TestServer) {
         let (sent, arrived) = flume::bounded(1);
@@ -460,10 +561,11 @@ mod tests {
         connection: ConnectionId,
         request: i64,
         immediate: bool,
-    ) -> (Controller, QueueItemId) {
+    ) -> (Controller, QueueItemId, CaudraId) {
         test.server.server.handle_message(connection, json!({"id": request, "method": "session/prompt", "params": {"sessionId": test.sid, "prompt": [{"type": "text", "text": PROMPT}], "_meta": {"caudra": {"delivery": "queue"}}}}));
         let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
             controller: Some(controller),
+            prompt: QueuePrompt::Prepared(input),
             reply,
             ..
         })) = requests.recv_timeout(FRAME_TIMEOUT).unwrap()
@@ -477,7 +579,7 @@ mod tests {
             QueueOutcome::Queued(QueueReceipt { id, position: 0 })
         }));
         settled(test);
-        (controller, id)
+        (controller, id, input.message_id.unwrap())
     }
 
     fn cancel(test: &mut TestServer, run_id: Option<u64>) {
@@ -570,7 +672,8 @@ mod tests {
     fn fenced_cancel_notification_keeps_unclaimed_controller_prompts(stale: bool) {
         let mut test = TestServer::with_session();
         let requests = test.adopt_session_control();
-        let (_, item) = accepted_prompt(&mut test, &requests, ConnectionId::TEST, PROMPT_ID, false);
+        let (_, _, message_id) =
+            accepted_prompt(&mut test, &requests, ConnectionId::TEST, PROMPT_ID, false);
         test.server
             .handle_message(json!({"method": SESSION_CANCEL, "params": {
                 "sessionId": test.sid, "_meta": {"caudra": {"runId": RUN}}
@@ -594,7 +697,7 @@ mod tests {
         };
         let turns = locked(turns);
         assert_eq!(turns.prompts.len(), 1);
-        assert_eq!(turns.prompts[0].item, Some(item));
+        assert_eq!(turns.prompts[0].group, message_id);
         assert!(requests.is_empty());
         assert!(test.frames.drain().next().is_none());
     }
@@ -623,14 +726,15 @@ mod tests {
         let (other, _) = test.connect();
         let outbound = test.server.reach(other).unwrap().clone();
         test.session().outbound.join(&outbound);
-        let (mine, mine_id) = accepted_prompt(
+        let (mine, mine_id, mine_message) = accepted_prompt(
             &mut test,
             &requests,
             ConnectionId::TEST,
             PROMPT_ID,
             immediate,
         );
-        let (_, other_id) = accepted_prompt(&mut test, &requests, other, SECOND_PROMPT_ID, false);
+        let (_, _, other_message) =
+            accepted_prompt(&mut test, &requests, other, SECOND_PROMPT_ID, false);
         if detach {
             assert!(
                 test.server
@@ -651,7 +755,10 @@ mod tests {
         assert!(requests.is_empty());
         reply.send(Ok(QueueWithdrawal {
             revision: 1,
-            removed: vec![mine_id],
+            removed: vec![QueueRemoval {
+                id: mine_id,
+                message_id: Some(mine_message),
+            }],
         }));
         if !detach {
             let SessionRequest::Command(SessionCommand::CancelRun { target, reply }) =
@@ -668,7 +775,7 @@ mod tests {
         };
         let pending = locked(turns);
         assert_eq!(pending.prompts.len(), 1);
-        assert_eq!(pending.prompts[0].item, Some(other_id));
+        assert_eq!(pending.prompts[0].group, other_message);
         assert_eq!(
             pending.prompts[0].caller.request,
             RequestId::Number(SECOND_PROMPT_ID)

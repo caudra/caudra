@@ -160,6 +160,7 @@ pub(crate) fn control_error(error: ControlError) -> AcpError {
         | ControlError::Reentrant
         | ControlError::Busy { .. }
         | ControlError::StaleTask
+        | ControlError::QueueEditing { .. }
         | ControlError::StaleQueue { .. } => invalid_request(&error.to_string()),
         ControlError::Failed(_) | ControlError::Workflow(_) | ControlError::Automation(_) => {
             internal(&error)
