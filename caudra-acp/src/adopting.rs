@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
@@ -5,18 +6,21 @@ use agent_client_protocol_schema::v1::{
     SessionId, SessionInfo,
 };
 use caudra_providers::Model;
+use caudra_providers::provider::BoxFuture;
 use caudra_storage::id::SessionRef;
 use caudra_storage::sessions::PermissionMode;
 use flume::{Receiver, Sender};
 
 use crate::claims::resolved_holder;
-use crate::errors::{being_removed, internal, invalid_params, invalid_request, not_served};
+use crate::errors::{
+    being_removed, internal, invalid_params, invalid_request, not_served, tui_directory, tui_model,
+};
 use crate::lifecycle::{StartContext, requested_model, require_credentials};
 use crate::listing::{INVALID_CURSOR, RELATIVE_CWD, archived_only};
 use crate::methods;
 use crate::outbound::Caller;
-use crate::owner::{AdoptError, AdoptedSession, Adoption, ForkFuture, Owner};
-use crate::policy::NEW_SESSIONS_OFF;
+use crate::owner::{AdoptError, AdoptedSession, Adoption, Owner};
+use crate::policy::{NEW_SESSIONS_OFF, capped_mode};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 
 /// A validated request to open a native session. The owner creates `session`
@@ -28,8 +32,41 @@ pub struct NewSession {
     pub max_permission_mode: Option<PermissionMode>,
 }
 
-pub type NewSessionHandoff =
-    Arc<dyn Fn(NewSession, Receiver<Adoption>) -> ForkFuture + Send + Sync>;
+impl NewSession {
+    pub fn permission_mode(&self, current: PermissionMode) -> PermissionMode {
+        self.max_permission_mode
+            .as_ref()
+            .map_or(current.clone(), |cap| capped_mode(current, cap))
+    }
+}
+
+pub type NewSessionFuture = BoxFuture<'static, Result<AdoptedSession, NewSessionError>>;
+
+#[derive(Clone)]
+pub struct NewSessionHandoff {
+    pub model: Arc<dyn Fn() -> BoxFuture<'static, Result<Model, String>> + Send + Sync>,
+    pub open: Arc<dyn Fn(NewSession, Receiver<Adoption>) -> NewSessionFuture + Send + Sync>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NewSessionError {
+    #[error("{0}")]
+    Failed(String),
+    #[error("the TUI model changed to {0}")]
+    Model(String),
+    #[error("the TUI directory changed to {}", .0.display())]
+    Directory(PathBuf),
+}
+
+impl NewSessionError {
+    fn into_acp(self) -> AcpError {
+        match self {
+            Self::Failed(error) => internal(&error),
+            Self::Model(model) => tui_model(&model),
+            Self::Directory(cwd) => tui_directory(&cwd),
+        }
+    }
+}
 
 pub(crate) enum SessionOwnership {
     Spawned,
@@ -100,8 +137,9 @@ impl Server {
         smol::spawn(async move {
             let (adopted, adoption) = flume::bounded(1);
             let sid = SessionId::from(session.to_string());
-            let result = create(&ctx, session, request, handoff, adoption).await;
-            let _ = ctx.events.send(Incoming::Created(Box::new(Created {
+            let events = ctx.events.clone();
+            let result = create(ctx, session, request, handoff, adoption).await;
+            let _ = events.send(Incoming::Created(Box::new(Created {
                 caller,
                 session: sid,
                 result,
@@ -146,7 +184,7 @@ impl Server {
 }
 
 async fn create(
-    ctx: &StartContext,
+    mut ctx: StartContext,
     session: SessionRef,
     request: NewSessionRequest,
     handoff: Option<NewSessionHandoff>,
@@ -165,10 +203,14 @@ async fn create(
     })
     .await?;
     let handoff = handoff.ok_or_else(|| invalid_request(NEW_SESSIONS_OFF))?;
-    let model = requested_model(ctx, request.meta.as_ref())?;
-    require_credentials(ctx, &model).await?;
+    ctx.default_model = (handoff.model)().await.map_err(|error| internal(&error))?;
+    let model = requested_model(&ctx, request.meta.as_ref())?;
+    if model.spec() != ctx.default_model.spec() {
+        return Err(tui_model(&ctx.default_model.spec()));
+    }
+    require_credentials(&ctx, &model).await?;
     let expected = session.id();
-    let session = handoff(
+    let session = (handoff.open)(
         NewSession {
             session,
             request,
@@ -181,7 +223,7 @@ async fn create(
         adoption,
     )
     .await
-    .map_err(|error| internal(&error))?;
+    .map_err(NewSessionError::into_acp)?;
     if session.resources.session.id() != expected {
         return Err(internal(&AdoptError::WrongSession));
     }
@@ -197,7 +239,9 @@ mod tests {
     use std::sync::Arc;
 
     use agent_client_protocol_schema::v1::{ErrorCode, ListSessionsRequest, SessionId};
-    use caudra_agent::session::control::{ControlCapabilities, SessionController, SessionRequest};
+    use caudra_agent::session::control::{
+        ControlCapabilities, ForkedSession, SessionCommand, SessionController, SessionRequest,
+    };
     use caudra_agent::session::{
         SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
     };
@@ -205,21 +249,33 @@ mod tests {
     use caudra_providers::{Model, ThinkingConfig};
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionRef;
-    use caudra_storage::sessions::{PermissionMode, SessionDatabase};
+    use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionLease};
     use flume::Receiver;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{NewSessionHandoff, SessionOwnership};
-    use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
+    use super::{NewSession, NewSessionFuture, NewSessionHandoff, SessionOwnership};
+    use crate::errors::{NOT_SERVED, NOT_SERVED_KIND, TUI_MODEL, TUI_MODEL_KIND, TUI_MODEL_REMEDY};
     use crate::outbound::ConnectionId;
-    use crate::owner::{AdoptedSession, ForkHandoff, SessionResources, SessionView};
+    use crate::owner::{AdoptedSession, Adoption, ForkHandoff, SessionResources, SessionView};
     use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
     use crate::test_support::{
         FRAME_TIMEOUT, OFFLINE_SPEC, PROMPT_ID, TestServer, permission_manager, project_dir,
         state_dir,
     };
+
+    const CURRENT_MODEL: &str = "openai/gpt-5-mini";
+
+    fn handoff(
+        model: &'static str,
+        open: impl Fn(NewSession, Receiver<Adoption>) -> NewSessionFuture + Send + Sync + 'static,
+    ) -> NewSessionHandoff {
+        NewSessionHandoff {
+            model: Arc::new(move || Box::pin(async move { Ok(Model::from_spec(model).unwrap()) })),
+            open: Arc::new(open),
+        }
+    }
 
     fn native(session: SessionRef) -> (AdoptedSession, Receiver<SessionRequest>) {
         let (control, requests) = SessionController::channel(ControlCapabilities::all());
@@ -332,7 +388,7 @@ mod tests {
     fn refused_new_sessions_never_reach_the_owner(outside: bool) {
         let mut test = TestServer::initialized();
         let (sent, received) = flume::bounded(1);
-        let handoff: NewSessionHandoff = Arc::new(move |request, _adoption| {
+        let handoff = handoff(OFFLINE_SPEC, move |request, _adoption| {
             sent.send(request).unwrap();
             Box::pin(async { unreachable!() })
         });
@@ -400,13 +456,78 @@ mod tests {
         assert!(requests.is_empty());
     }
 
+    #[test_case(PermissionMode::Yolo, PermissionMode::Auto; "lower_parent_yolo")]
+    #[test_case(PermissionMode::Ask, PermissionMode::Ask; "keep_parent_ask")]
+    fn forks_apply_the_cap_before_the_native_handoff(
+        parent_mode: PermissionMode,
+        expected: PermissionMode,
+    ) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_owned());
+        let mut test = TestServer::initialized();
+        test.server.ownership = SessionOwnership::Adopted(None);
+        let (mut parent, requests) = native(SessionRef::generate());
+        parent
+            .resources
+            .permissions
+            .set_session_mode(Some(parent_mode));
+        let (sent, received) = flume::bounded(1);
+        parent.fork = Some(Arc::new(move |receipt, adoption| {
+            let (child, requests) = native(SessionRef::from_id(receipt.session.id));
+            child
+                .resources
+                .permissions
+                .set_session_mode(receipt.session.meta.permission_mode.clone());
+            sent.send((receipt, adoption, requests)).unwrap();
+            Box::pin(async { Ok(child) })
+        }));
+        test.sid = SessionId::from(parent.resources.session.to_string());
+        let _parent_adoption = test.server.adopt(parent).unwrap();
+        test.session().outbound.join(&test.server.outbound);
+        test.server
+            .connections
+            .get_mut(&ConnectionId::TEST)
+            .unwrap()
+            .policy = Some(Arc::new(ConnectionPolicy {
+            allow_new_sessions: true,
+            roots: vec![PathBuf::from(project_dir()).canonicalize().unwrap()],
+            tui_cwd: None,
+            max_permission_mode: PermissionMode::Auto,
+        }));
+        test.server.handle_message(
+            json!({"id": PROMPT_ID, "method": "session/fork", "params": {
+                "sessionId": test.sid, "cwd": project_dir(), "mcpServers": [],
+            }}),
+        );
+        let SessionRequest::Command(SessionCommand::Fork { reply, .. }) =
+            requests.recv_timeout(FRAME_TIMEOUT).unwrap()
+        else {
+            panic!("expected fork command");
+        };
+        let session = StoredSession::new(OFFLINE_SPEC, project_dir());
+        let lease = Arc::new(SessionLease::acquire(&storage, session.id).unwrap());
+        reply.send(Ok(ForkedSession {
+            session,
+            lease,
+            draft: None,
+            warning: None,
+        }));
+        let (receipt, adoption, _requests) = received.recv_timeout(FRAME_TIMEOUT).unwrap();
+        assert_eq!(receipt.session.meta.permission_mode, Some(expected));
+        test.settle_next();
+        let response = response(&test);
+        assert!(response.get("error").is_none(), "{response}");
+        let _child_adoption = adoption.recv_timeout(FRAME_TIMEOUT).unwrap();
+        assert_eq!(test.server.sessions.len(), 2);
+    }
+
     #[test_case(PermissionMode::Ask; "ask_cap")]
     #[test_case(PermissionMode::Auto; "auto_cap")]
     fn new_session_handoff_adopts_the_native_owner_and_attaches_the_caller(cap: PermissionMode) {
         let mut test = TestServer::initialized();
         let (sent, received) = flume::bounded(1);
         let expected = cap.clone();
-        let handoff: NewSessionHandoff = Arc::new(move |request, adoption| {
+        let handoff = handoff(OFFLINE_SPEC, move |request, adoption| {
             assert_eq!(request.max_permission_mode, Some(expected.clone()));
             let (mut session, requests) = native(request.session);
             session.model = request.model;
@@ -448,5 +569,48 @@ mod tests {
         drop(adoption);
         test.settle_next();
         assert!(test.server.sessions.is_empty());
+    }
+
+    #[test_case(None, true; "unspecified_uses_current_native_model")]
+    #[test_case(Some(CURRENT_MODEL), true; "explicit_current_model")]
+    #[test_case(Some(OFFLINE_SPEC), false; "different_model_never_opens_a_tab")]
+    fn creation_uses_the_native_model_not_the_hosts_startup_model(
+        requested: Option<&str>,
+        allowed: bool,
+    ) {
+        let mut test = TestServer::initialized();
+        let (sent, received) = flume::bounded(1);
+        test.server.ownership =
+            SessionOwnership::Adopted(Some(handoff(CURRENT_MODEL, move |request, adoption| {
+                let (mut session, requests) = native(request.session);
+                session.model = request.model;
+                sent.send((session.model.spec(), adoption, requests))
+                    .unwrap();
+                Box::pin(async { Ok(session) })
+            })));
+        let mut params = json!({"cwd": project_dir(), "mcpServers": []});
+        if let Some(model) = requested {
+            params["_meta"] = json!({"caudra": {"model": model}});
+        }
+        test.server
+            .handle_message(json!({"id": PROMPT_ID, "method": "session/new", "params": params}));
+        test.settle_next();
+        let response = response(&test);
+        if allowed {
+            assert!(response.get("error").is_none(), "{response}");
+            let (model, adoption, _requests) = received.recv_timeout(FRAME_TIMEOUT).unwrap();
+            assert_eq!(model, CURRENT_MODEL);
+            let _guard = adoption.recv_timeout(FRAME_TIMEOUT).unwrap();
+            assert_eq!(test.server.sessions.len(), 1);
+        } else {
+            assert_eq!(response["error"]["data"]["kind"], TUI_MODEL_KIND);
+            assert_eq!(response["error"]["data"]["model"], CURRENT_MODEL);
+            assert_eq!(
+                response["error"]["message"],
+                format!("{TUI_MODEL} {CURRENT_MODEL}; {TUI_MODEL_REMEDY}")
+            );
+            assert!(received.is_empty());
+            assert!(test.server.sessions.is_empty());
+        }
     }
 }

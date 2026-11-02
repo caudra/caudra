@@ -101,6 +101,14 @@ fn authority(mode: &PermissionMode) -> u8 {
     }
 }
 
+pub(crate) fn capped_mode(current: PermissionMode, cap: &PermissionMode) -> PermissionMode {
+    if authority(&current) > authority(cap) {
+        cap.clone()
+    } else {
+        current
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

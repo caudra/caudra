@@ -11,7 +11,7 @@ use crate::errors::{control_error, internal, invalid_params, invalid_request, re
 use crate::methods;
 use crate::outbound::{Caller, Outbound};
 use crate::owner::{AdoptError, AdoptedSession, Adoption, Owner};
-use crate::policy::NEW_SESSIONS_OFF;
+use crate::policy::{NEW_SESSIONS_OFF, capped_mode};
 use crate::server::{Incoming, Server, SessionSlot};
 use crate::translate::{META_NAMESPACE, prompt_blocks};
 
@@ -71,6 +71,7 @@ impl Server {
         let events = self.events.clone();
         let media = MediaStore::new(state.owner.storage());
         let root = (!state.remote).then(|| state.cwd.clone());
+        let parent_mode = state.owner.permissions().mode();
         let policy = self
             .connections
             .get(&caller.connection)
@@ -81,10 +82,20 @@ impl Server {
             {
                 return outbound.reply(caller, Err(error));
             }
-            let receipt = match forking.await {
+            let mut receipt = match forking.await {
                 Ok(receipt) => receipt,
                 Err(error) => return outbound.reply(caller, Err(control_error(error))),
             };
+            if let Some(policy) = &policy {
+                let mode = receipt
+                    .session
+                    .meta
+                    .permission_mode
+                    .take()
+                    .unwrap_or(parent_mode);
+                receipt.session.meta.permission_mode =
+                    Some(capped_mode(mode, &policy.max_permission_mode));
+            }
             smol::spawn(async move {
                 let expected = receipt.session.id;
                 let draft = receipt.draft.as_ref().map(|draft| {

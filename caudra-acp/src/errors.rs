@@ -16,6 +16,9 @@ pub(crate) const NOT_SERVED: &str = "session is not served by this process";
 pub(crate) const NOT_SERVED_KIND: &str = "not_served";
 pub(crate) const TUI_DIRECTORY: &str = "This TUI serves only";
 pub(crate) const TUI_DIRECTORY_KIND: &str = "tui_directory";
+pub(crate) const TUI_MODEL: &str = "This TUI opens sessions with";
+pub(crate) const TUI_MODEL_REMEDY: &str = "switch models after the session opens";
+pub(crate) const TUI_MODEL_KIND: &str = "tui_model";
 pub(crate) const SESSION_ENDED: &str = "session ended";
 pub(crate) const SHUTTING_DOWN: &str = "the ACP server is shutting down";
 pub(crate) const START_FAILED: &str = "session start failed unexpectedly";
@@ -118,6 +121,15 @@ pub(crate) fn tui_directory(cwd: &Path) -> AcpError {
         ErrorCode::InvalidParams,
         &text,
         json!({ DATA_DETAILS: text, DATA_KIND: TUI_DIRECTORY_KIND, "cwd": cwd }),
+    )
+}
+
+pub(crate) fn tui_model(model: &str) -> AcpError {
+    let text = format!("{TUI_MODEL} {model}; {TUI_MODEL_REMEDY}");
+    described(
+        ErrorCode::InvalidParams,
+        &text,
+        json!({ DATA_DETAILS: text, DATA_KIND: TUI_MODEL_KIND, "model": model }),
     )
 }
 

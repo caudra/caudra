@@ -265,7 +265,7 @@ pub(crate) fn push_history_message(session: &mut AppSession, message: Message) {
 }
 
 pub(crate) use agent::AgentCommand;
-pub use event_loop::{EventLoopParams, SettingsReloader};
+pub use event_loop::{EventLoopParams, LinkedTabs, SettingsReloader, TabHandoff};
 
 pub struct SessionTab {
     pub session: AppSession,

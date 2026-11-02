@@ -56,6 +56,18 @@ struct CliAccounts {
     storage: StateDir,
 }
 
+pub(super) fn accounts(
+    model_arg: Option<&str>,
+    provider: &ProviderConfig,
+    storage: &StateDir,
+) -> Arc<dyn AcpAccounts> {
+    Arc::new(CliAccounts {
+        model_arg: model_arg.map(str::to_owned),
+        provider: provider.clone(),
+        storage: storage.clone(),
+    })
+}
+
 impl AcpAccounts for CliAccounts {
     fn check(&self, model: &Model) -> std::result::Result<(), String> {
         caudra_acp::check_credentials(model)
@@ -303,11 +315,7 @@ pub(super) fn prepare(
 
     plugin_host.shutdown_checked()?;
     let stored_tools = stored_tools(cli.startup.features)?;
-    let accounts = Arc::new(CliAccounts {
-        model_arg: model_arg.map(str::to_owned),
-        provider: config.provider.clone(),
-        storage: storage.clone(),
-    });
+    let accounts = accounts(model_arg, &config.provider, &storage);
     Ok(Served {
         params: AcpParams {
             model,

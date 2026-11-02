@@ -7,6 +7,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+caudra-acp = { workspace = true }
 caudra-agent = { workspace = true }
 caudra-terminal-host = { workspace = true }
 caudra-automation = { workspace = true }

@@ -73,7 +73,7 @@ use flume::Sender;
 use lifecycle::{StartHook, ThreadHook};
 
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
-pub use adopting::{NewSession, NewSessionHandoff};
+pub use adopting::{NewSession, NewSessionError, NewSessionFuture, NewSessionHandoff};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use outbound::ConnectionId;

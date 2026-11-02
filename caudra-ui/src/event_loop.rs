@@ -23,11 +23,14 @@ use std::time::{Duration, Instant};
 pub(crate) mod config_reload;
 mod control;
 mod fork_tab;
+mod linked;
 mod peers;
 
 use config_reload::ConfigReload;
 pub use config_reload::SettingsReloader;
 use fork_tab::ForkLaunch;
+pub use linked::{LinkedTabs, TabHandoff};
+use linked::{TabLink, TabRequest};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
@@ -341,6 +344,7 @@ pub(crate) struct ShutdownReport {
 }
 
 pub struct EventLoopParams {
+    pub linked: Option<LinkedTabs>,
     pub peer_host: Option<Arc<PeerHost>>,
     pub model: Model,
     pub needs_login: bool,
@@ -665,6 +669,7 @@ fn parse_session_id(id: &str) -> Result<CaudraId, String> {
 }
 
 struct SessionRuntime {
+    link: TabLink,
     peer: Option<PeerRegistration>,
     /// What other processes of this user are told the session does.
     presence: Option<PeerPresence>,
@@ -1701,6 +1706,7 @@ impl SpawnCtx {
         );
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
         Ok(SessionRuntime {
+            link: TabLink::default(),
             peer: None,
             presence: None,
             app,
@@ -1802,6 +1808,7 @@ fn apply_theme(name: &str, warnings: &mut Vec<String>) {
 }
 
 pub(crate) struct EventLoop<'t> {
+    linked: Option<LinkedTabs>,
     terminal: &'t mut ratatui::DefaultTerminal,
     sessions: Vec<SessionRuntime>,
     focused: usize,
@@ -1905,6 +1912,7 @@ struct WorkspaceTabsSnapshot {
 /// One item from any of the event loop's sources; `None` from `next_wake`
 /// means the wait timed out (animation/idle tick).
 enum Wake {
+    LinkedTab(Box<TabRequest>),
     Input(Event),
     InputGone,
     Ui(UiAction),
@@ -2068,6 +2076,7 @@ impl<'t> EventLoop<'t> {
         loading: LoadingScreen,
     ) -> Result<Self> {
         let EventLoopParams {
+            linked,
             peer_host,
             mut model,
             needs_login,
@@ -2310,6 +2319,7 @@ impl<'t> EventLoop<'t> {
             .map(PeerHost::take_releases);
 
         let mut event_loop = Self {
+            linked,
             terminal,
             sessions: runtimes,
             focused,
@@ -2341,6 +2351,7 @@ impl<'t> EventLoop<'t> {
             releases: Vec::new(),
         };
         event_loop.check_config_files(&cwd);
+        event_loop.sync_linked_tabs();
         Ok(event_loop)
     }
 
@@ -2557,6 +2568,11 @@ impl<'t> EventLoop<'t> {
         if let Some(releases) = &self.release_rx {
             sel = sel.recv(releases, |res| res.ok().map(Wake::Release));
         }
+        if let Some(linked) = &self.linked {
+            sel = sel.recv(&linked.incoming, |res| {
+                res.ok().map(|request| Wake::LinkedTab(Box::new(request)))
+            });
+        }
         sel = sel.recv(&self.caveat_rx, |res| res.ok().map(Wake::Caveats));
         sel = sel.recv(self.config_reload.changes(), |res| {
             res.ok().map(Wake::Config)
@@ -2596,6 +2612,7 @@ impl<'t> EventLoop<'t> {
 
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {
         match wake {
+            Wake::LinkedTab(request) => self.open_linked_tab(*request),
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
@@ -2734,6 +2751,7 @@ impl<'t> EventLoop<'t> {
     /// still drain their floats, or a plugin writing to a window nobody is
     /// looking at would lose the output.
     fn tick(&mut self) -> Dirty {
+        self.sync_linked_tabs();
         let blocked: Vec<_> = self
             .sessions
             .iter()
@@ -4000,6 +4018,7 @@ impl<'t> EventLoop<'t> {
     fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
         debug_assert_ne!(idx, self.focused);
         let mut rt = self.sessions.remove(idx);
+        rt.withdraw_link();
         rt.close_peer();
         if idx < self.focused {
             self.focused -= 1;
@@ -4009,6 +4028,7 @@ impl<'t> EventLoop<'t> {
 
     fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
         rt.install_peer(&self.ctx);
+        rt.sync_link(&self.ctx, self.linked.as_ref());
         self.sessions.push(rt);
         self.sessions.len() - 1
     }
