@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use thiserror::Error;
 
+const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
+const REVOKED_REASON: &str = "this hub revoked the machine";
+const POLICY_DENIED_REASON: &str = "the link policy refused this connection";
+
 pub type Result<T> = std::result::Result<T, LinkError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +14,7 @@ pub type Result<T> = std::result::Result<T, LinkError>;
 pub enum CloseCode {
     Normal,
     LinkLost,
+    LinkDisabled,
     Revoked,
     PolicyDenied,
     VersionMismatch,
@@ -23,11 +28,21 @@ impl CloseCode {
     pub fn websocket_code(&self) -> u16 {
         match self {
             Self::Normal => 1000,
+            Self::LinkDisabled => 1008,
             Self::LinkLost | Self::SlowConsumer | Self::Superseded => 4001,
             Self::Revoked | Self::PolicyDenied => 4003,
             Self::VersionMismatch => 4006,
             Self::Oversized => 1009,
             Self::ProtocolError => 1002,
+        }
+    }
+
+    pub fn websocket_reason(&self) -> &'static str {
+        match self {
+            Self::LinkDisabled => LINK_DISABLED_REASON,
+            Self::Revoked => REVOKED_REASON,
+            Self::PolicyDenied => POLICY_DENIED_REASON,
+            _ => "",
         }
     }
 }

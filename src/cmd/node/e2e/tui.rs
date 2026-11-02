@@ -1,0 +1,723 @@
+use std::env;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::future::Future;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::SocketAddr;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use caudra_config::config_file::CONFIG_VERSION;
+use caudra_config::providers::PROVIDERS_FORMAT;
+use caudra_serve::{LinkStore, hub_status, pair_hub};
+use caudra_storage::StateDir;
+use clap::Parser;
+use flume::{Receiver, Sender};
+use futures_util::{SinkExt, StreamExt};
+use isahc::HttpClient;
+use isahc::config::Configurable;
+use isahc::http::header::{AUTHORIZATION, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use isahc::http::{Method, Request, StatusCode};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::{Builder, Runtime};
+use tokio::time::timeout;
+use tokio_tungstenite::client_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+use super::{Hub, Socket, private_dir};
+use crate::cli::Cli;
+use crate::cmd::{self, HeldToExit};
+use crate::startup::Startup;
+
+const ROLE: &str = "CAUDRA_TUI_LINK_TEST_ROLE";
+const TEST_EXE: &str = "CAUDRA_TUI_LINK_TEST_EXE";
+const TEST_NAME: &str = "CAUDRA_TUI_LINK_TEST_NAME";
+const NAMESPACE: &str = "caudra-tui-link-test";
+const MODEL: &str = "fixture/model";
+const PROMPT: &str = "fixture native tab";
+const REPLY: &str = "fixture completed";
+const TEST_BUDGET: Duration = Duration::from_secs(28);
+const IO_BUDGET: Duration = Duration::from_secs(5);
+const POLL_BUDGET: Duration = Duration::from_millis(20);
+const PRIVATE_MODE: u32 = 0o700;
+const BUFFER_BYTES: usize = 8192;
+const SCREEN_LIMIT: usize = 1 << 17;
+const NATIVE_STACK_BYTES: usize = 8 << 20;
+const ALT_SCREEN: &str = "\x1b[?1049h";
+const OFF_REASON: &str = "linking turned off in the TUI";
+const REVOKED_REASON: &str = "this hub revoked the machine";
+const OFF_CODE: u16 = 1008;
+const REVOKED_CODE: u16 = 4003;
+const TIMEOUT: &str = "the native TUI link acceptance test exceeded its deadline";
+const NO_PTY: &str = "SKIP native TUI link acceptance: PTYs are unavailable";
+const BROWSER_WRAPPER: &str = "#!/bin/sh\nexport CAUDRA_TUI_LINK_TEST_ROLE=browser\nexec \"$CAUDRA_TUI_LINK_TEST_EXE\" --exact \"$CAUDRA_TUI_LINK_TEST_NAME\" --nocapture\n";
+
+fn mkdir(path: &Path) {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(PRIVATE_MODE)
+        .create(path)
+        .unwrap();
+}
+
+struct Tui {
+    child: Box<dyn Child + Send + Sync>,
+    _master: Box<dyn MasterPty + Send>,
+    input: Box<dyn Write + Send>,
+    screen: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Tui {
+    fn spawn(pair: PtyPair, root: &Path, config: &Path, cwd: &Path, wake: Sender<()>) -> Self {
+        let mut command = CommandBuilder::new(env::current_exe().unwrap());
+        let name = thread::current().name().unwrap().to_owned();
+        command.args(["--exact", &name, "--nocapture"]);
+        command.env_clear();
+        command.env("PATH", env::var_os("PATH").unwrap_or_default());
+        command.env("HOME", root.join("home"));
+        command.env("XDG_STATE_HOME", root.join("state"));
+        command.env("XDG_CONFIG_HOME", config);
+        command.env("XDG_DATA_HOME", root.join("data"));
+        command.env("XDG_CACHE_HOME", root.join("cache"));
+        command.env("TMPDIR", root.join("tmp"));
+        command.env("CAUDRA_NAMESPACE", NAMESPACE);
+        command.env("TERM", "xterm-256color");
+        command.env("SHELL", "/bin/sh");
+        command.env("LANG", "C.UTF-8");
+        command.env("RUST_MIN_STACK", NATIVE_STACK_BYTES.to_string());
+        command.env(ROLE, "tui");
+        command.env(TEST_EXE, env::current_exe().unwrap());
+        command.env(TEST_NAME, name);
+        command.cwd(cwd);
+        let mut output = pair.master.try_clone_reader().unwrap();
+        let input = pair.master.take_writer().unwrap();
+        let child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&screen);
+        thread::spawn(move || {
+            let mut bytes = [0; BUFFER_BYTES];
+            while let Ok(count) = output.read(&mut bytes) {
+                if count == 0 {
+                    break;
+                }
+                let mut screen = captured.lock().unwrap();
+                screen.extend_from_slice(&bytes[..count]);
+                let excess = screen.len().saturating_sub(SCREEN_LIMIT);
+                screen.drain(..excess);
+                let _ = wake.try_send(());
+            }
+        });
+        Self {
+            child,
+            _master: pair.master,
+            input,
+            screen,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.process_id().unwrap()
+    }
+
+    fn command(&mut self, command: &str) {
+        self.screen.lock().unwrap().clear();
+        self.input(command);
+    }
+
+    fn input(&mut self, command: &str) {
+        write!(self.input, "\x01\x7f\x1b[200~{command}\x1b[201~\r").unwrap();
+        self.input.flush().unwrap();
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for Tui {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("TUI {} screen: {:?}", self.pid(), self.output());
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Check {
+    until: Instant,
+    wake: Receiver<()>,
+}
+
+impl Check {
+    fn wait<T>(&self, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+        loop {
+            if let Some(value) = ready() {
+                return value;
+            }
+            assert!(Instant::now() < self.until, "{TIMEOUT}: {what}");
+            let _ = self.wake.recv_timeout(
+                POLL_BUDGET.min(self.until.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+}
+
+fn configure(
+    root: &Path,
+    name: &str,
+    browser: &Path,
+    provider: &str,
+    broad: bool,
+) -> (PathBuf, PathBuf) {
+    let config = root.join(name);
+    let directory = config.join(NAMESPACE);
+    let cwd = root.join(format!("project-{name}"));
+    mkdir(&directory);
+    mkdir(&cwd);
+    let mode = if broad { "auto" } else { "ask" };
+    let services = if broad {
+        r#"["workbench", "terminal", "browser"]"#
+    } else {
+        "[]"
+    };
+    fs::write(
+        directory.join("caudra.toml"),
+        format!(
+            r#"version = {CONFIG_VERSION}
+[experimental]
+serve = true
+[models]
+refresh = false
+[ui]
+update_check = false
+changelog_on_update = false
+theme = "caudra-dark"
+splash_animation = false
+[link]
+auto_local = false
+allow_new_sessions = {broad}
+max_permission_mode = "{mode}"
+services = {services}
+[browser]
+executable = {browser:?}
+allow_unsandboxed = true
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        directory.join("providers.toml"),
+        format!(
+            r#"version = {}
+[fixture]
+protocol = "openai"
+base_url = "{provider}"
+default_model = "model"
+[[fixture.models]]
+id = "model"
+context_window = 65536
+max_output_tokens = 1024
+"#,
+            PROVIDERS_FORMAT.latest
+        ),
+    )
+    .unwrap();
+    (config, cwd)
+}
+
+fn fake_provider(runtime: &Runtime) -> String {
+    let listener = runtime
+        .block_on(TcpListener::bind(SocketAddr::from((
+            super::LOOPBACK,
+            super::ANY_PORT,
+        ))))
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    runtime.spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let request = async {
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0; BUFFER_BYTES];
+                    loop {
+                        let count = socket.read(&mut chunk).await.unwrap();
+                        if count == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&chunk[..count]);
+                        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&bytes[..end]);
+                            let length = head
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|length| length.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if bytes.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    let content = json!({"id":"fixture", "choices":[{"index":0,"delta":{"content":REPLY},"finish_reason":null}]});
+                    let done = json!({"id":"fixture", "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}});
+                    let body = format!("data: {content}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                };
+                let _ = timeout(IO_BUDGET, request).await;
+            });
+        }
+    });
+    format!("http://{address}/v1")
+}
+
+fn fake_browser() {
+    let mut input = BufReader::new(File::open("/dev/fd/3").unwrap());
+    let mut output = OpenOptions::new().write(true).open("/dev/fd/4").unwrap();
+    let mut frame = Vec::new();
+    while input.read_until(0, &mut frame).unwrap() != 0 {
+        frame.pop();
+        let request: Value = serde_json::from_slice(&frame).unwrap();
+        let result = if request["method"] == "Target.getTargets" {
+            json!({"targetInfos":[]})
+        } else {
+            json!({})
+        };
+        let reply = json!({"id":request["id"],"result":result});
+        write!(output, "{reply}\0").unwrap();
+        output.flush().unwrap();
+        frame.clear();
+    }
+}
+
+fn instance(hub: &Hub, node: &str, pid: u32) -> Option<Value> {
+    let nodes = hub.json(Method::GET, super::NODES_PATH, None);
+    nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == node)?["instances"]
+        .as_array()?
+        .iter()
+        .find(|instance| instance["pid"] == pid)
+        .cloned()
+}
+
+fn bounded<T>(runtime: &Runtime, future: impl Future<Output = T>) -> T {
+    runtime.block_on(async { timeout(IO_BUDGET, future).await.unwrap() })
+}
+
+fn socket(hub: &Hub, runtime: &Runtime, path: &str, protocols: &str) -> Socket {
+    let mut request = format!("ws://{}{path}", hub.address)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
+    request
+        .headers_mut()
+        .insert(ORIGIN, hub.origin().parse().unwrap());
+    bounded(runtime, async {
+        let stream = TcpStream::connect(hub.address).await.unwrap();
+        client_async(request, stream).await.unwrap().0
+    })
+}
+
+struct Rpc {
+    socket: Socket,
+    sequence: u64,
+}
+
+impl Rpc {
+    fn open(hub: &Hub, runtime: &Runtime, node: &str, instance: &str) -> Self {
+        let ticket = hub.json(Method::POST, super::ACP_TICKET_PATH, None);
+        let protocols = format!(
+            "{}, {}{}",
+            super::ACP_PROTOCOL,
+            super::TICKET_PROTOCOL_PREFIX,
+            ticket["ticket"].as_str().unwrap()
+        );
+        let path = format!("{}{}&instance={instance}", super::ACP_PATH, node);
+        let mut rpc = Self {
+            socket: socket(hub, runtime, &path, &protocols),
+            sequence: 0,
+        };
+        rpc.call(runtime, "initialize", json!({"protocolVersion":1}));
+        rpc
+    }
+
+    fn call(&mut self, runtime: &Runtime, method: &str, params: Value) -> Value {
+        self.sequence += 1;
+        bounded(runtime, async {
+            self.socket
+                .send(Message::text(
+                    json!({"jsonrpc":"2.0","id":self.sequence,"method":method,"params":params})
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+            loop {
+                let frame = self.socket.next().await.expect(method).unwrap();
+                assert!(!matches!(frame, Message::Close(_)), "{method}: {frame:?}");
+                if let Message::Text(text) = frame {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["id"] == self.sequence && frame.get("method").is_none() {
+                        assert!(frame.get("error").is_none(), "{frame}");
+                        return frame["result"].clone();
+                    }
+                }
+            }
+        })
+    }
+
+    fn sessions(&mut self, runtime: &Runtime) -> Vec<String> {
+        self.call(runtime, "session/list", json!({}))["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| session["sessionId"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn closed(runtime: &Runtime, socket: &mut Socket, code: u16, reason: &str) {
+    bounded(runtime, async {
+        loop {
+            if let Message::Close(Some(frame)) = socket.next().await.unwrap().unwrap() {
+                assert_eq!(u16::from(frame.code), code);
+                assert_eq!(frame.reason, reason);
+                socket.flush().await.unwrap();
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
+    match env::var(ROLE).as_deref() {
+        Ok("tui") => {
+            let cli = Cli::try_parse_from([
+                "caudra",
+                "--model",
+                MODEL,
+                "--no-plugins",
+                "--no-commands",
+                "--prompt",
+                PROMPT,
+            ])
+            .unwrap();
+            cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
+            return;
+        }
+        Ok("browser") => return fake_browser(),
+        _ => {}
+    }
+    let pty = native_pty_system();
+    let size = PtySize {
+        rows: 40,
+        cols: 140,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let (Ok(first_pty), Ok(second_pty)) = (pty.openpty(size), pty.openpty(size)) else {
+        eprintln!("{NO_PTY}");
+        return;
+    };
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = private_dir();
+    for directory in ["home", "state", "data", "cache", "tmp"] {
+        mkdir(&home.path().join(directory));
+    }
+    let browser = home.path().join("chrome-fixture");
+    fs::write(&browser, BROWSER_WRAPPER).unwrap();
+    fs::set_permissions(&browser, Permissions::from_mode(PRIVATE_MODE)).unwrap();
+    let provider = fake_provider(&runtime);
+    let (first_config, first_cwd) = configure(home.path(), "first", &browser, &provider, true);
+    let (second_config, second_cwd) = configure(home.path(), "second", &browser, &provider, false);
+    let hub_root = private_dir();
+    let hub_state = StateDir::from_path(hub_root.path().to_owned());
+    let mut hub = Hub::start(&hub_state, super::ANY_PORT);
+    hub.http = HttpClient::builder()
+        .proxy(None)
+        .timeout(IO_BUDGET)
+        .build()
+        .unwrap();
+    let state = home.path().join("state").join(NAMESPACE);
+    mkdir(&state);
+    let store = LinkStore::open(&state).unwrap();
+    let invitation = hub.json(Method::POST, super::INVITATIONS_PATH, None);
+    pair_hub(
+        &store,
+        invitation["urls"][0].as_str().unwrap(),
+        Some(super::HUB_LABEL),
+    )
+    .unwrap();
+    let node = hub.json(Method::GET, super::NODES_PATH, None)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (wake, changed) = flume::bounded(1);
+    let check = Check {
+        until: Instant::now() + TEST_BUDGET,
+        wake: changed,
+    };
+    let mut first = Tui::spawn(
+        first_pty,
+        home.path(),
+        &first_config,
+        &first_cwd,
+        wake.clone(),
+    );
+    let mut second = Tui::spawn(second_pty, home.path(), &second_config, &second_cwd, wake);
+    let first_instance = check.wait("first instance", || instance(&hub, &node, first.pid()));
+    let second_instance = check.wait("second instance", || instance(&hub, &node, second.pid()));
+    let nodes = hub.json(Method::GET, super::NODES_PATH, None);
+    assert_eq!(nodes.as_array().unwrap().len(), 1);
+    assert_eq!(nodes[0]["instances"].as_array().unwrap().len(), 2);
+    for (process, record, cwd, broad) in [
+        (&first, &first_instance, &first_cwd, true),
+        (&second, &second_instance, &second_cwd, false),
+    ] {
+        assert_eq!(record["process_kind"], "tui");
+        assert_eq!(record["pid"], process.pid());
+        assert_eq!(record["policy"]["roots"], json!([cwd]));
+        assert_eq!(record["policy"]["allow_new_sessions"], broad);
+        let mut services: Vec<_> = record["policy"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|service| service.as_str().unwrap())
+            .collect();
+        services.sort_unstable();
+        assert_eq!(
+            services,
+            if broad {
+                vec!["browser", "terminal", "workbench"]
+            } else {
+                Vec::new()
+            }
+        );
+        assert_eq!(
+            record["policy"]["max_permission_mode"],
+            if broad { "auto" } else { "ask" }
+        );
+    }
+    assert_ne!(first.pid(), second.pid());
+    assert_ne!(first_instance["instance"], second_instance["instance"]);
+    let mut first_id = first_instance["instance"].as_str().unwrap().to_owned();
+    let second_id = second_instance["instance"].as_str().unwrap();
+    let mut first_rpc = Rpc::open(&hub, &runtime, &node, &first_id);
+    let mut second_rpc = Rpc::open(&hub, &runtime, &node, second_id);
+    let initial = check.wait("native first tab", || {
+        let sessions = first_rpc.sessions(&runtime);
+        (sessions.len() == 1).then_some(sessions)
+    });
+    let other = check.wait("native second tab", || {
+        let sessions = second_rpc.sessions(&runtime);
+        (sessions.len() == 1).then_some(sessions)
+    });
+    assert_ne!(initial, other);
+    check.wait("first native reply", || {
+        first.output().contains(REPLY).then_some(())
+    });
+    first.command("/fork");
+    let private = check.wait("second native tab", || {
+        let sessions = first_rpc.sessions(&runtime);
+        (sessions.len() == 2).then(|| {
+            sessions
+                .into_iter()
+                .find(|id| !initial.contains(id))
+                .unwrap()
+        })
+    });
+    first.command("/link private");
+    check.wait("private tab withdrawn", || {
+        (first_rpc.sessions(&runtime) == initial).then_some(())
+    });
+    first.command("/link pause");
+    check.wait("paused policy", || {
+        instance(&hub, &node, first.pid()).filter(|record| record["policy"]["paused"] == true)
+    });
+    first.command("/reload");
+    let reloaded = check.wait("reloaded private TUI", || {
+        instance(&hub, &node, first.pid()).filter(|record| record["instance"] != first_id)
+    });
+    assert_eq!(reloaded["policy"]["paused"], true);
+    first_id = reloaded["instance"].as_str().unwrap().to_owned();
+    first_rpc = Rpc::open(&hub, &runtime, &node, &first_id);
+    check.wait("public tab readopted", || {
+        (first_rpc.sessions(&runtime) == initial).then_some(())
+    });
+    let private_path = format!("/api/n/{node}/sessions/{private}?instance={first_id}");
+    assert_eq!(
+        hub.send(Method::GET, &private_path, None).0,
+        StatusCode::NOT_FOUND
+    );
+    first.command("/link resume");
+    check.wait("resumed policy", || {
+        instance(&hub, &node, first.pid()).filter(|record| record["policy"]["paused"] == false)
+    });
+
+    let path = |suffix: &str| format!("/api/n/{node}{suffix}?instance={first_id}");
+    let terminal = hub.json(
+        Method::POST,
+        &path("/terminals"),
+        Some(json!({"cwd":first_cwd,"command":"cat"})),
+    )["id"]
+        .to_string();
+    let ticket = hub.json(
+        Method::POST,
+        &path(&format!("/terminals/{terminal}/ticket")),
+        None,
+    );
+    let mut terminal = socket(
+        &hub,
+        &runtime,
+        &path(&format!("/terminals/{terminal}/connect")),
+        &format!(
+            "caudra.terminal, caudra.ticket.{}",
+            ticket["ticket"].as_str().unwrap()
+        ),
+    );
+    let projects = hub.json(Method::GET, &path("/projects"), None);
+    let project = projects.as_array().unwrap()[0]["id"].as_str().unwrap();
+    let sessions = hub.json(
+        Method::GET,
+        &path(&format!("/projects/{project}/sessions")),
+        None,
+    );
+    let visible: Vec<_> = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(visible, initial);
+    let ticket = hub.json(
+        Method::POST,
+        &path(&format!("/browser/{project}/ticket")),
+        Some(json!({})),
+    );
+    let mut browser = socket(
+        &hub,
+        &runtime,
+        &path(&format!("/browser/{project}/viewer/screencast")),
+        &format!(
+            "caudra.browser, caudra.ticket.{}",
+            ticket["ticket"].as_str().unwrap()
+        ),
+    );
+    let hello = bounded(&runtime, browser.next()).unwrap().unwrap();
+    let hello: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+    assert_eq!(hello["type"], "hello", "{hello}");
+
+    let request = Request::get(format!("{}/api/status", hub.origin()))
+        .header(AUTHORIZATION, format!("Bearer {}", hub.token))
+        .header(ORIGIN, hub.origin())
+        .body(())
+        .unwrap();
+    let mut status = BufReader::new(hub.http.send(request).unwrap().into_body());
+    let mut line = String::new();
+    let snapshot: Value = loop {
+        line.clear();
+        assert!(status.read_line(&mut line).unwrap() > 0);
+        if let Some(data) = line.strip_prefix("data: ") {
+            break serde_json::from_str(data).unwrap();
+        }
+    };
+    for pid in [first.pid(), second.pid()] {
+        assert!(
+            snapshot
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["node"] == node
+                    && entry["held_by"]["kind"] == "tui"
+                    && entry["held_by"]["pid"] == pid)
+        );
+    }
+    drop(status);
+    first.command("/link off");
+    closed(&runtime, &mut first_rpc.socket, OFF_CODE, OFF_REASON);
+    closed(&runtime, &mut terminal, OFF_CODE, OFF_REASON);
+    closed(&runtime, &mut browser, OFF_CODE, OFF_REASON);
+    check.wait("only first instance removed", || {
+        instance(&hub, &node, first.pid()).is_none().then_some(())
+    });
+    assert!(instance(&hub, &node, second.pid()).is_some());
+    assert_eq!(second_rpc.sessions(&runtime), other);
+    first.command("/reload");
+    check.wait("off survives reload", || {
+        assert!(instance(&hub, &node, first.pid()).is_none());
+        let screen = first.output();
+        (screen.contains(ALT_SCREEN) && screen.contains("ADE · private")).then_some(())
+    });
+    first.command("/link status");
+    check.wait("reloaded process stays off", || {
+        first.output().contains("ADE · off").then_some(())
+    });
+    assert!(instance(&hub, &node, first.pid()).is_none());
+    first.command("/link on");
+    let online = check.wait("on restores same process", || {
+        instance(&hub, &node, first.pid())
+    });
+    assert_eq!(online["pid"], first.pid());
+    let mut restored = Rpc::open(&hub, &runtime, &node, online["instance"].as_str().unwrap());
+    check.wait("private tab remains absent", || {
+        (restored.sessions(&runtime) == initial).then_some(())
+    });
+    assert_eq!(
+        hub.send(Method::DELETE, &format!("/api/nodes/{node}"), None)
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    closed(&runtime, &mut restored.socket, REVOKED_CODE, REVOKED_REASON);
+    closed(
+        &runtime,
+        &mut second_rpc.socket,
+        REVOKED_CODE,
+        REVOKED_REASON,
+    );
+    check.wait("both TUIs revoked", || {
+        let nodes = hub.json(Method::GET, super::NODES_PATH, None);
+        (nodes[0]["online"] == false && nodes[0]["revoked_at"].is_number()).then_some(())
+    });
+    check.wait("revocation recorded by the native dialers", || {
+        hub_status(&store, Some(super::HUB_LABEL))
+            .unwrap()
+            .contains("revoked")
+            .then_some(())
+    });
+    first.command("/link status");
+    second.command("/link status");
+    check.wait("revocation stops both dialers", || {
+        let mut revoked = true;
+        for process in [&mut first, &mut second] {
+            let screen = process.output();
+            if !screen.contains("revoked") {
+                revoked = false;
+                if screen.contains("connecting") {
+                    process.input("/link status");
+                }
+            }
+        }
+        revoked.then_some(())
+    });
+    assert!(instance(&hub, &node, first.pid()).is_none());
+    assert!(instance(&hub, &node, second.pid()).is_none());
+}

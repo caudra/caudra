@@ -226,14 +226,16 @@ impl Drop for Replaying {
 impl Server {
     pub(crate) fn handle_message(&mut self, from: ConnectionId, raw: Value) {
         let id = raw.get("id").map(request_id);
-        let paused = self.connections.get_mut(&from).is_some_and(|connection| {
-            let Some(source) = &connection.policy_source else {
-                return false;
-            };
-            let current = source();
+        let remote = self.connections.get_mut(&from).and_then(|connection| {
+            let current = connection.policy_source.as_ref()?();
             connection.policy = Some(Arc::new(current.connection));
-            current.paused
+            Some((current.enabled, current.paused))
         });
+        if remote.is_some_and(|(enabled, _)| !enabled) {
+            self.disconnect(from);
+            return;
+        }
+        let paused = remote.is_some_and(|(_, paused)| paused);
         if raw.get("result").is_some() || raw.get("error").is_some() {
             if paused {
                 self.refuse_answer(from, &raw);
@@ -1851,6 +1853,7 @@ mod tests {
                 max_permission_mode: PermissionMode::Auto,
             },
             paused,
+            enabled: true,
         }));
         let source = Arc::clone(&policy);
         test.server

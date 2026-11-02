@@ -9,7 +9,7 @@ use crate::highlight;
 use crate::input_document::{
     InputDocument, InputDraft, PasteId, char_to_byte, should_summarize_paste,
 };
-use crate::theme;
+use crate::{LinkCommand, theme};
 
 use caudra_agent::commits::{self, CommitRef};
 use caudra_agent::mentions::{self, Mention};
@@ -531,7 +531,7 @@ impl InputBox {
         mentions.dedup_by(|left, right| left.target == right.target && left.lines == right.lines);
         let mut commits: Vec<CommitRef> = self.commits().into_iter().map(|(_, c)| c).collect();
         commits.dedup_by(|left, right| left.id == right.id);
-        if record_history {
+        if record_history && !LinkCommand::sensitive_input(&text) {
             self.history.push(text.clone());
         }
         self.discard();
@@ -1564,6 +1564,26 @@ mod tests {
     const CARET_UNPAINTED: &str = "the caret was not drawn in the theme's cursor colours";
     const SELECTION_UNMARKED: &str = "the selected text was drawn unmarked";
     const EDIT_NOT_UNDONE: &str = "Ctrl+Z left the last edit in the draft";
+    const PAIR_COMMAND: &str = "/link https://example.invalid/#code=private-invitation";
+    const SAFE_LINK_COMMAND: &str = "/link off";
+    const MAX_INPUT_LINES: u32 = 20;
+
+    #[test_case(false; "typed")]
+    #[test_case(true; "pasted")]
+    fn pairing_invitations_do_not_enter_input_history(pasted: bool) {
+        let mut input = InputBox::new(InputHistory::default(), MAX_INPUT_LINES);
+        submit_text(&mut input, SAFE_LINK_COMMAND);
+        if pasted {
+            input.handle_paste(PAIR_COMMAND);
+        } else {
+            input.set_input(PAIR_COMMAND.into());
+        }
+        let submitted = input.submit().unwrap();
+        assert_eq!(submitted.text, PAIR_COMMAND);
+        assert_eq!(input.history.len(), 1);
+        input.history_up();
+        assert_eq!(input.buffer.value(), SAFE_LINK_COMMAND);
+    }
 
     fn type_text(input: &mut InputBox, text: &str) {
         for c in text.chars() {

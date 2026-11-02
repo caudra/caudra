@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::env;
+use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::{io, mem};
+use std::sync::{Arc, Mutex};
 
 use caudra_config::LinkService;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
@@ -19,12 +19,12 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use jiff::Timestamp;
 use tokio::runtime::{Builder, Runtime};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::channels::{HostedSessions, Served};
 use super::command::timestamp;
+use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::policy::LiveNodePolicy;
 use super::registry::node_id;
@@ -108,6 +108,18 @@ impl NodeError {
 /// Pairs this machine with the hub the invitation `url` names, labelled
 /// `label` or else by its address, and answers what `caudra link` prints.
 pub fn pair_hub(store: &LinkStore, url: &str, label: Option<&str>) -> Result<String, NodeError> {
+    let pin = pair_pin(store, url, label)?;
+    Ok(format!(
+        "Paired with hub {} ({}). Run caudra node to serve it.",
+        pin.label, pin.id
+    ))
+}
+
+pub(super) fn pair_pin(
+    store: &LinkStore,
+    url: &str,
+    label: Option<&str>,
+) -> Result<HubPin, NodeError> {
     let invitation = Invitation::parse(url)?;
     if let Some(pin) = store.pin(&invitation.hub.to_string())?
         && pin.revoked_at.is_some()
@@ -115,14 +127,10 @@ pub fn pair_hub(store: &LinkStore, url: &str, label: Option<&str>) -> Result<Str
         return Err(NodeError::RevokedHub(pin.label));
     }
     let label = label.map_or_else(|| address(invitation.dial_address()), str::to_owned);
-    let pin = Builder::new_current_thread()
+    Ok(Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(dial::pair(store, &invitation, &label))?;
-    Ok(format!(
-        "Paired with hub {} ({}). Run caudra node to serve it.",
-        pin.label, pin.id
-    ))
+        .block_on(dial::pair(store, &invitation, &label))?)
 }
 
 /// What `caudra link list` prints: the id, label, and address of each hub
@@ -232,7 +240,7 @@ pub struct NodeParts {
 pub struct LinkedProcess {
     runtime: Runtime,
     stop: CancellationToken,
-    links: Vec<(Hub, JoinHandle<Result<HubEnd, LinkError>>)>,
+    control: LinkedControl,
     roots: Arc<Roots>,
     acp: Arc<dyn AcpConnector>,
     terminals: Arc<Terminals>,
@@ -259,7 +267,8 @@ impl LinkedProcess {
             auto_local,
             label,
         } = parts;
-        let hubs = chosen(&store, &hubs, auto_local, &state_dir)?;
+        let selected = hubs;
+        let hubs = chosen(&store, &selected, auto_local, &state_dir)?;
         if hubs.is_empty() && kind == ProcessKind::Headless {
             return Err(NodeError::NoHubs);
         }
@@ -299,7 +308,7 @@ impl LinkedProcess {
             sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
             host: Arc::clone(&acp),
             terminals: Arc::clone(&terminals),
-            state_dir,
+            state_dir: state_dir.clone(),
             take_overs: TakeOvers::new(status.terminals()),
             projects,
             prefix: format!("{NODES_PREFIX}{}", node_id(&identity)),
@@ -321,6 +330,7 @@ impl LinkedProcess {
             },
             store: Arc::new(store),
             policy: policy.clone(),
+            activity: LinkActivity::default(),
             served: Box::new(move || Served {
                 node: Arc::clone(&node),
                 sessions: Arc::clone(&sessions) as _,
@@ -328,17 +338,19 @@ impl LinkedProcess {
             }),
             stop: stop.clone(),
         });
-        let links = hubs
-            .into_iter()
-            .map(|hub| {
-                let linking = runtime.spawn(Arc::clone(&dialer).link(hub.clone()));
-                (hub, linking)
-            })
-            .collect();
+        let control = LinkedControl {
+            dialer,
+            runtime: runtime.handle().clone(),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+            selected,
+            auto_local,
+            state_dir,
+        };
+        control.start(hubs);
         Ok(Self {
             runtime,
             stop,
-            links,
+            control,
             roots,
             acp,
             terminals,
@@ -352,6 +364,14 @@ impl LinkedProcess {
         self.policy.clone()
     }
 
+    pub fn control(&self) -> LinkedControl {
+        self.control.clone()
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), NodeError> {
+        self.control.set_enabled(enabled)
+    }
+
     pub fn update_policy(
         &self,
         policy: NodePolicy,
@@ -363,9 +383,9 @@ impl LinkedProcess {
     }
 
     /// Closes every link and remote service without shutting down the host.
-    pub fn disconnect(mut self) -> Result<(), NodeError> {
+    pub fn disconnect(self) -> Result<(), NodeError> {
         self.stop.cancel();
-        let links = mem::take(&mut self.links);
+        let links = self.control.take_tasks();
         let refused = self.runtime.block_on(async move {
             let mut refused = Ok(());
             for (hub, linking) in links {
@@ -410,9 +430,10 @@ impl HeadlessNode {
         let mut lines = vec![NODE_READY_LINE.to_owned()];
         lines.extend(
             self.0
-                .links
+                .control
+                .hubs()
                 .iter()
-                .map(|(hub, _)| format!("{LINKING_LINE} {hub}")),
+                .map(|hub| format!("{LINKING_LINE} {hub}")),
         );
         let roots: Vec<String> = self
             .0
@@ -429,8 +450,8 @@ impl HeadlessNode {
     /// it or was removed, or its link storage refused, then stops its
     /// sessions, terminals, and browsers.
     pub fn wait(self) -> Result<(), NodeError> {
-        let mut process = self.0;
-        let links = mem::take(&mut process.links);
+        let process = self.0;
+        let links = process.control.take_tasks();
         let refused = process.runtime.block_on(ended(links, process.stop.clone()));
         process.runtime.block_on(process.browsers.stop_all());
         let sessions = stop_sessions(Arc::clone(&process.acp));
@@ -454,7 +475,7 @@ impl HeadlessNode {
 
 /// The hubs a node links to: those `names` name, or every one not revoked,
 /// and with `auto_local` the server of `state_dir` on this machine.
-fn chosen(
+pub(super) fn chosen(
     store: &LinkStore,
     names: &[String],
     auto_local: bool,
@@ -509,10 +530,7 @@ pub(crate) fn host_label() -> Option<NodeLabel> {
 /// Waits for every dial to end, printing how each hub's ended, and stops
 /// the rest once each paired hub's did. A refusal of the link storage stops
 /// them all at once.
-async fn ended(
-    links: Vec<(Hub, JoinHandle<Result<HubEnd, LinkError>>)>,
-    stop: CancellationToken,
-) -> Result<(), LinkError> {
+async fn ended(links: DialTasks, stop: CancellationToken) -> Result<(), LinkError> {
     let mut paired = links
         .iter()
         .filter(|(hub, _)| matches!(hub, Hub::Paired { .. }))

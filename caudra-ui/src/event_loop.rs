@@ -29,7 +29,7 @@ mod peers;
 use config_reload::ConfigReload;
 pub use config_reload::SettingsReloader;
 use fork_tab::ForkLaunch;
-pub use linked::{LinkedTabs, TabHandoff};
+pub use linked::{LinkCommand, LinkControl, LinkStatus, LinkedTabs, TabHandoff};
 use linked::{TabLink, TabRequest};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -1401,6 +1401,7 @@ impl SpawnCtx {
             SessionTab {
                 session,
                 lease: Arc::new(lease),
+                link_private: false,
                 cursor: None,
             },
             Vec::new(),
@@ -1480,6 +1481,7 @@ impl SpawnCtx {
             mut session,
             lease,
             cursor,
+            link_private,
         } = tab;
         // Before anything writes this session back. The first save otherwise
         // finds no cursor and rewrites every payload the session holds.
@@ -1706,7 +1708,7 @@ impl SpawnCtx {
         );
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
         Ok(SessionRuntime {
-            link: TabLink::default(),
+            link: TabLink::new(link_private),
             peer: None,
             presence: None,
             app,
@@ -2352,6 +2354,7 @@ impl<'t> EventLoop<'t> {
         };
         event_loop.check_config_files(&cwd);
         event_loop.sync_linked_tabs();
+        event_loop.refresh_link_status();
         Ok(event_loop)
     }
 
@@ -3736,6 +3739,7 @@ impl<'t> EventLoop<'t> {
                     SessionTab {
                         session,
                         lease,
+                        link_private: false,
                         cursor: None,
                     },
                     Vec::new(),
@@ -4030,6 +4034,7 @@ impl<'t> EventLoop<'t> {
         rt.install_peer(&self.ctx);
         rt.sync_link(&self.ctx, self.linked.as_ref());
         self.sessions.push(rt);
+        self.refresh_link_status();
         self.sessions.len() - 1
     }
 
@@ -4109,6 +4114,7 @@ impl<'t> EventLoop<'t> {
             SessionTab {
                 session,
                 lease,
+                link_private: false,
                 cursor: None,
             },
             Vec::new(),
@@ -4920,6 +4926,7 @@ impl<'t> EventLoop<'t> {
                         SessionTab {
                             session,
                             lease,
+                            link_private: false,
                             cursor: None,
                         },
                         None,
@@ -4999,6 +5006,7 @@ impl<'t> EventLoop<'t> {
                 }
                 Err(error) => self.sessions[idx].app.flash(error),
             },
+            Action::Link(command) => self.link_command(idx, command),
             Action::RemoteControl(args) => {
                 if matches!(
                     WorkspaceControlCommand::parse(&args),
@@ -5606,10 +5614,11 @@ impl<'t> EventLoop<'t> {
                 mut app,
                 lease,
                 handles,
+                link,
                 ..
             } = rt;
             app.disconnect_agent_queue();
-            apps.push((app, lease));
+            apps.push((app, lease, link.private));
             agent_tasks.push(handles.into_task());
         }
         let agents_joined = crate::agent::join_all(
@@ -5625,7 +5634,7 @@ impl<'t> EventLoop<'t> {
         // Split across the two operations so a slow exit points at one of
         // them instead of at the whole phase.
         let (mut checkpoint_ms, mut session_clone_ms) = (0, 0);
-        for (mut app, lease) in apps {
+        for (mut app, lease, link_private) in apps {
             let mut step = Instant::now();
             let mut step_ms = || {
                 let elapsed = step.elapsed().as_millis() as u64;
@@ -5648,6 +5657,7 @@ impl<'t> EventLoop<'t> {
             tabs.push(SessionTab {
                 session: Arc::unwrap_or_clone(app.state.session),
                 lease,
+                link_private,
                 cursor: None,
             });
             session_clone_ms += step_ms();

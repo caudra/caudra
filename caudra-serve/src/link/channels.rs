@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use caudra_link::control::{Counter, Holder, InventorySession, Message};
+use caudra_link::control::{Control, Counter, Holder, InventorySession, Message};
 use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, PIPE_CAPACITY, PublicIdentity,
     Responder,
@@ -28,6 +28,8 @@ use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+use super::controls::LinkActivity;
+use super::dial::Hub;
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::policy::LiveNodePolicy;
 use super::registry::node_id;
@@ -41,6 +43,7 @@ use crate::auth::Principal;
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node};
 use crate::status::StatusFeed;
+use tokio::task::JoinSet;
 
 /// How often a node asks its sources what its sessions do, as the hub's
 /// own status stream asks its terminals.
@@ -101,26 +104,35 @@ pub(crate) async fn serve_link(
     link: Link,
     hub: &PublicIdentity,
     served: Served,
-    policy: Option<LiveNodePolicy>,
-) {
+    policy: Option<(LiveNodePolicy, Counter)>,
+    activity: Option<(LinkActivity, Hub)>,
+) -> CloseCode {
     let served = Arc::new(served);
     let hub = node_id(hub);
+    let mut channels = JoinSet::new();
     let accepting = async {
         loop {
-            let (header, responder) = match link.accept().await {
+            let opened = tokio::select! {
+                opened = link.accept() => opened,
+                _ = channels.join_next(), if !channels.is_empty() => continue,
+            };
+            let (header, responder) = match opened {
                 Ok(opened) => opened,
                 Err(error) => return error,
             };
-            tokio::spawn(serve_channel(
+            channels.spawn(serve_channel(
                 header,
                 responder,
                 Arc::clone(&served),
                 hub.clone(),
+                link.control(),
+                policy.clone(),
+                activity.clone(),
             ));
         }
     };
     let policies = async {
-        let Some(policy) = policy else {
+        let Some((policy, _)) = &policy else {
             return future::pending().await;
         };
         let mut changes = policy.subscribe();
@@ -134,16 +146,39 @@ pub(crate) async fn serve_link(
             }
         }
     };
+    let disabled = async {
+        let Some((policy, admitted)) = &policy else {
+            return future::pending().await;
+        };
+        policy.disabled_since(*admitted).await;
+        LinkError::Closed(CloseCode::LinkDisabled)
+    };
     let ended = future::or(
-        accepting,
+        future::or(accepting, disabled),
         future::or(policies, future::or(announce(&link, &served), hear(&link))),
     )
     .await;
+    let code = ended.close_code();
+    if code != CloseCode::LinkDisabled {
+        channels.abort_all();
+    }
+    while channels.join_next().await.is_some() {}
     tracing::debug!(error = %ended, "stopped serving a hub");
-    link.close(ended.close_code());
+    if code != CloseCode::LinkDisabled {
+        link.close(code.clone());
+    }
+    code
 }
 
-async fn serve_channel(header: OpenHeader, responder: Responder, served: Arc<Served>, hub: String) {
+async fn serve_channel(
+    header: OpenHeader,
+    responder: Responder,
+    served: Arc<Served>,
+    hub: String,
+    control: Control,
+    policy: Option<(LiveNodePolicy, Counter)>,
+    activity: Option<(LinkActivity, Hub)>,
+) {
     let kind = header.kind.as_str();
     let acp = kind == ChannelKind::Acp.as_str();
     let opened = if acp || kind == ChannelKind::Http.as_str() {
@@ -153,10 +188,38 @@ async fn serve_channel(header: OpenHeader, responder: Responder, served: Arc<Ser
             .refuse(CloseCode::PolicyDenied)
             .and(Err(LinkError::Closed(CloseCode::PolicyDenied)))
     };
-    match opened {
-        Ok(channel) if acp => serve_acp(channel, served.node.as_ref(), header.controller).await,
-        Ok(channel) => serve_http(channel, Arc::clone(&served.node), hub).await,
-        Err(error) => tracing::debug!(%error, kind, "a channel from the hub did not open"),
+    let channel = match opened {
+        Ok(channel) => channel,
+        Err(error) => {
+            tracing::debug!(%error, kind, "a channel from the hub did not open");
+            return;
+        }
+    };
+    let id = channel.id();
+    let _viewer = activity
+        .filter(|_| acp)
+        .map(|(activity, hub)| activity.viewer(&hub));
+    let serving = async {
+        if acp {
+            serve_acp(channel, served.node.as_ref(), header.controller).await;
+        } else {
+            serve_http(channel, Arc::clone(&served.node), hub).await;
+        }
+    };
+    let disabled = async {
+        let Some((policy, admitted)) = policy else {
+            return future::pending().await;
+        };
+        policy.disabled_since(admitted).await;
+    };
+    tokio::select! {
+        () = serving => {},
+        () = disabled => {
+            let _ = control.send(Message::ChannelClosed {
+                channel: id.to_string(),
+                code: CloseCode::LinkDisabled,
+            });
+        }
     }
 }
 

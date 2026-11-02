@@ -6,6 +6,7 @@ mod dom;
 mod reach;
 mod service;
 mod sockets;
+pub(crate) use sockets::relay_config;
 #[cfg(test)]
 mod tests;
 

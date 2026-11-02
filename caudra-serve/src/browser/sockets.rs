@@ -61,6 +61,10 @@ fn config(max_message: usize) -> WebSocketConfig {
         .max_write_buffer_size(MAX_QUEUED_BYTES)
 }
 
+pub(crate) fn relay_config() -> WebSocketConfig {
+    config(MAX_INPUT_BYTES.max(MAX_DEVTOOLS_BYTES))
+}
+
 pub(super) async fn viewer(
     State(state): State<Arc<NodeState>>,
     Path((project, kind)): Path<(String, ViewerKind)>,

@@ -48,6 +48,7 @@ pub(crate) const GOAL_SET: &str = "Goal set";
 pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
 const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
+const REMOTE_PROMPT: &str = "Prompt received";
 pub(crate) const PREPARED_QUEUE_LOSS: &str = "lost prepared content during this session restart. Remove the queued copy and resubmit it with its attachments and command.";
 
 pub(crate) enum SubmitOutcome {
@@ -1482,7 +1483,22 @@ impl App {
         if self.plan_submission_conflicts(&submission.input) {
             return SubmitOutcome::NeedsModeDecision(Box::new(submission));
         }
-        self.submit_prepared(submission, admission)
+        let controller = submission
+            .controller
+            .as_ref()
+            .map(|controller| controller.label.clone());
+        let outcome = self.submit_prepared(submission, admission);
+        if let Some(label) = controller
+            && matches!(
+                &outcome,
+                SubmitOutcome::Started(_)
+                    | SubmitOutcome::Queued(_)
+                    | SubmitOutcome::Replacing { .. }
+            )
+        {
+            self.controller_notice(REMOTE_PROMPT, &label);
+        }
+        outcome
     }
 
     /// True when a submitted prompt waits in the queue instead of starting a
@@ -2310,6 +2326,7 @@ mod tests {
     use crate::agent::shared_queue;
     use crate::app::tests::test_app;
     use crate::app::{Mode, Status};
+    use crate::components::DisplayRole;
 
     const TEXT: &str = "prepared prompt";
     const EDITED: &str = "edited prompt";
@@ -2319,6 +2336,37 @@ mod tests {
     const PROMPT: &str = "test:held";
     const EXPECTED_QUEUED: &str = "prepared input was not queued";
     const EXPECTED_MESSAGE: &str = "held input was not delivered";
+
+    #[test_case(false; "accepted")]
+    #[test_case(true; "rejected")]
+    fn only_accepted_remote_prompts_get_a_controller_notice(rejected: bool) {
+        let mut app = test_app();
+        app.state.mode = Mode::Build;
+        app.status = Status::Streaming;
+        let (queue, _receiver) = shared_queue::queue();
+        app.queue.set_shared(queue);
+        let message = QueuedMessage {
+            text: if rejected { String::new() } else { TEXT.into() },
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        };
+        let controller = Controller {
+            id: CaudraId::generate(),
+            label: CONTROLLER.into(),
+        };
+        let outcome =
+            app.submit_controller_prompt(message, PromptAdmission::Queue, Some(controller));
+        assert_eq!(matches!(outcome, SubmitOutcome::Rejected(_)), rejected);
+        let expected = format!("{} in ADE · {CONTROLLER}", super::REMOTE_PROMPT);
+        let chat = app.main_chat();
+        let notices = (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .filter(|message| message.role == DisplayRole::Notice && message.text == expected)
+            .count();
+        assert_eq!(notices, usize::from(!rejected));
+    }
 
     #[test]
     fn editing_a_restored_draft_uses_native_settings_and_its_held_mode() {

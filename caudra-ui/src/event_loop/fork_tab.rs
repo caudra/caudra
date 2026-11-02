@@ -77,6 +77,7 @@ fn here(session: Arc<AppSession>, lease: Arc<SessionLease>, warning: String) -> 
         Box::new(SessionTab {
             session: Arc::unwrap_or_clone(session),
             lease,
+            link_private: false,
             cursor: None,
         }),
         warning,

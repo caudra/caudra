@@ -195,6 +195,10 @@ pub struct Cli {
     #[arg(long)]
     pub exit_on_done: bool,
 
+    /// Link this TUI only to the named paired hub; repeat for more hubs. Keeps the local auto-link setting
+    #[arg(long, value_name = "HUB", conflicts_with = "print")]
+    pub link: Vec<String>,
+
     /// Give the initial session this cross-session messaging name instead of a generated one; a new session also takes it as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]
     pub name: Option<String>,
@@ -349,6 +353,7 @@ impl Cli {
                 arg.hide(off(Feature::CrossSessionMessaging))
             })
             .mut_arg("automations", |arg| arg.hide(off(Feature::Automations)))
+            .mut_arg("link", |arg| arg.hide(off(Feature::Serve)))
             .mut_arg("no_jit", |arg| arg.hide(off(Feature::LuaPlugins)))
             .mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
             .mut_subcommand("remote", |command| {
@@ -1819,6 +1824,25 @@ mod tests {
     const OTHER_AUTOMATION: &str = "keep-going";
     const AUTOMATION_ARGS: &str = r#"{"goals":["The login tests pass"]}"#;
     const AUTOMATION_ARGS_FILE_NAME: &str = "goals.json";
+    const FIRST_HUB: &str = "work";
+    const SECOND_HUB: &str = "home";
+
+    #[test]
+    fn tui_hub_selection_is_repeatable_and_keeps_the_link_subcommand() {
+        let cli =
+            Cli::try_parse_from(["caudra", "--link", FIRST_HUB, "--link", SECOND_HUB]).unwrap();
+        assert_eq!(cli.link, [FIRST_HUB, SECOND_HUB]);
+        assert!(cli.command.is_none());
+        assert!(Cli::try_parse_from(["caudra", "--print", "--link", FIRST_HUB]).is_err());
+        let cli = Cli::try_parse_from(["caudra", "link", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Link {
+                action: Some(LinkAction::List),
+                ..
+            })
+        ));
+    }
 
     fn arming(name: &str, args: Option<&str>) -> ProfileArming {
         ProfileArming {

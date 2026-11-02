@@ -860,6 +860,7 @@ dependencies = [
  "jiff",
  "libc",
  "open",
+ "portable-pty",
  "rpassword",
  "serde",
  "serde_json",

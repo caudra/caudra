@@ -51,6 +51,7 @@ const ERROR_FIELD: &str = "error";
 const KIND_FIELD: &str = "kind";
 const PAUSED_KIND: &str = "paused";
 const SERVICE_DENIED_KIND: &str = "service_denied";
+const LINK_DISABLED_KIND: &str = "link_disabled";
 
 /// Something that holds sessions and serves them to the hub: ACP for each
 /// browser socket, and its HTTP services for every path under its prefix.
@@ -248,11 +249,15 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(media::routes())
         .merge(same_origin)
         .layer(middleware::from_fn(move |request: Request, next: Next| {
-            let paused = policy
-                .as_ref()
-                .is_some_and(|policy| policy.snapshot().paused);
+            let policy = policy.as_ref().map(LiveNodePolicy::snapshot);
             async move {
-                if paused
+                if policy.as_ref().is_some_and(|policy| !policy.enabled) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ ERROR_FIELD: CloseCode::LinkDisabled.websocket_reason(), KIND_FIELD: LINK_DISABLED_KIND })),
+                    ).into_response();
+                }
+                if policy.as_ref().is_some_and(|policy| policy.paused)
                     && (!request.method().is_safe()
                         || request.headers().contains_key(http::header::UPGRADE))
                 {

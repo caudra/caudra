@@ -171,7 +171,10 @@ use crate::input_document::{InputDraft, PasteId};
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::sandbox::{SandboxWorkers, StoreReply};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
-use crate::{AppSession, PatternDiscoveryMode, PatternDiscoveryOutcome, PatternSuggestionLoader};
+use crate::{
+    AppSession, LinkCommand, LinkStatus, PatternDiscoveryMode, PatternDiscoveryOutcome,
+    PatternSuggestionLoader,
+};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::{ActionName, DecisionKind};
@@ -187,8 +190,8 @@ use caudra_agent::session::control::{RunControl, RunController};
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
 use caudra_agent::types::{
-    AutopilotEvent, BACKGROUND_EVENT_RUN_ID, QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY,
-    QuestionDelivery, WorkflowProvenance,
+    Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, QUESTION_ACCEPTED_REPLY,
+    QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, CommitRef, Envelope, GoalVerdict, ImageSource,
@@ -255,6 +258,8 @@ pub(crate) use session::{
 use session_state::SessionState;
 
 const CANCEL_MSG: &str = "Cancelled.";
+const REMOTE_QUESTION_ANSWER: &str = "Question answered";
+const REMOTE_PERMISSION_ANSWER: &str = "Permission answered";
 /// Columns a diagram travels per pan keystroke or wheel notch.
 const PAN_STEP: i32 = 4;
 /// Bypasses the per-run staleness filter because re-bake replies
@@ -1905,6 +1910,17 @@ impl App {
 
     pub(crate) fn flash(&mut self, msg: String) {
         self.status_bar.flash(msg);
+    }
+
+    pub(crate) fn set_link_status(&mut self, status: Option<LinkStatus>) {
+        self.status_bar.set_link(status);
+    }
+
+    pub(crate) fn controller_notice(&mut self, action: &str, label: &str) {
+        self.main_chat().push(DisplayMessage::new(
+            DisplayRole::Notice,
+            format!("{action} in ADE · {label}"),
+        ));
     }
 
     pub(crate) fn fire_session_autocmd(&self, event: &str, mut data: serde_json::Value) {
@@ -5284,6 +5300,22 @@ impl App {
             }
             other => envelope.event = other,
         }
+        match &envelope.event {
+            AgentEvent::QuestionResolved {
+                by: Answerer::Controller { label },
+                ..
+            } => {
+                self.controller_notice(REMOTE_QUESTION_ANSWER, label);
+            }
+            AgentEvent::PermissionRequestResolved {
+                request_id,
+                source_request_id,
+                by: Some(Answerer::Controller { label }),
+            } if request_id == source_request_id => {
+                self.controller_notice(REMOTE_PERMISSION_ANSWER, label);
+            }
+            _ => {}
+        }
         if let AgentEvent::QuestionClosed { request_id }
         | AgentEvent::QuestionResolved { request_id, .. } = &envelope.event
         {
@@ -6566,6 +6598,11 @@ impl App {
             return vec![];
         }
         match cmd.name.as_str() {
+            "/link" => match LinkCommand::parse(&cmd.args) {
+                Ok(command) => vec![Action::Link(command)],
+                Err(usage) => self.flash_usage(usage),
+            },
+            "/links" => vec![Action::Link(LinkCommand::List)],
             "/compact" => {
                 if self.status == Status::Streaming {
                     self.queue_compact();

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use caudra_config::LinkService;
+use caudra_link::CloseCode;
 use caudra_link::control::{Counter, Policy};
 use tokio::sync::watch;
 
@@ -21,7 +22,9 @@ pub struct PolicySnapshot {
     pub policy: NodePolicy,
     pub tui_cwd: Option<PathBuf>,
     pub paused: bool,
+    pub enabled: bool,
     pub revision: Counter,
+    disabled_at: Counter,
 }
 
 impl PolicySnapshot {
@@ -47,12 +50,14 @@ impl PolicySnapshot {
                 .map(|service| service.name().to_owned())
                 .collect(),
             scopes: BTreeSet::new(),
-            paused: self.paused,
+            paused: self.paused || !self.enabled,
         }
     }
 
     pub(crate) fn refusal(&self, service: LinkService, cwd: &Path) -> Option<String> {
-        if self.paused {
+        if !self.enabled {
+            Some(CloseCode::LinkDisabled.websocket_reason().to_owned())
+        } else if self.paused {
             Some(PAUSED.to_owned())
         } else if !self.policy.services.contains(&service) {
             Some(format!("{} {}", crate::node::NOT_SERVED, service.name()))
@@ -110,7 +115,9 @@ impl LiveNodePolicy {
                 policy,
                 tui_cwd,
                 paused: false,
+                enabled: true,
                 revision: FIRST_REVISION,
+                disabled_at: Counter(0),
             }))
             .0,
             channels: Mutex::default(),
@@ -135,13 +142,20 @@ impl LiveNodePolicy {
             policy,
             tui_cwd,
             paused,
-            revision: current.revision,
+            ..current.clone()
         })
     }
 
     pub fn set_paused(&self, paused: bool) -> io::Result<()> {
         self.change(|current| PolicySnapshot {
             paused,
+            ..current.clone()
+        })
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
+        self.change(|current| PolicySnapshot {
+            enabled,
             ..current.clone()
         })
     }
@@ -158,16 +172,28 @@ impl LiveNodePolicy {
                 result = Err(io::Error::other(REVISION_EXHAUSTED));
                 return false;
             };
+            let edited = edit(current);
+            let disabled_at = if current.enabled && !edited.enabled {
+                Counter(revision)
+            } else {
+                current.disabled_at
+            };
             *current = Arc::new(PolicySnapshot {
                 revision: Counter(revision),
-                ..edit(current)
+                disabled_at,
+                ..edited
             });
             channels.retain(|scope| {
                 let Some(refusal) = scope.refusal.upgrade() else {
                     return false;
                 };
                 if let Some(reason) = current.refusal(scope.service, &scope.cwd) {
-                    refusal.send_replace(Some(format!("{POLICY_CHANGED}: {reason}")));
+                    let reason = if current.enabled {
+                        format!("{POLICY_CHANGED}: {reason}")
+                    } else {
+                        reason
+                    };
+                    refusal.send_replace(Some(reason));
                     return false;
                 }
                 true
@@ -179,6 +205,17 @@ impl LiveNodePolicy {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<PolicySnapshot>> {
         self.0.snapshot.subscribe()
+    }
+
+    pub(crate) async fn enabled(&self) {
+        let _ = self.subscribe().wait_for(|snapshot| snapshot.enabled).await;
+    }
+
+    pub(crate) async fn disabled_since(&self, admitted: Counter) {
+        let _ = self
+            .subscribe()
+            .wait_for(|snapshot| !snapshot.enabled || snapshot.disabled_at.0 > admitted.0)
+            .await;
     }
 
     pub(crate) fn channel(
@@ -193,9 +230,13 @@ impl LiveNodePolicy {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let current = self.snapshot();
-        let reason = current
-            .refusal(service, cwd)
-            .map(|reason| format!("{POLICY_CHANGED}: {reason}"));
+        let reason = current.refusal(service, cwd).map(|reason| {
+            if current.enabled {
+                format!("{POLICY_CHANGED}: {reason}")
+            } else {
+                reason
+            }
+        });
         if current.revision != admitted.0 && reason.is_some() {
             tracing::debug!(
                 admitted_revision = admitted.0.0,

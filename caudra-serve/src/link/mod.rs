@@ -7,6 +7,7 @@
 mod api;
 mod channels;
 mod command;
+mod controls;
 mod dial;
 mod headless;
 mod linked;
@@ -58,6 +59,7 @@ pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
     revoke_node,
 };
+pub use controls::{LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, ProcessLinkStatus};
 pub use dial::LinkStore;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
@@ -308,6 +310,7 @@ impl LinkHub {
             Ok(Err(error)) => error.close_code(),
             Err(_) => CloseCode::LinkLost,
         };
+        link.close(code.clone());
         if let Some(instance) = instance {
             self.detach(&id, &instance, epoch);
         }
@@ -529,6 +532,10 @@ impl LinkHub {
                     let revision = policy.revision;
                     self.note_policy(id, instance, policy.into());
                     control.send(Message::PolicyAck { revision })
+                }
+                Ok(Message::Unlink { .. }) => {
+                    link.close(CloseCode::LinkDisabled);
+                    return;
                 }
                 Ok(message) => {
                     tracing::debug!(node = %id, ?message, "ignored a control message");

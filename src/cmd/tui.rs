@@ -801,6 +801,7 @@ fn resolve_session(
         return Ok(SessionTab {
             session,
             lease,
+            link_private: false,
             cursor: Some(cursor),
         });
     }
@@ -817,6 +818,7 @@ fn resolve_session(
             return Ok(SessionTab {
                 session,
                 lease,
+                link_private: false,
                 cursor: Some(cursor),
             });
         }
@@ -828,6 +830,7 @@ fn resolve_session(
     Ok(SessionTab {
         session,
         lease,
+        link_private: false,
         cursor: None,
     })
 }
@@ -846,6 +849,7 @@ fn fresh_tab(model_spec: &str, cwd: &Path, storage: &StateDir) -> Result<Session
     Ok(SessionTab {
         session,
         lease,
+        link_private: false,
         cursor: None,
     })
 }
@@ -1145,6 +1149,7 @@ fn relocate_stopped_sessions(
             retained.push(SessionTab {
                 session,
                 lease: tab.lease,
+                link_private: tab.link_private,
                 cursor: None,
             });
         } else if !installed_cwd {
@@ -1168,6 +1173,27 @@ fn relocate_stopped_sessions(
 fn restore_warning(warnings: &mut Vec<String>, message: String) {
     tracing::warn!(warning = %message, "workspace tab not restored");
     warnings.push(message);
+}
+
+fn restore_sandbox_tabs(
+    stopped: Vec<(CaudraId, bool)>,
+    storage: &StateDir,
+    binding: Option<&StoredWorkspaceBinding>,
+) -> Result<Vec<SessionTab>> {
+    stopped
+        .into_iter()
+        .map(|(id, link_private)| {
+            let lease = Arc::new(SessionLease::acquire(storage, id)?);
+            let session = setup::load_session(id, storage)?;
+            StoredWorkspaceBinding::validate_resume_identity(session.workspace_binding(), binding)?;
+            Ok(SessionTab {
+                session,
+                lease,
+                link_private,
+                cursor: None,
+            })
+        })
+        .collect()
 }
 
 fn restore_workspace_tabs(
@@ -1226,6 +1252,7 @@ fn restore_workspace_tabs(
                 SessionTab {
                     session,
                     lease,
+                    link_private: false,
                     cursor: Some(cursor),
                 },
                 database,
@@ -1381,6 +1408,7 @@ fn resolve_remote_sessions(
             session,
             lease,
             cursor: Some(cursor),
+            link_private: false,
         }
     } else {
         let session = AppSession::new_with_workspace(model, cwd, binding.clone());
@@ -1390,6 +1418,7 @@ fn resolve_remote_sessions(
             session,
             lease,
             cursor: None,
+            link_private: false,
         }
     };
     Ok(ResolvedSessions {
@@ -1733,6 +1762,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let mut joined_groups = !cli.groups.is_empty();
     let mut launch_automations = std::mem::take(&mut cli.automations);
     let mut launch_autopilot = std::mem::take(&mut cli.autopilot);
+    let mut link_state = linked::LinkState::default();
 
     loop {
         if let Some(host) = workcell_runtime.local_host() {
@@ -1850,8 +1880,14 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             });
         let host_workspaces = terminal_host.as_ref().and_then(|host| host.workspaces());
         let worktrees = Backend::select(&stack.config.worktrees, host_workspaces.clone());
-        let (linked_process, linked_tabs) =
-            linked::start(&stack.config, &model, &storage, &mut warnings);
+        let (linked_process, linked_tabs) = linked::start(
+            &stack.config,
+            &model,
+            &storage,
+            &cli.link,
+            &link_state,
+            &mut warnings,
+        );
         let outcome = caudra_ui::run(
             caudra_ui::EventLoopParams {
                 linked: linked_tabs,
@@ -1931,10 +1967,11 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             },
             initial_prompt.take(),
         );
-        if let Some(process) = linked_process
-            && let Err(error) = process.disconnect()
-        {
-            tracing::warn!(%error, "TUI links did not disconnect cleanly");
+        if let Some(process) = linked_process {
+            link_state = linked::LinkState::of(&process);
+            if let Err(error) = process.disconnect() {
+                tracing::warn!(%error, "TUI links did not disconnect cleanly");
+            }
         }
         drop(pattern_suggestions);
         let outcome = outcome.wrap_err_with(|| match &committed_relocation {
@@ -1954,7 +1991,10 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 let reconnect = control.reconnects();
                 let name = control.name.clone();
                 let action = control.action_label();
-                let session_ids: Vec<_> = stopped.iter().map(|tab| tab.session.id).collect();
+                let stopped_sessions = stopped
+                    .iter()
+                    .map(|tab| (tab.session.id, tab.link_private))
+                    .collect();
                 sandbox_phase(
                     name.as_str(),
                     "stopping attached runtime (no control sent)",
@@ -2000,24 +2040,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 let restored = sandbox_phase(
                     name.as_str(),
                     "restoring saved conversations and validating bindings",
-                    || {
-                        session_ids
-                            .into_iter()
-                            .map(|id| {
-                                let lease = Arc::new(SessionLease::acquire(&storage, id)?);
-                                let session = setup::load_session(id, &storage)?;
-                                StoredWorkspaceBinding::validate_resume_identity(
-                                    session.workspace_binding(),
-                                    runtime.stored_binding(),
-                                )?;
-                                Ok(SessionTab {
-                                    session,
-                                    lease,
-                                    cursor: None,
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()
-                    },
+                    || restore_sandbox_tabs(stopped_sessions, &storage, runtime.stored_binding()),
                 )?;
                 ToolRegistry::global().install_stopped_runtime(&registry);
                 workcell_runtime = Arc::new(runtime);
@@ -2992,6 +3015,7 @@ mod tests {
         SessionTab {
             session,
             lease,
+            link_private: false,
             cursor: None,
         }
     }
@@ -3923,6 +3947,51 @@ mod tests {
                 .input_draft,
             local.meta.input_draft
         );
+    }
+
+    #[test_case(true; "private_before_adoption")]
+    #[test_case(false; "public_stays_public")]
+    fn sandbox_restart_restores_process_only_tab_privacy(private: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().join("state"));
+        let local = StoredWorkspaceBinding::local_from_cwd(TEST_CWD);
+        let binding: StoredWorkspaceBinding = serde_json::from_str(
+            &serde_json::to_string(&local)
+                .unwrap()
+                .replace("caudra:local:v1", "https://sandbox.test"),
+        )
+        .unwrap();
+        let binding = binding.with_sandbox_record(CaudraId::generate()).unwrap();
+        let mut session = AppSession::new_with_workspace(TEST_MODEL, ".", binding.clone());
+        session.save(&storage).unwrap();
+        let id = session.id;
+        let stopped = SessionTab {
+            session,
+            lease: Arc::new(SessionLease::acquire(&storage, id).unwrap()),
+            link_private: private,
+            cursor: None,
+        };
+        let identity = (stopped.session.id, stopped.link_private);
+        drop(stopped);
+
+        let restored = restore_sandbox_tabs(vec![identity], &storage, Some(&binding)).unwrap();
+
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].session.id, id);
+        assert_eq!(restored[0].session.workspace_binding(), Some(&binding));
+        assert_eq!(restored[0].link_private, private);
+        assert!(SessionLease::acquire(&storage, id).is_err());
+        drop(restored);
+        let reopened = resolve_remote_sessions(
+            false,
+            Some(&id.to_string()),
+            TEST_MODEL,
+            ".",
+            &storage,
+            &binding,
+        )
+        .unwrap();
+        assert!(!reopened.tabs[0].link_private);
     }
 
     #[test]

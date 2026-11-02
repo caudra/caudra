@@ -425,6 +425,16 @@ const REMOTE_SUBS: &[Subcommand] = &[
     ),
 ];
 
+const LINK_SUBS: &[Subcommand] = &[
+    Subcommand::new("status", "Show this TUI's links and policy", LEAF),
+    Subcommand::new("on", "Enable linking for this TUI", LEAF),
+    Subcommand::new("off", "Disconnect this TUI and stop dialing", LEAF),
+    Subcommand::new("private", "Hide this tab from linked hubs", LEAF),
+    Subcommand::new("public", "Share this tab with linked hubs", LEAF),
+    Subcommand::new("pause", "Refuse remote changes until resumed", LEAF),
+    Subcommand::new("resume", "Allow remote changes again", LEAF),
+];
+
 const SANDBOX_SUBS: &[Subcommand] = &[
     Subcommand::new(words::INSTANCES_ARG, "Live sandboxes", LEAF).aliases(&[words::STATUS_ARG]),
     Subcommand::new(words::PROFILES_ARG, "Sandbox profiles", LEAF),
@@ -454,6 +464,9 @@ pub(crate) const ASIDE_COMMANDS: &[BuiltinCommand] = &[
 ];
 
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
+    BuiltinCommand::new("/link", "Control this TUI's links, or pair with an invitation", Node::with(LINK_SUBS, &[Arg::text("invitation", "The hub's one-time pairing invitation", None)]))
+        .requires(&[Feature::Serve]),
+    BuiltinCommand::new("/links", "List this machine's paired hubs", LEAF).requires(&[Feature::Serve]),
     BuiltinCommand::new("/compact", COMPACT_DESCRIPTION, LEAF).main_only(),
     BuiltinCommand::new(
         "/continue",

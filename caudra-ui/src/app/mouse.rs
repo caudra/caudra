@@ -1,3 +1,4 @@
+use crate::LinkCommand;
 use std::time::{Duration, Instant};
 
 use crate::components::audit_log::PanelTab;
@@ -1452,6 +1453,10 @@ impl App {
                 self.clear_control_hovers();
                 self.open_automation_inspector(None);
                 Vec::new()
+            }
+            StatusBarHitTarget::Link => {
+                self.clear_control_hovers();
+                vec![Action::Link(LinkCommand::Status)]
             }
             StatusBarHitTarget::Sandbox => {
                 self.clear_control_hovers();

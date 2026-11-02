@@ -465,7 +465,7 @@ impl TestNode {
             },
         };
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served, None).await });
+            .spawn(async move { serve_link(link, &hub, served, None, None).await });
         Ok(OpenLink { driven, link: told })
     }
 
@@ -1302,6 +1302,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
     let instance = random_id().unwrap();
     let stop = CancellationToken::new();
     let dialer = Arc::new(Dialer {
+        activity: Default::default(),
         hello: hello(
             store.identity().public(),
             instance.clone(),

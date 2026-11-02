@@ -1678,6 +1678,7 @@ mod tests {
                     SessionTab {
                         session: forked.session,
                         lease: forked.lease,
+                        link_private: false,
                         cursor: None,
                     },
                     Vec::new(),
@@ -3489,6 +3490,7 @@ mod tests {
                                 SessionTab {
                                     session: receipt.session,
                                     lease: receipt.lease,
+                                    link_private: false,
                                     cursor: None,
                                 },
                                 Vec::new(),

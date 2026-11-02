@@ -24,6 +24,7 @@ pub(crate) const ABOVE_CAP: &str = "is above the permission mode [link] max_perm
 pub struct RemotePolicy {
     pub connection: ConnectionPolicy,
     pub paused: bool,
+    pub enabled: bool,
 }
 
 pub type PolicySource = Arc<dyn Fn() -> RemotePolicy + Send + Sync>;

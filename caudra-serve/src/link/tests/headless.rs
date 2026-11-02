@@ -39,6 +39,7 @@ use super::{
     told_status,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
+use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
@@ -86,6 +87,10 @@ const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed
 const STOPPED_TUI: &str = "disconnecting or revoking a TUI stopped its host";
 const RUNNING_HEADLESS: &str = "stopping a headless node left its host running";
 const SECOND_ROOT: &str = "second-root";
+const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
+const VIEWER_NOT_COUNTED: &str = "the ACP viewer was not counted";
+const VIEWER_NOT_REMOVED: &str = "the closed ACP viewer stayed counted";
+const OFF_INITIALIZE_ID: u64 = 1;
 const ALLOW_NEW_FIELD: &str = "allow_new_sessions";
 const MODE_FIELD: &str = "max_permission_mode";
 const SERVICES_FIELD: &str = "services";
@@ -1024,6 +1029,131 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
         second_session,
     );
     second.disconnect().unwrap();
+}
+
+#[test]
+fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let root = tree(state.path());
+    let storage = state_dir(&state);
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    let id = node_id(store.identity().public());
+    let first = LinkedProcess::tui(
+        store,
+        parts(&storage, &root, LinkService::ALL.into(), false),
+    )
+    .unwrap();
+    rig.until_online(&id, true);
+    let first_instance = rig.node(&id).unwrap()[INSTANCES_FIELD][0][INSTANCE_FIELD]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = LinkedProcess::tui(
+        LinkStore::open(storage.persistent_path()).unwrap(),
+        parts(
+            &storage,
+            &state.path().join(ELSEWHERE),
+            LinkService::ALL.into(),
+            false,
+        ),
+    )
+    .unwrap();
+    eventually(NEVER_LISTED_INSTANCES, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD]
+                .as_array()
+                .is_some_and(|instances| instances.len() == 2)
+        })
+    });
+    let at = |path: &str| format!("{NODES_PREFIX}{id}{path}?instance={first_instance}");
+    let opened = rig.send(
+        Method::POST,
+        &at(TERMINALS_PATH),
+        Some(json!({ "cwd": root, "command": ECHOES_INPUT })),
+    );
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+    let terminal: Value = serde_json::from_str(&opened.body).unwrap();
+    let of =
+        |template: &str| at(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()));
+    let ticket = rig.send(Method::POST, &of(TERMINAL_TICKET_PATH), None);
+    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+    let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+    let mut socket = rig.open_socket(
+        &format!("{}&cursor=0", of(TERMINAL_CONNECT_PATH)),
+        &format!(
+            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+            ticket[TICKET_FIELD].as_str().unwrap()
+        ),
+    );
+    let mut acp = rig.open_acp_selected(&id, &[(INSTANCE_FIELD, &first_instance)]);
+    let initialized = rig.exchange(&mut acp, json!({"jsonrpc": "2.0", "id": OFF_INITIALIZE_ID, "method": INITIALIZE, "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
+    assert!(initialized.last().unwrap()[RESULT_FIELD].is_object());
+    let control = first.control();
+    eventually(VIEWER_NOT_COUNTED, || control.status().hubs[0].viewers == 1);
+    control.set_enabled(false).unwrap();
+    assert!(!first.policy().snapshot().enabled);
+    for socket in [&mut socket, &mut acp] {
+        let closed = rig.hub.block_on(async {
+            time::timeout(WAIT, async {
+                loop {
+                    if let Message::Close(frame) = socket.next().await.unwrap().unwrap() {
+                        break frame.unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(u16::from(closed.code), POLICY_CLOSE_CODE);
+        assert_eq!(closed.reason, LINK_DISABLED_REASON);
+    }
+    eventually(STILL_LISTED_INSTANCE, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD].as_array().is_some_and(|instances| {
+                instances.len() == 1 && instances[0][INSTANCE_FIELD] != first_instance
+            })
+        })
+    });
+    eventually(VIEWER_NOT_REMOVED, || control.status().hubs[0].viewers == 0);
+    assert_eq!(control.status().hubs[0].phase, LinkPhase::Disabled);
+    control.set_enabled(true).unwrap();
+    eventually(NEVER_LISTED_INSTANCES, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD]
+                .as_array()
+                .is_some_and(|instances| instances.len() == 2)
+        })
+    });
+    first.disconnect().unwrap();
+    second.disconnect().unwrap();
+}
+
+#[test]
+fn pairing_after_start_keeps_a_disabled_tui_off_until_enabled() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    let id = node_id(store.identity().public());
+    let process =
+        LinkedProcess::tui(store, parts(&storage, state.path(), BTreeSet::new(), false)).unwrap();
+    let control = process.control();
+    control.set_enabled(false).unwrap();
+    control.pair(&rig.invite()).unwrap();
+    assert_eq!(control.status().hubs.len(), 1);
+    assert_eq!(control.status().hubs[0].phase, LinkPhase::Disabled);
+    assert!(
+        rig.node(&id).unwrap()[INSTANCES_FIELD]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    control.set_enabled(true).unwrap();
+    rig.until_online(&id, true);
+    assert_eq!(control.status().hubs[0].phase, LinkPhase::Connected);
+    process.disconnect().unwrap();
 }
 
 #[test_case(1; "one_tui")]

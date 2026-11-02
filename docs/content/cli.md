@@ -161,6 +161,7 @@ A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed
 | `--yolo` | Skip permission prompts on gated tools (alias: `--dangerously-skip-permissions`). Deny rules still apply |
 | `--auto` | Start in [Auto mode](/docs/permissions/#auto-mode). Cannot be combined with `--yolo` |
 | `--exit-on-done` | Exit when the agent finishes (TUI automation wrappers) |
+| `--link <HUB>` | Link this TUI only to the paired hubs named by ID or label (repeatable). Overrides `[link] hubs`, leaving `auto_local` unchanged. Needs `experimental.serve`. See [Link a TUI](/docs/serve/#link-a-tui) |
 | `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of a generated one. Needs `experimental.cross_session_messaging` |
 | `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable). Needs `experimental.cross_session_messaging` |
 | `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts). Needs `experimental.cross_session_messaging` |

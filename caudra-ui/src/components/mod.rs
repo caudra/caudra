@@ -141,6 +141,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::LinkCommand;
 use crate::animation::live_elapsed;
 use crate::selection::wrap_breaks;
 use card_decisions::CardDecision;
@@ -1144,6 +1145,7 @@ pub struct PlanHandoff {
 }
 
 pub enum Action {
+    Link(LinkCommand),
     SendMessage(Box<AgentInput>),
     ClearAndImplement(Box<PlanHandoff>),
     ManualExit,

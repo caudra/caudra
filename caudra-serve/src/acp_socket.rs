@@ -472,7 +472,7 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
         .filter(|code| *code != LinkCloseCode::Normal);
     let close = if stop.is_cancelled() {
         Some(CloseCode::Away)
-    } else if let Some(code) = link_code {
+    } else if let Some(code) = &link_code {
         Some(CloseCode::from(code.websocket_code()))
     } else {
         sent.or(heard)
@@ -482,7 +482,14 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     };
     match close {
         Some(code) => {
-            let _ = time::timeout(limits.close_timeout, close_with(&mut socket, code)).await;
+            let reason = link_code
+                .as_ref()
+                .map_or("", LinkCloseCode::websocket_reason);
+            let _ = time::timeout(
+                limits.close_timeout,
+                close_with_reason(&mut socket, code, reason),
+            )
+            .await;
         }
         None => {
             let flushed = time::timeout(limits.close_timeout, socket.flush());
@@ -597,9 +604,17 @@ pub(crate) async fn close_with<S: SocketRead + SocketWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     code: CloseCode,
 ) {
+    close_with_reason(socket, code, "").await;
+}
+
+pub(crate) async fn close_with_reason<S: SocketRead + SocketWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    code: CloseCode,
+    reason: &'static str,
+) {
     let frame = CloseFrame {
         code,
-        reason: Default::default(),
+        reason: reason.into(),
     };
     if socket.close(Some(frame)).await.is_err() {
         return;

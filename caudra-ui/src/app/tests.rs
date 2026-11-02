@@ -7595,6 +7595,73 @@ fn a_typed_hidden_command_names_the_switch_instead_of_prompting() {
     assert!(app.state.session.messages().is_empty());
 }
 
+#[test_case("/link off", false; "off")]
+#[test_case("/link on", true; "on")]
+fn linking_commands_are_native_actions_behind_serve(command: &str, enabled: bool) {
+    use crate::LinkCommand;
+
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE;
+    assert!(type_and_submit(&mut app, command).is_empty());
+    let expected = FeatureDisabled(Feature::Serve).to_string();
+    assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    let actions = type_and_submit(&mut app, command);
+    assert!(
+        matches!(actions.as_slice(), [Action::Link(LinkCommand::Enabled(actual))] if *actual == enabled)
+    );
+    assert!(app.state.session.messages().is_empty());
+}
+
+#[test_case("https://example.invalid/#code=one-time-secret"; "code_fragment")]
+#[test_case("https://example.invalid/#v=1&id=id&secret=one-time-secret&hub=key"; "wire_invitation_fragment")]
+fn pairing_commands_keep_the_invitation_out_of_history_and_chat(invitation: &str) {
+    use crate::LinkCommand;
+
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    let actions = type_and_submit(&mut app, &format!("/link {invitation}"));
+    assert!(
+        matches!(actions.as_slice(), [Action::Link(LinkCommand::Pair(actual))] if actual == invitation)
+    );
+    assert!(app.input_box.history().is_empty());
+    assert_eq!(app.main_chat().message_count(), 0);
+    assert!(app.state.session.messages().is_empty());
+}
+
+#[test_case(false; "question")]
+#[test_case(true; "permission")]
+fn remote_answer_notices_name_the_controller_without_the_answer(permission: bool) {
+    use caudra_agent::types::Answerer;
+
+    const LABEL: &str = "Firefox on Android";
+    const REQUEST: &str = "remote-question";
+    let mut app = test_app();
+    let by = Answerer::Controller {
+        label: LABEL.into(),
+    };
+    let event = if permission {
+        AgentEvent::PermissionRequestResolved {
+            request_id: REQUEST.into(),
+            source_request_id: REQUEST.into(),
+            by: Some(by),
+        }
+    } else {
+        AgentEvent::QuestionResolved {
+            request_id: REQUEST.into(),
+            by,
+        }
+    };
+    app.update(agent_msg(event));
+    let action = if permission {
+        super::REMOTE_PERMISSION_ANSWER
+    } else {
+        super::REMOTE_QUESTION_ANSWER
+    };
+    let expected = format!("{action} in ADE · {LABEL}");
+    assert!(notice_texts(&mut app).contains(&expected));
+}
+
 pub(crate) fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
     let workspace = remote_workspace_session();
     let binding = StoredWorkspaceBinding::new_with_cursor(

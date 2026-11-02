@@ -11,7 +11,7 @@ use super::{RetryInfo, Status, escape_terminal_controls, format_elapsed, hover_s
 
 use crate::animation::spinner_frame;
 use crate::config_problems::ConfigProblem;
-use crate::theme;
+use crate::{LinkStatus, theme};
 
 use caudra_providers::accounts::{AccountTier, WindowKind};
 use caudra_providers::{NOT_BILLED_MARK, format_tokens};
@@ -174,6 +174,7 @@ const CLICK_DETAILS: &str = "Click for details";
 const CLICK_ACCOUNT: &str = "Click to choose another account";
 const CLICK_TRUST_REVIEW: &str = "Click to review it";
 const CLICK_AUTOMATIONS: &str = "Click to open automations";
+const CLICK_LINK: &str = "Click for link status. /link pause refuses remote changes.";
 const CLICK_AUTOPILOT: &str = "Click to open autopilot";
 const CLICK_QUESTIONS: &str = "Click to answer the oldest";
 const CLICK_OVERFLOW: &str = "Click to open the first";
@@ -357,6 +358,7 @@ pub enum StatusBarHitTarget {
     ConfigProblems,
     TrustReview,
     Automations,
+    Link,
     Autopilot,
     Questions,
     /// A message cut to fit, which the pointer reads whole.
@@ -400,6 +402,7 @@ impl StatusBarHitTarget {
             | Self::ConfigProblems
             | Self::TrustReview
             | Self::Questions
+            | Self::Link
             | Self::Message(_)
             | Self::Overflow
             | Self::Model
@@ -1061,6 +1064,7 @@ pub struct StatusBar {
     cwd: Option<String>,
     marquee: Marquee,
     automations: AutomationChip,
+    link: Option<LinkStatus>,
     /// The hovered control's tooltip as of the last frame, built from the
     /// context that drew it so the box and the chip never disagree.
     hover_tip: Option<(StatusBarHitTarget, Rect, String)>,
@@ -1158,6 +1162,7 @@ impl StatusBar {
             cwd: (!remote).then(|| cwd.to_owned()),
             marquee: Marquee::default(),
             automations: AutomationChip::default(),
+            link: None,
             hover_tip: None,
             folded: Vec::new(),
         }
@@ -1186,6 +1191,10 @@ impl StatusBar {
         let changed = self.automations != chip;
         self.automations = chip;
         Dirty::from(changed)
+    }
+
+    pub fn set_link(&mut self, status: Option<LinkStatus>) {
+        self.link = status;
     }
 
     pub fn flash(&mut self, msg: String) {
@@ -1335,6 +1344,7 @@ impl StatusBar {
         push_autopilot(&mut left, ctx, area.width);
         push_activity(&mut left, ctx);
         push_automations(&mut left, ctx, &self.automations);
+        push_link(&mut left, ctx, self.link.as_ref());
         let pair = model_pair(ctx);
         let floor = floor_fit(None).width(ctx, &SpendText::new(&ctx.stats), pair.as_deref(), None);
         let messages = self.messages(ctx, right_budget(area.width, &left).saturating_sub(floor));
@@ -1396,6 +1406,7 @@ impl StatusBar {
         push_autopilot(&mut activity, ctx, area.width);
         push_activity(&mut activity, ctx);
         push_automations(&mut activity, ctx, &self.automations);
+        push_link(&mut activity, ctx, self.link.as_ref());
         let spend = SpendText::new(&ctx.stats);
         let width = usize::from(area.width);
         let messages = if with_messages {
@@ -1465,6 +1476,7 @@ impl StatusBar {
     /// one.
     fn chip_tip(&self, target: StatusBarHitTarget, ctx: &StatusBarContext<'_>) -> Option<String> {
         let body = match target {
+            StatusBarHitTarget::Link => self.link.as_ref()?.detail.clone(),
             StatusBarHitTarget::Message(MessageKind::Error) => match ctx.status {
                 Status::Error { message, .. } => message.clone(),
                 _ => return None,
@@ -1773,6 +1785,19 @@ fn push_automations(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, chip: &Au
         StatusBarHitTarget::Automations,
         [Span::styled(label, style)],
     );
+}
+
+fn push_link(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, status: Option<&LinkStatus>) {
+    if let Some(status) = status {
+        strip.chip(
+            ctx,
+            StatusBarHitTarget::Link,
+            [Span::styled(
+                format!("[{}]", status.label),
+                control_style(ctx, StatusBarHitTarget::Link),
+            )],
+        );
+    }
 }
 
 fn push_workflows(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, fit: Fit) {
@@ -2144,7 +2169,9 @@ fn chip_body(
             ctx.waiting_questions,
             leader::UNANSWERED_QUESTION.label
         ),
-        StatusBarHitTarget::Message(_) | StatusBarHitTarget::Overflow => return None,
+        StatusBarHitTarget::Message(_)
+        | StatusBarHitTarget::Overflow
+        | StatusBarHitTarget::Link => return None,
     })
 }
 
@@ -2166,6 +2193,7 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::Account => CLICK_ACCOUNT,
         StatusBarHitTarget::TrustReview => CLICK_TRUST_REVIEW,
         StatusBarHitTarget::Automations => CLICK_AUTOMATIONS,
+        StatusBarHitTarget::Link => CLICK_LINK,
         StatusBarHitTarget::Autopilot => CLICK_AUTOPILOT,
         StatusBarHitTarget::Questions => CLICK_QUESTIONS,
         StatusBarHitTarget::Overflow => CLICK_OVERFLOW,
@@ -2917,6 +2945,8 @@ mod tests {
 
     const FLASH_TTL: Duration = Duration::from_secs(3600);
     const FLASH_MSG: &str = "Copied";
+    const LINK_LABEL: &str = "ADE · 2 viewers";
+    const LINK_DETAIL: &str = "work: connected, 2 viewers";
     const DEFAULT_FLASH_TTL: Duration = Duration::from_millis(DEFAULT_FLASH_DURATION_MS);
     const SHORT_FLASH_TTL: Duration = Duration::from_secs(3);
     const BEFORE_SHORT_FLASH: Duration = Duration::from_secs(2);
@@ -3355,6 +3385,41 @@ mod tests {
         let mut bar = StatusBar::new(FLASH_TTL, ".", false);
         let _ = bar.set_automations(fixture.automations.clone());
         draw_bar(&mut bar, &fixture.into_ctx(), width, rows)
+    }
+
+    #[test_case(SINGLE_ROW; "one_row")]
+    #[test_case(SPLIT_ROWS; "split_rows")]
+    #[test_case(THREE_ROWS; "three_rows")]
+    fn linked_tui_indicator_has_a_status_hit_and_live_details(rows: u16) {
+        let fixture = Fixture::default();
+        let width = fixture.width;
+        let ctx = fixture.into_ctx();
+        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        bar.set_link(Some(LinkStatus {
+            label: LINK_LABEL.into(),
+            detail: LINK_DETAIL.into(),
+        }));
+        let drawn = draw_bar(&mut bar, &ctx, width, rows);
+        assert!(drawn.rows.iter().any(|row| row.contains(LINK_LABEL)));
+        assert!(
+            drawn
+                .hits
+                .iter()
+                .any(|hit| hit.target == StatusBarHitTarget::Link)
+        );
+        assert!(
+            bar.chip_tip(StatusBarHitTarget::Link, &ctx)
+                .unwrap()
+                .contains(LINK_DETAIL)
+        );
+        bar.set_link(None);
+        let drawn = draw_bar(&mut bar, &ctx, width, rows);
+        assert!(
+            !drawn
+                .hits
+                .iter()
+                .any(|hit| hit.target == StatusBarHitTarget::Link)
+        );
     }
 
     fn render(global_cost: Option<f64>, show_global: bool, yolo: bool) -> String {

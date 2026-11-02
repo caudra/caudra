@@ -732,6 +732,7 @@ esac"#;
             SessionTab {
                 session,
                 lease,
+                link_private: false,
                 cursor: None,
             }
         }

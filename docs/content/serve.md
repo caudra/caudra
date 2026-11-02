@@ -442,7 +442,7 @@ The frame and its resources need no device token. The frame URL holds a ticket t
 
 ## Linked processes (experimental)
 
-Another Caudra process can link to the server, which then shows that process's sessions, projects, files, and terminals in the web UI as it shows its own. Each linked process is a node, and its id is the fingerprint of its key. The API reaches it under `/api/n/<id>/` and `/api/acp?node=<id>`. A process on another machine pairs once. A process on this machine that uses the server's state directory links without pairing, and the nodes list names it **This machine**.
+Another Caudra process can link to the server, which then shows that process's sessions, projects, files, and terminals in the web UI as it shows its own. Processes using the same state directory share one node identity, the fingerprint of its key. Each process has a separate instance. The API reaches the node under `/api/n/<id>/` and `/api/acp?node=<id>`. A machine pairs once. A process on this machine that uses the server's state directory links without pairing, and the nodes list names it **This machine**.
 
 To pair a process, run this on the server's machine:
 
@@ -473,7 +473,7 @@ When a node's link ends, its sessions stay in the sidebar as offline, since they
 On the machine you want to link, run the `caudra link` command that `caudra serve pair --node` printed, then start the node:
 
 ```bash
-caudra link '<url>' --label box
+caudra link 'https://hub.example/#v=1&id=<id>&secret=<secret>&hub=<key>' --label box
 caudra node --root ~/projects
 ```
 
@@ -493,7 +493,29 @@ caudra link remove <hub>
 
 `caudra link` and `caudra node` open this machine's key and `link/hubs.json` before they do anything else. When the state directory or one of its parents is writable by your group or by others, as Ubuntu's default umask of `002` leaves `~/.local/state`, they exit with code 1 before anything dials and print which directory to `chmod 700`.
 
-With the serve experiment enabled, each TUI links at startup to the local server when `[link] auto_local` is on and to its paired, non-revoked hubs. `[link] hubs` narrows the paired hubs by ID or label. An empty list selects all of them. The TUI uses the same retry and revocation rules as `caudra node`. A storage refusal leaves the TUI usable without linking and shows one warning with the same reason and remedy as `caudra node`.
+### Link a TUI
+
+With the serve experiment enabled, each TUI links at startup to the local server when `[link] auto_local` is on and to its paired, non-revoked hubs. `[link] hubs` narrows the paired hubs by ID or label. An empty list selects all of them. `caudra --link <hub>` overrides that selection for this TUI, and can be repeated. It leaves `auto_local` unchanged. The TUI uses the same retry and revocation rules as `caudra node`. A storage refusal leaves the TUI usable without linking and shows one warning with the same reason and remedy as `caudra node`.
+
+The hub reaches only the tabs this TUI has open and shares. A fork opens a native tab. New-session creation is off by default for TUIs. To allow it, set `[link] allow_new_sessions = true`. The permission cap, roots, and services still apply, and the hub's `--yolo` never raises them.
+
+| Command | Effect |
+|---|---|
+| `/link` or `/link status` | Show this TUI's hubs, connection states, viewer counts, and policy |
+| `/links` or `/link list` | List the paired hubs in this state directory |
+| `/link <invitation>` | Pair with the hub using its one-time invitation, without saving the invitation in input history. Start linking if the hub matches this TUI's selection and linking is on |
+| `/link off` | Refuse remote requests locally, close this instance's links and chat, terminal, and browser sockets, and stop dialing. Other TUIs keep their links |
+| `/link on` | Resume dialing the selected hubs with the same process and policy |
+| `/link private` | Hide the current tab from every linked hub without stopping it |
+| `/link public` | Share the current tab again |
+| `/link pause` | Refuse remote changes while keeping reads and native controls available |
+| `/link resume` | Allow remote changes again within the policy |
+
+The status bar shows linked chat viewers, or **off**, **paused**, **offline**, or **private**. Each open chat connection counts as a viewer. Click the indicator for details. Notices for remote prompts and answers name the controller, without copying the answer into the notice.
+
+Off, pause, and tab privacy survive `/reload` in memory, but are not saved across a process restart. Use `[link]` for persistent policy. Making a tab private also survives an agent respawn. An existing remote view loses that tab and gets no later events. Turning linking off closes its sockets with code `1008` and reason `linking turned off in the TUI`. It leaves native sessions running. A revoked hub is not retried by `/link on`.
+
+A different state directory, including another `XDG_STATE_HOME`, user, or Caudra namespace, has its own node identity and paired hubs. It does not link to this directory's local server automatically. Each TUI dials its hubs directly and opens no inbound port for linking.
 
 ### Nodes in the web UI
 

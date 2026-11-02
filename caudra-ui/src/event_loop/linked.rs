@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,11 +16,72 @@ use flume::{Receiver, Sender, TryRecvError};
 
 use super::{EventLoop, SessionRuntime, SpawnCtx, install_fork_draft};
 use crate::SessionTab;
+use crate::components::{DisplayMessage, DisplayRole};
 use crate::loading_screen::LoadProgress;
 
 const STOPPED: &str = "The TUI stopped before opening the requested tab";
 const ADOPTION_FAILED: &str = "The tab could not be shared with linked hubs";
 const OWNER_CONTEXT: &str = "A TUI session uses this process's workspace and MCP servers";
+const LINK_UNAVAILABLE: &str = "Linking is unavailable in this TUI; check its startup warnings";
+const LINK_USAGE: &str = "Usage: /link [status|on|off|private|public|pause|resume|<invitation>]";
+const PRIVATE_TAB: &str = "This tab is private. /link public shares it again.";
+const PUBLIC_TAB: &str = "This tab is shared with this TUI's linked hubs.";
+const LINK_ON: &str = "Linking enabled for this TUI.";
+const LINK_OFF: &str = "Linking turned off for this TUI. /link on enables it again.";
+const LINK_PAUSED: &str = "Remote control paused. /link resume allows remote changes again.";
+const LINK_RESUMED: &str = "Remote control resumed.";
+const PRIVATE_LABEL: &str = "ADE · private";
+
+pub enum LinkCommand {
+    Status,
+    List,
+    Enabled(bool),
+    Private(bool),
+    Paused(bool),
+    Pair(String),
+}
+
+impl LinkCommand {
+    pub(crate) fn parse(args: &str) -> Result<Self, &'static str> {
+        match args.trim() {
+            "" | "status" => Ok(Self::Status),
+            "list" => Ok(Self::List),
+            "on" => Ok(Self::Enabled(true)),
+            "off" => Ok(Self::Enabled(false)),
+            "private" => Ok(Self::Private(true)),
+            "public" => Ok(Self::Private(false)),
+            "pause" => Ok(Self::Paused(true)),
+            "resume" => Ok(Self::Paused(false)),
+            invitation
+                if invitation.contains('#') && !invitation.chars().any(char::is_whitespace) =>
+            {
+                Ok(Self::Pair(invitation.to_owned()))
+            }
+            _ => Err(LINK_USAGE),
+        }
+    }
+
+    pub(crate) fn sensitive_input(line: &str) -> bool {
+        let mut words = line.split_whitespace();
+        words.next() == Some("/link") && words.any(|word| word.contains('#'))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub label: String,
+    pub detail: String,
+}
+
+pub trait LinkControl: Send + Sync {
+    fn status(&self) -> LinkStatus;
+    fn set_enabled(&self, enabled: bool) -> Result<(), String>;
+    fn set_paused(&self, paused: bool) -> Result<(), String>;
+    /// Reads link storage; run off the UI executor.
+    fn list(&self) -> Result<String, String>;
+    /// Redeems an invitation; run off the UI executor and never log it.
+    fn pair(&self, invitation: &str) -> Result<String, String>;
+}
 
 pub struct TabHandoff {
     sender: Sender<TabRequest>,
@@ -34,6 +96,11 @@ impl Default for TabHandoff {
 }
 
 impl TabHandoff {
+    pub fn link_updates(&self) -> impl Fn() -> bool + Send + 'static {
+        let sender = self.sender.clone();
+        move || sender.send(TabRequest::LinkChanged).is_ok()
+    }
+
     pub fn fork(&self) -> ForkHandoff {
         let sender = self.sender.clone();
         Arc::new(move |session, adoption| {
@@ -93,22 +160,38 @@ impl TabHandoff {
         LinkedTabs {
             fork: self.fork(),
             incoming: self.receiver,
+            sender: self.sender,
             adopter,
             directory_policy: None,
+            control: None,
+            updates: None,
         }
     }
 }
 
 pub struct LinkedTabs {
     pub(super) incoming: Receiver<TabRequest>,
+    sender: Sender<TabRequest>,
     fork: ForkHandoff,
     adopter: Adopter,
     directory_policy: Option<DirectoryPolicy>,
+    control: Option<Arc<dyn LinkControl>>,
+    updates: Option<smol::Task<()>>,
 }
 
 type DirectoryPolicy = Box<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 impl LinkedTabs {
+    pub fn with_controls(
+        mut self,
+        control: Arc<dyn LinkControl>,
+        updates: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        self.control = Some(control);
+        self.updates = Some(smol::spawn(updates));
+        self
+    }
+
     pub fn with_directory_policy(
         mut self,
         update: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static,
@@ -125,6 +208,8 @@ impl LinkedTabs {
 }
 
 pub(super) enum TabRequest {
+    LinkChanged,
+    LinkResult(CaudraId, Result<String, String>),
     Model(Sender<Model>),
     Fork(Box<ForkRequest>),
     New(Box<NewRequest>),
@@ -144,7 +229,7 @@ pub(super) struct ForkRequest {
 
 #[derive(Default)]
 pub(super) struct TabLink {
-    private: bool,
+    pub(super) private: bool,
     registration: Option<Registration>,
 }
 
@@ -152,6 +237,15 @@ struct Registration {
     id: CaudraId,
     pending: Option<Receiver<Adoption>>,
     guard: Option<Adoption>,
+}
+
+impl TabLink {
+    pub(super) fn new(private: bool) -> Self {
+        Self {
+            private,
+            registration: None,
+        }
+    }
 }
 
 impl Registration {
@@ -183,6 +277,11 @@ impl Registration {
 }
 
 impl SessionRuntime {
+    fn set_link_private(&mut self, private: bool, ctx: &SpawnCtx, linked: &LinkedTabs) {
+        self.link.private = private;
+        self.sync_link(ctx, Some(linked));
+    }
+
     pub(super) fn withdraw_link(&mut self) {
         self.link.registration = None;
     }
@@ -252,8 +351,91 @@ impl EventLoop<'_> {
         }
     }
 
+    pub(super) fn link_command(&mut self, index: usize, command: LinkCommand) {
+        let Some(linked) = &self.linked else {
+            self.sessions[index].app.flash(LINK_UNAVAILABLE.into());
+            return;
+        };
+        let Some(control) = linked.control.clone() else {
+            self.sessions[index].app.flash(LINK_UNAVAILABLE.into());
+            return;
+        };
+        let result = match command {
+            LinkCommand::Status => {
+                let mut detail = control.status().detail;
+                if self.sessions[index].link.private {
+                    detail.push('\n');
+                    detail.push_str(PRIVATE_TAB);
+                }
+                Ok(detail)
+            }
+            LinkCommand::Enabled(enabled) => control
+                .set_enabled(enabled)
+                .map(|()| if enabled { LINK_ON } else { LINK_OFF }.to_owned()),
+            LinkCommand::Paused(paused) => control
+                .set_paused(paused)
+                .map(|()| if paused { LINK_PAUSED } else { LINK_RESUMED }.to_owned()),
+            LinkCommand::Private(private) => {
+                let runtime = &mut self.sessions[index];
+                runtime.set_link_private(private, &self.ctx, linked);
+                Ok(if private { PRIVATE_TAB } else { PUBLIC_TAB }.to_owned())
+            }
+            LinkCommand::List | LinkCommand::Pair(_) => {
+                let sender = linked.sender.clone();
+                let id = self.sessions[index].id();
+                smol::spawn(async move {
+                    let result = smol::unblock(move || match command {
+                        LinkCommand::Pair(invitation) => control.pair(&invitation),
+                        _ => control.list(),
+                    })
+                    .await;
+                    let _ = sender.send(TabRequest::LinkResult(id, result));
+                })
+                .detach();
+                return;
+            }
+        };
+        self.link_result(index, result);
+        self.refresh_link_status();
+    }
+
+    fn link_result(&mut self, index: usize, result: Result<String, String>) {
+        match result {
+            Ok(text) => self.sessions[index]
+                .app
+                .main_chat()
+                .push(DisplayMessage::new(DisplayRole::Notice, text)),
+            Err(error) => self.sessions[index].app.flash(error),
+        }
+    }
+
+    pub(super) fn refresh_link_status(&mut self) {
+        let status = self
+            .linked
+            .as_ref()
+            .and_then(|linked| linked.control.as_ref())
+            .map(|control| control.status());
+        for runtime in &mut self.sessions {
+            let mut status = status.clone();
+            if runtime.link.private
+                && let Some(status) = &mut status
+            {
+                status.label = PRIVATE_LABEL.into();
+                status.detail.push('\n');
+                status.detail.push_str(PRIVATE_TAB);
+            }
+            runtime.app.set_link_status(status);
+        }
+    }
+
     pub(super) fn open_linked_tab(&mut self, request: TabRequest) {
         match request {
+            TabRequest::LinkChanged => self.refresh_link_status(),
+            TabRequest::LinkResult(id, result) => {
+                if let Some(index) = self.sessions.iter().position(|runtime| runtime.id() == id) {
+                    self.link_result(index, result);
+                }
+            }
             TabRequest::Model(reply) => {
                 let _ = reply.send(self.ctx.model_slot.load().model.clone());
             }
@@ -306,6 +488,7 @@ impl SpawnCtx {
             SessionTab {
                 session: session.session,
                 lease: session.lease,
+                link_private: false,
                 cursor: None,
             },
             Vec::new(),
@@ -340,6 +523,7 @@ impl SpawnCtx {
             SessionTab {
                 session,
                 lease: Arc::new(lease),
+                link_private: false,
                 cursor: None,
             },
             Vec::new(),
@@ -602,6 +786,36 @@ mod tests {
             ));
             assert_eq!(host.sessions().await.len(), 1);
             runtime.link.registration = None;
+            host.shutdown().await.unwrap();
+            runtime.handles.cancel();
+        }));
+    }
+
+    #[test]
+    fn a_private_tab_stays_private_through_respawn_then_can_be_shared_again() {
+        smol::block_on(Box::pin(async {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (host, linked) = host(&runtime, &ctx);
+            runtime.sync_link(&ctx, Some(&linked));
+            adopted(&mut runtime).await;
+            runtime.set_link_private(true, &ctx, &linked);
+            assert!(host.sessions().await.is_empty());
+            runtime
+                .control(
+                    |reply| SessionCommand::ResetHistory {
+                        history: Vec::new(),
+                        reply,
+                    },
+                    &ctx,
+                )
+                .unwrap();
+            runtime.sync_link(&ctx, Some(&linked));
+            assert!(host.sessions().await.is_empty());
+            runtime.set_link_private(false, &ctx, &linked);
+            adopted(&mut runtime).await;
+            assert_eq!(host.sessions().await[0].id, runtime.id());
+            assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
+            runtime.withdraw_link();
             host.shutdown().await.unwrap();
             runtime.handles.cancel();
         }));

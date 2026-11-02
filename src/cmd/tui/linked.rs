@@ -5,14 +5,14 @@ use std::sync::Arc;
 use caudra_acp::{AcpHost, AcpParams};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::worktree::Backend;
-use caudra_config::{Config, Feature};
+use caudra_config::{Config, Feature, FeatureDisabled};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
-    HostSessions, LinkStore, LinkedProcess, LiveNodePolicy, NodeError, NodeParts, NodePolicy,
-    Projects, Roots, StatusFeed,
+    HostSessions, LinkPhase, LinkStore, LinkedControl, LinkedProcess, LiveNodePolicy, NodeError,
+    NodeParts, NodePolicy, Projects, Roots, StatusFeed,
 };
 use caudra_storage::{StateDir, paths};
-use caudra_ui::{LinkedTabs, TabHandoff};
+use caudra_ui::{LinkControl, LinkStatus, LinkedTabs, TabHandoff};
 use color_eyre::Result;
 
 use crate::cmd::acp;
@@ -21,17 +21,48 @@ use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const POLICY_FAILED: &str = "Remote control paused because the new directory could not be shared";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
+const NO_LINKS: &str = "No hubs selected. /link <invitation> pairs this machine with a hub.";
+const NO_ROOTS: &str = "none";
+
+pub(super) struct LinkState {
+    enabled: bool,
+    paused: bool,
+}
+
+impl Default for LinkState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paused: false,
+        }
+    }
+}
+
+impl LinkState {
+    pub(super) fn of(process: &LinkedProcess) -> Self {
+        let policy = process.policy().snapshot();
+        Self {
+            enabled: policy.enabled,
+            paused: policy.paused,
+        }
+    }
+}
 
 pub(super) fn start(
     config: &Config,
     model: &Model,
     storage: &StateDir,
+    hubs: &[String],
+    state: &LinkState,
     warnings: &mut Vec<String>,
 ) -> (Option<LinkedProcess>, Option<LinkedTabs>) {
     if !config.agent.features.enabled(Feature::Serve) {
+        if !hubs.is_empty() {
+            warnings.push(FeatureDisabled(Feature::Serve).to_string());
+        }
         return (None, None);
     }
-    match connect(config, model, storage) {
+    match connect(config, model, storage, hubs, state) {
         Ok((process, tabs)) => (Some(process), Some(tabs)),
         Err(error) => {
             warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
@@ -44,6 +75,8 @@ fn connect(
     config: &Config,
     model: &Model,
     storage: &StateDir,
+    hubs: &[String],
+    state: &LinkState,
 ) -> Result<(LinkedProcess, LinkedTabs)> {
     let store = LinkStore::open(storage.persistent_path()).map_err(NodeError::from)?;
     let cwd = std::env::current_dir()?.canonicalize()?;
@@ -58,6 +91,8 @@ fn connect(
         },
         Some(cwd),
     );
+    policy.set_enabled(state.enabled)?;
+    policy.set_paused(state.paused)?;
     let params = AcpParams {
         model: model.clone(),
         timeouts: Timeouts {
@@ -78,6 +113,7 @@ fn connect(
         follow: None,
     };
     let handoff = TabHandoff::default();
+    let changed = handoff.link_updates();
     let status = StatusFeed::new(Arc::new(PeerTerminals));
     let host = AcpHost::adopting(
         params,
@@ -111,12 +147,121 @@ fn connect(
             projects,
             status,
             policy,
-            hubs: config.link.hubs.clone(),
+            hubs: if hubs.is_empty() {
+                config.link.hubs.clone()
+            } else {
+                hubs.to_vec()
+            },
             auto_local: config.link.auto_local,
             label: None,
         },
     )?;
+    let control = process.control();
+    let mut watch = control.watch();
+    let tabs = tabs.with_controls(Arc::new(Controls(control)), async move {
+        while watch.changed().await && changed() {}
+    });
     Ok((process, tabs))
+}
+
+struct Controls(LinkedControl);
+
+impl LinkControl for Controls {
+    fn status(&self) -> LinkStatus {
+        let status = self.0.status();
+        let policy = self.0.policy();
+        let viewers: usize = status.hubs.iter().map(|hub| hub.viewers).sum();
+        let label = if !status.enabled {
+            "ADE · off".to_owned()
+        } else if status.paused {
+            "ADE · paused".to_owned()
+        } else if status
+            .hubs
+            .iter()
+            .any(|hub| hub.phase == LinkPhase::Connected)
+        {
+            format!("ADE · {viewers} viewers")
+        } else {
+            "ADE · offline".to_owned()
+        };
+        let mut lines = vec![label.clone()];
+        if status.hubs.is_empty() {
+            lines.push(NO_LINKS.into());
+        }
+        for hub in status.hubs {
+            let phase = match hub.phase {
+                LinkPhase::Connecting => "connecting".to_owned(),
+                LinkPhase::Connected => "connected".to_owned(),
+                LinkPhase::Disabled => "off".to_owned(),
+                LinkPhase::Revoked => "revoked".to_owned(),
+                LinkPhase::Removed => "removed".to_owned(),
+                LinkPhase::Failed(error) => error,
+            };
+            lines.push(format!("{}: {phase}, {} viewers", hub.label, hub.viewers));
+        }
+        let roots = policy
+            .policy
+            .roots
+            .paths()
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let services = policy
+            .policy
+            .services
+            .iter()
+            .map(|service| service.name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mode = serde_json::to_value(&policy.policy.max_permission_mode)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Roots: {}",
+            if roots.is_empty() { NO_ROOTS } else { &roots }
+        ));
+        lines.push(format!(
+            "Services: {}",
+            if services.is_empty() {
+                NO_ROOTS
+            } else {
+                &services
+            }
+        ));
+        lines.push(format!(
+            "Permission cap: {mode}; new sessions: {}",
+            policy.policy.allow_new_sessions
+        ));
+        LinkStatus {
+            label,
+            detail: lines.join("\n"),
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.0
+            .set_enabled(enabled)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.0.set_paused(paused).map_err(|error| error.to_string())
+    }
+
+    fn list(&self) -> Result<String, String> {
+        self.0.list().map_err(|error| error.to_string())
+    }
+
+    fn pair(&self, invitation: &str) -> Result<String, String> {
+        self.0
+            .pair(invitation)
+            .map(|label| {
+                format!("Paired with {label}. This TUI keeps its selected hubs and policy.")
+            })
+            .map_err(|error| error.to_string())
+    }
 }
 
 fn roots_for(configured: &Roots, cwd: &Path) -> io::Result<(Arc<Roots>, bool)> {
@@ -213,6 +358,8 @@ mod tests {
             &config,
             &login_placeholder_model().unwrap(),
             &storage,
+            &[],
+            &super::LinkState::default(),
             &mut warnings,
         );
 

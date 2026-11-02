@@ -13,10 +13,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use caudra_link::control::{Counter, Hello, ProcessKind};
+use caudra_link::control::{Counter, Hello, Message, ProcessKind};
+use caudra_link::identity::random_id;
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{
-    CloseCode, HubPin, HubTrust, Invitation, Link, LinkError, LinkOptions, NodeIdentity, Session,
+    CloseCode, HANDSHAKE_DEADLINE, HubPin, HubTrust, Invitation, Link, LinkError, LinkOptions,
+    NodeIdentity, Session,
 };
 use caudra_storage::private_file::PrivateFileError;
 use tokio::time;
@@ -24,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::channels::{Served, serve_link};
+use super::controls::{LinkActivity, LinkPhase};
 use super::now_ms;
 use super::policy::LiveNodePolicy;
 use crate::print_line;
@@ -157,6 +160,7 @@ pub(crate) struct Dialer {
     pub store: Arc<LinkStore>,
     pub hello: Hello,
     pub policy: LiveNodePolicy,
+    pub activity: LinkActivity,
     /// What it serves each hub, made anew for every link.
     pub served: Box<dyn Fn() -> Served + Send + Sync>,
     pub stop: CancellationToken,
@@ -186,19 +190,31 @@ impl Dialer {
         let mut epoch = 0;
         let mut told = None;
         loop {
+            tokio::select! {
+                () = self.policy.enabled() => {},
+                () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
+            }
+            let admitted = self.policy.snapshot().revision;
+            self.activity.phase(&hub, LinkPhase::Connecting);
             let tried = tokio::select! {
                 tried = self.try_link(&hub) => tried?,
                 () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
+                () = self.policy.disabled_since(admitted) => continue,
             };
             match tried {
                 Tried::Ended(end) => return Ok(end),
                 Tried::Linked(session) => {
+                    self.activity.phase(&hub, LinkPhase::Connected);
                     backoff = Backoff::default();
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
-                    if let Some(end) = self.serve(&hub, *session, epoch).await? {
+                    if let Some(end) = self.serve(&hub, *session, epoch, admitted).await? {
                         return Ok(end);
+                    }
+                    self.activity.phase(&hub, LinkPhase::Connecting);
+                    if !self.policy.snapshot().enabled {
+                        continue;
                     }
                     self.tell(format_args!("{LOST_LINE} {hub}, {DIALING_AGAIN}"));
                 }
@@ -218,6 +234,7 @@ impl Dialer {
             tokio::select! {
                 () = time::sleep(backoff.next_wait()) => {}
                 () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
+                () = self.policy.disabled_since(admitted) => {},
             }
         }
     }
@@ -289,6 +306,7 @@ impl Dialer {
         hub: &Hub,
         session: Session,
         epoch: u64,
+        admitted: Counter,
     ) -> Result<Option<HubEnd>, LinkError> {
         let peer = session.peer_identity().clone();
         let options = LinkOptions {
@@ -308,10 +326,20 @@ impl Dialer {
         };
         let mut driven = tokio::spawn(driver);
         let served = (self.served)();
-        let serving = tokio::spawn({
+        let mut serving = tokio::spawn({
             let link = link.clone();
             let policy = self.policy.clone();
-            async move { serve_link(link, &peer, served, Some(policy)).await }
+            let activity = (self.activity.clone(), hub.clone());
+            async move {
+                serve_link(
+                    link,
+                    &peer,
+                    served,
+                    Some((policy, admitted)),
+                    Some(activity),
+                )
+                .await
+            }
         });
         let end = tokio::select! {
             ended = &mut driven => match (ended, hub) {
@@ -321,7 +349,17 @@ impl Dialer {
                 _ => Ok(None),
             },
             () = self.stop.cancelled() => Ok(Some(HubEnd::Stopped)),
-            removed = self.removed(hub) => removed.map(|()| Some(HubEnd::Removed)),
+            removed = self.removed(hub) => removed.map(Some),
+            served = &mut serving => {
+                if matches!(served, Ok(CloseCode::LinkDisabled)) {
+                    link.control().send(Message::Unlink {
+                        op_id: random_id()?,
+                        reason: CloseCode::LinkDisabled.websocket_reason().to_owned(),
+                    })?;
+                    let _ = time::timeout(HANDSHAKE_DEADLINE, &mut driven).await;
+                }
+                Ok(None)
+            },
         };
         if !driven.is_finished() {
             link.close(CloseCode::Normal);
@@ -334,7 +372,7 @@ impl Dialer {
     /// Resolves once `hub`'s pin went or no longer allows a link. A hub of
     /// the node's own state has no pin, so it never resolves. Fails only
     /// when the node's link storage refuses.
-    async fn removed(&self, hub: &Hub) -> Result<(), LinkError> {
+    async fn removed(&self, hub: &Hub) -> Result<HubEnd, LinkError> {
         let Hub::Paired { id, .. } = hub else {
             return std::future::pending().await;
         };
@@ -343,7 +381,8 @@ impl Dialer {
             reads.tick().await;
             match self.store.pin(id) {
                 Ok(Some(pin)) if pin.authorize(now_ms()).is_ok() => {}
-                Ok(_) => return Ok(()),
+                Ok(Some(_)) => return Ok(HubEnd::Revoked),
+                Ok(None) => return Ok(HubEnd::Removed),
                 Err(error) if error.is_storage_refusal() => return Err(error),
                 Err(error) => tracing::debug!(%hub, %error, "could not read a hub's pin"),
             }

@@ -265,9 +265,13 @@ pub(crate) fn push_history_message(session: &mut AppSession, message: Message) {
 }
 
 pub(crate) use agent::AgentCommand;
-pub use event_loop::{EventLoopParams, LinkedTabs, SettingsReloader, TabHandoff};
+pub use event_loop::{
+    EventLoopParams, LinkCommand, LinkControl, LinkStatus, LinkedTabs, SettingsReloader, TabHandoff,
+};
 
 pub struct SessionTab {
+    /// Process-only privacy, carried across UI reloads and never saved.
+    pub link_private: bool,
     pub session: AppSession,
     pub lease: Arc<caudra_storage::sessions::SessionLease>,
     /// The cursor the load produced, when this tab came from storage. The

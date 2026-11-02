@@ -69,12 +69,52 @@ const PRE_PID_WIRE_VERSION: u16 = 2;
 const PROCESS_ID: u32 = 3141;
 const PID_FIELD: &str = "pid";
 const POLICY_FIELD: &str = "policy";
+const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
+const LINK_DISABLED_WIRE: &str = "\"link_disabled\"";
+const WS_POLICY_CLOSE: u16 = 1008;
 
 fn private_tempdir() -> io::Result<TempDir> {
     let mut builder = Builder::new();
     #[cfg(unix)]
     builder.permissions(Permissions::from_mode(DIRECTORY_MODE));
     builder.tempdir()
+}
+
+#[test]
+fn link_disabled_has_a_stable_wire_code_and_browser_reason() {
+    let code = CloseCode::LinkDisabled;
+    assert_eq!(serde_json::to_string(&code).unwrap(), LINK_DISABLED_WIRE);
+    assert_eq!(
+        serde_json::from_str::<CloseCode>(LINK_DISABLED_WIRE).unwrap(),
+        code
+    );
+    assert_eq!(code.websocket_code(), WS_POLICY_CLOSE);
+    assert_eq!(code.websocket_reason(), LINK_DISABLED_REASON);
+}
+
+#[tokio::test]
+async fn link_disabled_channel_close_reaches_the_other_peer() {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+        let running = running(node, hub).await;
+        let (node, mut hub) = channel_pair(&running.node, &running.hub).await;
+
+        node.abort(CloseCode::LinkDisabled).unwrap();
+
+        let error = hub.read(&mut [0; 1]).await.unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<LinkError>()
+                .unwrap()
+                .close_code(),
+            CloseCode::LinkDisabled
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[derive(Clone)]

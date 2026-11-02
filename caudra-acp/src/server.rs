@@ -517,6 +517,7 @@ impl AcpHost {
             Some(Arc::new(move || RemotePolicy {
                 connection: policy.clone(),
                 paused: false,
+                enabled: true,
             })),
         )
     }
@@ -1026,7 +1027,7 @@ impl Server {
     /// A host drops the connection, cancelling its reader and writer, and
     /// detaches it from every session, which runs on. The single connection
     /// keeps its sessions until the loop ends.
-    fn disconnect(&mut self, connection: ConnectionId) {
+    pub(crate) fn disconnect(&mut self, connection: ConnectionId) {
         if self.hosting == Hosting::Single {
             return;
         }

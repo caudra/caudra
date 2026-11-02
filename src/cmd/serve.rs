@@ -74,6 +74,7 @@ impl SharedHost {
                 let current = policy.snapshot();
                 RemotePolicy {
                     paused: current.paused,
+                    enabled: current.enabled,
                     connection: ConnectionPolicy {
                         allow_new_sessions: current.policy.allow_new_sessions,
                         roots: current.policy.roots.paths().into_owned(),

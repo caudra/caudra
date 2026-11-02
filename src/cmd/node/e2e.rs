@@ -4,6 +4,8 @@
 //! does. Each test runs in a child copy of this binary whose directories are
 //! fresh, because a session's store resolves from the process's own.
 
+mod tui;
+
 use std::env;
 use std::fs::{self, DirBuilder, Permissions};
 use std::net::SocketAddr;
