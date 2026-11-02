@@ -71,7 +71,6 @@ const LOGIN_PLACEHOLDER_PROVIDER: &str = "anthropic";
 const LOGIN_PLACEHOLDER_UNAVAILABLE: &str = "built-in login placeholder provider is not registered";
 const LOGIN_PLACEHOLDER_INVALID: &str = "resolve built-in login placeholder model";
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
-const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
 const TIGHTENED_DIRS_WARNING: &str =
     "Caudra directories were group- or world-writable and have been set to owner-only";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
@@ -1851,17 +1850,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             });
         let host_workspaces = terminal_host.as_ref().and_then(|host| host.workspaces());
         let worktrees = Backend::select(&stack.config.worktrees, host_workspaces.clone());
-        let (linked_process, linked_tabs) = if stack.config.agent.features.enabled(Feature::Serve) {
-            match linked::start(&stack.config, &model, &storage) {
-                Ok((process, tabs)) => (Some(process), Some(tabs)),
-                Err(error) => {
-                    warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
-                    (None, None)
-                }
-            }
-        } else {
-            (None, None)
-        };
+        let (linked_process, linked_tabs) =
+            linked::start(&stack.config, &model, &storage, &mut warnings);
         let outcome = caudra_ui::run(
             caudra_ui::EventLoopParams {
                 linked: linked_tabs,

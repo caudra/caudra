@@ -542,3 +542,74 @@ async fn ended(
     }
     refused
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use caudra_link::{HubPin, HubTrust, NodeIdentity, TrustState};
+    use caudra_storage::StateDir;
+    use test_case::test_case;
+
+    use super::{Hub, LinkStore, NodeError, chosen};
+    use crate::test_server::private_dir;
+
+    const FIRST_HUB: &str = "first";
+    const SECOND_HUB: &str = "second";
+    const REVOKED_HUB: &str = "revoked";
+    const HUB_URL: &str = "http://127.0.0.1:1";
+
+    fn pin(label: &str) -> HubPin {
+        let identity = NodeIdentity::generate().unwrap();
+        HubPin {
+            id: identity.public().fingerprint().to_string(),
+            identity: identity.public().clone(),
+            label: label.to_owned(),
+            url: HUB_URL.to_owned(),
+            state: TrustState::Active,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: (label == REVOKED_HUB).then_some(0),
+        }
+    }
+
+    #[test_case(false, false; "empty_hubs_selects_all_non_revoked_pins")]
+    #[test_case(true, false; "explicit_hub_label_narrows_selection")]
+    #[test_case(true, true; "explicit_hub_id_narrows_selection")]
+    fn startup_selects_only_the_configured_paired_hubs(explicit: bool, by_id: bool) {
+        let temp = private_dir();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let trust = HubTrust::open(temp.path()).unwrap();
+        let first = pin(FIRST_HUB);
+        for pin in [&first, &pin(SECOND_HUB), &pin(REVOKED_HUB)] {
+            trust.save(pin).unwrap();
+        }
+        let store = LinkStore::open(temp.path()).unwrap();
+        let names = if explicit {
+            vec![if by_id { first.id } else { first.label }]
+        } else {
+            Vec::new()
+        };
+
+        let hubs = chosen(&store, &names, false, &state).unwrap();
+
+        let labels: BTreeSet<_> = hubs
+            .into_iter()
+            .map(|hub| match hub {
+                Hub::Paired { label, .. } => label,
+                #[cfg(unix)]
+                Hub::Local(_) => panic!("auto_local is disabled"),
+            })
+            .collect();
+        let expected = if explicit {
+            vec![FIRST_HUB]
+        } else {
+            vec![FIRST_HUB, SECOND_HUB]
+        };
+        assert_eq!(labels, expected.into_iter().map(str::to_owned).collect());
+        assert!(matches!(
+            chosen(&store, &[REVOKED_HUB.to_owned()], false, &state),
+            Err(NodeError::RevokedHub(label)) if label == REVOKED_HUB
+        ));
+    }
+}

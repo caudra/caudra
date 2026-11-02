@@ -493,6 +493,8 @@ caudra link remove <hub>
 
 `caudra link` and `caudra node` open this machine's key and `link/hubs.json` before they do anything else. When the state directory or one of its parents is writable by your group or by others, as Ubuntu's default umask of `002` leaves `~/.local/state`, they exit with code 1 before anything dials and print which directory to `chmod 700`.
 
+With the serve experiment enabled, each TUI links at startup to the local server when `[link] auto_local` is on and to its paired, non-revoked hubs. `[link] hubs` narrows the paired hubs by ID or label. An empty list selects all of them. The TUI uses the same retry and revocation rules as `caudra node`. A storage refusal leaves the TUI usable without linking and shows one warning with the same reason and remedy as `caudra node`.
+
 ### Nodes in the web UI
 
 A session of a linked node shows the node's label in its sidebar row and beside its directory in the chat header. The Files, Changes, and Browser panels name the node too. After a `4001` close, the page connects again on its own, waiting longer each time. After a `4003` or `4006` close it stops and says why, and **Connect again**, or opening one of the node's sessions, tries once more. A session whose process went offline reads **Offline** in the sidebar.

@@ -5,11 +5,11 @@ use std::sync::Arc;
 use caudra_acp::{AcpHost, AcpParams};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::worktree::Backend;
-use caudra_config::Config;
+use caudra_config::{Config, Feature};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
-    HostSessions, LinkStore, LinkedProcess, LiveNodePolicy, NodeParts, NodePolicy, Projects, Roots,
-    StatusFeed,
+    HostSessions, LinkStore, LinkedProcess, LiveNodePolicy, NodeError, NodeParts, NodePolicy,
+    Projects, Roots, StatusFeed,
 };
 use caudra_storage::{StateDir, paths};
 use caudra_ui::{LinkedTabs, TabHandoff};
@@ -20,13 +20,32 @@ use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
 
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const POLICY_FAILED: &str = "Remote control paused because the new directory could not be shared";
+const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
 
 pub(super) fn start(
     config: &Config,
     model: &Model,
     storage: &StateDir,
+    warnings: &mut Vec<String>,
+) -> (Option<LinkedProcess>, Option<LinkedTabs>) {
+    if !config.agent.features.enabled(Feature::Serve) {
+        return (None, None);
+    }
+    match connect(config, model, storage) {
+        Ok((process, tabs)) => (Some(process), Some(tabs)),
+        Err(error) => {
+            warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
+            (None, None)
+        }
+    }
+}
+
+fn connect(
+    config: &Config,
+    model: &Model,
+    storage: &StateDir,
 ) -> Result<(LinkedProcess, LinkedTabs)> {
-    let store = LinkStore::open(storage.persistent_path())?;
+    let store = LinkStore::open(storage.persistent_path()).map_err(NodeError::from)?;
     let cwd = std::env::current_dir()?.canonicalize()?;
     let configured = Roots::new(&config.link.roots)?;
     let (roots, admitted) = roots_for(&configured, &cwd)?;
@@ -142,20 +161,76 @@ fn update_directory_policy(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::slice;
     use std::sync::Arc;
 
     use caudra_config::LinkService;
+    #[cfg(unix)]
+    use caudra_config::{Feature, FeatureFlags, RawConfig};
+    #[cfg(unix)]
+    use caudra_serve::{LinkStore, NodeError};
     use caudra_serve::{LiveNodePolicy, NodePolicy, Roots};
+    #[cfg(unix)]
+    use caudra_storage::StateDir;
     use caudra_storage::sessions::PermissionMode;
     use tempfile::TempDir;
     use test_case::test_case;
 
+    #[cfg(unix)]
+    use super::{LINKING_UNAVAILABLE, start};
     use super::{POLICY_FAILED, update_directory_policy};
+    #[cfg(unix)]
+    use crate::cmd::tui::login_placeholder_model;
 
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     const MISSING: &str = "missing";
+    #[cfg(unix)]
+    const GROUP_WRITABLE_MODE: u32 = 0o770;
+    #[cfg(unix)]
+    const MODE_MASK: u32 = 0o777;
+
+    #[cfg(unix)]
+    #[test_case(true; "one_warning_when_enabled")]
+    #[test_case(false; "no_storage_access_when_disabled")]
+    fn a_storage_refusal_leaves_the_tui_running_without_linking(enabled: bool) {
+        let temp = TempDir::new().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(GROUP_WRITABLE_MODE)).unwrap();
+        let storage = StateDir::from_path(temp.path().to_owned());
+        let mut config = RawConfig::default().into_config(false).unwrap();
+        config.agent.features = if enabled {
+            FeatureFlags::NONE.with(Feature::Serve)
+        } else {
+            FeatureFlags::NONE
+        };
+        let refused = NodeError::from(LinkStore::open(storage.persistent_path()).err().unwrap());
+        assert!(matches!(refused, NodeError::Storage(_)));
+        let mut warnings = Vec::new();
+
+        let (process, tabs) = start(
+            &config,
+            &login_placeholder_model().unwrap(),
+            &storage,
+            &mut warnings,
+        );
+
+        assert!(process.is_none());
+        assert!(tabs.is_none());
+        assert_eq!(
+            warnings,
+            if enabled {
+                vec![format!("{LINKING_UNAVAILABLE}: {refused}")]
+            } else {
+                Vec::new()
+            }
+        );
+        assert_eq!(
+            fs::metadata(temp.path()).unwrap().permissions().mode() & MODE_MASK,
+            GROUP_WRITABLE_MODE
+        );
+    }
 
     #[test_case(true, true; "admitted_creation_enabled")]
     #[test_case(true, false; "admitted_creation_disabled")]
