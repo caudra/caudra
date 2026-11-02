@@ -50,7 +50,6 @@ use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::decisions::{DecisionFeature, Decisions};
-use caudra_agent::follow;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
@@ -698,15 +697,7 @@ impl SessionRuntime {
             && envelope.task.is_none()
             && envelope.workflow.is_none()
         {
-            let epoch = self.app.produced_in(&envelope.event);
-            if current && let Some(following) = follow::following() {
-                following.observe(
-                    self.id(),
-                    &envelope.event,
-                    self.app.shared_history.as_ref(),
-                    epoch,
-                );
-            }
+            self.app.produced_in(&envelope.event);
         }
         let terminal = current
             && matches!(
@@ -2247,9 +2238,6 @@ impl<'t> EventLoop<'t> {
         let provider_ms = lap();
 
         let serving = ctx.config.features.enabled(Feature::Serve);
-        if serving {
-            follow::start_following(&ctx.storage);
-        }
         let count = sessions.len();
         let armings = launch_armings(count, focused, launch_automations);
         let progress = loading.progress();

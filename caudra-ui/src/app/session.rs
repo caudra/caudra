@@ -25,7 +25,6 @@ use caudra_agent::AgentEvent;
 use caudra_agent::GoalHandle;
 use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
-use caudra_agent::follow::Epoch;
 use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
@@ -435,11 +434,11 @@ impl App {
 
     /// The epoch the agent produced `event` in, taken in the order it sent
     /// its events: a compaction it reports carries it on from that event.
-    pub(crate) fn produced_in(&mut self, event: &AgentEvent) -> Epoch {
+    pub(crate) fn produced_in(&mut self, event: &AgentEvent) -> u64 {
         if let AgentEvent::CompactionDone { rewrite_generation } = event {
             self.agent_rewrite_generation = *rewrite_generation;
         }
-        Epoch(self.agent_rewrite_generation)
+        self.agent_rewrite_generation
     }
 
     /// Drops the merge memo so the next checkpoint walks the graph again.

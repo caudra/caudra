@@ -593,7 +593,6 @@ mod tests {
                 runtime_resolver: Arc::new(|_, _| Err(STOPPED.to_owned())),
                 accounts: Arc::new(Accounts(runtime.app.state.model.clone())),
                 stored_tools: Arc::default(),
-                follow: None,
             },
             runtime.app.storage.clone(),
         );

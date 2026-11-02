@@ -325,7 +325,6 @@ mod tests {
     #[test_case("session/resume"; "resume")]
     #[test_case("session/fork"; "fork")]
     #[test_case("session/delete"; "delete")]
-    #[test_case("_caudra/session/read"; "read")]
     fn private_stored_and_unknown_sessions_are_indistinguishable(method: &str) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_owned());

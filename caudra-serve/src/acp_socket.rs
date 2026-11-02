@@ -12,7 +12,6 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use caudra_agent::follow::FollowHub;
 use caudra_link::CloseCode as LinkCloseCode;
 use futures_lite::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -131,12 +130,6 @@ pub trait AcpConnector: HostSessions {
     /// [`HostSessions::close_unclaimed`] takes; `None` from a host that
     /// numbers none, or once it stopped.
     fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64>;
-
-    /// Where terminals stream the sessions they hold, when the host follows
-    /// them for its connections.
-    fn follow_hub(&self) -> Option<Arc<FollowHub>> {
-        None
-    }
 
     /// Stops every session, blocking until they have. The server calls it
     /// once its sockets have closed and lets go of its claim only once it

@@ -8,7 +8,6 @@ mod auth;
 mod browser;
 mod client;
 mod devices;
-mod follow;
 mod grouped;
 mod holder;
 mod instance;
@@ -433,11 +432,10 @@ impl Server {
         listener.set_nonblocking(true)?;
         let bound = listener.local_addr()?;
         let url = ServerUrl::from(bound);
+        #[cfg(unix)]
         let mut claim = claim;
         #[cfg(unix)]
         let control = claim.as_mut().map(Instance::listen).transpose()?;
-        #[cfg(windows)]
-        let follow_state = state_dir.clone();
         let stop = CancellationToken::new();
         let devices = Devices::load(
             &state_dir.persistent_path().join(SERVE_DIRECTORY),
@@ -477,17 +475,8 @@ impl Server {
             );
             let expiring = Arc::clone(&auth);
             tokio::spawn(async move { expiring.devices().expire_when_due(Timestamp::now).await });
-            #[cfg(windows)]
-            let follow_pipe = match (acp.follow_hub(), claim.as_mut()) {
-                (Some(hub), Some(claim)) => Some(claim.listen_follow(hub)?),
-                _ => None,
-            };
             let serving = Serving {
                 web: Pool::new(TcpListener::from_std(listener)?, limits),
-                #[cfg(windows)]
-                follow_pipe,
-                #[cfg(windows)]
-                state_dir: follow_state,
                 #[cfg(unix)]
                 control: control
                     .map(UnixListener::from_std)
@@ -531,8 +520,6 @@ impl Server {
             stop: stop.clone(),
             sockets,
             nodes: Nodes::new(Arc::new(own_node), links),
-            follow: acp.follow_hub(),
-            state_dir,
             status,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
@@ -838,10 +825,6 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
 /// server thread.
 struct Serving {
     web: Pool<TcpListener>,
-    #[cfg(windows)]
-    follow_pipe: Option<follow::FollowPipe>,
-    #[cfg(windows)]
-    state_dir: StateDir,
     #[cfg(unix)]
     control: Option<Pool<UnixListener>>,
     claim: Option<Instance>,
@@ -855,10 +838,6 @@ impl Serving {
     async fn run(self, router: Router) -> Option<Instance> {
         let Self {
             mut web,
-            #[cfg(windows)]
-            follow_pipe,
-            #[cfg(windows)]
-            state_dir,
             #[cfg(unix)]
             mut control,
             claim,
@@ -869,10 +848,6 @@ impl Serving {
             #[cfg(unix)]
             if let Some(control) = &mut control {
                 control.serve(&router, &stop).await;
-            }
-            #[cfg(windows)]
-            if let Some(pipe) = follow_pipe {
-                pipe.serve(state_dir, stop.clone()).await;
             }
         });
         if let Some(instance) = &claim {

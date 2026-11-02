@@ -252,12 +252,6 @@ const = "PROTOCOL_VERSION"
 kind = "protocol"
 
 [[tracked]]
-name = "follow-protocol"
-path = "caudra-agent/src/follow.rs"
-const = "FOLLOW_PROTOCOL_VERSION"
-kind = "protocol"
-
-[[tracked]]
 name = "browser-stream-protocol"
 path = "caudra-browser/src/wire.rs"
 const = "STREAM_PROTOCOL_VERSION"

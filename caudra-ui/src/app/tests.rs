@@ -9335,7 +9335,7 @@ fn queued_events_keep_their_generation_after_the_compaction_is_saved() {
 
     let epochs: Vec<_> = rx
         .try_iter()
-        .map(|event| app.produced_in(&event.event).0)
+        .map(|event| app.produced_in(&event.event))
         .collect();
     assert_eq!(epochs, [0, COMPACTED, COMPACTED]);
 }

@@ -31,7 +31,6 @@ use crate::claims::{
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
 use crate::errors::{LINE_TOO_LONG, invalid_request};
-use crate::follow::Following;
 use crate::fork::Forked;
 use crate::lifecycle::{
     CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, Started,
@@ -108,7 +107,6 @@ pub(crate) enum Incoming {
     /// A closing session did not stop in time, and stops on in the
     /// background until it reports [`Self::Closed`].
     StillStopping(CloseOf),
-    FollowFailed,
     /// Asks which sessions the host has open or is starting.
     Sessions(Sender<Vec<OpenSession>>),
     /// Asks what each of `sessions` the host has open is doing.
@@ -287,8 +285,6 @@ pub(crate) struct Server {
     pub(crate) drained: Option<Box<dyn FnOnce() + Send>>,
     /// Told what each shared session does, for a host that shows it.
     pub(crate) activity: Option<ActivitySink>,
-    /// The sessions other processes hold that connections follow.
-    pub(crate) following: Following,
 }
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
@@ -739,7 +735,6 @@ impl Server {
             model_specs: params.accounts.model_specs(),
             favorites: Vec::new(),
             default_model: params.model.clone(),
-            following: Following::new(params.follow.clone(), storage.clone(), events.clone()),
             params: Arc::new(params),
             storage,
             sessions: HashMap::new(),
@@ -815,7 +810,6 @@ impl Server {
                 let _ = reply.send(Err(AdoptError::Closed));
             }
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
-            Incoming::FollowFailed => self.following.forget_failed(),
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
             Incoming::SettingsSelected(outcome) => self.settle_settings(*outcome),
@@ -909,7 +903,6 @@ impl Server {
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Sessions(reply) => self.answer_sessions(&reply),
-            Incoming::FollowFailed => self.following.forget_failed(),
             Incoming::Activity { sessions, reply } => self.answer_activity(&sessions, &reply),
             Incoming::Claim(root, reply) => {
                 let _ = reply.send(self.claims.insert(root, self.events.clone()));
@@ -1034,7 +1027,6 @@ impl Server {
         let Some(gone) = self.connections.remove(&connection) else {
             return;
         };
-        self.following.leave(connection, None);
         if let Some(queued_bytes) = gone.outbound.fell_behind() {
             let sessions: Vec<&SessionId> = self
                 .sessions

@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use caudra_agent::follow;
 use caudra_agent::peers::PeerSession;
 use caudra_storage::account_switches::StoredAccountSwitch;
 use caudra_storage::autopilot::{
@@ -1207,9 +1206,6 @@ impl Writer {
             && let Some(peer) = PeerSession::lookup(session.id)
         {
             peer.checkpoint(session.messages());
-        }
-        if let Some(following) = follow::following() {
-            following.saved(session.id, session.messages());
         }
         self.deleted_sessions.remove(&session.id);
         self.report_session_growth(session.id, saved.logical_bytes());

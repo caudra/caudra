@@ -372,7 +372,6 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         runtime_resolver: resolver,
         accounts: TestAccounts::new(true),
         stored_tools: Arc::default(),
-        follow: None,
         start_steps: None,
         start_threads: None,
         stopped: None,

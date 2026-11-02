@@ -18,7 +18,6 @@ use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::automation::workflows::Workflows;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore, RequestPrefix};
-use caudra_agent::follow::{self, Epoch};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
@@ -595,9 +594,6 @@ impl AgentHandles {
         app.shared_history = Some(Arc::clone(&self.history));
         app.agent_rewrite_generation = self.rewrite_generation;
         app.agent_first_run_id = app.run_id;
-        if let Some(following) = follow::following() {
-            following.began(app.state.session.id, Epoch(self.rewrite_generation));
-        }
         app.forget_merged_history();
         app.btw_prompt = Some(Arc::clone(&self.btw_prompt));
         app.subagent_history = Some(self.subagent_history.clone());

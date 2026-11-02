@@ -17,7 +17,6 @@ mod dispatch;
 mod e2e;
 pub mod elicitation;
 mod errors;
-mod follow;
 mod fork;
 mod lifecycle;
 mod listing;
@@ -50,7 +49,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(test)]
 use agent_client_protocol_schema::v1::SessionId;
-use caudra_agent::follow::FollowHub;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -97,9 +95,6 @@ pub struct AcpParams {
     /// The tools a session registers, by name and kind, which show a stored
     /// session read without starting it as a running session shows it.
     pub stored_tools: Arc<ToolRegistry>,
-    /// What terminals stream of the sessions they hold, which a read that
-    /// follows a session shows live. `None` follows storage alone.
-    pub follow: Option<Arc<FollowHub>>,
     #[cfg(test)]
     pub(crate) start_steps: Option<StartHook>,
     #[cfg(test)]

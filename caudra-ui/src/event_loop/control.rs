@@ -2648,7 +2648,6 @@ mod tests {
                     runtime_resolver: Arc::new(|_, _| Err(NO_SPAWN.into())),
                     accounts: Arc::new(Accounts(model)),
                     stored_tools: Arc::default(),
-                    follow: None,
                 },
                 runtime.app.storage.clone(),
             )
@@ -3661,7 +3660,6 @@ mod tests {
                         runtime_resolver: Arc::new(|_, _| Err(NO_SPAWN.into())),
                         accounts: Arc::new(Accounts(model.clone())),
                         stored_tools: Arc::default(),
-                        follow: None,
                     },
                     runtime.app.storage.clone(),
                 );

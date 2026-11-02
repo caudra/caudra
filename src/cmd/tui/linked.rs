@@ -110,7 +110,6 @@ fn connect(
         runtime_resolver: Arc::new(|_, _| Err(NATIVE_ONLY.to_owned())),
         accounts: acp::accounts(Some(&model.spec()), &config.provider, storage),
         stored_tools: Arc::clone(ToolRegistry::global_arc()),
-        follow: None,
     };
     let handoff = TabHandoff::default();
     let changed = handoff.link_updates();

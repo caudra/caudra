@@ -10,8 +10,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
-use caudra_agent::follow::FollowHub;
-use caudra_storage::StateDir;
 use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, PROXY_AUTHORIZATION,
     REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
@@ -30,7 +28,6 @@ use crate::auth::{
     require_credential, require_known_host, require_same_origin,
 };
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
-use crate::follow::{self, FOLLOW_PATH};
 use crate::lifetime::Lifetime;
 use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
@@ -100,8 +97,6 @@ pub(crate) struct AppState {
     pub stop: CancellationToken,
     pub sockets: Arc<Sockets>,
     pub nodes: Nodes,
-    pub follow: Option<Arc<FollowHub>>,
-    pub state_dir: StateDir,
     pub status: StatusHub,
     pub hosts: Hosts,
     pub allowed_origins: Vec<String>,
@@ -118,13 +113,6 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))
         .route_layer(middleware::from_fn(require_cli));
-    let following = Router::new()
-        .route(FOLLOW_PATH, post(follow::upgrade))
-        .route_layer(middleware::from_fn(require_cli))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            require_credential,
-        ));
     let api = Router::new()
         .route(INFO_PATH, get(info))
         .route(TICKET_PATH, post(acp_socket::ticket))
@@ -146,7 +134,6 @@ pub(crate) fn router(state: AppState) -> Router {
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
         )
         .route(ACP_PATH, get(acp_socket::upgrade))
-        .merge(following)
         .merge(api)
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(

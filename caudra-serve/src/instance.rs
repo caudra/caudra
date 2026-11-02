@@ -17,8 +17,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use caudra_agent::follow::FollowHub;
 use caudra_storage::serve_record::{
     SERVE_RECORD_FILE, ServeRecordError, read_serve_record, serve_record_path,
 };
@@ -34,8 +32,6 @@ use serde::{Deserialize, Serialize};
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::Secret;
 use crate::client::Client;
-#[cfg(windows)]
-use crate::follow::FollowPipe;
 use crate::{
     Access, AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, StatusFeed, VERSION,
 };
@@ -122,9 +118,7 @@ impl fmt::Display for ServerUrl {
 /// Where the server of a state directory listens, for a client that wants to
 /// reach it. Holding the serve lock decides which process is the server. On
 /// Unix the command line reaches it over `socket`, which no other user can
-/// connect to, and browsers over `url`. On Windows a terminal follows over
-/// `pipe`, which only this user can open; a record of a server that had
-/// none names none.
+/// connect to, and browsers over `url`. On Windows both use `url`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ServeRecord {
     pub pid: u32,
@@ -132,9 +126,6 @@ pub struct ServeRecord {
     pub(crate) url: ServerUrl,
     #[cfg(unix)]
     pub(crate) socket: PathBuf,
-    #[cfg(windows)]
-    #[serde(default)]
-    pub(crate) pipe: String,
     pub(crate) secret: Secret,
 }
 
@@ -171,9 +162,6 @@ pub struct Instance {
     /// Where this instance bound its socket, the only socket it removes.
     #[cfg(unix)]
     bound_in: Option<File>,
-    /// The follow pipe it publishes.
-    #[cfg(windows)]
-    follow_pipe: String,
 }
 
 impl Instance {
@@ -266,8 +254,6 @@ impl Instance {
             socket_directory: socket_directory(state_dir),
             #[cfg(unix)]
             bound_in: None,
-            #[cfg(windows)]
-            follow_pipe: String::new(),
         };
         remove_if_present(&instance.record_path)?;
         Ok(Some(instance))
@@ -296,16 +282,6 @@ impl Instance {
         Ok(listener)
     }
 
-    /// Creates the pipe terminals follow over to `hub`, which
-    /// [`Self::publish`] names. It must be called within the server's
-    /// runtime.
-    #[cfg(windows)]
-    pub(crate) fn listen_follow(&mut self, hub: Arc<FollowHub>) -> Result<FollowPipe, ServeError> {
-        let pipe = FollowPipe::create(hub)?;
-        self.follow_pipe.clone_from(&pipe.name);
-        Ok(pipe)
-    }
-
     #[cfg(unix)]
     fn socket_path(&self) -> PathBuf {
         self.socket_directory.join(SOCKET_FILE)
@@ -318,8 +294,6 @@ impl Instance {
             url: url.clone(),
             #[cfg(unix)]
             socket: self.socket_path(),
-            #[cfg(windows)]
-            pipe: self.follow_pipe.clone(),
             secret: secret.clone(),
         };
         let json = serde_json::to_vec(&record).map_err(|source| ServeError::Record {
