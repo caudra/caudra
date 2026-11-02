@@ -3741,6 +3741,9 @@ impl InteractiveHandle {
                 );
             }
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
+            SessionCommand::CancelRun { reply, .. } => reply.send(Err(ControlError::Unsupported(
+                UnsupportedControl::CancelRun,
+            ))),
             SessionCommand::SetTitle { title, reply } => {
                 let future = self.set_title(title);
                 smol::spawn(async move {
@@ -6503,8 +6506,8 @@ mod tests {
     };
     use crate::remote_project_context::tests::AssetService;
     use crate::session::control::{
-        AsideAdmission, AsidePrompt, AsideRequest, ControlReply, QueueRequest, QueuedMessage,
-        RestoreMode, SessionSettings, TaskGuideState,
+        AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, QueueRequest,
+        QueuedMessage, RestoreMode, SessionSettings, TaskGuideState,
     };
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
@@ -6773,6 +6776,23 @@ mod tests {
                 Err(ControlError::Guide(GuideError::Empty))
             ));
         }
+        assert!(cancel.is_empty());
+    }
+
+    #[test_case(CancelTarget::Current; "current")]
+    #[test_case(CancelTarget::Run(CONTROL_RUN_ID); "fenced")]
+    fn raw_headless_cancel_receipts_are_unsupported_without_an_owner(target: CancelTarget) {
+        let (_temp, handle, cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(SessionCommand::CancelRun { target, reply }.into())
+            .unwrap();
+        assert!(matches!(
+            response.try_recv(),
+            Ok(Err(ControlError::Unsupported(
+                UnsupportedControl::CancelRun
+            )))
+        ));
         assert!(cancel.is_empty());
     }
 

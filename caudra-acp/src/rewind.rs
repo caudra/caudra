@@ -296,7 +296,7 @@ mod tests {
     use crate::errors::SESSION_ENDED;
     use crate::test_support::{
         FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PDF_DATA, PDF_URI, PROMPT_ID,
-        TestServer, project_dir, state_dir, web_fixture,
+        TestServer, control_request, project_dir, state_dir, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
 
@@ -328,7 +328,7 @@ mod tests {
                 json!({"sessionId": test.sid, "messageId": message}),
             ));
         }
-        let request = requests.try_recv().unwrap();
+        let request = control_request(&requests);
         assert!(
             matches!(&request, SessionRequest::Command(SessionCommand::Rewind { message: received, .. }) if *received == Some(message))
         );

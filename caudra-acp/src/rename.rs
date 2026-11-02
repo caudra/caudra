@@ -85,7 +85,9 @@ mod tests {
 
     use super::*;
     use crate::errors::SESSION_ENDED;
-    use crate::test_support::{FIXTURE_SESSION_ID, PROMPT_ID, TestServer, web_fixture};
+    use crate::test_support::{
+        FIXTURE_SESSION_ID, PROMPT_ID, TestServer, control_request, web_fixture,
+    };
 
     const TITLE: &str = "Renaming foo across the tree";
     const BLANK: &str = " \n\t ";
@@ -139,7 +141,7 @@ mod tests {
         let title = TITLE.repeat(MAX_TITLE_BYTES + 1);
         spawned.server.handle_message(rename(&spawned.sid, &title));
         adopted.server.handle_message(rename(&adopted.sid, &title));
-        let request = requests.try_recv().unwrap();
+        let request = control_request(&requests);
         assert!(
             matches!(&request, SessionRequest::Command(SessionCommand::SetTitle { title: received, .. }) if received == &title)
         );

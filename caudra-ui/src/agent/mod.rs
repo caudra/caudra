@@ -362,6 +362,11 @@ impl AutomationControl for AgentHandles {
 }
 
 impl AgentHandles {
+    #[cfg(test)]
+    pub(crate) fn replace_run_control(&mut self, control: RunController) -> RunController {
+        mem::replace(&mut self.run_control, control)
+    }
+
     /// MCP is shared across sessions and agent respawns; the event loop starts it
     /// once and shuts it down at exit. Only the agent loop task lives here.
     /// The workflow runtime needs `state_dir` alongside a session id; without

@@ -39,6 +39,19 @@ pub enum AgentCommand {
     CacheWarming(CacheWarmingMode),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelTarget {
+    Current,
+    Run(u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled { run_id: u64 },
+    Stale { current: Option<u64> },
+    Idle,
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum UnsupportedControl {
     #[error("cancel a specific run")]
@@ -485,6 +498,10 @@ pub enum SessionCommand {
         command: AgentCommand,
         reply: ControlReply<()>,
     },
+    CancelRun {
+        target: CancelTarget,
+        reply: ControlReply<CancelOutcome>,
+    },
     SetTitle {
         title: String,
         reply: ControlReply<()>,
@@ -578,6 +595,7 @@ impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
             Self::SetModel { reply, .. } => reply.send(Err(error)),
+            Self::CancelRun { reply, .. } => reply.send(Err(error)),
             Self::SetMode { reply, .. } => reply.send(Err(error)),
             Self::SetThinking { reply, .. } => reply.send(Err(error)),
             Self::Rewind { reply, .. } | Self::Revert { reply, .. } | Self::Unrevert { reply } => {
@@ -769,7 +787,7 @@ pub enum QueueRefusal {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum QueueOutcome {
-    Started { run_id: u64 },
+    Started { id: QueueItemId, run_id: u64 },
     Queued(QueueReceipt),
     Steered(QueueReceipt),
     Replaced { id: QueueItemId, run_id: u64 },

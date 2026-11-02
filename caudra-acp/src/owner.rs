@@ -317,9 +317,15 @@ impl Owner {
         command: C,
     ) -> impl Future<Output = Result<T, ControlError>> + Send + use<T, C> {
         let (reply, response) = ControlReply::channel();
-        let sent = self.control().request(command(reply).into());
+        let request = command(reply).into();
+        let admission = match self {
+            Self::Spawned { .. } => self.control().request(request).map(|()| None),
+            Self::Adopted { control, .. } => Ok(Some((Arc::clone(control), request))),
+        };
         async move {
-            sent?;
+            if let Some((control, request)) = admission? {
+                control.request(request)?;
+            }
             response
                 .recv_async()
                 .await

@@ -117,6 +117,7 @@ pub(crate) struct Caller {
 /// channel.
 #[derive(Default)]
 pub(crate) struct Pending {
+    pub(crate) announced_run: Option<u64>,
     pub(crate) prompt: Option<OwedPrompt>,
     /// What runs once the owed prompt's turn ends.
     pub(crate) queue: PromptQueue,

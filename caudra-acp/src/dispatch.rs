@@ -69,6 +69,7 @@ const SESSION_PROMPT: &str = "session/prompt";
 const SESSION_SET_MODE: &str = "session/set_mode";
 const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
 pub(crate) const SESSION_CANCEL: &str = "session/cancel";
+pub(crate) const SESSION_CANCEL_FENCED: &str = "_caudra/session/cancel";
 pub(crate) const SESSION_READ: &str = "_caudra/session/read";
 /// Stops showing the caller a session it read with `follow`.
 pub(crate) const SESSION_UNFOLLOW: &str = "_caudra/session/unfollow";
@@ -91,6 +92,25 @@ pub(crate) const MAX_STARTS_IN_FLIGHT: usize = 64;
 #[serde(rename_all = "camelCase")]
 struct SessionScoped {
     session_id: SessionId,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelRequest {
+    session_id: SessionId,
+    #[serde(rename = "_meta")]
+    meta: Option<CancelMeta>,
+}
+
+#[derive(Deserialize)]
+struct CancelMeta {
+    caudra: Option<CancelFence>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelFence {
+    run_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -245,6 +265,7 @@ impl Server {
                     rewind::SESSION_REWIND,
                     rewind::SESSION_RETRY,
                     rename::SESSION_RENAME,
+                    SESSION_CANCEL_FENCED,
                 ]
                 .contains(&method))
         {
@@ -261,6 +282,7 @@ impl Server {
             rewind::SESSION_RETRY => self.retry(caller, &raw),
             rename::SESSION_RENAME => self.rename(caller, &raw),
             SESSION_LIST => self.list_stored_sessions(caller, &raw),
+            SESSION_CANCEL | SESSION_CANCEL_FENCED => self.cancel_session(caller.connection, raw),
             SESSION_READ => self.read_session(caller, &raw),
             SESSION_UNFOLLOW => {
                 let result = parse_params::<SessionScoped>(&raw).and_then(|target| {
@@ -1148,22 +1170,47 @@ impl Server {
     }
 
     fn cancel_session(&mut self, from: ConnectionId, raw: Value) {
-        let Ok(sid) = session_scope(&raw) else {
-            debug!("session/cancel without a session id");
-            return;
+        let caller = raw.get("id").map(|id| Caller {
+            connection: from,
+            request: request_id(id),
+        });
+        let target = match parse_params::<CancelRequest>(&raw) {
+            Ok(target) => target,
+            Err(error) => {
+                if let Some(caller) = caller {
+                    self.respond(caller, Err(error));
+                }
+                return;
+            }
         };
+        let sid = target.session_id;
+        let run_id = target
+            .meta
+            .and_then(|meta| meta.caudra)
+            .and_then(|caudra| caudra.run_id);
         match self.sessions.get_mut(&sid) {
-            Some(SessionSlot::Active(state)) if state.outbound.attached(from) => state.cancel(),
+            Some(SessionSlot::Active(state)) if state.outbound.attached(from) => {
+                state.cancel_from(from, run_id, caller)
+            }
             Some(SessionSlot::Active(_)) => {
+                if let Some(caller) = caller {
+                    self.respond(caller, Err(unknown_session(&sid)));
+                }
                 debug!(session = %sid, connection = %from, "session/cancel from a detached connection");
             }
             Some(SessionSlot::Starting { queued, .. }) => {
                 queued.push(Queued { from, message: raw })
             }
             Some(SessionSlot::Closing { .. } | SessionSlot::Stopping { .. }) => {
+                if let Some(caller) = caller {
+                    self.respond(caller, Err(session_ended()));
+                }
                 debug!(session = %sid, "session/cancel while closing")
             }
-            None => self.cancel_child_session(from, &sid),
+            None => match caller {
+                Some(caller) => self.respond(caller, Err(unknown_session(&sid))),
+                None => self.cancel_child_session(from, &sid),
+            },
         }
     }
 
@@ -1225,7 +1272,9 @@ impl Server {
         for slot in self.sessions.values_mut() {
             match slot {
                 SessionSlot::Active(state) if state.withdraw_queued(&caller) => return,
-                SessionSlot::Active(state) if state.owes(&caller) => return state.cancel(),
+                SessionSlot::Active(state) if state.owes(&caller) => {
+                    return state.cancel_from(from, None, None);
+                }
                 SessionSlot::Active(_) | SessionSlot::Stopping { .. } => {}
                 SessionSlot::Starting { queued, .. } | SessionSlot::Closing { queued, .. } => {
                     let before = queued.len();
@@ -1974,6 +2023,41 @@ mod tests {
         assert!(
             test.answers.try_recv().is_err(),
             "the cancelled turn owns that answer"
+        );
+    }
+
+    #[test_case(Some(TURN_RUN), true; "matching_pump_run")]
+    #[test_case(Some(TURN_RUN + 1), false; "stale_pump_run")]
+    #[test_case(None, true; "legacy_without_run_id")]
+    fn spawned_cancel_fences_only_explicit_run_ids(run: Option<u64>, cancels: bool) {
+        let mut test = TestServer::with_session();
+        let (cancelled, cancellations) = flume::unbounded();
+        test.session_mut().headless_mut().cancel_tx = cancelled;
+        {
+            let mut pending = locked(&test.session().pending);
+            pending.announced_run = Some(TURN_RUN);
+            pending.prompt = Some(owed(PROMPT_ID));
+        }
+        test.server.handle_message(request(
+            SECOND_PROMPT_ID,
+            SESSION_CANCEL_FENCED,
+            json!({"sessionId": test.sid, "_meta": {"caudra": {"runId": run}}}),
+        ));
+        let response = test.next_message();
+        let expected = if cancels {
+            json!({"status": "cancelled", "runId": TURN_RUN})
+        } else {
+            json!({"status": "stale", "currentRunId": TURN_RUN})
+        };
+        assert_eq!(response["result"]["_meta"]["caudra"]["cancel"], expected);
+        assert_eq!(cancellations.try_recv().is_ok(), cancels);
+        assert_eq!(
+            locked(&test.session().pending)
+                .prompt
+                .as_ref()
+                .unwrap()
+                .cancelled,
+            cancels
         );
     }
 

@@ -18,7 +18,9 @@ use caudra_agent::headless::{InteractiveRun, billed_cost};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
-use caudra_agent::session::control::{AgentCommand, SessionControl};
+use caudra_agent::session::control::{
+    AgentCommand, CancelOutcome, CancelTarget, ControlReply, SessionCommand, SessionControl,
+};
 use caudra_agent::session::{NativeSubscription, SessionEvent, SessionSnapshot};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -63,7 +65,9 @@ use crate::errors::{
     control_error, invalid_params, invalid_request, invalid_target, session_ended,
 };
 use crate::methods::SessionSettings;
-use crate::outbound::{Caller, INTERRUPTION_ENDED_METHOD, Outbound, Pending, PendingState};
+use crate::outbound::{
+    Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, Pending, PendingState,
+};
 use crate::owner::{AdoptedSession, Owner, SessionView};
 use crate::plan_drafts::PlanDrafts;
 use crate::server::Incoming;
@@ -464,10 +468,7 @@ impl SessionState {
     pub(crate) fn cancel(&self) {
         let handle = match &self.owner {
             Owner::Spawned { handle, .. } => handle,
-            Owner::Adopted { control, .. } => {
-                let _ = control.run_command(AgentCommand::CancelAll);
-                return;
-            }
+            Owner::Adopted { .. } => return,
         };
         withdraw_asks(self);
         let mut pending = locked(&self.pending);
@@ -491,6 +492,37 @@ impl SessionState {
             .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         drop(pending);
         let _ = handle.cancel_tx.try_send(());
+    }
+
+    pub(crate) fn cancel_from(
+        &self,
+        connection: ConnectionId,
+        run_id: Option<u64>,
+        caller: Option<Caller>,
+    ) {
+        if let Owner::Adopted { turns, .. } = &self.owner {
+            return crate::adopted::cancel(self, turns, connection, run_id, caller);
+        }
+        let current = locked(&self.pending).announced_run;
+        let outcome = if run_id.is_some() && run_id != current {
+            CancelOutcome::Stale { current }
+        } else {
+            let running = self.busy();
+            self.cancel();
+            current
+                .filter(|_| running)
+                .map_or(CancelOutcome::Idle, |run_id| CancelOutcome::Cancelled {
+                    run_id,
+                })
+        };
+        crate::adopted::reply_cancel(&self.outbound, caller, Ok(outcome));
+    }
+
+    pub(crate) fn detach(&self, connection: ConnectionId) {
+        self.outbound.detach(|id| id == connection);
+        if let Owner::Adopted { turns, .. } = &self.owner {
+            crate::adopted::detach(self, turns, connection);
+        }
     }
 
     /// Stops one running subagent, leaving the turn that delegated to it
@@ -549,6 +581,13 @@ impl SessionState {
     pub(crate) async fn stop(
         self,
     ) -> Option<(Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>)> {
+        let withdrawing = match &self.owner {
+            Owner::Adopted { turns, .. } => Some(crate::adopted::withdraw_all(&self, turns)),
+            Owner::Spawned { .. } => None,
+        };
+        if let Some(withdrawing) = withdrawing {
+            let _ = withdrawing.recv_async().await;
+        }
         if let Owner::Adopted { turns, .. } = &self.owner {
             locked(turns).close(&self.outbound, session_ended());
         }
@@ -714,13 +753,19 @@ impl PumpSource {
         }
     }
 
-    fn cancel(&self) {
+    fn cancel(&self, run_id: u64) {
         match self {
             Self::Spawned { cancel, .. } => {
                 let _ = cancel.try_send(());
             }
             Self::Adopted { control, .. } => {
-                let _ = control.run_command(AgentCommand::CancelAll);
+                let _ = control.request(
+                    SessionCommand::CancelRun {
+                        target: CancelTarget::Run(run_id),
+                        reply: ControlReply::ignored(),
+                    }
+                    .into(),
+                );
             }
         }
     }
@@ -862,6 +907,7 @@ impl EventPump {
             // A run is announced before its first event, so every run whose
             // events or drain are handled below is known here.
             for run in started.into_iter().chain(source.waiting()) {
+                locked(&pending).announced_run = Some(run.run_id);
                 if run.closes_interruption {
                     outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));
                 }
@@ -1178,7 +1224,7 @@ impl EventPump {
                         drain_deadline = None;
                         answerless.extend(turn_run.take());
                         turn.answer(TurnEnd::Failed(auth_required(AUTH_REQUIRED_DETAILS)));
-                        source.cancel();
+                        source.cancel(run_id);
                     }
                     continue;
                 }

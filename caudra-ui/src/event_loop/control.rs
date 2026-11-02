@@ -6,13 +6,13 @@ use std::sync::Arc;
 use caudra_agent::headless::TitleError;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
-    ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl,
-    QueueDraft, QueueItem, QueueListing, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest,
-    QueueWithdrawal, RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel,
-    SessionRequest, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
-    WorkspaceRebindTarget,
+    CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, GoalAdmission,
+    GoalRequest, LiveCommand, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome,
+    QueuePrompt, QueueRefusal, QueueRequest, QueueWithdrawal, RestoreOutcome, RunControl,
+    SessionCommand, SessionControl, SessionModel, SessionRequest, TaskOperation, TaskTarget,
+    UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
 };
-use caudra_agent::{AgentInput, PromptAdmission, SettingsChange};
+use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model};
 use caudra_storage::sessions::{MAX_TITLE_BYTES, normalize_title};
@@ -23,7 +23,7 @@ use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
 };
 use crate::app::{App, Msg};
-use crate::components::{Action, LoadedSession};
+use crate::components::{Action, LoadedSession, Status};
 
 use super::{
     EventLoop, SessionRuntime, SessionTransition, SpawnCtx, canonical_cwd, cwd_change_blocker,
@@ -484,6 +484,9 @@ impl SessionRuntime {
             SessionCommand::Run { command, reply } => {
                 reply.send(self.handles.run_command(command));
             }
+            SessionCommand::CancelRun { target, reply } => {
+                reply.send(self.cancel_target(target));
+            }
             SessionCommand::SetTitle { title, reply } => {
                 let title = normalize_title(&title);
                 if title.len() > MAX_TITLE_BYTES {
@@ -519,7 +522,11 @@ impl SessionRuntime {
         }
     }
 
-    fn send_prepared_input(&mut self, mut input: Box<AgentInput>, controller: Option<Controller>) {
+    fn send_prepared_input(
+        &mut self,
+        mut input: Box<AgentInput>,
+        controller: Option<Controller>,
+    ) -> QueueItemId {
         self.reset_run_notifications();
         prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
         self.handles.queue.push(QueueItem::Message {
@@ -532,7 +539,7 @@ impl SessionRuntime {
             displayed: true,
             prepared: false,
             controller,
-        });
+        })
     }
 
     pub(super) fn change_model_with(
@@ -611,8 +618,12 @@ impl SessionRuntime {
                 };
                 let result = match outcome {
                     SubmitOutcome::Started(effects) => {
-                        self.apply_submission_effects(effects);
+                        let Some(id) = self.apply_submission_effects(effects) else {
+                            reply.send(Err(ControlError::Failed(GOAL_QUEUE_OUTCOME.into())));
+                            return;
+                        };
                         QueueOutcome::Started {
+                            id,
                             run_id: self.app.run_id,
                         }
                     }
@@ -732,17 +743,19 @@ impl SessionRuntime {
         }
     }
 
-    fn apply_submission_effects(&mut self, effects: Vec<SubmissionEffect>) {
+    fn apply_submission_effects(&mut self, effects: Vec<SubmissionEffect>) -> Option<QueueItemId> {
+        let mut submitted = None;
         for effect in effects {
             match effect {
                 SubmissionEffect::SendInput { input, controller } => {
-                    self.send_prepared_input(input, controller)
+                    submitted = Some(self.send_prepared_input(input, controller));
                 }
                 SubmissionEffect::CancelRun { run_id } => {
                     self.cancel_run(run_id);
                 }
             }
         }
+        submitted
     }
 
     pub(super) fn cancel_run(&mut self, run_id: u64) {
@@ -750,6 +763,22 @@ impl SessionRuntime {
         self.pause_peer_work();
         let _ = self.handles.run_command(AgentCommand::Cancel { run_id });
         self.app.stop_background_work();
+    }
+
+    fn cancel_target(&mut self, target: CancelTarget) -> Result<CancelOutcome, ControlError> {
+        let current = (self.app.cancelling_run.is_none()
+            && (self.app.status == Status::Streaming || self.handles.queue.is_processing()))
+        .then_some(self.app.run_id);
+        if let CancelTarget::Run(expected) = target
+            && current != Some(expected)
+        {
+            return Ok(CancelOutcome::Stale { current });
+        }
+        let Some(run_id) = current else {
+            return Ok(CancelOutcome::Idle);
+        };
+        self.handles.run_command(AgentCommand::Cancel { run_id })?;
+        Ok(CancelOutcome::Cancelled { run_id })
     }
 
     pub(super) fn cancel_task(&mut self, task_id: String) {
@@ -946,12 +975,13 @@ mod tests {
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
-        AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
-        ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
-        QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
-        QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
-        SessionCommand, SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState,
-        TaskOperation, TaskTarget, WorkspaceRebindTarget,
+        AgentCommand, AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt,
+        AutopilotRequest, CancelOutcome, CancelTarget, ControlError, ControlReply, Controller,
+        GoalAdmission, GoalRequest, LiveCommand, QueueControl, QueueItem, QueueLane, QueueOutcome,
+        QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
+        RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunController, SessionCommand,
+        SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState, TaskOperation,
+        TaskTarget, WorkspaceRebindTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
@@ -1030,6 +1060,71 @@ mod tests {
     const MODEL_CONTROL_TEST: &str = "event_loop::control::tests::a_controller_changes_the_unfocused_session_not_the_native_composer";
     const LOCAL_MODEL_HOST: &str = "http://127.0.0.1:1";
     const LIMIT_TEST_CHARACTER: &str = "x";
+    const PREVIOUS_RUN: u64 = 7;
+    const CURRENT_RUN: u64 = 8;
+    const FUTURE_RUN: u64 = 9;
+
+    #[test_case(CancelTarget::Run(PREVIOUS_RUN), true, CancelOutcome::Stale { current: Some(CURRENT_RUN) }; "old_run")]
+    #[test_case(CancelTarget::Run(FUTURE_RUN), true, CancelOutcome::Stale { current: Some(CURRENT_RUN) }; "future_run")]
+    #[test_case(CancelTarget::Run(CURRENT_RUN), true, CancelOutcome::Cancelled { run_id: CURRENT_RUN }; "matching_run")]
+    #[test_case(CancelTarget::Current, true, CancelOutcome::Cancelled { run_id: CURRENT_RUN }; "current")]
+    #[test_case(CancelTarget::Current, false, CancelOutcome::Idle; "idle")]
+    #[test_case(CancelTarget::Run(PREVIOUS_RUN), false, CancelOutcome::Stale { current: None }; "stale_after_completion")]
+    fn run_fenced_cancellation_checks_the_owner_at_dispatch(
+        target: CancelTarget,
+        running: bool,
+        expected: CancelOutcome,
+    ) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (control, commands) = RunController::channel();
+        let native = runtime.handles.replace_run_control(control);
+        runtime.app.run_id = PREVIOUS_RUN;
+        let (reply, answered) = ControlReply::channel();
+        runtime
+            .handles
+            .request(SessionCommand::CancelRun { target, reply }.into())
+            .unwrap();
+        runtime.app.run_id = CURRENT_RUN;
+        runtime.app.status = if running {
+            Status::Streaming
+        } else {
+            Status::Idle
+        };
+        runtime.drain_pending_control(&ctx).unwrap();
+        assert_eq!(answered.try_recv().unwrap().unwrap(), expected);
+        match expected {
+            CancelOutcome::Cancelled { run_id } => assert!(
+                matches!(commands.try_recv(), Ok(AgentCommand::Cancel { run_id: sent }) if sent == run_id)
+            ),
+            _ => assert!(commands.is_empty()),
+        }
+        assert_eq!(runtime.app.run_id, CURRENT_RUN);
+        runtime.handles.replace_run_control(native);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(CancelTarget::Current, CancelOutcome::Idle; "current")]
+    #[test_case(CancelTarget::Run(CURRENT_RUN), CancelOutcome::Stale { current: None }; "not_yet_started")]
+    fn a_draining_native_cancel_does_not_precancel_its_next_run(
+        target: CancelTarget,
+        expected: CancelOutcome,
+    ) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (control, commands) = RunController::channel();
+        let native = runtime.handles.replace_run_control(control);
+        runtime.app.run_id = CURRENT_RUN;
+        runtime.app.status = Status::Streaming;
+        runtime.app.cancelling_run = Some(PREVIOUS_RUN);
+        assert_eq!(
+            runtime
+                .control(|reply| SessionCommand::CancelRun { target, reply }, &ctx)
+                .unwrap(),
+            expected
+        );
+        assert!(commands.is_empty());
+        runtime.handles.replace_run_control(native);
+        runtime.handles.cancel();
+    }
 
     #[test]
     fn a_controller_changes_the_unfocused_session_not_the_native_composer() {
@@ -2848,7 +2943,14 @@ mod tests {
 
         match admission {
             PromptAdmission::Queue => {
-                assert_eq!(outcome, QueueOutcome::Started { run_id: before + 1 })
+                let entry = &runtime.app.queue.snapshot_entries()[0];
+                assert_eq!(
+                    outcome,
+                    QueueOutcome::Started {
+                        id: entry.id,
+                        run_id: before + 1
+                    }
+                );
             }
             PromptAdmission::Steer => {
                 let entry = &runtime.app.queue.panel_entries()[0];

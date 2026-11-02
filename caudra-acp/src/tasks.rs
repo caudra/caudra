@@ -368,7 +368,7 @@ mod tests {
     use super::*;
     use crate::child_work::UNKNOWN_TASK;
     use crate::test_support::{
-        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, TestServer, web_fixture,
+        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, TestServer, control_request, web_fixture,
     };
 
     const TASK: &str = "task-7";
@@ -402,7 +402,7 @@ mod tests {
                 json!({"sessionId": test.sid, "taskId": TASK, "message": ""}),
             ));
         }
-        let request = requests.try_recv().unwrap();
+        let request = control_request(&requests);
         assert!(
             matches!(&request, SessionRequest::Command(SessionCommand::GuideTask { task_id, message, .. }) if task_id == TASK && message.text.is_empty())
         );
@@ -425,7 +425,7 @@ mod tests {
             json!({"sessionId": test.sid, "taskId": TASK, "message": GUIDANCE}),
         ));
         let SessionRequest::Command(SessionCommand::GuideTask { reply, .. }) =
-            requests.try_recv().unwrap()
+            control_request(&requests)
         else {
             panic!("{EXPECTED_GUIDANCE}");
         };

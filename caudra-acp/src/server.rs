@@ -968,7 +968,7 @@ impl Server {
         }
         for slot in self.sessions.values() {
             if let SessionSlot::Active(state) = slot {
-                state.outbound.detach(|id| id == connection);
+                state.detach(connection);
             }
         }
     }

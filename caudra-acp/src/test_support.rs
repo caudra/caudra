@@ -76,6 +76,7 @@ pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an ask settled at once may take before the test fails instead
 /// of waiting on it for good.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_REQUEST_MISSING: &str = "the adopted owner did not receive its command";
 pub(crate) const GUARD_REFUSED: &str = "plugin host would not stop";
 #[cfg(unix)]
 pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
@@ -132,6 +133,14 @@ pub(crate) async fn settled<T>(what: &str, settling: impl Future<Output = T>) ->
         panic!("{what} was not settled within {SETTLE_TIMEOUT:?}")
     })
     .await
+}
+
+pub(crate) fn control_request(requests: &Receiver<SessionRequest>) -> SessionRequest {
+    smol::block_on(future::race(requests.recv_async(), async {
+        Timer::after(FRAME_TIMEOUT).await;
+        panic!("{CONTROL_REQUEST_MISSING}");
+    }))
+    .unwrap()
 }
 
 /// Holds each start where `held` says, until the test lets it go on, and
