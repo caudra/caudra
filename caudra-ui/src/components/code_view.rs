@@ -644,16 +644,19 @@ fn hunk_extents(hunks: &[DiffHunk]) -> (usize, usize) {
     })
 }
 
+/// The rows of a diff, and the badge its card's header carries.
 fn render_diff(
     syntax: Option<&'static SyntaxReference>,
     path: &Path,
     before: &str,
     after: &str,
     width: u16,
-) -> Vec<Line<'static>> {
-    let Diff { hunks, moves, .. } = diff(Some(path), before, after);
+) -> (Vec<Line<'static>>, Option<&'static str>) {
+    let shown = diff(Some(path), before, after);
+    let badge = shown.badge();
+    let Diff { hunks, moves, .. } = shown;
     if hunks.is_empty() {
-        return Vec::new();
+        return (Vec::new(), badge);
     }
     let (before_max, after_max) = hunk_extents(&hunks);
     let gutter = DiffGutter::new(before_max, after_max, width);
@@ -685,7 +688,7 @@ fn render_diff(
         }
     }
 
-    lines
+    (lines, badge)
 }
 
 /// Unchanged and re-indented lines step both walkers but take spans from
@@ -4204,6 +4207,8 @@ pub struct ToolContent {
     pub source: Option<BodySource>,
     pub chips: Vec<ChildChips>,
     pub(crate) images: Vec<ImageSpan>,
+    /// What every hunk of a diff body amounts to, for the card's header.
+    pub badge: Option<&'static str>,
 }
 
 /// Where one window sits in a body, and how far into that body it sits, so a
@@ -4299,6 +4304,7 @@ pub fn render_tool_content(
     let mut output_links = LinkMap::default();
     let mut output_chips = Vec::new();
     let mut output_images = Vec::new();
+    let mut badge = None;
     let drawn_script = input.map(|i| match i {
         ToolInput::Script { language, code } | ToolInput::Code { language, code } => {
             (language, code)
@@ -4354,16 +4360,17 @@ pub fn render_tool_content(
             before,
             after,
             ..
-        }) => capped(
-            render_diff(
+        }) => {
+            let (diff_lines, diff_badge) = render_diff(
                 highlight.then(|| caudra_highlight::syntax_for_path(path)),
                 Path::new(path),
                 before,
                 after,
                 limits.width,
-            ),
-            limits.budget.max(DIFF_CARD_LINES),
-        ),
+            );
+            badge = diff_badge;
+            capped(diff_lines, limits.budget.max(DIFF_CARD_LINES))
+        }
         Some(ToolOutput::Patch { files }) => capped(
             render_patch(files, highlight, limits.width),
             limits.budget.max(DIFF_CARD_LINES),
@@ -4593,6 +4600,7 @@ pub fn render_tool_content(
             source,
             chips,
             images: shifted_images(output_images, body_start).collect(),
+            badge,
         },
         limits.width,
     )
@@ -4654,6 +4662,7 @@ pub(crate) fn render_mcp_content(
             source,
             chips: Vec::new(),
             images: Vec::new(),
+            badge: None,
         },
         limits.width,
     );
@@ -4688,6 +4697,7 @@ pub(crate) fn render_tree_content(
             source: Some(source),
             chips: Vec::new(),
             images: Vec::new(),
+            badge: None,
             lines,
         },
         limits.width,
@@ -4745,6 +4755,7 @@ fn wrapped_content(content: ToolContent, width: u16) -> ToolContent {
             .into_iter()
             .map(|span| wrapped.scroll_span(span))
             .collect(),
+        badge: content.badge,
         source: content.source.map(|source| wrapped.body(source)),
         chips: content
             .chips
@@ -5265,6 +5276,7 @@ mod tests {
             source: None,
             chips: Vec::new(),
             images: Vec::new(),
+            badge: None,
         };
 
         let wrapped = wrapped_content(content, CODE_CARD_WIDTH);
@@ -5600,7 +5612,7 @@ mod tests {
     #[test_case(76 ; "wide")]
     #[test_case(44 ; "narrow")]
     fn a_changed_row_fills_the_body_without_overflowing_it(body: u16) {
-        let lines = render_diff(None, Path::new(TEST_RS), "keep\nold\n", "keep\nnew\n", body);
+        let lines = render_diff(None, Path::new(TEST_RS), "keep\nold\n", "keep\nnew\n", body).0;
         let widths: Vec<usize> = lines.iter().map(line_width).collect();
 
         assert_eq!(
@@ -5616,7 +5628,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_row_is_not_filled() {
-        let lines = render_diff(None, Path::new(TEST_RS), "keep\nold\n", "keep\nnew\n", 80);
+        let lines = render_diff(None, Path::new(TEST_RS), "keep\nold\n", "keep\nnew\n", 80).0;
         let context = &lines[0];
 
         assert!(line_width(context) < 80, "{NO_TINT}");
@@ -5635,7 +5647,8 @@ mod tests {
             "fn f() {\nbody\n}\n",
             "fn f() {\n    body\n}\n",
             width,
-        );
+        )
+        .0;
         let reindented = lines
             .iter()
             .find(|line| line.spans[0].content.contains(MARK_REINDENTED))
@@ -5657,6 +5670,7 @@ mod tests {
         let after = "fn f() {\n    if c {\n        work();\n    }\n}\n";
         let rows: Vec<String> =
             render_diff(None, Path::new(TEST_RS), before, after, UNCONSTRAINED_WIDTH)
+                .0
                 .iter()
                 .map(line_text)
                 .collect();
@@ -5680,7 +5694,7 @@ mod tests {
     #[test_case(NARROW_SCOPE_WIDTH, "...  fn area(&s\u{2026}" ; "cut_to_the_body")]
     fn a_hunk_names_the_definition_it_sits_in(width: u16, expected: &str) {
         let after = SCOPED_BEFORE.replace("a + b", "a + c");
-        let lines = render_diff(None, Path::new(TEST_RS), SCOPED_BEFORE, &after, width);
+        let lines = render_diff(None, Path::new(TEST_RS), SCOPED_BEFORE, &after, width).0;
 
         assert_eq!(line_text(&lines[0]), expected, "{SCOPE_ROW}: {lines:?}");
         assert!(
@@ -5708,7 +5722,8 @@ mod tests {
             MOVED_BEFORE,
             MOVED_AFTER,
             MOVED_WIDTH,
-        );
+        )
+        .0;
         let moved: Vec<&Line> = lines
             .iter()
             .filter(|line| line.spans[0].content.contains(MARK_MOVED))
@@ -5857,7 +5872,8 @@ mod tests {
             before,
             after,
             UNCONSTRAINED_WIDTH,
-        );
+        )
+        .0;
 
         let expected = fg_in_context("test.rs", "/*\nalpha\nbravo\ncharlie\n", "delta", "delta");
         assert_eq!(diff_fg(&lines, "delta"), expected);
@@ -5876,7 +5892,8 @@ mod tests {
             before,
             after,
             UNCONSTRAINED_WIDTH,
-        );
+        )
+        .0;
 
         let expected = fg_in_context("test.rs", "/*\ndoc\n", "fn x() {}", "fn");
         assert_eq!(diff_fg(&lines, "fn x() {}"), expected);

@@ -25,6 +25,10 @@ pub use syntax::language::Grammar;
 
 const MOVED_FROM: &str = "moved from L";
 const MOVED_TO: &str = "moved to L";
+const WHITESPACE_ONLY: &str = "whitespace only";
+const FORMATTING_ONLY: &str = "formatting only";
+const MOVED_ONLY: &str = "moved";
+const REWRITTEN: &str = "rewritten";
 
 /// Links the two ends of one moved block: every span of it carries the same id
 /// on both sides, and its [`MovePair`] says where each end sits.
@@ -175,6 +179,24 @@ pub struct Diff {
     pub hunks: Vec<DiffHunk>,
     pub moves: Vec<MovePair>,
     pub engine: Engine,
+}
+
+impl Diff {
+    /// What a renderer labels the whole change with, when every hunk is the
+    /// same kind of change and that kind is not an ordinary edit.
+    pub fn badge(&self) -> Option<&'static str> {
+        let (first, rest) = self.hunks.split_first()?;
+        if rest.iter().any(|hunk| hunk.kind != first.kind) {
+            return None;
+        }
+        match first.kind {
+            ChangeKind::Whitespace => Some(WHITESPACE_ONLY),
+            ChangeKind::Formatting => Some(FORMATTING_ONLY),
+            ChangeKind::Moved => Some(MOVED_ONLY),
+            ChangeKind::Rewritten => Some(REWRITTEN),
+            ChangeKind::Edited => None,
+        }
+    }
 }
 
 /// The diff a renderer draws. Supported paths use syntax matching within a
@@ -350,6 +372,29 @@ mod tests {
     const REINDENT_ALIGNS: &str = "a re-indented line must stay aligned, not be re-emitted";
     const PATCH_ROUND_TRIPS: &str = "a patch must rebuild both sides byte for byte";
     const MOVE_BAND: &str = "a move band requires every non-trivia span to be moved";
+    const BADGE: &str = "a diff is badged only when every hunk is the same unusual kind";
+
+    #[test_case(&[ChangeKind::Whitespace, ChangeKind::Whitespace], Some(WHITESPACE_ONLY); "every hunk agrees")]
+    #[test_case(&[ChangeKind::Moved, ChangeKind::Edited], None; "hunks disagree")]
+    #[test_case(&[ChangeKind::Edited], None; "ordinary edit")]
+    #[test_case(&[], None; "no change")]
+    fn a_badge_needs_every_hunk_to_agree(kinds: &[ChangeKind], expected: Option<&str>) {
+        let diff = Diff {
+            hunks: kinds
+                .iter()
+                .map(|&kind| DiffHunk {
+                    before_start: 1,
+                    after_start: 1,
+                    lines: Vec::new(),
+                    kind,
+                    scope: None,
+                })
+                .collect(),
+            moves: Vec::new(),
+            engine: Engine::Line(FallbackReason::NoGrammar),
+        };
+        assert_eq!(diff.badge(), expected, "{BADGE}");
+    }
 
     #[test_case(SpanKind::Plain, "x", false; "kept code")]
     #[test_case(SpanKind::Changed, "x", false; "edited code")]

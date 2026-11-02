@@ -26,6 +26,7 @@ const IDENTICAL: &str = "@@ no changes @@";
 const GAP: &str = "@@ \u{2026} @@";
 const SCOPE_OPEN: &str = "@@ ";
 const SCOPE_CLOSE: &str = " @@";
+const BADGE_SEPARATOR: &str = " \u{b7} ";
 /// Past this many lines parsed, colouring costs more than the colour is worth.
 /// Only what the hunks reach is parsed, so this is reached by a change scattered
 /// through a file rather than merely by a large one.
@@ -58,6 +59,8 @@ impl DiffRow {
 #[derive(Debug, Default, PartialEq)]
 pub struct Diff {
     pub rows: Vec<DiffRow>,
+    /// What every hunk amounts to, when they agree on something unusual.
+    pub badge: Option<&'static str>,
 }
 
 impl Diff {
@@ -67,6 +70,14 @@ impl Diff {
             kind,
             ..DiffRow::default()
         });
+    }
+
+    /// `title` followed by the badge, for the tab the diff opens in.
+    pub fn titled(&self, title: String) -> String {
+        match self.badge {
+            Some(badge) => format!("{title}{BADGE_SEPARATOR}{badge}"),
+            None => title,
+        }
     }
 
     #[cfg(test)]
@@ -151,8 +162,11 @@ type Sides = (SideColours, SideColours);
 
 pub fn unified(path: &str, old: &str, new: &str) -> Diff {
     let computed = diff(Some(Path::new(path)), old, new);
+    let mut diff = Diff {
+        badge: computed.badge(),
+        ..Diff::default()
+    };
     let hunks = computed.hunks;
-    let mut diff = Diff::default();
     if hunks.is_empty() {
         diff.push(IDENTICAL.to_owned(), DiffKind::Header);
         return diff;
@@ -307,6 +321,7 @@ mod tests {
     const WINDOW_SPLIT: &str = "hunks within a lookback of each other must be parsed in one pass";
     const WINDOW_MERGED: &str = "hunks a lookback apart must not drag the parse across the gap";
     const STRUCTURE_CHANGED: &str = "structured remote diff rows must be projected exactly";
+    const BADGED: &str = "a tab names the kind of change every hunk shares";
     const SCOPED: &str = "a hunk whose definition is out of view is headed by its first line";
 
     #[test_case("move keep", Some(0..4), false; "partial move")]
@@ -505,6 +520,16 @@ mod tests {
             unified(PATH, old, &new).lines()[0],
             "@@ fn area(width: u32) -> u32 { @@",
             "{SCOPED}"
+        );
+    }
+
+    #[test_case("fn f() {\nwork();\n}\n", "fn f() {\n    work();\n}\n", "x.rs \u{b7} whitespace only"; "reindented only")]
+    #[test_case("a\nb\n", "a\nc\n", "x.rs"; "ordinary edit")]
+    fn a_tab_title_names_an_unusual_change(old: &str, new: &str, expected: &str) {
+        assert_eq!(
+            unified(PATH, old, new).titled(PATH.to_owned()),
+            expected,
+            "{BADGED}"
         );
     }
 

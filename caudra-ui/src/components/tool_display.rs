@@ -1765,6 +1765,9 @@ struct ToolLineBuilder {
     images: Vec<ImageSpan>,
     /// The spans of row 0 the decision chips took, empty without any.
     chip_spans: Range<usize>,
+    /// Where row 0's annotation ends, counted past the head, which a body's
+    /// badge joins. `None` on a compact row, which has no body to report one.
+    annotation_end: Option<usize>,
     child_chips: Vec<ChildChips>,
 }
 
@@ -1795,6 +1798,7 @@ impl ToolLineBuilder {
             indicator,
             head: 0,
             chip_spans: 0..0,
+            annotation_end: None,
             child_chips: Vec::new(),
         }
     }
@@ -1851,6 +1855,7 @@ impl ToolLineBuilder {
             spans.push(Span::styled(args, theme::current().tool_dim));
         }
         push_annotation(&mut spans, &mut copy, annotation);
+        self.annotation_end = Some(spans.len());
         self.lines.push(Line::from(spans));
         self.search_text = copy;
     }
@@ -1949,6 +1954,24 @@ impl ToolLineBuilder {
         line.spans.extend(chips.spans);
         self.chip_spans = start..line.spans.len();
         self.search_text.push_str(&chips.text);
+    }
+
+    /// Row 0, straight after the annotation, so the badge reads beside the
+    /// change's size rather than after the chips and the clock.
+    fn insert_badge(&mut self, badge: &str) {
+        let (Some(line), Some(at)) = (self.lines.first_mut(), self.annotation_end) else {
+            return;
+        };
+        line.spans.insert(
+            self.head + at,
+            Span::styled(
+                format!("{ACTIVITY_SEPARATOR}{badge}"),
+                theme::current().tool_dim,
+            ),
+        );
+        if !self.chip_spans.is_empty() {
+            self.chip_spans = self.chip_spans.start + 1..self.chip_spans.end + 1;
+        }
     }
 
     fn push_search_text(&mut self, text: &str) {
@@ -2165,6 +2188,9 @@ impl ToolLineBuilder {
 
     fn push_content(&mut self, content: ToolContent) {
         self.truncation |= content.truncation;
+        if let Some(badge) = content.badge {
+            self.insert_badge(badge);
+        }
         let start = self.lines.len();
         match content.source {
             Some(source) => self.source.record(start, source.indented()),
@@ -3814,6 +3840,39 @@ mod tests {
             byte_count: HEADING_SOURCE.len(),
             lines: vec![HEADING_SOURCE.into()],
         }
+    }
+
+    const BADGE_MSG: &str = "an edit that only reindents says so on its header, beside its size";
+    const BADGE_SIZE: &str = "+1 -1";
+    const WHITESPACE_BADGE: &str = "whitespace only";
+
+    #[test]
+    fn a_whitespace_only_edit_badges_its_header() {
+        let mut msg = write_msg(
+            SOURCE_PATH,
+            None,
+            Some(ToolOutput::Diff {
+                path: SOURCE_PATH.into(),
+                before: "fn f() {\nwork();\n}\n".into(),
+                after: "fn f() {\n    work();\n}\n".into(),
+                summary: String::new(),
+            }),
+        );
+        msg.annotation = Some(BADGE_SIZE.into());
+        let tl = build_tool_lines(
+            &msg,
+            ToolStatus::Success,
+            &test_rctx(80),
+            Some(Disclosure::default()),
+        );
+        let header = line_text(&tl.lines[0]);
+
+        assert!(
+            header.ends_with(&format!(
+                "{ANNOTATION_OPEN}{BADGE_SIZE}{ANNOTATION_CLOSE}{ACTIVITY_SEPARATOR}{WHITESPACE_BADGE}"
+            )),
+            "{BADGE_MSG}: {header}"
+        );
     }
 
     const PATCH_BEFORE: &str = "fn old() {}";

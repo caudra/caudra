@@ -3982,7 +3982,10 @@ impl Workbench {
         };
         let (change, rendered) = diff;
         let side = if change.staged { STAGED } else { WORKING };
-        let title = format!("{} \u{2194} {side}", self.relative(&change.path).display());
+        let title = rendered.titled(format!(
+            "{} \u{2194} {side}",
+            self.relative(&change.path).display()
+        ));
         self.drag = Drag::None;
         self.editor.push(Tab::synthetic(
             &change.path,
@@ -4074,7 +4077,7 @@ impl Workbench {
             return;
         };
         let (commit, file, rendered) = opened;
-        let title = format!("{} \u{2194} {}", file.relative, commit.id);
+        let title = rendered.titled(format!("{} \u{2194} {}", file.relative, commit.id));
         let path = workdir.join(&commit.id).join(&file.relative);
         self.drag = Drag::None;
         self.editor.push(Tab::synthetic(
