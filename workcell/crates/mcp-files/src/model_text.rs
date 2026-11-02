@@ -26,10 +26,48 @@ pub trait ModelText {
     fn model_text(&self) -> Cow<'_, str>;
 }
 
+/// Says that a read's `limit` was over the line cap and was lowered to it. A native host appends the
+/// same sentence to its own rendering.
+#[must_use]
+pub fn limit_clamped_notice(max_lines: usize) -> String {
+    format!("[limit clamped to {max_lines} lines, the most one read returns]")
+}
+
+fn read_continuation_notice(line_end: usize, total_lines: usize) -> String {
+    format!(
+        "[truncated: showing lines up to {line_end} of {total_lines}; continue with offset={}]",
+        line_end + 1
+    )
+}
+
 impl ModelText for FileReadOutput {
     fn model_text(&self) -> Cow<'_, str> {
         match self {
-            Self::File { numbered_text, .. } => Cow::Borrowed(numbered_text),
+            Self::File {
+                numbered_text,
+                line_end,
+                total_lines,
+                truncated,
+                limit_clamped_to,
+                ..
+            } => {
+                let notices = limit_clamped_to
+                    .map(limit_clamped_notice)
+                    .into_iter()
+                    .chain(
+                        (*truncated && line_end < total_lines)
+                            .then(|| read_continuation_notice(*line_end, *total_lines)),
+                    );
+                let mut text = Cow::Borrowed(numbered_text.as_str());
+                for notice in notices {
+                    let text = text.to_mut();
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&notice);
+                }
+                text
+            }
             Self::Directory { entries, .. } => Cow::Owned(entries.join("\n")),
         }
     }
