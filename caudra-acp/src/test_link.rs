@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process;
 use std::sync::Arc;
 
-use caudra_link::control::{Counter, Hello, ProcessKind};
+use caudra_link::control::{Counter, Hello, Policy, ProcessKind};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::memory_pair;
 use caudra_link::{
@@ -79,7 +79,7 @@ fn options(identity: &PublicIdentity, process_kind: ProcessKind) -> LinkOptions 
             native_version: None,
             features: BTreeSet::new(),
             required_features: BTreeSet::new(),
-            policy_revision: Counter(0),
+            policy: Policy::default(),
             label: None,
         },
         link_epoch: Counter(1),

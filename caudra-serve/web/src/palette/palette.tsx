@@ -36,7 +36,7 @@ export default function Palette({
   const listed = useApp((state) => state.listed)
   const list = useApp((state) => state.listSessions)
   const worktree = useWorktree()
-  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node)
+  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
   const { setPanel } = usePanel()
   const [query, setQuery] = useState("")
   const [selection, setSelection] = useState(0)

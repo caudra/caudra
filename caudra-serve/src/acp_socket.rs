@@ -25,7 +25,7 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, MissedTickBehavior};
@@ -37,6 +37,7 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, Ticket};
+use crate::link::Selection;
 use crate::node::{AcpClient, Node};
 use crate::routes::{AppState, reach};
 use crate::sessions::HostSessions;
@@ -263,25 +264,19 @@ pub(crate) struct Accepted {
     pub closed: CancellationToken,
 }
 
-/// Which node a socket serves, as `?node=<id>` names it.
-#[derive(Deserialize)]
-pub(crate) struct Target {
-    node: Option<String>,
-}
-
 /// Upgrades a request for a known node that carries a fresh ticket, then
 /// serves that node's ACP on it.
 pub(crate) async fn upgrade(
     State(state): State<Arc<AppState>>,
-    Query(target): Query<Target>,
+    Query(target): Query<Selection>,
     mut request: Request,
 ) -> Response {
-    let Some(node) = target.node else {
+    let Some(node) = &target.node else {
         return (StatusCode::BAD_REQUEST, NO_NODE).into_response();
     };
     let holder = offered_ticket(request.headers())
         .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()));
-    let node = match reach(&state.nodes, &node, holder.as_ref()) {
+    let node = match reach(&state.nodes, node, &target, holder.as_ref()) {
         Ok(node) => node,
         Err(refusal) => return *refusal,
     };

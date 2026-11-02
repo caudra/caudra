@@ -11,13 +11,6 @@ export const LINKING_UNAVAILABLE = 503
 
 const millis = z.number().int().nonnegative()
 
-const instanceSchema = z.object({
-  instance: z.string(),
-  process_kind: z.enum(["tui", "headless", "server"]),
-  app_version: z.string(),
-  linked_at: millis,
-})
-
 const policySchema = z.object({
   revision: z.number().int().nonnegative(),
   paused: z.boolean(),
@@ -26,6 +19,15 @@ const policySchema = z.object({
   services: z.array(z.string()),
   /** The directories a hub may start sessions in, each resolved by the node. */
   roots: z.array(z.string()),
+})
+
+export const instanceSchema = z.object({
+  instance: z.string(),
+  process_kind: z.enum(["tui", "headless", "server"]),
+  pid: z.number().int().positive(),
+  app_version: z.string(),
+  linked_at: millis,
+  policy: policySchema,
 })
 
 export const nodeSchema = z.object({
@@ -37,8 +39,6 @@ export const nodeSchema = z.object({
   instances: z.array(instanceSchema),
   sessions: z.object({ total: z.number().int().nonnegative(), offline: z.number().int().nonnegative() }),
   scopes: z.array(z.string()),
-  /** What the node told of its own policy since it last linked. */
-  policy: policySchema.nullable(),
   created_at: millis.nullable(),
   last_seen: millis.nullable(),
   revoked_at: millis.nullable(),

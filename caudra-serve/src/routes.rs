@@ -1,9 +1,11 @@
+use std::mem;
 use std::net::SocketAddr;
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::body::{Body, to_bytes};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
@@ -14,7 +16,7 @@ use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, PROXY_AUTHORIZATION,
     REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
-use http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -30,8 +32,8 @@ use crate::auth::{
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::follow::{self, FOLLOW_PATH};
 use crate::lifetime::Lifetime;
-use crate::link::{self, HUB_HEADER_PREFIX};
-use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes};
+use crate::link::{self, HUB_HEADER_PREFIX, Selection};
+use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
 use crate::status::{self, STATUS_PATH, StatusHub};
@@ -54,6 +56,8 @@ pub(crate) const UNKNOWN_NODE: &str = "No node with this id is linked to this se
 pub(crate) const NODE_OFFLINE: &str =
     "This node is paired but not linked now; start Caudra on it and try again\n";
 const INVALID_NODE_PATH: &str = "The path within the node is not a valid URI\n";
+const ROUTING_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const INVALID_DIRECTORY_REQUEST: &str = "Send a JSON object naming the directory\n";
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ServerInfo {
@@ -161,7 +165,7 @@ pub(crate) fn router(state: AppState) -> Router {
 /// Hands a request under `/api/n/<node>/` to that node.
 async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let caller = auth::caller(&state, &request);
-    match addressed(&state.nodes, caller, request) {
+    match addressed(&state.nodes, caller, request).await {
         Ok((node, request)) => node.http(request).await,
         Err(refusal) => *refusal,
     }
@@ -172,18 +176,44 @@ async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Respon
 /// of everything else the hub's stack put on it but the connection's
 /// lifetime and the upgrade, and none of the browser's credentials or of
 /// the headers only the hub may set.
-fn addressed(
+async fn addressed(
     nodes: &Nodes,
     caller: Caller,
-    request: Request,
+    mut request: Request,
 ) -> Result<(Arc<dyn Node>, Request), Box<Response>> {
     let (id, path) = request
         .uri()
         .path()
         .strip_prefix(NODES_PREFIX)
         .and_then(|within| within.split_once('/'))
+        .map(|(id, path)| (id.to_owned(), path.to_owned()))
         .unwrap_or_default();
-    let node = reach(nodes, id, caller.principal.as_ref())?;
+    let Query(selection) = Query::<Selection>::try_from_uri(request.uri())
+        .map_err(|error| Box::new(error.into_response()))?;
+    let mut selection = selection.for_http(&path);
+    if id != SELF_NODE
+        && caller.principal.is_some()
+        && request.method() == Method::POST
+        && matches!(path.as_str(), "projects" | "terminals")
+    {
+        #[derive(Deserialize)]
+        struct Directory {
+            cwd: Option<String>,
+            path: Option<String>,
+        }
+        let body = to_bytes(
+            mem::replace(request.body_mut(), Body::empty()),
+            ROUTING_BODY_LIMIT,
+        )
+        .await
+        .map_err(|_| Box::new(StatusCode::PAYLOAD_TOO_LARGE.into_response()))?;
+        let directory: Directory = serde_json::from_slice(&body).map_err(|_| {
+            Box::new((StatusCode::BAD_REQUEST, INVALID_DIRECTORY_REQUEST).into_response())
+        })?;
+        selection.cwd = directory.cwd.or(directory.path);
+        *request.body_mut() = Body::from(body);
+    }
+    let node = reach(nodes, &id, &selection, caller.principal.as_ref())?;
     let relative = match request.uri().query() {
         Some(query) => format!("/{path}?{query}"),
         None => format!("/{path}"),
@@ -212,15 +242,17 @@ fn addressed(
 pub(crate) fn reach(
     nodes: &Nodes,
     id: &str,
+    selection: &Selection,
     principal: Option<&Principal>,
 ) -> Result<Arc<dyn Node>, Box<Response>> {
-    let refusal = match (nodes.lookup(id), principal) {
+    let refusal = match (nodes.lookup(id, selection), principal) {
         (NodeLookup::Found(node), _) => return Ok(node),
         (_, None) => auth::unauthorized(),
         (NodeLookup::Offline, Some(_)) => {
             (StatusCode::SERVICE_UNAVAILABLE, NODE_OFFLINE).into_response()
         }
         (NodeLookup::Unknown, Some(_)) => (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response(),
+        (NodeLookup::Refused(refusal), Some(_)) => refusal.into_response(),
     };
     Err(Box::new(refusal))
 }
@@ -313,7 +345,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Mutex;
 
-    use axum::body::Body;
+    use futures_lite::future;
     use futures_util::FutureExt;
     use futures_util::future::BoxFuture;
     use http::Method;
@@ -530,7 +562,7 @@ mod tests {
             same_origin: true,
         };
 
-        let (node, request) = addressed(&nodes, caller, request).unwrap();
+        let (node, request) = future::block_on(addressed(&nodes, caller, request)).unwrap();
         drop(node.http(request));
 
         let handed = probe.0.lock().unwrap().take().unwrap();

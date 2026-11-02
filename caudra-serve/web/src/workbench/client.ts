@@ -5,6 +5,7 @@ import {
   type DiffQuery, type ReplaceApplyRequest, type ReplaceRequest, type SearchInput, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import { instancePath } from "@/nodes/routing"
 
 const PROTOCOL = "caudra.workbench"
 const BAD_FRAME = "The server sent an invalid workbench event"
@@ -28,6 +29,7 @@ type Options = {
   token: () => string | null
   /** The node whose worktree it is, the server's own when absent. */
   node?: NodeId
+  instance?: string
   fetch?: (path: string, init?: RequestInit) => Promise<Response>
   origin?: string
 }
@@ -40,7 +42,7 @@ export function workbenchClient(id: string, options: Options) {
     const parameters = new URLSearchParams()
     for (const [name, value] of Object.entries(query)) if (value !== undefined) parameters.set(name, String(value))
     const encoded = parameters.toString()
-    return `${prefix}${suffix}${encoded ? `?${encoded}` : ""}`
+    return instancePath(`${prefix}${suffix}${encoded ? `?${encoded}` : ""}`, options.instance)
   }
   const request = async (url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers)

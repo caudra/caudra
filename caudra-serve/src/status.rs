@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::AcpConnector;
 use crate::auth::{Principal, unauthorized};
 use crate::lifetime::{Hold, Lifetime};
-use crate::link::LinkHub;
+use crate::link::{InstanceView, LinkHub};
 use crate::node::SELF_NODE;
 use crate::routes::AppState;
 use crate::sessions::split_holders;
@@ -241,14 +241,13 @@ pub(crate) struct SessionStatus {
 }
 
 /// Whether a node has a process linked now, whether the server revoked it,
-/// and the revision of the policy it shared, as a stream tells it.
+/// and each linked instance's policy, as a stream tells it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct NodePresence {
     pub node: String,
     pub online: bool,
     pub revoked: bool,
-    /// `None` until a process of the node shares its policy.
-    pub policy: Option<u64>,
+    pub instances: Vec<InstanceView>,
 }
 
 /// What the streams were told: every session open anywhere, and each node
@@ -1473,7 +1472,7 @@ mod tests {
                         node: node.clone(),
                         online: true,
                         revoked: false,
-                        policy: None,
+                        instances: Vec::new(),
                     };
                     (node, presence)
                 })

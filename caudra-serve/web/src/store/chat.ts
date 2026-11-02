@@ -13,6 +13,7 @@ import type { Ask, ChatEvent, ChatSession, Holder, RequestId, TakeOverWhen } fro
 import type { ModelCatalog } from "@/composer/catalog"
 import { LINK_END_TEXT, linkEnd, type LinkEnd } from "@/lib/link-end"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { instanceKey, selectTarget, sessionTarget, type InstanceTarget } from "@/nodes/routing"
 import { listedSession, sessionsApi, type ListedSession, type SessionPage, type SessionsApi } from "@/sessions/api"
 import type { RenameParams } from "@/sessions/rename"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
@@ -67,33 +68,35 @@ export function sessionNode(state: Pick<ChatState, "sessions">, sessionId: strin
 }
 
 /** The chat socket to `node`: the server's own, or a linked node's. */
-export function chatConnectionOf(state: Pick<ChatState, "chatConnection" | "nodeChats">, node: NodeId): ChatConnection {
-  return node === SELF_NODE ? state.chatConnection : (state.nodeChats[node] ?? NO_NODE_CHAT).connection
+export function chatConnectionOf(state: Pick<ChatState, "chatConnection" | "nodeChats">, node: NodeId, instance?: string): ChatConnection {
+  return node === SELF_NODE ? state.chatConnection : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).connection
 }
 
 /** Whether the chat socket of the node that holds `sessionId` is open. */
 export function chatOpenFor(state: Pick<ChatState, "chatConnection" | "nodeChats" | "sessions">, sessionId: string): boolean {
-  return chatConnectionOf(state, sessionNode(state, sessionId)) === "open"
+  const { node, instance } = sessionTarget(state, sessionId)
+  return chatConnectionOf(state, node, instance) === "open"
 }
 
 /** What the node's ACP host says it supports. */
-export function featuresOf(state: Pick<AppState, "serverFeatures" | "nodeChats">, node: NodeId): string[] {
-  return node === SELF_NODE ? state.serverFeatures : (state.nodeChats[node] ?? NO_NODE_CHAT).features
+export function featuresOf(state: Pick<AppState, "serverFeatures" | "nodeChats">, node: NodeId, instance?: string): string[] {
+  return node === SELF_NODE ? state.serverFeatures : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).features
 }
 
 /** What the ACP host of the node that holds `sessionId` supports. */
 export function sessionFeatures(state: Pick<AppState, "serverFeatures" | "nodeChats" | "sessions">, sessionId: string | null): string[] {
-  return featuresOf(state, sessionNode(state, sessionId))
+  const { node, instance } = sessionTarget(state, sessionId)
+  return featuresOf(state, node, instance)
 }
 
 /** The models the node offers, once it told. */
-export function modelsOf(state: Pick<AppState, "modelCatalog" | "nodeChats">, node: NodeId): ModelCatalog | null {
-  return node === SELF_NODE ? state.modelCatalog : (state.nodeChats[node] ?? NO_NODE_CHAT).models
+export function modelsOf(state: Pick<AppState, "modelCatalog" | "nodeChats">, node: NodeId, instance?: string): ModelCatalog | null {
+  return node === SELF_NODE ? state.modelCatalog : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).models
 }
 
 /** Why the node's link ended for good, in words, or null while it may come back. */
-export function linkEndedText(state: Pick<ChatState, "nodeChats">, node: NodeId): string | null {
-  const ended = node === SELF_NODE ? null : (state.nodeChats[node]?.ended ?? null)
+export function linkEndedText(state: Pick<ChatState, "nodeChats">, node: NodeId, instance?: string): string | null {
+  const ended = node === SELF_NODE ? null : (state.nodeChats[instanceKey(node, instance)]?.ended ?? null)
   return ended === null ? null : LINK_END_TEXT[ended]
 }
 
@@ -132,7 +135,7 @@ export interface ChatState {
   queuePrompt: (sessionId: string, content: ContentBlock[]) => boolean
   refreshQueue: (sessionId: string) => Promise<void>
   changeServerQueue: (sessionId: string, change: QueueChange) => Promise<void>
-  favoriteModel: (modelId: string, favorite: boolean, node?: NodeId) => Promise<void>
+  favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
   retryPrompt: (sessionId: string) => Promise<void>
   forkSession: (id: string, messageId?: string) => Promise<void>
@@ -143,20 +146,20 @@ export interface ChatState {
   /** The chat socket to the server's own node. */
   chatConnection: ChatConnection
   /** The chat sockets to linked nodes the page opened sessions on. */
-  nodeChats: Record<NodeId, NodeChat>
+  nodeChats: Record<string, NodeChat>
   sessions: Record<string, ChatSession>
   activeSessionId: string | null
   chatError: string | null
   /** Opens a fresh session in `cwd` on `node`, the server's own unless
    * given, on `model` when given, and shows it. */
-  newSession: (cwd: string, model?: string, node?: NodeId) => Promise<void>
+  newSession: (cwd: string, model?: string, node?: NodeId, instance?: string) => Promise<void>
   /** Prompts the open session, or steers its running turn. False when the
    * session takes no prompt yet, so the text is not sent. */
   send: (text: string) => boolean
   sendContent: (sessionId: string, text: string, content: ContentBlock[]) => boolean
   /** Lists the models of `node`, the server's own unless given, which a
    * linked node's channel opens to list. */
-  refreshModels: (node?: NodeId) => Promise<void>
+  refreshModels: (node?: NodeId, instance?: string) => Promise<void>
   stop: () => void
   setOption: (configId: string, value: string) => Promise<void>
   answer: (requestId: RequestId, answer: AskAnswer) => void
@@ -169,9 +172,9 @@ export interface ChatState {
   openIn: (cwd: string) => void
   /** Shows a session the server lists, loading it unless it shows already;
    * one that failed or showed read-only is loaded again. */
-  open: (session: Pick<ListedSession, "id" | "cwd" | "title"> & { node?: NodeId }) => void
+  open: (session: Pick<ListedSession, "id" | "title"> & { cwd: string | null } & Partial<InstanceTarget>) => void
   /** Connects again to a linked node whose link ended for good. */
-  reconnectNode: (node: NodeId) => void
+  reconnectNode: (node: NodeId, instance?: string) => void
   /** Closes a session the page shows and stops showing it, so another
    * program may open it. */
   release: (sessionId: string) => Promise<void>
@@ -313,10 +316,8 @@ function bounded(limit: number) {
 
 export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], ChatState> {
   return (set, get) => {
-    /** The chat socket to each node the page opened a session on. */
-    const links = new Map<NodeId, Link>()
-    /** The node each channel goes to. */
-    const channelNodes = new WeakMap<AcpChannel, NodeId>()
+    const links = new Map<string, Link>()
+    const channelLinks = new WeakMap<AcpChannel, Link>()
     let queued: [string, ChatEvent][] = []
     /** Each question waiting on the person, by the session it was asked in.
      * One asked again under its id settles what was asked before with it. */
@@ -349,8 +350,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     const reopening = new Set<string>()
     const asking = bounded(DIRECTORY_ASKS_AT_ONCE)
 
-    function link(node: NodeId): Link {
-      let found = links.get(node)
+    function link(target: InstanceTarget): Link {
+      const key = instanceKey(target.node, target.instance)
+      let found = links.get(key)
       if (found === undefined) {
         found = {
           channel: null,
@@ -358,15 +360,15 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           retryMs: RETRY_FIRST_MS,
           number: 0,
           asks: new Set(),
-          api: sessionsApi(deps.fetch, deps.storage, node),
+          api: sessionsApi(deps.fetch, deps.storage, target.node, target.instance),
         }
-        links.set(node, found)
+        links.set(key, found)
       }
       return found
     }
 
     function linkOf(sessionId: string): Link {
-      return link(sessionNode(get(), sessionId))
+      return link(sessionTarget(get(), sessionId))
     }
 
     function channelOf(sessionId: string): AcpChannel | null {
@@ -375,27 +377,27 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
 
     /** Whether `through` is still the open channel to its node. */
     function live(through: AcpChannel | null): boolean {
-      const node = through === null ? undefined : channelNodes.get(through)
-      return node !== undefined && links.get(node)?.channel === through
+      return through !== null && channelLinks.get(through)?.channel === through
     }
 
-    function changeNodeChat(node: NodeId, change: Partial<NodeChat>) {
+    function changeNodeChat(target: InstanceTarget, change: Partial<NodeChat>) {
       const nodeChats = get().nodeChats
-      set({ nodeChats: { ...nodeChats, [node]: { ...(nodeChats[node] ?? NO_NODE_CHAT), ...change } } })
+      const key = instanceKey(target.node, target.instance)
+      set({ nodeChats: { ...nodeChats, [key]: { ...(nodeChats[key] ?? NO_NODE_CHAT), ...change } } })
     }
 
-    function setConnection(node: NodeId, connection: ChatConnection) {
-      if (node === SELF_NODE) set({ chatConnection: connection })
-      else changeNodeChat(node, { connection })
+    function setConnection(target: InstanceTarget, connection: ChatConnection) {
+      if (target.node === SELF_NODE) set({ chatConnection: connection })
+      else changeNodeChat(target, { connection })
     }
 
-    function setModels(node: NodeId, models: ModelCatalog) {
-      if (node === SELF_NODE) set({ modelCatalog: models })
-      else changeNodeChat(node, { models })
+    function setModels(target: InstanceTarget, models: ModelCatalog) {
+      if (target.node === SELF_NODE) set({ modelCatalog: models })
+      else changeNodeChat(target, { models })
     }
 
-    function endedFor(node: NodeId): boolean {
-      return node !== SELF_NODE && (get().nodeChats[node]?.ended ?? null) !== null
+    function endedFor(target: InstanceTarget): boolean {
+      return target.node !== SELF_NODE && (get().nodeChats[instanceKey(target.node, target.instance)]?.ended ?? null) !== null
     }
 
     function flush() {
@@ -449,7 +451,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       queued.push([sessionId, event])
     }
 
-    function deliver(sessionId: string, event: ChatEvent) {
+    function deliverSession(sessionId: string, event: ChatEvent) {
       const held = loading.get(sessionId)
       if (held === undefined) {
         enqueue(sessionId, event)
@@ -468,24 +470,29 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       settledAsks.set(open.sessionId, (settledAsks.get(open.sessionId) ?? new Set()).add(requestId))
       open.settle(answer ?? cancelAnswer(open.ask))
       for (const sessionId of Object.keys(get().sessions)) {
-        deliver(sessionId, { type: "ask-settled", requestId })
+        deliverSession(sessionId, { type: "ask-settled", requestId })
       }
     }
 
     /** What a channel to `node` hears. A linked node's questions take ids of
      * their own, so two nodes asking under the same id answer apart. */
-    function eventsFor(node: NodeId): AcpEvents {
+    function eventsFor(target: InstanceTarget): AcpEvents {
+      const { node, instance } = target
+      const deliver = (sessionId: string, event: ChatEvent) => {
+        const session = get().sessions[sessionId]
+        if (!session || (session.node === node && session.instance === instance)) deliverSession(sessionId, event)
+      }
       const scoped = (requestId: RequestId): RequestId =>
-        node === SELF_NODE ? requestId : `${node}:${String(requestId)}`
+        node === SELF_NODE ? requestId : `${instanceKey(node, instance)}:${String(requestId)}`
       return {
         queueChanged: (sessionId, items) => get().receiveQueue(sessionId, items),
-        features: (features) => (node === SELF_NODE ? set({ serverFeatures: features }) : changeNodeChat(node, { features })),
+        features: (features) => (node === SELF_NODE ? set({ serverFeatures: features }) : changeNodeChat(target, { features })),
         rewound: (sessionId, messageId) => {
           flush()
           const session = get().sessions[sessionId]
           if (!session) return
           const next = rewoundSession(session, messageId)
-          const own = link(node)
+          const own = link(target)
           if (next) patch(sessionId, next)
           else if (own.channel) void load(own.channel, own.number, sessionId, false)
         },
@@ -494,7 +501,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         backgroundTask: (report) => deliver(report.sessionId, { type: "background-task", report }),
         btwUpdate: (update) => get().receiveBtw(update.sessionId, { type: "update", update }),
         btwEnded: (ended) => get().receiveBtw(ended.sessionId, { type: "ended", ended }),
-        models: (models) => setModels(node, models),
+        models: (models) => setModels(target, models),
         update: ({ sessionId, update, _meta }) => {
           if (update.sessionUpdate === "available_commands_update") {
             set({ commands: { ...get().commands, [sessionId]: update.availableCommands } })
@@ -575,13 +582,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
      * each of them again, but for those it was loading when it closed as too
      * big to send. A linked node's link that ended for good connects again
      * only once a session of the node is opened. */
-    function closed(node: NodeId, lost: AcpChannel, code: number) {
-      const own = link(node)
+    function closed(target: InstanceTarget, lost: AcpChannel, code: number) {
+      const own = link(target)
       if (own.channel !== lost) {
         return
       }
       own.channel = null
-      const onNode = (sessionId: string) => sessionNode(get(), sessionId) === node
+      const onNode = (sessionId: string) => linkOf(sessionId) === own
       for (const [sessionId, following] of [...followed]) {
         if (following.through === lost) followed.delete(sessionId)
       }
@@ -602,12 +609,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         settledAsks.delete(sessionId)
       }
       const end = linkEnd(code)
-      if (node !== SELF_NODE && end !== null) {
-        changeNodeChat(node, { connection: "idle", ended: end })
+      if (target.node !== SELF_NODE && end !== null) {
+        changeNodeChat(target, { connection: "idle", ended: end })
         return
       }
-      setConnection(node, "reconnecting")
-      retry(node)
+      setConnection(target, "reconnecting")
+      retry(target)
     }
 
     /** Backs off while the server is away, and waits out a signed-out page. */
@@ -621,15 +628,15 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       return message(error)
     }
 
-    function retry(node: NodeId) {
-      const own = link(node)
+    function retry(target: InstanceTarget) {
+      const own = link(target)
       const delay = own.retryMs
       own.retryMs = Math.min(own.retryMs * 2, RETRY_MAX_MS)
       deps.setTimeout(() => {
         if (get().connection === "signed-out") {
-          retry(node)
-        } else if (!endedFor(node)) {
-          void connect(node).catch(() => undefined)
+          retry(target)
+        } else if (!endedFor(target)) {
+          void connect(target).catch(() => undefined)
         }
       }, delay)
     }
@@ -637,18 +644,19 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Opens a channel to `node`. It is done once the channel is up, so a
      * channel that drops while its sessions still load leaves the next
      * connect to open one afresh. */
-    async function open(node: NodeId): Promise<AcpChannel> {
-      const own = link(node)
-      const opened = connectAcp(await deps.openSocket(await ticket(), node), eventsFor(node))
+    async function open(target: InstanceTarget): Promise<AcpChannel> {
+      const { node, instance } = target
+      const own = link(target)
+      const opened = connectAcp(await deps.openSocket(await ticket(), node, instance), eventsFor(target))
       await opened.initialize()
-      channelNodes.set(opened, node)
+      channelLinks.set(opened, own)
       own.channel = opened
       own.number = ++channelNumber
       own.retryMs = RETRY_FIRST_MS
       const sessions = Object.fromEntries(
         Object.entries(get().sessions).map(([id, session]) => [
           id,
-          session.node !== node || session.readiness === "closed" || tooBig.has(id)
+          linkOf(id) !== own || session.readiness === "closed" || tooBig.has(id)
             ? session
             : { ...session, readiness: "loading" as const },
         ])
@@ -656,11 +664,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       if (node === SELF_NODE) {
         set({ chatConnection: "open", chatError: null, sessions })
       } else {
-        const nodeChats = get().nodeChats
-        set({ sessions, nodeChats: { ...nodeChats, [node]: { ...(nodeChats[node] ?? NO_NODE_CHAT), connection: "open", ended: null } } })
+        set({ sessions })
+        changeNodeChat(target, { connection: "open", ended: null })
       }
-      void opened.closed.then((code) => closed(node, opened, code))
-      void loadAll(opened, own.number, node)
+      void opened.closed.then((code) => closed(target, opened, code))
+      void loadAll(opened, own.number, target)
       return opened
     }
 
@@ -670,11 +678,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
      * the server closed stays closed until the user opens it again. Each
      * asks where it works at once, so one a removal is still moving holds up
      * no other, then loads once the one before it has. */
-    async function loadAll(through: AcpChannel, number: number, node: NodeId) {
+    async function loadAll(through: AcpChannel, number: number, target: InstanceTarget) {
       const inTurn = serial()
       const restoring = Object.entries(get().sessions).filter(
         ([sessionId, session]) =>
-          session.node === node &&
+          linkOf(sessionId) === link(target) &&
           session.readiness !== "closed" &&
           !tooBig.has(sessionId) &&
           restorations.get(sessionId)?.channel !== number
@@ -705,20 +713,20 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
 
     /** The open channel to `node`, opened first when there is none. A
      * linked node's failure shows on its node, never as the chat's error. */
-    function connect(node: NodeId): Promise<AcpChannel> {
-      const own = link(node)
+    function connect(target: InstanceTarget): Promise<AcpChannel> {
+      const own = link(target)
       if (own.channel !== null) {
         return Promise.resolve(own.channel)
       }
-      if (chatConnectionOf(get(), node) === "idle") {
-        setConnection(node, "connecting")
+      if (chatConnectionOf(get(), target.node, target.instance) === "idle") {
+        setConnection(target, "connecting")
       }
-      own.connecting ??= open(node)
+      own.connecting ??= open(target)
         .catch((error: unknown) => {
           const failure = shown(error)
-          if (node === SELF_NODE) set({ chatConnection: "reconnecting", chatError: failure })
-          else changeNodeChat(node, { connection: "reconnecting" })
-          retry(node)
+          if (target.node === SELF_NODE) set({ chatConnection: "reconnecting", chatError: failure })
+          else changeNodeChat(target, { connection: "reconnecting" })
+          retry(target)
           throw error
         })
         .finally(() => {
@@ -840,7 +848,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!shown) {
           for (const event of held) {
             if (event.type === "ask" || event.type === "ask-settled") {
-              deliver(sessionId, event)
+              deliverSession(sessionId, event)
             }
           }
         }
@@ -889,9 +897,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       }
       const restoration = { channel: number }
       restorations.set(sessionId, restoration)
-      const own = link(session.node)
+      const own = linkOf(sessionId)
       const latest = () => restorations.get(sessionId) === restoration
-      const current = () => latest() && own.channel === through
+      const current = () => latest() && own.channel === through && linkOf(sessionId) === own
       unfollow(through, sessionId)
       patch(sessionId, { readiness: "loading", failure: null })
       let cwd: string | null = null
@@ -973,9 +981,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Opens a session in `cwd` on `node`, again after a wait while it
      * cannot start one yet, on the next channel when this one drops
      * meanwhile. */
-    async function started(cwd: string, model: string | undefined, node: NodeId) {
+    async function started(cwd: string, model: string | undefined, target: InstanceTarget) {
       for (let attempt = 1; ; attempt++) {
-        const through = await connect(node)
+        const through = await connect(target)
         try {
           return await through.newSession(cwd, model)
         } catch (error) {
@@ -1016,8 +1024,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         return
       }
       reopening.add(sessionId)
-      const node = sessionNode(get(), sessionId)
-      const own = link(node)
+      const target = sessionTarget(get(), sessionId)
+      const own = link(target)
       let moved: string | null
       try {
         const directory = await own.api.directory(sessionId)
@@ -1035,15 +1043,15 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       patch(sessionId, { cwd: moved ?? session.cwd, missing: false, readiness: "loading" })
       void get().refreshSessions()
       void get().refreshProjects()
-      restore(node, sessionId)
+      restore(target, sessionId)
     }
 
     /** Loads a session on its node's open channel, or opens one, which
      * loads it. */
-    function restore(node: NodeId, sessionId: string, ask = false) {
-      const own = link(node)
+    function restore(target: InstanceTarget, sessionId: string, ask = false) {
+      const own = link(target)
       if (own.channel === null) {
-        void connect(node).catch(() => undefined)
+        void connect(target).catch(() => undefined)
       } else {
         void load(own.channel, own.number, sessionId, ask)
       }
@@ -1070,7 +1078,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
 
     /** What the node of `sessionId` says it supports. */
     function supports(sessionId: string, feature: string): boolean {
-      return featuresOf(get(), sessionNode(get(), sessionId)).includes(feature)
+      return sessionFeatures(get(), sessionId).includes(feature)
     }
 
     return {
@@ -1099,11 +1107,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!through || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
         await through.changeQueue(sessionId, change)
       },
-      favoriteModel: async (modelId, favorite, node = SELF_NODE) => {
-        const through = link(node).channel
+      favoriteModel: async (modelId, favorite, node = SELF_NODE, instance) => {
+        const target = selectTarget(get(), node, { instance })
+        const through = link(target).channel
         if (!through) throw new Error(NOT_CONNECTED)
         const modelCatalog = await through.favoriteModel(modelId, favorite)
-        if (modelCatalog && live(through)) setModels(node, modelCatalog)
+        if (modelCatalog && live(through)) setModels(target, modelCatalog)
       },
       rewindPrompt: async (sessionId, messageId) => {
         const through = channelOf(sessionId)
@@ -1117,14 +1126,14 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!through || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
         await through.retry(sessionId)
       },
-      canRenameSession: () => link(SELF_NODE).channel?.supportsSessionRename() ?? false,
-      renameOpenSession: async (params) => (await connect(sessionNode(get(), params.sessionId))).renameSession(params),
+      canRenameSession: () => link(sessionTarget(get(), get().activeSessionId)).channel?.supportsSessionRename() ?? false,
+      renameOpenSession: async (params) => (await connect(sessionTarget(get(), params.sessionId))).renameSession(params),
       forkSession: async (id, messageId) => {
-        const node = sessionNode(get(), id)
-        const through = await connect(node)
-        const cwd = get().sessions[id]?.cwd ?? (await link(node).api.directory(id)).cwd
+        const target = sessionTarget(get(), id)
+        const through = await connect(target)
+        const cwd = get().sessions[id]?.cwd ?? (await link(target).api.directory(id)).cwd
         const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(messageId ? { messageId } : {}) })
-        get().open({ id: forked.sessionId, cwd, title: get().sessions[id]?.title ?? null, node })
+        get().open({ id: forked.sessionId, cwd, title: get().sessions[id]?.title ?? null, ...target })
         void get().refreshSessions()
       },
       outputPage: async (sessionId, toolCallId, handle, offset) => {
@@ -1168,11 +1177,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       sessions: {},
       activeSessionId: null,
       chatError: null,
-      newSession: async (cwd, model, node = SELF_NODE) => {
+      newSession: async (cwd, model, node = SELF_NODE, instance) => {
         try {
-          const opened = await started(cwd, model, node)
+          const target = selectTarget(get(), node, { instance, cwd, newSession: true })
+          const opened = await started(cwd, model, target)
           const session = {
             ...emptySession(opened.sessionId, cwd, node),
+            instance: target.instance,
             configOptions: opened.configOptions ?? [],
             configOmitted: omittedCount(opened._meta),
             readiness: "ready" as const,
@@ -1203,14 +1214,15 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         void prompt(through, session, text, content)
         return true
       },
-      refreshModels: async (node = SELF_NODE) => {
-        const through = node === SELF_NODE ? link(node).channel : await connect(node).catch(() => null)
-        if (!through) return
+      refreshModels: async (node = SELF_NODE, instance) => {
         try {
+          const target = selectTarget(get(), node, { instance })
+          const through = node === SELF_NODE ? link(target).channel : await connect(target)
+          if (!through) return
           const models = await through.listModels()
-          if (models && live(through)) setModels(node, models)
+          if (models && live(through)) setModels(target, models)
         } catch (error) {
-          if (live(through)) set({ chatError: shown(error) })
+          set({ chatError: shown(error) })
         }
       },
       stop: () => {
@@ -1240,12 +1252,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           set({ activeSessionId: sessionId })
           return
         }
-        const node = nodeOf(get().statuses[sessionId])
-        set({
-          sessions: { ...get().sessions, [sessionId]: emptySession(sessionId, null, node) },
-          activeSessionId: sessionId,
-        })
-        restore(node, sessionId)
+        get().open({ id: sessionId, cwd: null, title: null, node: nodeOf(get().statuses[sessionId]) })
       },
       reopen: () => {
         const session = active()
@@ -1259,31 +1266,46 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           return
         }
         patch(session.id, { cwd, missing: false })
-        restore(session.node, session.id)
+        restore(sessionTarget(get(), session.id), session.id)
       },
       open: (listed) => {
         const shown = get().sessions[listed.id]
-        const node = shown?.node ?? nodeOf(listed)
+        const node = listed.node ?? shown?.node ?? SELF_NODE
         set({ activeSessionId: listed.id, chatError: null })
         deps.route.write(listed.id)
-        if (shown?.readiness === "loading" || shown?.readiness === "ready") {
-          get().reconnectNode(node)
+        let target: InstanceTarget
+        try {
+          const owner = get().statuses[listed.id]?.held_by
+          target = selectTarget(get(), node, {
+            instance: listed.instance ?? shown?.instance ?? owner?.instance,
+            cwd: listed.cwd ?? undefined,
+            savedSession: true,
+          })
+        } catch (error) {
+          const session = shown ?? emptySession(listed.id, listed.cwd, node)
+          set({ sessions: { ...get().sessions, [listed.id]: { ...session, readiness: "failed", failure: message(error) } } })
           return
         }
-        if (endedFor(node)) changeNodeChat(node, { ended: null })
-        if (shown?.readiness === "closed") {
+        const sameHost = shown?.node === target.node && shown.instance === target.instance
+        if (sameHost && (shown.readiness === "loading" || shown.readiness === "ready")) {
+          get().reconnectNode(node, target.instance)
+          return
+        }
+        if (endedFor(target)) changeNodeChat(target, { ended: null })
+        if (sameHost && shown.readiness === "closed") {
           void reopenSession(listed.id)
           return
         }
         tooBig.delete(listed.id)
         const session = shown ?? { ...emptySession(listed.id, listed.cwd, node), title: listed.title }
-        set({ sessions: { ...get().sessions, [listed.id]: { ...session, cwd: listed.cwd, missing: false } } })
-        restore(node, listed.id, shown !== undefined)
+        set({ sessions: { ...get().sessions, [listed.id]: { ...session, ...target, cwd: listed.cwd, missing: false } } })
+        restore(target, listed.id, shown !== undefined)
       },
-      reconnectNode: (node) => {
-        if (!endedFor(node)) return
-        changeNodeChat(node, { ended: null })
-        void connect(node).catch(() => undefined)
+      reconnectNode: (node, instance) => {
+        const target = { node, instance }
+        if (!endedFor(target)) return
+        changeNodeChat(target, { ended: null })
+        void connect(target).catch(() => undefined)
       },
       release: async (sessionId) => {
         const session = get().sessions[sessionId]
@@ -1313,10 +1335,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           return
         }
         const cwd = session.cwd ?? (await api.directory(sessionId)).cwd
-        get().open({ id: sessionId, cwd, title: session.title, node: session.node })
+        get().open({ id: sessionId, cwd, title: session.title, node: session.node, instance: session.instance })
       },
       listSessions: async (cursor, archived) => {
-        const through = await connect(SELF_NODE)
+        const through = await connect({ node: SELF_NODE })
         if (archived && !through.supportsSessionArrangement()) throw new Error("Select a project to view archived sessions on this server")
         const listed = await through.listSessions(cursor, undefined, archived)
         return { sessions: listed.sessions.map(listedSession), nextCursor: listed.nextCursor ?? null }

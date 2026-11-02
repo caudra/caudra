@@ -81,7 +81,9 @@ function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
 }
 
 function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }) {
-  const catalog = useApp((state) => modelsOf(state, sessionNode(state, state.activeSessionId)))
+  const node = useApp((state) => sessionNode(state, state.activeSessionId))
+  const instance = useApp((state) => state.activeSessionId === null ? undefined : state.sessions[state.activeSessionId]?.instance)
+  const catalog = useApp((state) => modelsOf(state, node, instance))
   const refreshModels = useApp((state) => state.refreshModels)
   const favoriteModel = useApp((state) => state.favoriteModel)
   const setOption = useApp((state) => state.setOption)
@@ -96,7 +98,7 @@ function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }
       onOpenChange={(value) => {
         setOpen(value)
         setSearch("")
-        if (value) void refreshModels()
+        if (value) void refreshModels(node, instance)
       }}
     >
       <DialogTrigger asChild>
@@ -151,7 +153,7 @@ function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }
                       aria-label={`${model.favorite ? "Unstar" : "Star"} ${model.name}`}
                       aria-pressed={model.favorite ?? false}
                       onClick={() => {
-                        void favoriteModel(model.id, !model.favorite).catch((error) =>
+                        void favoriteModel(model.id, !model.favorite, node, instance).catch((error) =>
                           toast.error(error instanceof Error ? error.message : "Could not update favorites.")
                         )
                       }}

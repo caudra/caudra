@@ -58,8 +58,8 @@ export function removalQuestion(worktree: Worktree): string {
 }
 
 /** Whether `row` is the project or worktree picked now. */
-function usePicked(row: { root: string; node?: NodeId }): boolean {
-  return useApp((state) => state.group?.root === row.root && nodeOf(state.group) === nodeOf(row))
+function usePicked(row: { root: string; node?: NodeId; instance?: string }): boolean {
+  return useApp((state) => state.group?.root === row.root && nodeOf(state.group) === nodeOf(row) && state.group?.instance === row.instance)
 }
 
 /** What a node refused for `row`, until dismissed. */
@@ -190,7 +190,7 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
           </div>
         </div>
       )}
-      <Refusal row={refusalRow(worktree.id, nodeOf(worktree))} />
+      <Refusal row={refusalRow(worktree.id, nodeOf(worktree), worktree.instance)} />
     </SidebarMenuSubItem>
   )
 }
@@ -215,7 +215,7 @@ function Worktrees({ project, worktrees, reachable }: { project: Project; worktr
             action={NEW_WORKTREE}
             testId="new-worktree-form"
             required={false}
-            submit={(branch) => createWorktree(project.id, branch, nodeOf(project))}
+            submit={(branch) => createWorktree(project.id, branch, nodeOf(project), project.instance)}
             close={() => setCreating(false)}
           />
         ) : (
@@ -226,7 +226,7 @@ function Worktrees({ project, worktrees, reachable }: { project: Project; worktr
             </button>
           </SidebarMenuSubButton>
         )}
-        <Refusal row={refusalRow(project.id, nodeOf(project))} />
+        <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} />
       </SidebarMenuSubItem>
     </SidebarMenuSub>
   )
@@ -323,7 +323,7 @@ function MachineProjects({ node, alone }: { node: NodeId; alone: boolean }) {
               </SidebarMenuItem>
             )}
             {projects.map((project) => (
-              <ProjectRow key={project.id} project={project} reachable={reachable} />
+              <ProjectRow key={`${project.instance ?? ""}/${project.id}`} project={project} reachable={reachable} />
             ))}
           </SidebarMenu>
         )}

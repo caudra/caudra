@@ -70,6 +70,15 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       void get().refreshNodes()
     }
 
+    function routeOwners(statuses: SessionStatus[]) {
+      for (const status of statuses) {
+        const session = get().sessions[status.session]
+        const owner = status.held_by
+        if (!session || !owner || status.offline || session.instance !== undefined || status.session !== get().activeSessionId) continue
+        get().open({ id: session.id, cwd: session.cwd, title: session.title, node: owner.node, instance: owner.instance })
+      }
+    }
+
     function hear(event: StatusEvent) {
       if (event.kind === SNAPSHOT_EVENT) {
         retryMs = STATUS_RETRY_FIRST_MS
@@ -78,6 +87,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
           statusLive: true,
         })
         nameNodes(event.sessions)
+        routeOwners(event.sessions)
       } else if (event.kind === STATUS_EVENT) {
         nameNodes([event.status])
         const state = get()
@@ -92,6 +102,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
             ? { unseenSessions: { ...state.unseenSessions, [event.status.session]: true } }
             : {}),
         })
+        routeOwners([event.status])
       } else if (event.kind === NODE_EVENT) {
         get().hearNodes(event.presences)
       } else if (event.kind === RENEW_EVENT) {

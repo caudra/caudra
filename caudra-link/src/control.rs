@@ -31,6 +31,7 @@ pub const MAX_INVENTORY_BYTES: usize = 4 * 1024 * 1024;
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const MAX_LABEL_CHARS: usize = 64;
+const DEFAULT_PERMISSION_MODE: &str = "ask";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Counter(pub u64);
@@ -122,9 +123,35 @@ pub struct Hello {
     pub native_version: Option<u32>,
     pub features: BTreeSet<String>,
     pub required_features: BTreeSet<String>,
-    pub policy_revision: Counter,
+    pub policy: Policy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<NodeLabel>,
+}
+
+/// The initial policy travels in Hello, before a process becomes routable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub revision: Counter,
+    pub allow_new_sessions: bool,
+    pub roots: Vec<String>,
+    pub max_permission_mode: String,
+    pub services: BTreeSet<String>,
+    pub scopes: BTreeSet<String>,
+    pub paused: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            revision: Counter(0),
+            allow_new_sessions: false,
+            roots: Vec::new(),
+            max_permission_mode: DEFAULT_PERMISSION_MODE.to_owned(),
+            services: BTreeSet::new(),
+            scopes: BTreeSet::new(),
+            paused: true,
+        }
+    }
 }
 
 impl Hello {
@@ -226,15 +253,7 @@ pub enum Message {
     Pong {
         nonce: String,
     },
-    Policy {
-        revision: Counter,
-        allow_new_sessions: bool,
-        roots: Vec<String>,
-        max_permission_mode: String,
-        services: BTreeSet<String>,
-        scopes: BTreeSet<String>,
-        paused: bool,
-    },
+    Policy(Policy),
     PolicyAck {
         revision: Counter,
     },

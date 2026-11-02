@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { THIS_MACHINE } from "@/nodes/nodes-panel"
+import { PROCESS_KINDS, THIS_MACHINE } from "@/nodes/nodes-panel"
+import { instancePolicy, soleInstance } from "@/nodes/routing"
 import { projectsApi, type Worktree } from "@/projects/api"
 import { modelsOf, newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
 import { workbenchClient } from "@/workbench/client"
@@ -32,11 +33,14 @@ export default function NewSession({
     return remote !== undefined && newSessionRefusal(remote) === null ? initial : SELF_NODE
   })
   const machine = remotes.find((remote) => remote.id === node)
-  const refusal = machine === undefined ? null : newSessionRefusal(machine)
-  const projects = useApp((state) => projectsOf(state, node))
-  const roots = (machine?.policy?.roots ?? []).filter((root) => !projects?.some((project) => project.root === root))
+  const [instance, setInstance] = useState(() => soleInstance(machine)?.instance)
+  const needsInstance = machine !== undefined && machine.instances.length > 1 && instance === undefined
+  const refusal = machine === undefined ? null : newSessionRefusal(machine, instance)
+  const listedProjects = useApp((state) => projectsOf(state, node))
+  const projects = listedProjects?.filter((project) => !needsInstance && (instance === undefined || project.instance === instance))
+  const roots = (instancePolicy(machine, instance)?.roots ?? []).filter((root) => !projects?.some((project) => project.root === root))
   const directory = useApp((state) => (newTerminalNode(state) === node ? newTerminalDirectory(state) : null))
-  const catalog = useApp((state) => modelsOf(state, node))
+  const catalog = useApp((state) => modelsOf(state, node, instance))
   const refreshModels = useApp((state) => state.refreshModels)
   const refreshProjects = useApp((state) => state.refreshProjects)
   const refreshSessions = useApp((state) => state.refreshSessions)
@@ -65,14 +69,14 @@ export default function NewSession({
     void refreshSessions().then(() => refreshModels())
   }, [refreshProjects, refreshSessions, refreshModels])
   useEffect(() => {
-    if (node !== SELF_NODE) void refreshModels(node)
-  }, [node, refreshModels])
+    if (node !== SELF_NODE && instance !== undefined) void refreshModels(node, instance)
+  }, [node, instance, refreshModels])
   useEffect(() => {
     let disposed = false
     setBranches([])
     const main = project?.worktrees?.find((tree) => tree.main)
     if (main)
-      void workbenchClient(main.id, { node: main.node, token: () => localStorage.getItem(DEVICE_TOKEN) })
+      void workbenchClient(main.id, { node: main.node, instance: main.instance, token: () => localStorage.getItem(DEVICE_TOKEN) })
         .branches()
         .then((result) => {
           if (!disposed) setBranches(result.branches)
@@ -81,7 +85,7 @@ export default function NewSession({
     return () => {
       disposed = true
     }
-  }, [project?.id])
+  }, [project?.id, project?.instance])
   const chooseProject = (id: string) => {
     setProject(id)
     setWorktree(
@@ -89,11 +93,12 @@ export default function NewSession({
     )
     setCreated(null)
   }
-  const chooseNode = (chosen: NodeId) => {
-    const listed = projectsOf(store.getState(), chosen)
-    const shared = remotes.find((remote) => remote.id === chosen)?.policy?.roots ?? []
+  const chooseNode = (chosen: NodeId, selected = soleInstance(remotes.find((remote) => remote.id === chosen))?.instance) => {
+    const listed = projectsOf(store.getState(), chosen)?.filter((project) => selected === undefined || project.instance === selected)
+    const shared = instancePolicy(remotes.find((remote) => remote.id === chosen), selected)?.roots ?? []
     const first = listed?.[0]?.id ?? (shared[0] === undefined ? "" : `${ROOT}${shared[0]}`)
     setNode(chosen)
+    setInstance(selected)
     setProject(first)
     setWorktree(listed?.[0]?.worktrees?.find((tree) => tree.main)?.id ?? "")
     setCreated(null)
@@ -110,7 +115,7 @@ export default function NewSession({
       if (!advanced && worktreeId === NEW_WORKTREE && project) {
         const tree =
           created ??
-          (await projectsApi(fetch, localStorage, nodeOf(project)).createWorktree(
+          (await projectsApi(fetch, localStorage, nodeOf(project), instance).createWorktree(
             project.id,
             branch.trim(),
             base || undefined
@@ -121,7 +126,7 @@ export default function NewSession({
       }
       if (!target) throw new Error("Choose a project or enter its directory")
       const previous = store.getState().activeSessionId
-      await store.getState().newSession(target, chosen || undefined, node)
+      await store.getState().newSession(target, chosen || undefined, node, instance)
       const state = store.getState()
       if (state.chatError || !state.activeSessionId || state.activeSessionId === previous)
         throw new Error(state.chatError ?? "Could not start the session")
@@ -162,6 +167,19 @@ export default function NewSession({
                   </option>
                 )
               })}
+            </select>
+          </label>
+        )}
+        {machine && machine.instances.length > 1 && (
+          <label className="grid min-w-0 gap-1.5 text-sm">
+            Instance
+            <select aria-label="Instance" className={SELECT} value={instance ?? ""} onChange={(event) => chooseNode(node, event.target.value || undefined)}>
+              <option value="">Choose an instance</option>
+              {machine.instances.map((row) => (
+                <option key={row.instance} value={row.instance} disabled={newSessionRefusal(machine, row.instance) !== null}>
+                  {PROCESS_KINDS[row.process_kind]} · PID {row.pid}
+                </option>
+              ))}
             </select>
           </label>
         )}
@@ -304,7 +322,7 @@ export default function NewSession({
       )}
       <Button
         type="submit"
-        disabled={busy || refusal !== null || (advanced ? !cwd.trim() : !project && root === null)}
+        disabled={busy || refusal !== null || needsInstance || (advanced ? !cwd.trim() : !project && root === null)}
         data-testid="new-session"
       >
         {busy ? "Starting…" : "New session"}

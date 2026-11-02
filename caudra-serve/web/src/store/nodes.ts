@@ -3,6 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import type { LinkEnd } from "@/lib/link-end"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { LinkingUnavailable, nodesApi, type Invitation, type LinkedNode } from "@/nodes/api"
+import { instanceKey, instancePolicy, NO_INSTANCE, sessionTarget } from "@/nodes/routing"
 import type { NodePresence } from "@/status/stream"
 import type { AppState } from "@/store"
 import { chatOpenFor, sessionNode } from "@/store/chat"
@@ -28,7 +29,6 @@ const NO_NODES: LinkedNode[] = []
 export const REVOKED = "Revoked"
 export const OFFLINE = "Offline"
 export const PAUSED = "Control paused"
-export const NO_POLICY = "Has not shared its policy yet"
 export const NO_NEW_SESSIONS = "Allows no new sessions"
 
 function listedNodes(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
@@ -42,7 +42,7 @@ function listedNode(state: Pick<NodesState, "nodeListing">, node: NodeId): Linke
 /** `node` as `presence` tells it: linked or not, and revoked once told so. */
 function heardNode(node: LinkedNode, presence: NodePresence | undefined): LinkedNode {
   if (presence === undefined) return node
-  return { ...node, online: presence.online, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
+  return { ...node, online: presence.online, instances: presence.instances, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
 }
 
 /** The paired machines other than the server's own, revoked ones aside. A
@@ -64,15 +64,16 @@ export function isRevoked(state: Pick<NodesState, "nodeListing">, node: NodeId):
 
 /** Whether `node` runs terminals for this server now. */
 export function servesTerminals(node: LinkedNode): boolean {
-  return node.policy?.services.includes(TERMINAL_SERVICE) ?? false
+  return node.instances.some(({ policy }) => policy.services.includes(TERMINAL_SERVICE))
 }
 
 /** Why `node` starts no session for this server now, or null when it does. */
-export function newSessionRefusal(node: LinkedNode): string | null {
+export function newSessionRefusal(node: LinkedNode, instance?: string): string | null {
   if (!node.online) return OFFLINE
-  if (node.policy === null) return NO_POLICY
-  if (node.policy.paused) return PAUSED
-  return node.policy.allow_new_sessions ? null : NO_NEW_SESSIONS
+  const policies = node.instances.filter((row) => instance === undefined || row.instance === instance).map(({ policy }) => policy)
+  if (policies.length === 0) return NO_INSTANCE
+  if (policies.every((policy) => policy.paused)) return PAUSED
+  return policies.some((policy) => !policy.paused && policy.allow_new_sessions) ? null : NO_NEW_SESSIONS
 }
 
 /** The node's name as the hub lists it, or the start of its id until listed. */
@@ -100,13 +101,14 @@ export function sessionWritable(state: AppState, sessionId: string): boolean {
 }
 
 function reachOf(state: AppState, node: NodeId, sessionId: string | null): Reach {
-  const chat = state.nodeChats[node]
+  const instance = sessionId === null ? undefined : sessionTarget(state, sessionId).instance ?? state.statuses[sessionId]?.held_by?.instance
+  const chat = state.nodeChats[instanceKey(node, instance)]
   const listed = listedNode(state, node)
   if (listed?.revoked_at != null) return "revoked"
   if (chat?.ended) return chat.ended
   if ((sessionId !== null && state.statuses[sessionId]?.offline) || listed?.online === false) return "offline"
   if (chat?.connection === "reconnecting" || chat?.connection === "connecting") return "reconnecting"
-  if (listed?.policy?.paused) return "paused"
+  if (instancePolicy(listed, instance)?.paused) return "paused"
   return "online"
 }
 
@@ -165,9 +167,9 @@ export function createNodesSlice(
 
     function hearNodes(presences: NodePresence[]) {
       const told = new Map(presences.map((presence) => [presence.node, presence]))
-      const changed = presences.some(({ node, online, policy }) => {
+      const changed = presences.some(({ node, online }) => {
         const listed = listedNode(get(), node)
-        return listed === undefined || (online && !listed.online) || policy !== (listed.policy?.revision ?? null)
+        return listed === undefined || (online && !listed.online)
       })
       for (const presence of presences) heard.set(presence.node, presence)
       const listing = get().nodeListing

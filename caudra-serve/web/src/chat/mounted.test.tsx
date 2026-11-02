@@ -363,7 +363,6 @@ describe("a session's composer", () => {
       instances: [],
       sessions: { total: 1, offline: 1 },
       scopes: [],
-      policy: null,
       created_at: null,
       last_seen: null,
       revoked_at: null,

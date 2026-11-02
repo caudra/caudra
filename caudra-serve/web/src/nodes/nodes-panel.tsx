@@ -50,11 +50,14 @@ function count(total: number, noun: string): string {
   return `${total} ${noun}${total === 1 ? "" : "s"}`
 }
 
-function Instance({ instance }: { instance: NodeInstance }) {
+function Instance({ node, instance }: { node: LinkedNode; instance: NodeInstance }) {
   const skew = useApp((state) => versionSkew(instance, state.info?.version ?? null))
+  const tabs = useApp((state) => Object.values(state.statuses).filter((status) => status.held_by?.node === node.id && status.held_by.instance === instance.instance).length)
   return (
-    <li className="flex flex-wrap items-center gap-x-2 text-xs" data-testid="node-instance">
+    <li className="flex flex-wrap items-center gap-x-2 text-xs" data-testid="node-instance" data-instance-id={instance.instance}>
       <span className="font-medium">{PROCESS_KINDS[instance.process_kind]}</span>
+      <span>PID {instance.pid}</span>
+      <span>{count(tabs, "session")}</span>
       <span className="text-muted-foreground">Caudra {instance.app_version}</span>
       {skew && (
         <Badge variant="outline" className="text-amber-600 dark:text-amber-400" data-testid="version-skew">
@@ -62,6 +65,8 @@ function Instance({ instance }: { instance: NodeInstance }) {
         </Badge>
       )}
       <span className="text-muted-foreground">linked {formatTime(instance.linked_at)}</span>
+      {instance.policy.paused && <Badge variant="outline">{PAUSED}</Badge>}
+      <div className="w-full py-2"><Policy policy={instance.policy} /></div>
     </li>
   )
 }
@@ -69,6 +74,8 @@ function Instance({ instance }: { instance: NodeInstance }) {
 function Policy({ policy }: { policy: NodePolicy }) {
   return (
     <dl className="grid grid-cols-[auto_1fr] gap-x-3 text-xs" data-testid="node-policy">
+      <dt className="text-muted-foreground">Roots</dt>
+      <dd className="break-all">{policy.roots.length ? policy.roots.join(", ") : "None"}</dd>
       <dt className="text-muted-foreground">New sessions</dt>
       <dd>{policy.allow_new_sessions ? "Allowed" : "Not allowed"}</dd>
       <dt className="text-muted-foreground">Permission cap</dt>
@@ -149,12 +156,11 @@ function NodeCard({ node }: { node: LinkedNode }) {
         </span>
         {node.kind === "local" && <Badge variant="secondary">{THIS_MACHINE}</Badge>}
         <Reach node={node} />
-        {node.policy?.paused && <Badge variant="outline">{PAUSED}</Badge>}
       </div>
       {node.instances.length > 0 && (
         <ul className="flex flex-col gap-1">
           {node.instances.map((instance) => (
-            <Instance key={instance.instance} instance={instance} />
+            <Instance key={instance.instance} node={node} instance={instance} />
           ))}
         </ul>
       )}
@@ -163,7 +169,6 @@ function NodeCard({ node }: { node: LinkedNode }) {
         {node.sessions.offline > 0 && `, ${node.sessions.offline} offline`}
         {node.created_at !== null && ` · paired ${formatTime(node.created_at)}`}
       </p>
-      {node.policy && <Policy policy={node.policy} />}
       {paired &&
         (renaming ? (
           <Rename node={node} done={() => setRenaming(false)} />

@@ -63,7 +63,7 @@ export function createSessionsSlice(
 ): StateCreator<AppState, [], [], SessionsState> {
   return (set, get) => {
     /** The session routes of the node the picked row is on. */
-    const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group))
+    const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group), group?.instance)
     const message = (error: unknown) => failureText(error, get().refresh)
     /** Counts lists and searches asked for, so only the latest one shows. */
     let listing = 0
@@ -96,7 +96,7 @@ export function createSessionsSlice(
       if (change.title !== undefined) {
         const title = await renameSession(
           { sessionId: row.id, title: change.title },
-          api(group).patch,
+          sessionsApi(fetch, storage, nodeOf(row), row.instance).patch,
           get().sessions[row.id]?.readiness === "ready" ||
             get().statuses[row.id]?.holder === "server",
           () => get().canRenameSession(),
@@ -105,7 +105,7 @@ export function createSessionsSlice(
         get().sessionRenamed(row.id, title)
         return
       }
-      const placement = await api(group).patch(row.id, change)
+      const placement = await sessionsApi(fetch, storage, nodeOf(row), row.instance).patch(row.id, change)
       const updated = { ...row, ...placement }
       const { listed, archived, search } = get()
       const replace = (rows: ListedSession[] | null, belongs: boolean) => {

@@ -30,7 +30,6 @@ const LINKED: LinkedNode = {
   instances: [],
   sessions: { total: 0, offline: 0 },
   scopes: [],
-  policy: null,
   created_at: SEEN,
   last_seen: SEEN,
   revoked_at: null,
@@ -43,6 +42,11 @@ const POLICY: NodePolicy = {
   max_permission_mode: "ask",
   services: [],
   roots: [],
+}
+
+function instances(policy: NodePolicy | null): LinkedNode["instances"] {
+  if (policy === null) return []
+  return [{ instance: "i-node", process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: SEEN, policy }]
 }
 
 const status = (session: string, state: SessionStatus["state"], holder: SessionStatus["holder"] = "server") => ({
@@ -238,7 +242,7 @@ async function presenceStore(nodes: LinkedNode[], listed?: Promise<LinkedNode[]>
   return {
     reach: () => machineOf(store.getState(), NODE)?.reach,
     send: (node: string, online: boolean, revoked: boolean, policy: number | null = null) =>
-      opened.send(frame(NODE_EVENT, { node, online, revoked, policy })),
+      opened.send(frame(NODE_EVENT, { node, online, revoked, instances: online ? instances(policy === null ? null : { ...POLICY, revision: policy }) : [] })),
     sendOpening: (presences: NodePresence[]) => opened.send(frame(NODES_EVENT, presences)),
     listings: () => listings,
   }
@@ -247,7 +251,7 @@ async function presenceStore(nodes: LinkedNode[], listed?: Promise<LinkedNode[]>
 test("the nodes a stream opens with apply on top of the list", async () => {
   const { reach, sendOpening, listings } = await presenceStore([{ ...LINKED, online: false }])
 
-  sendOpening([{ node: NODE, online: false, revoked: true, policy: null }])
+  sendOpening([{ node: NODE, online: false, revoked: true, instances: [] }])
   await until(() => reach() === "revoked")
   await settled()
 
@@ -292,11 +296,11 @@ test.each([
   ["a node the list does not hold yet", UNLISTED, true, null, null, true],
   ["a node that links again", NODE, false, null, null, true],
   ["a node that stays linked", NODE, true, null, null, false],
-  ["a node that tells its first policy", NODE, true, null, SHARED_REVISION, true],
-  ["a node that tells another policy", NODE, true, POLICY, SHARED_REVISION + 1, true],
+  ["a node that tells its first policy", NODE, true, null, SHARED_REVISION, false],
+  ["a node that tells another policy", NODE, true, POLICY, SHARED_REVISION + 1, false],
   ["a node that keeps its policy", NODE, true, POLICY, SHARED_REVISION, false],
 ])("%s is listed again only when its row may have changed", async (_, node, listedOnline, listedPolicy, told, again) => {
-  const { send, listings } = await presenceStore([{ ...LINKED, online: listedOnline, policy: listedPolicy }])
+  const { send, listings } = await presenceStore([{ ...LINKED, online: listedOnline, instances: instances(listedPolicy) }])
 
   send(node, true, false, told)
   await settled()

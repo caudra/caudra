@@ -19,7 +19,6 @@ const LISTED: LinkedNode = {
   instances: [],
   sessions: { total: 1, offline: 0 },
   scopes: ["sessions"],
-  policy: null,
   created_at: null,
   last_seen: null,
   revoked_at: null,
@@ -63,15 +62,15 @@ test.each([
   ["a version the hub does not speak", { ended: "version" }, "version"],
   ["a holder that went offline", { offline: true, connection: "reconnecting" }, "offline"],
   ["a node the hub lists offline", { listed: { online: false } }, "offline"],
-  ["a chat socket reconnecting", { connection: "reconnecting", listed: { policy: paused() } }, "reconnecting"],
-  ["a node whose owner paused control", { listed: { policy: paused() } }, "paused"],
+  ["a chat socket reconnecting", { connection: "reconnecting", listed: { instances: paused() } }, "reconnecting"],
+  ["a node whose owner paused control", { listed: { instances: paused() } }, "paused"],
   ["an open link", {}, "online"],
 ] as const)("%s reads as %p", (_, seen, expected) => {
   expect(reach(store(seen))).toBe(expected)
 })
 
-function paused(): LinkedNode["policy"] {
-  return { revision: 1, paused: true, allow_new_sessions: true, max_permission_mode: "ask", services: [], roots: [] }
+function paused(): LinkedNode["instances"] {
+  return [{ instance: "i-node", process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: 0, policy: { revision: 1, paused: true, allow_new_sessions: true, max_permission_mode: "ask", services: [], roots: [] } }]
 }
 
 test("the server's own node names no machine", () => {

@@ -19,7 +19,7 @@ use caudra_config::LinkService;
 use caudra_link::HubTrust;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::PermissionMode;
+use caudra_storage::sessions::{OpenSession, PermissionMode};
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -29,13 +29,14 @@ use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use super::PID_FIELD;
 use super::{
     Agent, ECHOES_INPUT, ENTER, FILE, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE, LABEL_FIELD,
     NEVER_ECHOED, NEW_SESSION, NODES_PATH, ORIGINAL, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION,
     REPLY, Rig, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git,
+    told_status,
 };
-#[cfg(unix)]
-use super::{PID_FIELD, told_status};
 #[cfg(unix)]
 use crate::acp_socket::NODE_FIELD;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
@@ -45,9 +46,9 @@ use crate::link::headless::{
     NodePolicy, host_label, hub_lines, hub_status, pair_hub, remove_hub,
 };
 use crate::link::registry::node_id;
-use crate::link::{LINK_PATH, NodeLabel};
+use crate::link::{LINK_PATH, NodeLabel, RoutingRefusal};
 use crate::node::{NODES_PREFIX, NOT_SERVED};
-use crate::projects::PROJECTS_PATH;
+use crate::projects::{PROJECTS_PATH, ProjectError};
 use crate::roots::Roots;
 use crate::terminal::{
     OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
@@ -73,23 +74,29 @@ const NO_POLICY: &str = "the hub never listed the node's policy";
 const NEVER_STOPPED: &str = "the node did not stop in time";
 const STILL_LINKS: &str = "a node with no hub left to link to started";
 const INSTANCES_FIELD: &str = "instances";
-#[cfg(unix)]
 const INSTANCE_FIELD: &str = "instance";
 #[cfg(unix)]
 const PROCESS_KIND_FIELD: &str = "process_kind";
 #[cfg(unix)]
 const TUI_KIND: &str = "tui";
-#[cfg(unix)]
 const HELD_BY_FIELD: &str = "held_by";
-#[cfg(unix)]
 const SESSION_FIELD: &str = "session";
-#[cfg(unix)]
 const KIND_FIELD: &str = "kind";
 const NEVER_LISTED_INSTANCES: &str = "the hub did not list both TUI instances";
-#[cfg(unix)]
 const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed";
 const STOPPED_TUI: &str = "disconnecting or revoking a TUI stopped its host";
 const RUNNING_HEADLESS: &str = "stopping a headless node left its host running";
+const SECOND_ROOT: &str = "second-root";
+const ALLOW_NEW_FIELD: &str = "allow_new_sessions";
+const MODE_FIELD: &str = "max_permission_mode";
+const SERVICES_FIELD: &str = "services";
+const NEW_SESSION_FIELD: &str = "new_session";
+const CWD_FIELD: &str = "cwd";
+const RESULT_FIELD: &str = "result";
+const AGENT_INFO_FIELD: &str = "agentInfo";
+const NAME_FIELD: &str = "name";
+const CANDIDATES_FIELD: &str = "candidates";
+const REASON_FIELD: &str = "reason";
 
 /// Stops a node when the test that started it ends.
 struct StopOnDrop(CancellationToken);
@@ -368,6 +375,39 @@ fn a_node_keeps_its_hub_inside_its_roots(path: &str) {
     );
 }
 
+#[test_case(false; "implicit_instance")]
+#[test_case(true; "explicit_instance")]
+fn a_single_instance_keeps_the_nodes_directory_refusal(explicit: bool) {
+    let node = RunningNode::start(LinkService::ALL.into());
+    let outside = node.at(ELSEWHERE);
+    let instance = node.rig.node(&node.id).unwrap()[INSTANCES_FIELD][0][INSTANCE_FIELD]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = if explicit {
+        format!("{PROJECTS_PATH}?instance={instance}")
+    } else {
+        PROJECTS_PATH.to_owned()
+    };
+    let (status, body) = node.send(Method::POST, &path, json!({ "path": outside }));
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let reason = ProjectError::OutsideRoots(outside).to_string();
+    if explicit {
+        assert_eq!(body.as_str().unwrap().trim(), reason);
+    } else {
+        assert_eq!(body[ERROR_FIELD], reason);
+        assert_eq!(
+            body[KIND_FIELD],
+            serde_json::to_value(RoutingRefusal::PolicyDenied {
+                candidates: Vec::new()
+            })
+            .unwrap()[KIND_FIELD]
+        );
+        assert_eq!(body[CANDIDATES_FIELD][0][REASON_FIELD], reason);
+        assert_eq!(body[CANDIDATES_FIELD][0][INSTANCE_FIELD], instance);
+    }
+}
+
 #[test]
 fn a_service_the_node_leaves_out_answers_its_hub_403_naming_it() {
     let node = RunningNode::start([LinkService::Workbench].into());
@@ -456,7 +496,7 @@ fn a_hub_lists_the_roots_its_node_serves_under() {
     let mut policy = Value::Null;
 
     eventually(NO_POLICY, || {
-        policy = node.rig.node(&node.id).unwrap()[POLICY_FIELD].clone();
+        policy = node.rig.node(&node.id).unwrap()[INSTANCES_FIELD][0][POLICY_FIELD].clone();
         !policy.is_null()
     });
 
@@ -601,6 +641,225 @@ fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: 
         !second_host.stopped.load(Ordering::Relaxed),
         "{STOPPED_TUI}"
     );
+}
+
+#[test_case(false, true; "different_directories")]
+#[test_case(true, true; "ambiguous_new_session")]
+#[test_case(false, false; "creation_disabled")]
+fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
+    shared_cwd: bool,
+    allow_first: bool,
+) {
+    let rig = Rig::start();
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    let id = node_id(store.identity().public());
+    let first_root = state.path().join(ROOT_DIRECTORY);
+    let second_root = if shared_cwd {
+        first_root.clone()
+    } else {
+        state.path().join(SECOND_ROOT)
+    };
+    fs::create_dir_all(&first_root).unwrap();
+    fs::create_dir_all(&second_root).unwrap();
+    let first_session = CaudraId::generate();
+    let second_session = CaudraId::generate();
+    let start = |root: &Path, session, allow_new_sessions, max_permission_mode, services| {
+        let mut parts = parts(&storage, root, services, false);
+        let host = Arc::new(Agent {
+            open: vec![OpenSession {
+                id: session,
+                cwd: Some(root.to_path_buf()),
+            }],
+            marker: Some(session),
+            ..Agent::default()
+        });
+        parts.acp = Arc::clone(&host) as _;
+        parts.policy.allow_new_sessions = allow_new_sessions;
+        parts.policy.max_permission_mode = max_permission_mode;
+        (
+            LinkedProcess::tui(LinkStore::open(storage.persistent_path()).unwrap(), parts).unwrap(),
+            host,
+        )
+    };
+    let (first, first_host) = start(
+        &first_root,
+        first_session,
+        allow_first,
+        PermissionMode::Ask,
+        [LinkService::Workbench].into(),
+    );
+    let (second, second_host) = start(
+        &second_root,
+        second_session,
+        true,
+        PermissionMode::Auto,
+        [LinkService::Terminal].into(),
+    );
+    eventually(NO_POLICY, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD].as_array().is_some_and(|instances| {
+                instances.len() == 2
+                    && instances
+                        .iter()
+                        .all(|instance| !instance[POLICY_FIELD].is_null())
+            })
+        })
+    });
+    let first_status = told_status(&rig, |status| {
+        status[SESSION_FIELD] == first_session.to_string()
+    });
+    let second_status = told_status(&rig, |status| {
+        status[SESSION_FIELD] == second_session.to_string()
+    });
+    let first_instance = first_status[HELD_BY_FIELD][INSTANCE_FIELD]
+        .as_str()
+        .unwrap();
+    let second_instance = second_status[HELD_BY_FIELD][INSTANCE_FIELD]
+        .as_str()
+        .unwrap();
+    let listed = rig.node(&id).unwrap();
+    let policies = |instance: &str| {
+        &listed[INSTANCES_FIELD]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[INSTANCE_FIELD] == instance)
+            .unwrap()[POLICY_FIELD]
+    };
+    assert_eq!(policies(first_instance)[ROOTS_FIELD], json!([first_root]));
+    assert_eq!(policies(second_instance)[ROOTS_FIELD], json!([second_root]));
+    assert_eq!(policies(first_instance)[ALLOW_NEW_FIELD], allow_first);
+    assert_eq!(policies(second_instance)[ALLOW_NEW_FIELD], true);
+    assert_eq!(
+        policies(first_instance)[MODE_FIELD],
+        serde_json::to_value(PermissionMode::Ask).unwrap()
+    );
+    assert_eq!(
+        policies(second_instance)[MODE_FIELD],
+        serde_json::to_value(PermissionMode::Auto).unwrap()
+    );
+    assert_eq!(
+        policies(first_instance)[SERVICES_FIELD],
+        json!([LinkService::Workbench.name()])
+    );
+    assert_eq!(
+        policies(second_instance)[SERVICES_FIELD],
+        json!([LinkService::Terminal.name()])
+    );
+
+    let identifies = |selection: &[(&str, &str)], session: CaudraId| {
+        let mut socket = rig.open_acp_selected(&id, selection);
+        let heard = rig.exchange(&mut socket, json!({ "jsonrpc": "2.0", "id": 1, "method": INITIALIZE, "params": { "protocolVersion": PROTOCOL_VERSION } }));
+        assert_eq!(
+            heard[0][RESULT_FIELD][AGENT_INFO_FIELD][NAME_FIELD],
+            session.to_string()
+        );
+    };
+    for (session, instance) in [
+        (first_session, first_instance),
+        (second_session, second_instance),
+    ] {
+        identifies(&[(SESSION_FIELD, &session.to_string())], session);
+        identifies(&[(INSTANCE_FIELD, instance)], session);
+    }
+    let refused = |selection: &[(&str, &str)], status, refusal| {
+        let connections = [
+            first_host.connections.load(Ordering::Relaxed),
+            second_host.connections.load(Ordering::Relaxed),
+        ];
+        let reply = rig.acp_refusal(&id, selection);
+        assert_eq!(reply.status, status, "{}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(
+            body[KIND_FIELD],
+            serde_json::to_value(refusal).unwrap()[KIND_FIELD]
+        );
+        assert_eq!(
+            connections,
+            [
+                first_host.connections.load(Ordering::Relaxed),
+                second_host.connections.load(Ordering::Relaxed),
+            ]
+        );
+        body
+    };
+    identifies(
+        &[
+            (SESSION_FIELD, &first_session.to_string()),
+            (INSTANCE_FIELD, second_instance),
+        ],
+        second_session,
+    );
+    refused(&[], StatusCode::CONFLICT, RoutingRefusal::AmbiguousInstance);
+    let creation = [
+        (NEW_SESSION_FIELD, "true"),
+        (CWD_FIELD, first_root.to_str().unwrap()),
+    ];
+    if shared_cwd {
+        refused(
+            &creation,
+            StatusCode::CONFLICT,
+            RoutingRefusal::AmbiguousInstance,
+        );
+    } else if allow_first {
+        identifies(&creation, first_session);
+    } else {
+        let body = refused(
+            &creation,
+            StatusCode::FORBIDDEN,
+            RoutingRefusal::PolicyDenied {
+                candidates: Vec::new(),
+            },
+        );
+        let candidates = body[CANDIDATES_FIELD].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        for instance in [first_instance, second_instance] {
+            let candidate = candidates
+                .iter()
+                .find(|row| row[INSTANCE_FIELD] == instance)
+                .unwrap();
+            assert!(
+                body[ERROR_FIELD]
+                    .as_str()
+                    .unwrap()
+                    .contains(candidate[REASON_FIELD].as_str().unwrap())
+            );
+        }
+    }
+    let denied = rig.send(
+        Method::GET,
+        &format!("{NODES_PREFIX}{id}{TERMINALS_PATH}?instance={first_instance}"),
+        None,
+    );
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    let terminals = rig.send(
+        Method::GET,
+        &format!("{NODES_PREFIX}{id}{TERMINALS_PATH}"),
+        None,
+    );
+    assert_eq!(terminals.status, StatusCode::OK, "{}", terminals.body);
+
+    first.disconnect().unwrap();
+    eventually(STILL_LISTED_INSTANCE, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD]
+                .as_array()
+                .is_some_and(|instances| instances.len() == 1)
+        })
+    });
+    refused(
+        &[(SESSION_FIELD, &first_session.to_string())],
+        StatusCode::SERVICE_UNAVAILABLE,
+        RoutingRefusal::OfflineInstance,
+    );
+    identifies(
+        &[(SESSION_FIELD, &second_session.to_string())],
+        second_session,
+    );
+    second.disconnect().unwrap();
 }
 
 #[test_case(1; "one_tui")]

@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import type { ModelCatalog } from "@/composer/catalog"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
+import { instanceKey } from "@/nodes/routing"
 import NewSession from "@/sessions/new-session"
 import { createAppStore, NO_NEW_SESSIONS, StoreContext } from "@/store"
 
@@ -23,17 +24,16 @@ const REMOTE: LinkedNode = {
   label: LABEL,
   kind: "remote",
   online: true,
-  instances: [],
-  sessions: { total: 0, offline: 0 },
-  scopes: [],
-  policy: {
+  instances: [{ instance: "i-node", process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: SEEN, policy: {
     revision: 1,
     paused: false,
     allow_new_sessions: true,
     max_permission_mode: "auto",
     services: ["terminal"],
     roots: [ROOT],
-  },
+  } }],
+  sessions: { total: 0, offline: 0 },
+  scopes: [],
   created_at: SEEN,
   last_seen: SEEN,
   revoked_at: null,
@@ -42,7 +42,7 @@ const NO_SESSIONS_NODE: LinkedNode = {
   ...REMOTE,
   id: CLOSED,
   label: CLOSED_LABEL,
-  policy: { ...REMOTE.policy!, allow_new_sessions: false },
+  instances: REMOTE.instances.map((row) => ({ ...row, policy: { ...row.policy!, allow_new_sessions: false } })),
 }
 
 function catalog(id: string): ModelCatalog {
@@ -69,16 +69,16 @@ function mountPicker(nodes: LinkedNode[] = [REMOTE, NO_SESSIONS_NODE]) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId) => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string) => {
     store.setState({ activeSessionId: STARTED })
   })
-  const refreshModels = mock(async (_node?: NodeId) => undefined)
+  const refreshModels = mock(async (_node?: NodeId, _instance?: string) => undefined)
   store.setState({
     nodeListing: { kind: "listed", nodes },
     projectTree: [],
     nodeProjects: { [NODE]: [] },
     modelCatalog: catalog(OWN_MODEL),
-    nodeChats: { [NODE]: { connection: "open", ended: null, features: [], models: catalog(NODE_MODEL) } },
+    nodeChats: { [instanceKey(NODE, REMOTE.instances[0]!.instance)]: { connection: "open", ended: null, features: [], models: catalog(NODE_MODEL) } },
     newSession,
     refreshModels,
     refreshProjects: async () => undefined,
@@ -131,12 +131,24 @@ test("a session on a linked machine starts in a root it shares, on a model from 
   choose(container, "Machine", NODE)
   await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
 
-  expect(refreshModels.mock.calls).toContainEqual([NODE])
+  expect(refreshModels.mock.calls).toContainEqual([NODE, REMOTE.instances[0]!.instance])
   expect(options(container, "Model for new session").map((option) => option.value)).toEqual([NODE_MODEL])
-  expect(newSession.mock.calls).toEqual([[ROOT, NODE_MODEL, NODE]])
+  expect(newSession.mock.calls).toEqual([[ROOT, NODE_MODEL, NODE, REMOTE.instances[0]!.instance]])
 })
 
 test("without a linked machine the picker asks for no machine", () => {
   const { container } = mountPicker([])
   expect(container.querySelector('select[aria-label="Machine"]')).toBeNull()
+})
+
+test("the selected instance supplies its own roots and receives the new session", async () => {
+  const first = REMOTE.instances[0]!
+  const second = { ...first, instance: "i-second", pid: 2, policy: { ...first.policy!, roots: [`${ROOT}/second`] } }
+  const { container, newSession } = mountPicker([{ ...REMOTE, instances: [first, second] }])
+  choose(container, "Machine", NODE)
+  expect((container.querySelector('[data-testid="new-session"]') as HTMLButtonElement).disabled).toBe(true)
+  choose(container, "Instance", second.instance)
+  expect(options(container, "Project").map((option) => option.value)).toEqual(["", `root:${second.policy.roots[0]}`])
+  await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
+  expect(newSession.mock.calls).toEqual([[second.policy.roots[0], undefined, NODE, second.instance]])
 })

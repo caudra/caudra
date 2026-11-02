@@ -17,6 +17,10 @@ import "./workbench.css"
 
 const Picker = lazy(() => import("./picker"))
 
+function worktreeKey(tree: Worktree): string {
+  return `${nodeOf(tree)}/${tree.instance ?? ""}/${tree.id}`
+}
+
 export default function WorkbenchPanel() {
   const worktree = useWorktree()
   const online = useApp(state => state.connection === "online")
@@ -24,17 +28,20 @@ export default function WorkbenchPanel() {
   const refreshProjects = useApp(state => state.refreshProjects)
   const [visited, setVisited] = useState<Worktree[]>([])
   useEffect(() => {
-    if (worktree) setVisited(trees => trees.some(tree => tree.id === worktree.id) ? trees : [...trees, worktree])
+    if (worktree) setVisited(trees => trees.some(tree => worktreeKey(tree) === worktreeKey(worktree)) ? trees : [...trees, worktree])
   }, [worktree])
   return <div className="workbench flex min-h-0 flex-1 flex-col">
     {!online ? <p className="wb-empty">Sign in to open the workbench.</p> : !worktree && <div className="wb-empty space-y-3" data-testid="workbench-unavailable"><p>{projectsError ?? "Choose a session in a Git worktree to browse files and changes."}</p><button className="wb-action border" onClick={() => { void refreshProjects() }}>Refresh projects</button></div>}
-    {visited.map(tree => <div key={tree.id} className={online && tree.id === worktree?.id ? "flex min-h-0 flex-1 flex-col" : "hidden"}><WorktreePanel worktree={tree} active={online && tree.id === worktree?.id} /></div>)}
+    {visited.map(tree => {
+      const active = online && worktree !== null && worktreeKey(tree) === worktreeKey(worktree)
+      return <div key={worktreeKey(tree)} className={active ? "flex min-h-0 flex-1 flex-col" : "hidden"}><WorktreePanel worktree={tree} active={active} /></div>
+    })}
   </div>
 }
 
 function WorktreePanel({ worktree, active }: { worktree: Worktree; active: boolean }) {
   const { panel, search, setPanel } = usePanel()
-  const client = useWorkbenchClient(worktree.id, worktree.node)
+  const client = useWorkbenchClient(worktree.id, worktree.node, worktree.instance)
   const workbench = useWorkbench(client, active)
   const [file, setFile] = useState<{ path: string; line: number } | null>(() => {
     const path = Object.keys(workbench.documents).at(-1)

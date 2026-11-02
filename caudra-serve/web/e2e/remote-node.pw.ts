@@ -20,6 +20,7 @@ const ONLINE = "Online"
 const REVOKED = "Revoked"
 const DRAFT = "A draft for the revoked node"
 const OUTSIDE_ROOTS = "is outside the directories this machine lets a hub reach"
+const DEVICE_TOKEN = "caudra-device-token"
 const LINK_TIMEOUT = 30_000
 const REPLY_TIMEOUT = 40_000
 const STOP_TIMEOUT = 5_000
@@ -183,6 +184,18 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await refusal.getByRole("button", { name: "Dismiss", exact: true }).click()
       await projects.getByRole("button", { name: "Cancel", exact: true }).click()
       await hideSidebar()
+
+      const addressed = await page.evaluate(async ({ id, path, tokenKey }) => {
+        const headers = { Authorization: `Bearer ${localStorage.getItem(tokenKey)}`, "Content-Type": "application/json" }
+        const nodes = await (await fetch("/api/nodes", { headers })).json()
+        const instance = nodes.find((node: { id: string }) => node.id === id).instances[0].instance
+        const reply = await fetch(`/api/n/${id}/projects?instance=${encodeURIComponent(instance)}`, {
+          method: "POST", headers, body: JSON.stringify({ path }),
+        })
+        return { status: reply.status, body: await reply.text() }
+      }, { id, path: machine.dir, tokenKey: DEVICE_TOKEN })
+      expect(addressed.status).toBe(403)
+      expect(addressed.body).toContain(`${machine.dir} ${OUTSIDE_ROOTS}`)
     })
 
     await test.step("4. a Terminal on the node runs pwd inside its root", async () => {

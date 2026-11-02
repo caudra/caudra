@@ -11,10 +11,11 @@ export function useWorktree() {
   const { sessionId } = usePanel()
   const node = useApp(state => sessionId ? sessionNode(state, sessionId) : nodeOf(state.group))
   const projects = useApp(state => projectsOf(state, node))
+  const instance = useApp(state => sessionId ? state.sessions[sessionId]?.instance : state.group?.instance)
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd ?? null : state.group?.root ?? null)
-  return selectedWorktree(projects, sessionId, cwd)
+  return selectedWorktree(projects?.filter(project => project.instance === instance) ?? null, sessionId, cwd)
 }
 
-export function useWorkbenchClient(id: string, node?: NodeId) {
-  return useMemo(() => workbenchClient(id, { node, token: () => localStorage.getItem(DEVICE_TOKEN) }), [id, node])
+export function useWorkbenchClient(id: string, node?: NodeId, instance?: string) {
+  return useMemo(() => workbenchClient(id, { node, instance, token: () => localStorage.getItem(DEVICE_TOKEN) }), [id, node, instance])
 }

@@ -11,6 +11,7 @@ mod dial;
 mod headless;
 mod linked;
 mod registry;
+mod routing;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_link::control::{
-    Counter, Hello, Holder, Inventory, InventorySession, Message, ProcessKind,
+    Counter, Hello, Holder, Inventory, InventorySession, Message, Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -46,10 +47,11 @@ use crate::auth::Auth;
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::{Node, NodeLookup};
 use crate::status::{HeldBy, NodePresence, SessionStatus};
+pub(crate) use api::InstanceView;
 pub(crate) use api::{
     INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeInvitation, NodeView, node_path, routes, upgrade,
 };
-use api::{InstanceView, PolicyView, SessionCounts};
+use api::{PolicyView, SessionCounts};
 pub use caudra_link::control::NodeLabel;
 pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
@@ -63,6 +65,7 @@ pub use headless::{
 pub(crate) use linked::HUB_HEADER_PREFIX;
 use linked::{HubLink, LinkedNode};
 use registry::{DEFAULT_SCOPES, NodeRecord, NodeRegistry, node_id};
+pub(crate) use routing::{RoutingRefusal, Selection};
 
 const IDLE: &str = "idle";
 const WORKING: &str = "working";
@@ -147,6 +150,7 @@ struct Attached {
     linked_at: u64,
     epoch: u64,
     link: HubLink,
+    policy: PolicyView,
 }
 
 /// A session a node announced, as it last told it.
@@ -164,7 +168,6 @@ struct Linked {
     kind: NodeKind,
     instances: Vec<Attached>,
     sessions: BTreeMap<CaudraId, Announced>,
-    policy: Option<PolicyView>,
 }
 
 /// Why a server links no process. It opens its key and its paired nodes
@@ -257,8 +260,7 @@ impl LinkHub {
     }
 
     /// Serves the link `session` opened until it ends or the server stops.
-    /// Its node routes to its newest process, and the sessions it announced
-    /// stay, offline, once it goes.
+    /// The sessions it announced stay, offline, once it goes.
     pub(crate) async fn serve(self: Arc<Self>, session: Session) {
         let peer = session.peer_identity().clone();
         let id = node_id(&peer);
@@ -312,8 +314,16 @@ impl LinkHub {
     }
 
     /// The node by `id`, while one of its processes has a link open.
-    pub(crate) fn lookup(&self, id: &str) -> NodeLookup {
-        if let Some(attached) = self.linked().get(id).and_then(|node| node.instances.last()) {
+    pub(crate) fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
+        if let Some(node) = self
+            .linked()
+            .get(id)
+            .filter(|node| !node.instances.is_empty())
+        {
+            let attached = match node.select(selection) {
+                Ok(attached) => attached,
+                Err(refusal) => return NodeLookup::Refused(refusal),
+            };
             let node: Arc<dyn Node> = Arc::new(LinkedNode::new(
                 attached.link.clone(),
                 Arc::clone(&self.auth),
@@ -411,9 +421,8 @@ impl LinkHub {
 
     /// Adds the process `hello` names to node `id`, in place of a link it
     /// had open before, and names a paired node as its hello does when it
-    /// has no name yet. A node that had no process linked forgets its
-    /// policy until the new one shares its own. False when the node was
-    /// revoked meanwhile.
+    /// has no name yet. Its initial policy is registered with the process.
+    /// False when the node was revoked meanwhile.
     fn attach(&self, id: &str, kind: NodeKind, epoch: u64, hello: &Hello, link: &HubLink) -> bool {
         if kind == NodeKind::Remote {
             if self.pairing.registry.revoked(id) {
@@ -431,7 +440,6 @@ impl LinkHub {
             kind,
             instances: Vec::new(),
             sessions: BTreeMap::new(),
-            policy: None,
         });
         if let Some(index) = node
             .instances
@@ -443,9 +451,6 @@ impl LinkHub {
                 .link
                 .close(CloseCode::Superseded);
         }
-        if node.instances.is_empty() {
-            node.policy = None;
-        }
         node.instances.push(Attached {
             instance: hello.instance.clone(),
             process_kind: hello.process_kind.clone(),
@@ -454,6 +459,7 @@ impl LinkHub {
             linked_at: now_ms(),
             epoch,
             link: link.clone(),
+            policy: hello.policy.clone().into(),
         });
         self.note_presence(id, Some(node), false);
         drop(linked);
@@ -510,29 +516,12 @@ impl LinkHub {
                     })
                 }
                 Ok(Message::Status { session, state, .. }) => {
-                    self.tell(id, &session, &state);
+                    self.tell(id, instance, &session, &state);
                     Ok(())
                 }
-                Ok(Message::Policy {
-                    revision,
-                    allow_new_sessions,
-                    roots,
-                    max_permission_mode,
-                    services,
-                    paused,
-                    ..
-                }) => {
-                    self.note_policy(
-                        id,
-                        PolicyView {
-                            revision: revision.0,
-                            paused,
-                            allow_new_sessions,
-                            roots,
-                            max_permission_mode,
-                            services,
-                        },
-                    );
+                Ok(Message::Policy(policy)) => {
+                    let revision = policy.revision;
+                    self.note_policy(id, instance, policy.into());
                     control.send(Message::PolicyAck { revision })
                 }
                 Ok(message) => {
@@ -580,6 +569,9 @@ impl LinkHub {
             !theirs && !gone
         });
         for announced in sessions {
+            if announced.holder.instance != *instance {
+                continue;
+            }
             let Ok(session) = announced.session.parse::<CaudraId>() else {
                 continue;
             };
@@ -597,7 +589,7 @@ impl LinkHub {
         self.changed.notify_one();
     }
 
-    fn tell(&self, id: &str, session: &str, state: &str) {
+    fn tell(&self, id: &str, instance: &Locator, session: &str, state: &str) {
         let Ok(session) = session.parse::<CaudraId>() else {
             return;
         };
@@ -605,6 +597,7 @@ impl LinkHub {
             .linked()
             .get_mut(id)
             .and_then(|node| node.sessions.get_mut(&session))
+            .filter(|session| session.holder.instance == *instance)
         {
             announced.state = parse_state(state);
         }
@@ -619,20 +612,25 @@ impl LinkHub {
             node: id.to_owned(),
             online: node.is_some_and(|node| !node.instances.is_empty()),
             revoked,
-            policy: node
-                .and_then(|node| node.policy.as_ref())
-                .map(|policy| policy.revision),
+            instances: instance_views(node),
         };
         self.noted_presences()
             .insert(presence.node.clone(), presence);
     }
 
-    fn note_policy(&self, id: &str, policy: PolicyView) {
+    fn note_policy(&self, id: &str, instance: &Locator, policy: PolicyView) {
         let mut linked = self.linked();
         let Some(node) = linked.get_mut(id) else {
             return;
         };
-        node.policy = Some(policy);
+        let Some(attached) = node
+            .instances
+            .iter_mut()
+            .find(|attached| attached.instance == *instance)
+        else {
+            return;
+        };
+        attached.policy = policy;
         self.note_presence(id, Some(node), false);
         drop(linked);
         self.changed.notify_one();
@@ -670,18 +668,7 @@ fn local_view(id: String, linked: &Linked) -> NodeView {
 }
 
 fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked>) -> NodeView {
-    let instances = linked.map_or_else(Vec::new, |node| {
-        node.instances
-            .iter()
-            .map(|attached| InstanceView {
-                instance: attached.instance.to_string(),
-                process_kind: attached.process_kind.clone(),
-                pid: attached.pid,
-                app_version: attached.app_version.clone(),
-                linked_at: attached.linked_at,
-            })
-            .collect()
-    });
+    let instances = instance_views(linked);
     let sessions = linked.map_or_else(SessionCounts::default, |node| SessionCounts {
         total: node.sessions.len(),
         offline: node
@@ -698,11 +685,26 @@ fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked
         instances,
         sessions,
         scopes: BTreeSet::new(),
-        policy: linked.and_then(|node| node.policy.clone()),
         created_at: None,
         last_seen: None,
         revoked_at: None,
     }
+}
+
+fn instance_views(linked: Option<&Linked>) -> Vec<InstanceView> {
+    linked.map_or_else(Vec::new, |node| {
+        node.instances
+            .iter()
+            .map(|attached| InstanceView {
+                instance: attached.instance.to_string(),
+                process_kind: attached.process_kind.clone(),
+                pid: attached.pid,
+                app_version: attached.app_version.clone(),
+                linked_at: attached.linked_at,
+                policy: attached.policy.clone(),
+            })
+            .collect()
+    })
 }
 
 pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessKind) -> Hello {
@@ -717,7 +719,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         native_version: None,
         features: BTreeSet::new(),
         required_features: BTreeSet::new(),
-        policy_revision: Counter(0),
+        policy: Policy::default(),
         label: None,
     }
 }

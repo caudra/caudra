@@ -130,6 +130,7 @@ export interface ChatSession {
   id: string
   /** The node that holds the session, which every request about it goes to. */
   node: NodeId
+  instance?: string
   /** Where the session runs; `null` while the server's list is consulted. */
   cwd: string | null
   /** The server does not list the session the address named. */

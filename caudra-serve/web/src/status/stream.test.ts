@@ -33,22 +33,22 @@ test("events of other names are skipped", () => {
 })
 
 test("a node's presence is told with its id", () => {
-  const presence = { node: NODE, online: false, revoked: true, policy: null }
+  const presence = { node: NODE, online: false, revoked: true, instances: [] }
   expect(parseEvents(frame(NODE_EVENT, presence)).events).toEqual([{ kind: NODE_EVENT, presences: [presence] }])
 })
 
 test("the nodes a stream opens with are told as one event, without the ones of another shape", () => {
-  const revoked = { node: NODE, online: false, revoked: true, policy: null }
-  const linked = { node: OTHER_NODE, online: true, revoked: false, policy: 1 }
+  const revoked = { node: NODE, online: false, revoked: true, instances: [] }
+  const linked = { node: OTHER_NODE, online: true, revoked: false, instances: [] }
   const events = parseEvents(frame(NODES_EVENT, [revoked, { node: NODE }, linked])).events
   expect(events).toEqual([{ kind: NODE_EVENT, presences: [revoked, linked] }])
 })
 
 test.each([
-  ["an id no node has", NODE_EVENT, { node: "not a node", online: true, revoked: false, policy: null }],
-  ["no revocation", NODE_EVENT, { node: NODE, online: true, policy: null }],
-  ["no policy", NODE_EVENT, { node: NODE, online: true, revoked: false }],
-  ["one node rather than a list", NODES_EVENT, { node: NODE, online: true, revoked: false, policy: null }],
+  ["an id no node has", NODE_EVENT, { node: "not a node", online: true, revoked: false, instances: [] }],
+  ["no revocation", NODE_EVENT, { node: NODE, online: true, instances: [] }],
+  ["no instances", NODE_EVENT, { node: NODE, online: true, revoked: false }],
+  ["one node rather than a list", NODES_EVENT, { node: NODE, online: true, revoked: false, instances: [] }],
   ["no node of a node event's shape", NODES_EVENT, [{ node: NODE }]],
 ])("a presence with %s is skipped", (_, name, data) => {
   expect(parseEvents(frame(name, data)).events).toEqual([])

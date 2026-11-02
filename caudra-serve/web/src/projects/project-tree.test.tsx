@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
+import { instancePath } from "@/nodes/routing"
 import {
   projectsPath,
   projectGroup,
@@ -45,17 +46,16 @@ const REMOTE_NODE: LinkedNode = {
   label: MACHINE_LABEL,
   kind: "remote",
   online: true,
-  instances: [],
-  sessions: { total: 0, offline: 0 },
-  scopes: [],
-  policy: {
+  instances: [{ instance: "i-node", process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: SEEN, policy: {
     revision: 1,
     paused: false,
     allow_new_sessions: true,
     max_permission_mode: "auto",
     services: ["terminal", "workbench"],
-    roots: [],
-  },
+    roots: [REMOTE_ROOT],
+  } }],
+  sessions: { total: 0, offline: 0 },
+  scopes: [],
   created_at: SEEN,
   last_seen: SEEN,
   revoked_at: null,
@@ -127,7 +127,7 @@ function projectsStore(answer: Answer) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId) => undefined)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string) => undefined)
   const listSessions = mock(async (_cursor?: string) => NO_SESSIONS)
   store.setState({ listSessions, newSession })
   return {
@@ -377,7 +377,7 @@ async function twoMachines(node: LinkedNode, change: Answer = () => new Response
   const remote: Project = { ...APP, root: REMOTE_ROOT, worktrees: null }
   const own = listing([APP], change)
   const store = projectsStore((asked) =>
-    asked.method === "GET" && asked.path === projectsPath(NODE) ? Response.json([remote]) : own(asked)
+    asked.method === "GET" && asked.path === instancePath(projectsPath(NODE), node.instances[0]?.instance) ? Response.json([remote]) : own(asked)
   )
   store.store.setState({ nodeListing: { kind: "listed", nodes: [node] } })
   await store.store.getState().refreshProjects()
@@ -396,7 +396,7 @@ test("a linked machine's projects list under its name, after the server's own", 
   click(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="project-new-chat"]`)
   await settle()
 
-  expect(newSession.mock.calls).toEqual([[REMOTE_ROOT, undefined, NODE]])
+  expect(newSession.mock.calls).toEqual([[REMOTE_ROOT, undefined, NODE, REMOTE_NODE.instances[0]!.instance]])
 })
 
 test("a machine that goes offline keeps what it listed, and changes none of it", async () => {
@@ -428,7 +428,7 @@ test("a machine's refusal shows on its own row, never on the server's row of the
   type(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="add-project-form"]`, REMOTE_ROOT)
   await settle()
 
-  expect(changes()).toEqual([{ path: projectsPath(NODE), method: "POST", body: { path: REMOTE_ROOT } }])
+  expect(changes()).toEqual([{ path: instancePath(projectsPath(NODE), REMOTE_NODE.instances[0]!.instance), method: "POST", body: { path: REMOTE_ROOT } }])
   expect(machine()?.querySelector(REFUSAL)?.textContent).toBe(STOPPING)
   expect(container.querySelector(`${MACHINE_GROUP}[data-node="${SELF_NODE}"] ${REFUSAL}`)).toBeNull()
 })

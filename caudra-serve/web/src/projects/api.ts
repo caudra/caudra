@@ -1,6 +1,7 @@
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { instancePath } from "@/nodes/routing"
 
 export function projectsPath(node?: NodeId): string {
   return `${nodePrefix(node)}/projects`
@@ -21,16 +22,17 @@ export interface SessionGroup {
   sessions: string
   /** The node the row is on, the server's own when absent. */
   node?: NodeId
+  instance?: string
 }
 
 export function projectGroup(project: Project): SessionGroup {
   const sessions = `${projectsPath(project.node)}/${encodeURIComponent(project.id)}/sessions`
-  return { root: project.root, sessions, ...(project.node ? { node: project.node } : {}) }
+  return { root: project.root, sessions, ...(project.node ? { node: project.node, instance: project.instance } : {}) }
 }
 
 export function worktreeGroup(worktree: Worktree): SessionGroup {
   const sessions = `${worktreePath(worktree.id, worktree.node)}/sessions`
-  return { root: worktree.root, sessions, ...(worktree.node ? { node: worktree.node } : {}) }
+  return { root: worktree.root, sessions, ...(worktree.node ? { node: worktree.node, instance: worktree.instance } : {}) }
 }
 
 export interface ProjectSession {
@@ -50,6 +52,7 @@ export interface Worktree {
   sessions: ProjectSession[]
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
+  instance?: string
 }
 
 /** A directory sessions work in or a user added, a git repository once
@@ -64,6 +67,7 @@ export interface Project {
   sessions: ProjectSession[]
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
+  instance?: string
 }
 
 /** Whether a listed checkout, or a project outside git, holds `cwd`. */
@@ -84,24 +88,25 @@ export interface ProjectsApi {
 const JSON_BODY = { "Content-Type": "application/json" }
 
 /** What `node` listed, naming the node when it is not the server's own. */
-function placed(project: Project, node: NodeId): Project {
+function placed(project: Project, node: NodeId, instance?: string): Project {
   if (node === SELF_NODE) return project
-  return { ...project, node, worktrees: project.worktrees?.map((tree) => ({ ...tree, node })) ?? null }
+  return { ...project, node, instance, worktrees: project.worktrees?.map((tree) => ({ ...tree, node, instance })) ?? null }
 }
 
 /** Reads and changes a node's projects, as the signed-in browser. */
-export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): ProjectsApi {
-  const send = signedIn(fetch, storage)
+export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, instance?: string): ProjectsApi {
+  const signed = signedIn(fetch, storage)
+  const send = (path: string, init?: RequestInit) => signed(instancePath(path, instance), init)
   async function post<T>(path: string, body: object): Promise<T> {
     const response = await send(path, { method: "POST", headers: JSON_BODY, body: JSON.stringify(body) })
     return (await response.json()) as T
   }
   return {
-    list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node)),
-    add: async (path) => placed(await post(projectsPath(node), { path }), node),
+    list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node, instance)),
+    add: async (path) => placed(await post(projectsPath(node), { path }), node, instance),
     createWorktree: async (projectId, branch, base) => {
       const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}) })
-      return node === SELF_NODE ? created : { ...created, node }
+      return node === SELF_NODE ? created : { ...created, node, instance }
     },
     removeWorktree: async (worktreeId) => {
       await send(worktreePath(worktreeId, node), { method: "DELETE" })

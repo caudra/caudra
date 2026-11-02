@@ -294,7 +294,7 @@ test("a search's matches show under their own label, and clearing it lists again
 
 test("clicking a listed session or a search match opens it in the directory it runs in", async () => {
   const { store } = sessionsStore(answering([MATCH]), async () => onePage(NEWEST_FIRST))
-  const open = mock((_session: Pick<ListedSession, "id" | "cwd" | "title">) => undefined)
+  const open = mock((_session: Parameters<ReturnType<AppStore["getState"]>["open"]>[0]) => undefined)
   await store.getState().refreshSessions()
   store.setState({ open })
   const container = mount(store, <SessionList />)

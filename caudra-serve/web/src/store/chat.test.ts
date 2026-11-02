@@ -20,7 +20,7 @@ import {
 import { PermissionCard } from "@/chat/ask-card"
 import { ChatPane } from "@/chat/chat-pane"
 import { RESUMED_TITLE, interruptedDetail } from "@/chat/interrupted-banner"
-import { NOT_FOLLOWED_TEXT, UNSHOWN_TEXT } from "@/chat/reducer"
+import { emptySession, NOT_FOLLOWED_TEXT, UNSHOWN_TEXT } from "@/chat/reducer"
 import { appRouter, routerSessionRoute } from "@/router"
 import {
   CLOSED_REFUSAL,
@@ -38,6 +38,9 @@ import {
 } from "@/store"
 import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import { SNAPSHOT_EVENT, STATUS_PATH } from "@/status/stream"
+import { instanceKey, NEW_SESSIONS_OFF } from "@/nodes/routing"
 import { projectsPath } from "@/projects/api"
 import { heldPath, sessionPath, takeOverPath } from "@/sessions/api"
 import { terminalsPath } from "@/terminal/api"
@@ -57,11 +60,20 @@ import {
 const HELD_PATH = heldPath()
 const TERMINALS_PATH = terminalsPath()
 const LINKED = nodeIdSchema.parse("L".repeat(43))
+const INSTANCE = "i-linked"
+const LINKED_KEY = instanceKey(LINKED, INSTANCE)
+const SECOND_INSTANCE = "i-second"
 
 const SESSION = "s1"
 const REFUSED = "still sending an earlier replay"
 const BUSY = "busy starting other sessions"
 const DIR = "/proj"
+const LINKED_NODE: LinkedNode = {
+  id: LINKED, label: "Linked machine", kind: "remote", online: true,
+  instances: [{ instance: INSTANCE, process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: 0,
+    policy: { revision: 1, paused: false, allow_new_sessions: true, max_permission_mode: "ask", services: [], roots: [DIR] } }],
+  sessions: { total: 1, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null,
+}
 const LINKED_DIR = "/somewhere-a-link-chose"
 const PICKED_DIR = "/picked"
 const FIRST_PROMPT = "first"
@@ -2259,12 +2271,13 @@ function startLinked(own: ScriptedAgent, linked: ScriptedAgent) {
   const nodes: NodeId[] = []
   const started = start(own, {
     fetch: (async (path: string | URL | Request) =>
-      String(path) === projectsPath(LINKED) ? Response.json([]) : Response.json({ ticket: "ticket" })) as typeof globalThis.fetch,
+      String(path).startsWith(projectsPath(LINKED)) ? Response.json([]) : Response.json({ ticket: "ticket" })) as typeof globalThis.fetch,
     openSocket: async (_, node) => {
       nodes.push(node)
       return node === LINKED ? linked.socket() : own.socket()
     },
   })
+  started.store.setState({ nodeListing: { kind: "listed", nodes: [LINKED_NODE] } })
   return { ...started, nodes }
 }
 
@@ -2287,10 +2300,10 @@ test("a session on a linked node loads over that node's socket, and its asks ans
   expect(nodes).toEqual([LINKED])
   expect(linked.loads().map((params) => params.sessionId)).toEqual([SESSION])
   expect(own.methods()).toEqual([])
-  expect(ask!.requestId).toBe(`${LINKED}:${ASKED}`)
+  expect(ask!.requestId).toBe(`${LINKED_KEY}:${ASKED}`)
   expect(await answered(linked)).toEqual([{ jsonrpc: "2.0", id: ASKED, result: ALLOWED }])
   expect(store.getState().chatConnection).toBe("idle")
-  expect(store.getState().nodeChats[LINKED]?.connection).toBe("open")
+  expect(store.getState().nodeChats[LINKED_KEY]?.connection).toBe("open")
 })
 
 test("a linked node's lost link reconnects with backoff", async () => {
@@ -2301,13 +2314,13 @@ test("a linked node's lost link reconnects with backoff", async () => {
 
   linked.dropLatest(LINK_LOST_CLOSE)
   await until(() => retries.length === 1)
-  expect(store.getState().nodeChats[LINKED]).toMatchObject({ connection: "reconnecting", ended: null })
+  expect(store.getState().nodeChats[LINKED_KEY]).toMatchObject({ connection: "reconnecting", ended: null })
   fireTimers()
   await until(() => linked.loads().length === 2)
 
   expect(retries).toEqual([RETRY_FIRST_MS])
   expect(nodes).toEqual([LINKED, LINKED])
-  expect(store.getState().nodeChats[LINKED]?.connection).toBe("open")
+  expect(store.getState().nodeChats[LINKED_KEY]?.connection).toBe("open")
 })
 
 test.each([
@@ -2320,15 +2333,112 @@ test.each([
   await openLinked(store)
 
   linked.dropLatest(code)
-  await until(() => store.getState().nodeChats[LINKED]?.ended === end)
+  await until(() => store.getState().nodeChats[LINKED_KEY]?.ended === end)
 
   expect(retries).toEqual([])
-  expect(store.getState().nodeChats[LINKED]?.connection).toBe("idle")
-  expect(linkEndedText(store.getState(), LINKED)).toBe(LINK_END_TEXT[end])
+  expect(store.getState().nodeChats[LINKED_KEY]?.connection).toBe("idle")
+  expect(linkEndedText(store.getState(), LINKED, INSTANCE)).toBe(LINK_END_TEXT[end])
   expect(linkEndedText(store.getState(), SELF_NODE)).toBeNull()
 
   store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED })
   await until(() => linked.loads().length === 2)
   expect(nodes).toEqual([LINKED, LINKED])
-  expect(store.getState().nodeChats[LINKED]).toMatchObject({ connection: "open", ended: null })
+  expect(store.getState().nodeChats[LINKED_KEY]).toMatchObject({ connection: "open", ended: null })
+})
+
+test("two TUI instances keep separate sockets, questions, and reconnect loads", async () => {
+  const own = new ScriptedAgent()
+  const first = new ScriptedAgent()
+  const second = new ScriptedAgent()
+  const opened: (string | undefined)[] = []
+  const { store, fireTimers, retries } = start(own, {
+    openSocket: async (_, node, instance) => {
+      expect(node).toBe(LINKED)
+      opened.push(instance)
+      return (instance === INSTANCE ? first : second).socket()
+    },
+    fetch: async (path) => String(path).includes("projects") ? Response.json([]) : Response.json({ ticket: "ticket", cwd: DIR }),
+  })
+  store.setState({
+    nodeListing: { kind: "listed", nodes: [{ ...LINKED_NODE, instances: [
+      { ...LINKED_NODE.instances[0]!, process_kind: "tui" },
+      { ...LINKED_NODE.instances[0]!, process_kind: "tui", instance: SECOND_INSTANCE, pid: 2 },
+    ] }] },
+    statuses: Object.fromEntries([[SESSION, INSTANCE], [SECOND_SESSION, SECOND_INSTANCE]].map(([session, instance]) => [session!, {
+      session: session!, node: LINKED, state: "idle", subagents: [], more: 0, holder: "terminal",
+      held_by: { node: LINKED, instance: instance!, kind: "tui", pid: 1 },
+    }])),
+  })
+  store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED })
+  store.getState().open({ id: SECOND_SESSION, cwd: DIR, title: null, node: LINKED })
+  await until(() => [SESSION, SECOND_SESSION].every((id) => store.getState().sessions[id]?.readiness === "ready"))
+  first.push(permission(SESSION))
+  second.push(permission(SECOND_SESSION))
+  await until(() => [SESSION, SECOND_SESSION].every((id) => store.getState().sessions[id]!.asks.length === 1))
+  const firstAsk = store.getState().sessions[SESSION]!.asks[0]!
+  const secondAsk = store.getState().sessions[SECOND_SESSION]!.asks[0]!
+  expect(firstAsk.requestId).not.toBe(secondAsk.requestId)
+  store.getState().answer(firstAsk.requestId, ALLOWED)
+  expect(await answered(first)).toHaveLength(1)
+  expect(second.answers).toEqual([])
+  first.dropLatest(LINK_LOST_CLOSE)
+  await until(() => retries.length === 1)
+  expect(store.getState().nodeChats[instanceKey(LINKED, SECOND_INSTANCE)]?.connection).toBe("open")
+  fireTimers()
+  await until(() => first.loads().length === 2)
+  expect(opened).toEqual([INSTANCE, SECOND_INSTANCE, INSTANCE])
+  expect(first.loads().map(({ sessionId }) => sessionId)).toEqual([SESSION, SESSION])
+  expect(second.loads().map(({ sessionId }) => sessionId)).toEqual([SECOND_SESSION])
+  expect(store.getState().sessions[SECOND_SESSION]!.asks).toHaveLength(1)
+})
+
+test("a selected host's refusal does not open another instance", async () => {
+  const first = new ScriptedAgent()
+  first.failedLoads = { code: -32004, message: REFUSED }
+  const { store, nodes } = startLinked(new ScriptedAgent(), first)
+  store.setState({ nodeListing: { kind: "listed", nodes: [{ ...LINKED_NODE, instances: [
+    LINKED_NODE.instances[0]!, { ...LINKED_NODE.instances[0]!, instance: SECOND_INSTANCE },
+  ] }] } })
+  store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "failed")
+  expect(nodes).toEqual([LINKED])
+  expect(first.loads()).toHaveLength(1)
+  expect(store.getState().sessions[SESSION]?.failure).toContain(REFUSED)
+})
+
+test("a refused new session explains each candidate without opening a socket", async () => {
+  const { store, nodes } = startLinked(new ScriptedAgent(), new ScriptedAgent())
+  const first = LINKED_NODE.instances[0]!
+  store.setState({ nodeListing: { kind: "listed", nodes: [{ ...LINKED_NODE, instances: [
+    { ...first, policy: { ...first.policy, allow_new_sessions: false } },
+    { ...first, instance: SECOND_INSTANCE, process_kind: "tui", pid: 2, policy: { ...first.policy, allow_new_sessions: false } },
+  ] }] } })
+  await store.getState().newSession(DIR, undefined, LINKED)
+  expect(nodes).toEqual([])
+  expect(store.getState().chatError).toBe(`Headless node (PID 1): ${NEW_SESSIONS_OFF}; TUI (PID 2): ${NEW_SESSIONS_OFF}`)
+})
+
+test("the first status snapshot routes a restored tab to its owner before nodes are listed", async () => {
+  const linked = new ScriptedAgent()
+  const opened: (string | undefined)[] = []
+  const status = { session: SESSION, node: LINKED, state: "idle", subagents: [], more: 0, holder: "terminal", held_by: { node: LINKED, instance: INSTANCE, kind: "tui", pid: 1 } }
+  const { store } = start(new ScriptedAgent(), {
+    openSocket: async (_, node, instance) => {
+      expect(node).toBe(LINKED)
+      opened.push(instance)
+      return linked.socket()
+    },
+    fetch: async (path) => String(path) === STATUS_PATH
+      ? new Response(`event: ${SNAPSHOT_EVENT}\ndata: ${JSON.stringify([status])}\n\n`)
+      : Response.json({ ticket: "ticket", cwd: DIR }),
+  })
+  store.setState({
+    sessions: { [SESSION]: emptySession(SESSION, DIR) }, activeSessionId: SESSION,
+    refreshNodes: async () => undefined,
+    refreshProjectsFor: async () => undefined,
+  })
+  store.getState().followStatus()
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+  expect(opened).toEqual([INSTANCE])
+  expect(store.getState().sessions[SESSION]).toMatchObject({ node: LINKED, instance: INSTANCE })
 })

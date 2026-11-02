@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::{io, mem};
 
 use caudra_config::LinkService;
-use caudra_link::control::{Counter, Hello, Holder, Message, NodeLabel, ProcessKind};
+use caudra_link::control::{Counter, Hello, Holder, NodeLabel, Policy, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{HubPin, Invitation, LinkError, TrustState};
 use caudra_storage::StateDir;
@@ -312,9 +312,9 @@ impl LinkedProcess {
         let dialer = Arc::new(Dialer {
             hello: Hello {
                 label: label.or_else(host_label),
+                policy: told(&policy),
                 ..hello(&identity, holder.instance.clone(), kind)
             },
-            policy: told(&policy),
             store: Arc::new(store),
             served: Box::new(move || Served {
                 node: Arc::clone(&node),
@@ -477,9 +477,8 @@ fn chosen(
     Ok(hubs)
 }
 
-/// The policy message each link tells its hub.
-fn told(policy: &NodePolicy) -> Message {
-    Message::Policy {
+fn told(policy: &NodePolicy) -> Policy {
+    Policy {
         revision: POLICY_REVISION,
         allow_new_sessions: policy.allow_new_sessions,
         roots: policy

@@ -36,7 +36,7 @@ use crate::{
     control::{
         Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
         MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, NodeLabel, PING_INTERVAL,
-        ProcessKind, read_json, write_json,
+        Policy, ProcessKind, read_json, write_json,
     },
     handshake::HANDSHAKE_DEADLINE,
     identity::{Encoded, Locator, random_id},
@@ -68,6 +68,7 @@ const STATE_PARENT: &str = "/home/user/.local/state";
 const PRE_PID_WIRE_VERSION: u16 = 2;
 const PROCESS_ID: u32 = 3141;
 const PID_FIELD: &str = "pid";
+const POLICY_FIELD: &str = "policy";
 
 fn private_tempdir() -> io::Result<TempDir> {
     let mut builder = Builder::new();
@@ -233,7 +234,7 @@ fn hello(identity: &PublicIdentity) -> Hello {
         native_version: Some(NATIVE_PROTOCOL),
         features: BTreeSet::from(["native".into(), "http".into()]),
         required_features: BTreeSet::new(),
-        policy_revision: Counter(0),
+        policy: Policy::default(),
         label: None,
     }
 }
@@ -670,13 +671,15 @@ fn framing_rejects_before_allocating(length: usize) {
     assert_eq!(bytes.capacity(), capacity);
 }
 
-#[test_case(PRE_PID_WIRE_VERSION, CloseCode::VersionMismatch; "v2_hello_without_pid")]
-#[test_case(WIRE_VERSION, CloseCode::ProtocolError; "v3_requires_pid")]
-fn hello_version_is_checked_before_its_fields(version: u16, expected: CloseCode) {
+#[test_case(PRE_PID_WIRE_VERSION, PID_FIELD, CloseCode::VersionMismatch; "v2_hello_without_pid")]
+#[test_case(WIRE_VERSION, PID_FIELD, CloseCode::ProtocolError; "v3_requires_pid")]
+#[test_case(PRE_PID_WIRE_VERSION, POLICY_FIELD, CloseCode::VersionMismatch; "v2_hello_without_policy")]
+#[test_case(WIRE_VERSION, POLICY_FIELD, CloseCode::ProtocolError; "v3_requires_policy")]
+fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
     let identity = NodeIdentity::generate().unwrap();
     let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
     wire["v"] = version.into();
-    wire.as_object_mut().unwrap().remove(PID_FIELD);
+    wire.as_object_mut().unwrap().remove(missing);
 
     let error = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
 

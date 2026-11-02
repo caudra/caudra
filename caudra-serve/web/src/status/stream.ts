@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { instanceSchema } from "@/nodes/api"
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const STATUS_PATH = "/api/status"
@@ -36,6 +37,7 @@ export interface HeldBy {
   node: NodeId
   instance: string
   kind: ProcessKind
+  pid: number
 }
 
 /** One session as the server tells it. `holder` is null once the session
@@ -60,10 +62,9 @@ const nodePresenceSchema = z.object({
   node: nodeIdSchema,
   online: z.boolean(),
   revoked: z.boolean(),
-  policy: z.number().int().nonnegative().nullable(),
+  instances: z.array(instanceSchema),
 })
-/** Whether a node is linked now, whether the hub revoked it, and the
- * revision of the policy it told since it linked, if it told one. */
+/** Whether a node is linked, whether it was revoked, and each instance's policy. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>
 
 export type StatusEvent =

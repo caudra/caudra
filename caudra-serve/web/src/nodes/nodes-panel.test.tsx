@@ -11,6 +11,7 @@ import {
   nodePath,
   type Invitation,
   type LinkedNode,
+  type NodePolicy,
 } from "@/nodes/api"
 import { NodeList, NO_NODES, PAUSED, THIS_MACHINE, UNAVAILABLE, versionSkew } from "@/nodes/nodes-panel"
 import { countdown, EXPIRED, PairDialog, SHELL_HISTORY } from "@/nodes/pair-dialog"
@@ -27,6 +28,7 @@ const SECOND_MS = 1000
 const NO_CONTENT = 204
 const NOT_FOUND = 404
 const NODE_CARD = '[data-testid="node-card"]'
+const CLOSED_POLICY: NodePolicy = { revision: 0, paused: true, allow_new_sessions: false, roots: [], services: [], max_permission_mode: "ask" }
 
 const REMOTE: LinkedNode = {
   id: nodeIdSchema.parse("r".repeat(43)),
@@ -34,19 +36,18 @@ const REMOTE: LinkedNode = {
   kind: "remote",
   online: true,
   instances: [
-    { instance: "i-tui", process_kind: "tui", app_version: OLDER_VERSION, linked_at: SEEN },
-    { instance: "i-headless", process_kind: "headless", app_version: HUB_VERSION, linked_at: SEEN },
-  ],
-  sessions: { total: 3, offline: 1 },
-  scopes: ["sessions", "terminal"],
-  policy: {
+    { instance: "i-tui", process_kind: "tui", pid: 1, app_version: OLDER_VERSION, linked_at: SEEN, policy: {
     revision: 2,
     paused: true,
     allow_new_sessions: false,
     max_permission_mode: "ask",
     services: ["browser", "workbench"],
     roots: [],
-  },
+    } },
+    { instance: "i-headless", process_kind: "headless", pid: 2, app_version: HUB_VERSION, linked_at: SEEN, policy: CLOSED_POLICY },
+  ],
+  sessions: { total: 3, offline: 1 },
+  scopes: ["sessions", "terminal"],
   created_at: SEEN,
   last_seen: SEEN,
   revoked_at: null,
@@ -56,9 +57,8 @@ const LOCAL: LinkedNode = {
   id: nodeIdSchema.parse("l".repeat(43)),
   label: "laptop",
   kind: "local",
-  instances: [{ instance: "i-local", process_kind: "tui", app_version: HUB_VERSION, linked_at: SEEN }],
+  instances: [{ instance: "i-local", process_kind: "tui", pid: 3, app_version: HUB_VERSION, linked_at: SEEN, policy: CLOSED_POLICY }],
   sessions: { total: 1, offline: 0 },
-  policy: null,
   created_at: null,
   last_seen: null,
 }
@@ -162,7 +162,7 @@ test("each node's card shows its processes, version skew, sessions and policy", 
   ])
   expect(remote.querySelector('[data-testid="node-sessions"]')?.textContent).toContain("3 sessions, 1 offline")
   expect(remote.querySelector('[data-testid="node-policy"]')?.textContent).toBe(
-    "New sessionsNot allowedPermission capaskServicesbrowser, workbench"
+    "RootsNoneNew sessionsNot allowedPermission capaskServicesbrowser, workbench"
   )
   expect(remote.textContent).toContain(PAUSED)
   expect(local.textContent).toContain(THIS_MACHINE)
@@ -178,6 +178,29 @@ test("a hub with no nodes says how to pair one", async () => {
   await act(() => store.getState().refreshNodes())
 
   expect(container.textContent).toContain(NO_NODES)
+})
+
+test("two TUIs share one machine card but keep their own policies and tab counts", async () => {
+  const first = { ...REMOTE.instances[0]!, policy: { ...REMOTE.instances[0]!.policy!, roots: ["/work/first"] } }
+  const second = { ...first, instance: "i-second-tui", pid: 2, policy: { ...first.policy, paused: false, allow_new_sessions: true, roots: ["/work/second"] } }
+  const node = { ...REMOTE, instances: [first, second] }
+  const store = hubStore(fakeHub([node]).fetch)
+  store.setState({ statuses: Object.fromEntries([first, second].map((instance) => [instance.instance, {
+    session: instance.instance, node: node.id, state: "idle", subagents: [], more: 0, holder: "terminal",
+    held_by: { node: node.id, instance: instance.instance, kind: "tui", pid: instance.pid },
+  }])) })
+  const container = mount(store, <NodeList />)
+  await act(() => store.getState().refreshNodes())
+  expect(container.querySelectorAll(NODE_CARD)).toHaveLength(1)
+  const rows = [...container.querySelectorAll('[data-testid="node-instance"]')]
+  expect(rows).toHaveLength(2)
+  expect(rows[0]!.textContent).toContain("PID 1")
+  expect(rows[0]!.textContent).toContain("1 session")
+  expect(rows[0]!.textContent).toContain(first.policy.roots[0]!)
+  expect(rows[0]!.textContent).toContain(PAUSED)
+  expect(rows[1]!.textContent).toContain("PID 2")
+  expect(rows[1]!.textContent).toContain(second.policy.roots[0]!)
+  expect(rows[1]!.textContent).not.toContain(PAUSED)
 })
 
 test("renaming a node saves the trimmed label and lists it", async () => {

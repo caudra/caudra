@@ -12,7 +12,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
-use caudra_link::control::ProcessKind;
+use caudra_link::control::{Policy, ProcessKind};
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{LinkError, Session};
 use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
@@ -63,7 +63,6 @@ pub(crate) struct NodeView {
     pub instances: Vec<InstanceView>,
     pub sessions: SessionCounts,
     pub scopes: BTreeSet<String>,
-    pub policy: Option<PolicyView>,
     /// UTC milliseconds, as for every time below; `None` for a process of
     /// this machine, which pairs with nothing.
     pub created_at: Option<u64>,
@@ -72,13 +71,14 @@ pub(crate) struct NodeView {
 }
 
 /// One process of a node with a link open.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InstanceView {
     pub instance: String,
     pub process_kind: ProcessKind,
     pub pid: u32,
     pub app_version: String,
     pub linked_at: u64,
+    pub policy: PolicyView,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -88,8 +88,8 @@ pub(crate) struct SessionCounts {
     pub offline: usize,
 }
 
-/// The node's own policy, as it last told the hub.
-#[derive(Clone, Serialize, Deserialize)]
+/// One instance's policy, as it last told the hub.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PolicyView {
     pub revision: u64,
     pub paused: bool,
@@ -98,6 +98,19 @@ pub(crate) struct PolicyView {
     pub roots: Vec<String>,
     pub max_permission_mode: String,
     pub services: BTreeSet<String>,
+}
+
+impl From<Policy> for PolicyView {
+    fn from(policy: Policy) -> Self {
+        Self {
+            revision: policy.revision.0,
+            paused: policy.paused,
+            allow_new_sessions: policy.allow_new_sessions,
+            roots: policy.roots,
+            max_permission_mode: policy.max_permission_mode,
+            services: policy.services,
+        }
+    }
 }
 
 #[derive(Deserialize)]

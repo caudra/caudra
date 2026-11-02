@@ -312,8 +312,8 @@ export function ChatPane({ intro }: { intro: ReactNode }) {
   const newSession = useApp((state) => state.newSession)
   const error = useApp((state) => session?.failure ?? state.chatError)
   const node = useApp((state) => sessionNode(state, state.activeSessionId))
-  const connection = useApp((state) => chatConnectionOf(state, node))
-  const ended = useApp((state) => linkEndedText(state, node))
+  const connection = useApp((state) => chatConnectionOf(state, node, session?.instance))
+  const ended = useApp((state) => linkEndedText(state, node, session?.instance))
   const reach = useApp((state) => machineOf(state, node, state.activeSessionId)?.reach ?? "online")
   const notice = MACHINE_NOTICES[reach]
   const reconnectNode = useApp((state) => state.reconnectNode)
@@ -326,7 +326,7 @@ export function ChatPane({ intro }: { intro: ReactNode }) {
       ) : ended !== null ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 border-b px-4 py-1 text-xs" data-testid="link-ended">
           <span>{ended}</span>
-          <Button size="sm" variant="outline" onClick={() => reconnectNode(node)} data-testid="reconnect-node">
+          <Button size="sm" variant="outline" onClick={() => reconnectNode(node, session?.instance)} data-testid="reconnect-node">
             Connect again
           </Button>
         </div>

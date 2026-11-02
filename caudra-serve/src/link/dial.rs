@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use caudra_link::control::{Counter, Hello, Message, ProcessKind};
+use caudra_link::control::{Counter, Hello, ProcessKind};
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{
     CloseCode, HubPin, HubTrust, Invitation, Link, LinkError, LinkOptions, NodeIdentity, Session,
@@ -155,8 +155,6 @@ pub(crate) async fn pair(
 pub(crate) struct Dialer {
     pub store: Arc<LinkStore>,
     pub hello: Hello,
-    /// What the node lets its hubs do, told on every link.
-    pub policy: Message,
     /// What it serves each hub, made anew for every link.
     pub served: Box<dyn Fn() -> Served + Send + Sync>,
     pub stop: CancellationToken,
@@ -304,9 +302,6 @@ impl Dialer {
             }
         };
         let mut driven = tokio::spawn(driver);
-        if let Err(error) = link.control().send(self.policy.clone()) {
-            tracing::warn!(%hub, %error, "could not tell a hub what this machine allows");
-        }
         let served = (self.served)();
         let serving = tokio::spawn({
             let link = link.clone();

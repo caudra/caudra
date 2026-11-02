@@ -3,14 +3,17 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::{self, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
-use caudra_link::control::{Counter, Holder, Message as ControlMessage, ProcessKind};
+use caudra_config::LinkService;
+use caudra_link::control::{
+    Counter, Hello, Holder, Message as ControlMessage, Policy, ProcessKind,
+};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::{Frames, WebSocketTransport};
 use caudra_link::{
@@ -96,7 +99,10 @@ const URLS_FIELD: &str = "urls";
 const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
 const POLICY_FIELD: &str = "policy";
+const INSTANCES_FIELD: &str = "instances";
+const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
+const INITIAL_REVISION: u64 = 0;
 const SHARED_REVISION: u64 = 1;
 const PAUSED_REVISION: u64 = 2;
 const KIND_FIELD: &str = "kind";
@@ -196,12 +202,20 @@ impl Rig {
 
     /// The ACP socket of node `id`, opened as a page this hub served.
     fn open_acp(&self, id: &str) -> Socket {
+        self.open_acp_selected(id, &[])
+    }
+
+    fn open_acp_selected(&self, id: &str, selection: &[(&str, &str)]) -> Socket {
         let reply = self.send(Method::POST, TICKET_PATH, None);
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let ticket: Value = serde_json::from_str(&reply.body).unwrap();
         let ticket = ticket[TICKET_FIELD].as_str().unwrap();
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query
+            .append_pair(NODE_FIELD, id)
+            .extend_pairs(selection.iter().copied());
         self.open_socket(
-            &format!("{ACP_PATH}?{NODE_FIELD}={id}"),
+            &format!("{ACP_PATH}?{}", query.finish()),
             &format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
         )
     }
@@ -216,6 +230,29 @@ impl Rig {
             let stream = TcpStream::connect(addr).await.unwrap();
             client_async(request, stream).await.unwrap().0
         })
+    }
+
+    fn acp_refusal(&self, id: &str, selection: &[(&str, &str)]) -> Reply {
+        let ticket = self.send(Method::POST, TICKET_PATH, None);
+        assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+        let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query
+            .append_pair(NODE_FIELD, id)
+            .extend_pairs(selection.iter().copied());
+        self.hub.send(
+            Method::GET,
+            &format!("{ACP_PATH}?{}", query.finish()),
+            |request| {
+                request.header(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    format!(
+                        "{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+                        ticket[TICKET_FIELD].as_str().unwrap()
+                    ),
+                )
+            },
+        )
     }
 
     /// The text frames `socket` hears until one answers request `id`.
@@ -393,11 +430,24 @@ impl TestNode {
     fn serve(&self, session: Session) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
         let options = LinkOptions {
-            hello: hello(
-                self.identity.public(),
-                self.instance.clone(),
-                ProcessKind::Headless,
-            ),
+            hello: Hello {
+                policy: Policy {
+                    revision: Counter(INITIAL_REVISION),
+                    allow_new_sessions: true,
+                    roots: vec![self.root().to_string_lossy().into_owned()],
+                    services: LinkService::ALL
+                        .into_iter()
+                        .map(|service| service.name().to_owned())
+                        .collect(),
+                    paused: false,
+                    ..Policy::default()
+                },
+                ..hello(
+                    self.identity.public(),
+                    self.instance.clone(),
+                    ProcessKind::Headless,
+                )
+            },
             link_epoch: Counter(FIRST_EPOCH),
             authorize: Arc::new(|_| Ok(())),
         };
@@ -446,7 +496,7 @@ impl OpenLink {
     fn share_policy(&self, revision: u64, paused: bool) {
         self.link
             .control()
-            .send(ControlMessage::Policy {
+            .send(ControlMessage::Policy(Policy {
                 revision: Counter(revision),
                 allow_new_sessions: true,
                 roots: Vec::new(),
@@ -454,7 +504,7 @@ impl OpenLink {
                 services: BTreeSet::new(),
                 scopes: BTreeSet::new(),
                 paused,
-            })
+            }))
             .unwrap();
     }
 
@@ -547,6 +597,8 @@ fn eventually(what: &str, mut probe: impl FnMut() -> bool) {
 struct Agent {
     open: Vec<OpenSession>,
     stopped: AtomicBool,
+    connections: AtomicUsize,
+    marker: Option<CaudraId>,
 }
 
 impl Agent {
@@ -573,12 +625,19 @@ impl HostSessions for Agent {
 
 impl AcpConnector for Agent {
     fn connect(&self, mut input: AcpInput, mut output: AcpOutput, _: usize) -> Option<u64> {
+        self.connections.fetch_add(1, Ordering::Relaxed);
+        let marker = self.marker;
         thread::spawn(move || {
             future::block_on(async {
                 let mut line = String::new();
                 while input.read_line(&mut line).await.is_ok_and(|read| read > 0) {
                     let request: Value = serde_json::from_str(&line).unwrap();
-                    for frame in answer(&request) {
+                    for mut frame in answer(&request) {
+                        if let Some(marker) = marker
+                            && request["method"] == INITIALIZE
+                        {
+                            frame["result"]["agentInfo"] = json!({ "name": marker.to_string() });
+                        }
                         if output
                             .write_all(format!("{frame}\n").as_bytes())
                             .await
@@ -1057,21 +1116,22 @@ fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     let rig = Rig::start();
     let node = TestNode::local(Arc::default());
     let id = node.id();
-    let presence = |online: bool, revoked: bool| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, POLICY_FIELD: null });
+    let presence = |online: bool, revoked: bool, instances: Value| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, INSTANCES_FIELD: instances });
     let mut stream = StatusStream::open(&rig);
 
     let open = node.pair(&rig.invite()).unwrap();
     let linked = stream.presence(&rig, NODE_EVENT, &id);
+    let instances = rig.node(&id).unwrap()[INSTANCES_FIELD].clone();
     node.lose(open);
     let unlinked = stream.presence(&rig, NODE_EVENT, &id);
     assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
     let revoked = stream.presence(&rig, NODE_EVENT, &id);
     let opened_later = StatusStream::open(&rig).presence(&rig, NODES_EVENT, &id);
 
-    assert_eq!(linked, presence(true, false));
-    assert_eq!(unlinked, presence(false, false));
-    assert_eq!(revoked, presence(false, true));
-    assert_eq!(opened_later, presence(false, true));
+    assert_eq!(linked, presence(true, false, instances));
+    assert_eq!(unlinked, presence(false, false, json!([])));
+    assert_eq!(revoked, presence(false, true, json!([])));
+    assert_eq!(opened_later, presence(false, true, json!([])));
 }
 
 #[test]
@@ -1085,14 +1145,26 @@ fn the_status_stream_tells_each_policy_a_node_shares_after_it_links() {
     open.share_policy(PAUSED_REVISION, true);
     let paused = stream.presence(rig, NODE_EVENT, id);
 
-    assert_eq!(linked[POLICY_FIELD], Value::Null);
-    assert_eq!(shared[POLICY_FIELD], SHARED_REVISION);
-    assert_eq!(paused[POLICY_FIELD], PAUSED_REVISION);
-    assert_eq!(rig.node(id).unwrap()[POLICY_FIELD][PAUSED_FIELD], true);
+    assert_eq!(
+        linked[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        INITIAL_REVISION
+    );
+    assert_eq!(
+        shared[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        SHARED_REVISION
+    );
+    assert_eq!(
+        paused[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        PAUSED_REVISION
+    );
+    assert_eq!(
+        rig.node(id).unwrap()[INSTANCES_FIELD][0][POLICY_FIELD][PAUSED_FIELD],
+        true
+    );
 }
 
 #[test]
-fn a_node_linked_again_has_no_policy_until_it_shares_one() {
+fn a_node_linked_again_immediately_uses_its_new_hello_policy() {
     let Linked {
         rig,
         node,
@@ -1111,9 +1183,15 @@ fn a_node_linked_again_has_no_policy_until_it_shares_one() {
     again.share_policy(SHARED_REVISION, false);
     let shared = stream.presence(&rig, NODE_EVENT, &id);
 
-    assert_eq!(unlinked[POLICY_FIELD], SHARED_REVISION);
-    assert_eq!(relinked[POLICY_FIELD], Value::Null);
-    assert_eq!(shared[POLICY_FIELD], SHARED_REVISION);
+    assert_eq!(unlinked[INSTANCES_FIELD], json!([]));
+    assert_eq!(
+        relinked[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        INITIAL_REVISION
+    );
+    assert_eq!(
+        shared[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        SHARED_REVISION
+    );
 }
 
 #[test]
@@ -1133,6 +1211,30 @@ fn a_node_the_hub_revoked_is_told_so_once_it_proves_its_keys() {
         matches!(told, Some(LinkError::Closed(CloseCode::Revoked))),
         "{told:?}"
     );
+}
+
+#[test]
+fn an_instance_is_first_listed_online_with_its_hello_policy() {
+    let rig = Rig::start();
+    let node = TestNode::local(Arc::default());
+    let mut stream = StatusStream::open(&rig);
+    let open = node.pair(&rig.invite()).unwrap();
+    let id = node.id();
+    let first = stream.presence(&rig, NODE_EVENT, &id);
+    let listed = rig.node(&id).unwrap();
+    let snapshot = StatusStream::open(&rig).presence(&rig, NODES_EVENT, &id);
+
+    for view in [first, listed, snapshot] {
+        assert_eq!(view[ONLINE_FIELD], true);
+        let instances = view[INSTANCES_FIELD].as_array().unwrap();
+        assert_eq!(instances.len(), 1);
+        let policy = &instances[0][POLICY_FIELD];
+        assert_eq!(policy[REVISION_FIELD], INITIAL_REVISION);
+        assert_eq!(policy[PAUSED_FIELD], false);
+        assert_eq!(policy["roots"], json!([node.root()]));
+        assert_eq!(policy["allow_new_sessions"], true);
+    }
+    node.lose(open);
 }
 
 #[test]
@@ -1204,9 +1306,6 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
             ProcessKind::Headless,
         ),
         store: Arc::new(store),
-        policy: ControlMessage::PolicyAck {
-            revision: Counter(FIRST_EPOCH),
-        },
         served: Box::new(move || Served {
             node: Arc::new(Probe::default()),
             sessions: Arc::new(NoSessions),

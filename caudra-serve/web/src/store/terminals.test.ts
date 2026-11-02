@@ -38,17 +38,16 @@ const MACHINE: LinkedNode = {
   label: "build box",
   kind: "remote",
   online: true,
-  instances: [],
-  sessions: { total: 0, offline: 0 },
-  scopes: [],
-  policy: {
+  instances: [{ instance: "i-node", process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: SEEN, policy: {
     revision: 1,
     paused: false,
     allow_new_sessions: true,
     max_permission_mode: "auto",
     services: ["terminal"],
     roots: [],
-  },
+  } }],
+  sessions: { total: 0, offline: 0 },
+  scopes: [],
   created_at: SEEN,
   last_seen: SEEN,
   revoked_at: null,
@@ -195,7 +194,7 @@ test("a linked machine's terminals list beside the server's own, and one closes 
 })
 
 test("a machine that runs no terminals for this server is not asked for any", async () => {
-  const { store, requests } = await twoMachines({ ...MACHINE, policy: { ...MACHINE.policy!, services: [] } })
+  const { store, requests } = await twoMachines({ ...MACHINE, instances: MACHINE.instances.map((row) => ({ ...row, policy: { ...row.policy!, services: [] } })) })
 
   expect(requests.map((request) => request.path)).toEqual([TERMINALS_PATH])
   expect(newTerminalRefusal(store.getState(), NODE)).toBe(NO_TERMINALS_REFUSAL)

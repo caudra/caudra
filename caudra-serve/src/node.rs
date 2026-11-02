@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
-use crate::link::{LinkHub, LinkingUnavailable};
+use crate::link::{LinkHub, LinkingUnavailable, RoutingRefusal, Selection};
 use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
@@ -87,6 +87,7 @@ pub(crate) enum NodeLookup {
     /// Paired, and not linked now.
     Offline,
     Unknown,
+    Refused(RoutingRefusal),
 }
 
 /// The nodes the hub routes to: its own, and those linked to it, or why
@@ -109,13 +110,16 @@ impl Nodes {
         Self { own, links }
     }
 
-    pub(crate) fn lookup(&self, id: &str) -> NodeLookup {
+    pub(crate) fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
         if id == SELF_NODE {
+            if selection.instance.is_some() {
+                return NodeLookup::Refused(RoutingRefusal::UnknownInstance);
+            }
             return NodeLookup::Found(Arc::clone(&self.own));
         }
         self.links
             .as_ref()
-            .map_or(NodeLookup::Unknown, |links| links.lookup(id))
+            .map_or(NodeLookup::Unknown, |links| links.lookup(id, selection))
     }
 
     pub(crate) fn links(&self) -> Result<&Arc<LinkHub>, &LinkingUnavailable> {

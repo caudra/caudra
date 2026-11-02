@@ -2,6 +2,7 @@ import type { AnyMessage, Stream } from "@agentclientprotocol/sdk"
 
 import { ACP_PATH, ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import type { NodeId } from "@/lib/node"
+import { instancePath } from "@/nodes/routing"
 
 /** The code a socket closes with when the server had a frame too large to
  * send it. */
@@ -15,11 +16,11 @@ export interface AcpSocket {
   close: () => void
 }
 
-export type OpenSocket = (ticket: string, node: NodeId) => Promise<AcpSocket>
+export type OpenSocket = (ticket: string, node: NodeId, instance?: string) => Promise<AcpSocket>
 
-export function socketUrl(location: Pick<Location, "protocol" | "host">, node: NodeId): string {
+export function socketUrl(location: Pick<Location, "protocol" | "host">, node: NodeId, instance?: string): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:"
-  return `${scheme}//${location.host}${ACP_PATH}?node=${node}`
+  return instancePath(`${scheme}//${location.host}${ACP_PATH}?node=${node}`, instance)
 }
 
 /** Opens the socket with a one-time ticket, which never enters the URL. */

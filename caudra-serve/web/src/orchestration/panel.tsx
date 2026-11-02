@@ -460,7 +460,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
 export default function OrchestrationPanel() {
   const sessionId = useApp((state) => state.activeSessionId)
   const supported = useApp((state) => sessionFeatures(state, sessionId).includes(LIST_FEATURE))
-  const connection = useApp((state) => chatConnectionOf(state, sessionNode(state, sessionId)))
+  const connection = useApp((state) => chatConnectionOf(state, sessionNode(state, sessionId), sessionId === null ? undefined : state.sessions[sessionId]?.instance))
   const readiness = useApp((state) =>
     sessionId ? state.sessions[sessionId]?.readiness : undefined
   )
