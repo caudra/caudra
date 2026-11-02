@@ -6,6 +6,7 @@ import { interrupted, interruptionOpen, omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { messageId, RETRY_FEATURE, NEWER_SERVER, type QueueChange } from "@/acp/composer"
+import { answeredText, controllerOf, QUEUE_LANES_FEATURE, questionReply } from "@/acp/controls"
 import { draftFromBlocks } from "@/composer/draft"
 import { rewoundSession } from "@/composer/rewind"
 import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
@@ -83,8 +84,14 @@ export function featuresOf(state: Pick<AppState, "serverFeatures" | "nodeChats">
   return node === SELF_NODE ? state.serverFeatures : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).features
 }
 
-/** What the ACP host of the node that holds `sessionId` supports. */
-export function sessionFeatures(state: Pick<AppState, "serverFeatures" | "nodeChats" | "sessions">, sessionId: string | null): string[] {
+/** What `sessionId` supports: the controls its last load listed, or what
+ * the ACP host of its owning instance supports when the host lists none per session. */
+export function sessionFeatures(
+  state: Pick<AppState, "serverFeatures" | "nodeChats" | "sessions" | "sessionControls">,
+  sessionId: string | null
+): string[] {
+  const own = sessionId === null ? null : (state.sessionControls[sessionId]?.features ?? null)
+  if (own) return own
   const { node, instance } = sessionTarget(state, sessionId)
   return featuresOf(state, node, instance)
 }
@@ -143,6 +150,8 @@ export interface ChatState {
   canRenameSession: () => boolean
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number) => Promise<OutputPage>
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<void>
+  /** The channel to `sessionId` while it takes prompts, for a request about it. */
+  readyChannel: (sessionId: string) => AcpChannel
   /** The chat socket to the server's own node. */
   chatConnection: ChatConnection
   /** The chat sockets to linked nodes the page opened sessions on. */
@@ -222,7 +231,8 @@ function message(error: unknown): string {
   return why === null || why === error.message ? error.message : `${error.message}: ${why}`
 }
 
-async function explained<T>(request: Promise<T>): Promise<T> {
+/** `request`, failing with the server's reason in the error's message. */
+export async function explained<T>(request: Promise<T>): Promise<T> {
   try {
     return await request
   } catch (error) {
@@ -255,7 +265,9 @@ function changesTasks(event: ChatEvent): boolean {
 export function cancelAnswer(ask: Ask): AskAnswer {
   return ask.kind === "permission"
     ? { outcome: { outcome: "cancelled" } }
-    : { action: "cancel" }
+    : ask.kind === "question"
+      ? questionReply(null)
+      : { action: "cancel" }
 }
 
 /** The page's chat socket to one node, and what rides on it. */
@@ -336,6 +348,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** The closed sessions the page is asking the server where they moved. */
     const reopening = new Set<string>()
     const asking = bounded(DIRECTORY_ASKS_AT_ONCE)
+    /** The message ids of prompts this page sent, which carry no other
+     * controller's label. */
+    const sent = new Set<string>()
+    /** The owner's ids of the native questions this page answered, whose
+     * resolution tells it nothing new. */
+    const answeredHere = new Set<string>()
 
     function link(target: InstanceTarget): Link {
       const key = instanceKey(target.node, target.instance)
@@ -455,6 +473,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       }
       pending.delete(requestId)
       settledAsks.set(open.sessionId, (settledAsks.get(open.sessionId) ?? new Set()).add(requestId))
+      if (answer !== null && open.ask.kind === "question") answeredHere.add(open.ask.nativeId)
       open.settle(answer ?? cancelAnswer(open.ask))
       for (const sessionId of Object.keys(get().sessions)) {
         deliverSession(sessionId, { type: "ask-settled", requestId })
@@ -489,9 +508,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         btwUpdate: (update) => get().receiveBtw(update.sessionId, { type: "update", update }),
         btwEnded: (ended) => get().receiveBtw(ended.sessionId, { type: "ended", ended }),
         models: (models) => setModels(target, models),
-        update: ({ sessionId, update }) => {
+        update: ({ sessionId, update, _meta }) => {
           if (update.sessionUpdate === "available_commands_update") {
             set({ commands: { ...get().commands, [sessionId]: update.availableCommands } })
+          }
+          const controller = controllerOf(_meta)
+          if (update.sessionUpdate === "user_message_chunk" && update.messageId && controller && !sent.has(update.messageId)) {
+            get().attribute(sessionId, update.messageId, controller.label)
           }
           deliver(sessionId, { type: "update", update })
         },
@@ -518,6 +541,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           deliver(sessionId, { type: "turn-started", promptId }),
         turnEnded: ({ sessionId, promptId, stopReason, error }) => {
           deliver(sessionId, { type: "turn-ended", promptId, stopReason, error })
+          get().patchControls(sessionId, ({ runtime }) => ({ runId: null, runtime: { ...runtime, retry: null } }))
         },
         resolved: (requestId) => settle(scoped(requestId), null),
         refused: ({ sessionId, requestId, message }) => {
@@ -529,6 +553,21 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         sessionClosed: ({ sessionId, worktree }) => deliver(sessionId, { type: "closed", worktree }),
         unshown: (sessionId) => deliver(sessionId, { type: "notice", text: UNSHOWN_TEXT }),
         interruptionEnded: (sessionId) => deliver(sessionId, { type: "interruption-ended" }),
+        runSeen: (sessionId, runId) => {
+          if (get().sessionControls[sessionId]?.runId !== runId) get().patchControls(sessionId, { runId })
+        },
+        runtime: (sessionId, event) => get().receiveRuntime(sessionId, event),
+        ownerQueue: (sessionId, queue) => get().receiveOwnerQueue(sessionId, queue),
+        questionResolved: ({ sessionId, requestId, status, by }) => {
+          if (!answeredHere.delete(requestId)) deliver(sessionId, { type: "notice", text: answeredText(status === "closed" ? null : by, "question") })
+        },
+        permissionResolved: ({ sessionId, by }) =>
+          deliver(sessionId, { type: "notice", text: answeredText(by, "permission") }),
+        boundary: ({ sessionId, runId }) => {
+          get().patchControls(sessionId, { runId: runId ?? null })
+          const own = link(node)
+          if (own.channel && get().sessions[sessionId]) void load(own.channel, own.number, sessionId, false)
+        },
       }
     }
 
@@ -741,6 +780,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     function loaded(through: AcpChannel, sessionId: string, cwd: string) {
       return async (): Promise<ChatEvent[]> => {
         const loaded = await through.loadSession(sessionId, cwd)
+        get().receiveSessionMeta(sessionId, loaded._meta)
         void get().refreshQueue(sessionId)
         return [
           { type: "config", configOptions: loaded.configOptions ?? [], omitted: omittedCount(loaded._meta) },
@@ -946,6 +986,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       const steer = session.turn !== null
       const promptId = deps.newPromptId()
       const id = messageId()
+      sent.add(id)
       enqueue(session.id, { type: "prompt-sent", promptId, messageId: id, text, steer, content })
       flush()
       try {
@@ -1023,7 +1064,6 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       return session?.readiness === "ready" && through !== null ? [session, through] : null
     }
 
-    /** What the node of `sessionId` says it supports. */
     function supports(sessionId: string, feature: string): boolean {
       return sessionFeatures(get(), sessionId).includes(feature)
     }
@@ -1033,6 +1073,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const through = channelOf(sessionId)
         if (!through || get().sessions[sessionId]?.readiness !== "ready") return false
         const id = messageId()
+        sent.add(id)
         void through.prompt(sessionId, id, content, false, id, true).catch((error) => {
           if (live(through)) set({ chatError: shown(error) })
         })
@@ -1043,6 +1084,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const previous = get().queuedPrompts[sessionId]
         if (!through) return
         try {
+          if (supports(sessionId, QUEUE_LANES_FEATURE)) {
+            const queue = await through.ownerQueue(sessionId)
+            if (live(through)) get().receiveOwnerQueue(sessionId, queue)
+            return
+          }
           const items = await through.listQueue(sessionId)
           if (live(through) && get().queuedPrompts[sessionId] === previous) get().receiveQueue(sessionId, items)
         } catch (error) {
@@ -1111,6 +1157,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!supports(sessionId, TRANSCRIPT_FEATURE)) throw new Error(NEWER_SERVER)
         return explained(through.taskTranscript(sessionId, taskId, cursor))
       },
+      readyChannel: opened,
       btwAsk: async (sessionId, question, newThread) => explained(opened(sessionId).btwAsk(sessionId, question, newThread)),
       btwCancel: async (sessionId) => explained(opened(sessionId).btwCancel(sessionId)),
       sessionChanges: async (sessionId, request) => explained(opened(sessionId).sessionChanges(sessionId, request)),
@@ -1128,6 +1175,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         try {
           const target = selectTarget(get(), node, { instance, cwd, newSession: true })
           const opened = await started(cwd, model, target)
+          get().receiveSessionMeta(opened.sessionId, opened._meta)
           const session = {
             ...emptySession(opened.sessionId, cwd, node),
             instance: target.instance,

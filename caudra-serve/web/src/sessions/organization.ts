@@ -25,7 +25,7 @@ export function attention(
   if (
     blocked === "question" ||
     blocked === "auth" ||
-    session?.asks.some((ask) => ask.kind === "form")
+    session?.asks.some((ask) => ask.kind !== "permission")
   )
     return "input"
   if (state === "working" || session?.turn) return "working"

@@ -63,13 +63,40 @@ import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, btwAskedSchema, btwCancelle
 import { SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changesPageSchema, type ChangeDiff, type ChangesPage, type ChangesRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
 import type { Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
+import {
+  NATIVE_QUESTION,
+  PERMISSION_RESOLVED,
+  QUEUE_CHANGED,
+  QUEUE_LIST,
+  QUESTION_RESOLVED,
+  SESSION_BOUNDARY,
+  SESSION_CANCEL,
+  boundarySchema,
+  cancelOutcome,
+  nativeQuestionSchema,
+  ownerQueueChangedSchema,
+  ownerQueueSchema,
+  permissionResolvedSchema,
+  queueMutationSchema,
+  questionReply,
+  questionResolvedSchema,
+  runIdOf,
+  type Boundary,
+  type CancelOutcome,
+  type NativeAnswer,
+  type OwnerQueue,
+  type OwnerQueueChange,
+  type QueueMutation,
+  type QuestionResolved,
+} from "@/acp/controls"
 
 const CLIENT_NAME = "caudra-web"
 const CLIENT_TITLE = "Caudra web"
 const renamedSchema = z.object({ sessionId: z.string(), title: z.string() })
 const renameResultSchema = z.object({ title: z.string() })
-const forkedSchema = z.object({ sessionId: z.string() })
+const forkedSchema = z.object({ sessionId: z.string(), _meta: z.unknown().optional() })
 const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.literal("paused"), message: z.string() })
+const runSeenSchema = z.looseObject({ sessionId: z.string(), runId: z.number().int().nonnegative().nullish() })
 const CLIENT_VERSION = "0"
 
 /** What the agent tells the page, each call one frame in arrival order. */
@@ -99,9 +126,20 @@ export interface AcpEvents {
   /** A run started, so what a restart cut off no longer describes the
    * session. */
   interruptionEnded: (sessionId: string) => void
+  /** The owner replaced the conversation, so the session loads again
+   * before any more control. */
+  boundary?: (notice: Boundary) => void
+  /** The run the session's latest update or event came from. */
+  runSeen?: (sessionId: string, runId: number) => void
+  /** A `_caudra/event` the structured stream does not render, such as a
+   * workflow, goal, or autopilot change. */
+  runtime?: (sessionId: string, event: unknown) => void
+  ownerQueue?: (sessionId: string, queue: OwnerQueue) => void
+  questionResolved?: (resolved: QuestionResolved) => void
+  permissionResolved?: (resolved: Omit<QuestionResolved, "status">) => void
 }
 
-export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
+export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse | NativeAnswer
 
 /** The requests the chat sends over one socket. */
 export interface AcpChannel {
@@ -109,8 +147,16 @@ export interface AcpChannel {
   guideTask: (sessionId: string, taskId: string, message: string, interrupt: boolean) => Promise<Guidance>
   taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition) => Promise<TranscriptPage>
   listQueue: (sessionId: string) => Promise<QueueItem[]>
-  btwAsk: (sessionId: string, question: string, newThread: boolean) => Promise<string>
-  btwCancel: (sessionId: string) => Promise<boolean>
+  /** The owner's queue of a session with `queue/lanes`. */
+  ownerQueue: (sessionId: string) => Promise<OwnerQueue>
+  /** Changes the owner's queue as listed at `revision`. */
+  changeOwnerQueue: (sessionId: string, revision: number, change: OwnerQueueChange) => Promise<QueueMutation>
+  /** Sends a native control request about `sessionId`. */
+  control: (sessionId: string, method: string, params: Record<string, unknown>) => Promise<unknown>
+  /** Cancels run `runId`, or the current run without one. */
+  cancelRun: (sessionId: string, runId: number | null) => Promise<CancelOutcome | null>
+  btwAsk: (sessionId: string, question: string, newThread: boolean, taskId?: string) => Promise<string>
+  btwCancel: (sessionId: string, runId?: number) => Promise<boolean>
   sessionChanges: (sessionId: string, request: ChangesRequest) => Promise<ChangesPage>
   changeDiff: (sessionId: string, messageId: string, path: string) => Promise<ChangeDiff>
   mcpResources: (sessionId: string) => Promise<McpResources>
@@ -119,7 +165,7 @@ export interface AcpChannel {
   favoriteModel: (modelId: string, favorite: boolean) => Promise<ModelCatalog | null>
   rewind: (sessionId: string, messageId: string) => Promise<ContentBlock[]>
   retry: (sessionId: string) => Promise<unknown>
-  forkSession: (params: ForkParams) => Promise<{ sessionId: string }>
+  forkSession: (params: ForkParams) => Promise<{ sessionId: string; _meta?: unknown }>
   renameSession: (params: RenameParams) => Promise<{ title: string }>
   supportsSessionRename: () => boolean
   supportsSessionArrangement: () => boolean
@@ -162,14 +208,21 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   let features: string[] = []
   const app = client({ name: CLIENT_NAME })
     .onNotification("_caudra/event", identity, ({ params }) => {
+      const seen = runSeenSchema.safeParse(params)
+      if (seen.success && seen.data.runId != null) events.runSeen?.(seen.data.sessionId, seen.data.runId)
       const parsed = structuredEventNotificationSchema.safeParse(params)
       if (parsed.success) events.structured?.(parsed.data)
+      else if (seen.success) events.runtime?.(seen.data.sessionId, seen.data.event)
     })
     .onNotification(MODELS_CHANGED, identity, ({ params }) => {
       const catalog = readCatalog(params)
       if (catalog) events.models(catalog)
     })
-    .onNotification("session/update", ({ params }) => events.update(params))
+    .onNotification("session/update", ({ params }) => {
+      const runId = runIdOf(params._meta)
+      if (runId !== null) events.runSeen?.(params.sessionId, runId)
+      events.update(params)
+    })
     // SDK dispatch awaits each registered handler, so refusal must precede the re-sent ask handlers.
     .onNotification(REQUEST_REFUSED, identity, ({ params }) => {
       const parsed = refusedRequestSchema.safeParse(params)
@@ -229,7 +282,46 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       const sessionId = noticedSession(params)
       if (sessionId !== null) events.interruptionEnded(sessionId)
     })
-    .onNotification("_caudra/queue/changed", identity, ({ params }) => {
+    .onRequest(NATIVE_QUESTION, identity, ({ params, requestId, signal }) => {
+      const parsed = nativeQuestionSchema.safeParse(params)
+      if (!parsed.success) {
+        return new Promise<NativeAnswer>((resolve) => signal.addEventListener("abort", () => resolve(questionReply(null))))
+      }
+      const { sessionId, question, subagentId, _meta } = parsed.data
+      return events.ask(
+        sessionId,
+        {
+          kind: "question",
+          requestId,
+          nativeId: question.request_id,
+          message: question.source?.message ?? question.questions[0]?.question ?? "",
+          questions: question.questions,
+          source: question.source ?? null,
+          subagentId: subagentId ?? null,
+          replaced: isReplaced(_meta),
+        },
+        signal
+      )
+    })
+    .onNotification(QUESTION_RESOLVED, identity, ({ params }) => {
+      const parsed = questionResolvedSchema.safeParse(params)
+      if (parsed.success) events.questionResolved?.(parsed.data)
+    })
+    .onNotification(PERMISSION_RESOLVED, identity, ({ params }) => {
+      const parsed = permissionResolvedSchema.safeParse(params)
+      if (parsed.success) events.permissionResolved?.(parsed.data)
+    })
+    .onNotification(SESSION_BOUNDARY, identity, ({ params }) => {
+      const parsed = boundarySchema.safeParse(params)
+      if (parsed.success) events.boundary?.(parsed.data)
+    })
+    .onNotification(QUEUE_CHANGED, identity, ({ params }) => {
+      const owner = ownerQueueChangedSchema.safeParse(params)
+      if (owner.success) {
+        const { sessionId, ...queue } = owner.data
+        events.ownerQueue?.(sessionId, queue)
+        return
+      }
       const parsed = queueChangedSchema.safeParse(params)
       if (parsed.success) events.queueChanged?.(parsed.data.sessionId, parsed.data.items)
     })
@@ -271,10 +363,17 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     taskTranscript: async (sessionId, taskId, cursor) =>
       taskTranscriptResultSchema.parse(await agent.request("_caudra/task/transcript", { sessionId, taskId, ...(cursor === "end" ? { from: "end" } : { cursor }) })),
     listQueue: async (sessionId) =>
-      queueSchema.parse(await agent.request("_caudra/queue/list", { sessionId })).items,
-    btwAsk: async (sessionId, question, newThread) =>
-      btwAskedSchema.parse(await agent.request(BTW_ASK, { sessionId, question, ...(newThread ? { newThread } : {}) })).asideId,
-    btwCancel: async (sessionId) => btwCancelledSchema.parse(await agent.request(BTW_CANCEL, { sessionId })).cancelled,
+      queueSchema.parse(await agent.request(QUEUE_LIST, { sessionId })).items,
+    ownerQueue: async (sessionId) => ownerQueueSchema.parse(await agent.request(QUEUE_LIST, { sessionId })),
+    changeOwnerQueue: async (sessionId, expectedRevision, { kind, ...change }) =>
+      queueMutationSchema.parse(await agent.request(`_caudra/queue/${kind}`, { sessionId, expectedRevision, ...change })),
+    control: (sessionId, method, params) => agent.request(method, { sessionId, ...params }),
+    cancelRun: async (sessionId, runId) =>
+      cancelOutcome(await agent.request(SESSION_CANCEL, { sessionId, ...(runId === null ? {} : { _meta: { caudra: { runId } } }) })),
+    btwAsk: async (sessionId, question, newThread, taskId) =>
+      btwAskedSchema.parse(await agent.request(BTW_ASK, { sessionId, question, ...(newThread ? { newThread } : {}), ...(taskId === undefined ? {} : { taskId }) })).asideId,
+    btwCancel: async (sessionId, runId) =>
+      btwCancelledSchema.parse(await agent.request(BTW_CANCEL, { sessionId, ...(runId === undefined ? {} : { runId }) })).cancelled,
     sessionChanges: async (sessionId, request) =>
       changesPageSchema.parse(await agent.request(SESSION_CHANGES, { sessionId, ...request })),
     changeDiff: async (sessionId, messageId, path) =>

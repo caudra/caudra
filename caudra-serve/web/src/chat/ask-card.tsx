@@ -4,6 +4,7 @@ import { useMemo, useState, type FormEvent, type ReactNode } from "react"
 import type { AskAnswer } from "@/acp/connection"
 import { brief } from "@/chat/budget"
 import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
+import { QuestionCard } from "@/chat/question-card"
 import { BoundedText, commandOf, Diff, ToolContent } from "@/chat/tool-card"
 import type { Ask, RequestId } from "@/chat/types"
 import { Button } from "@/components/ui/button"
@@ -254,5 +255,12 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
 /** A question the agent waits on: a tool to allow, or a form to fill. */
 export function AskCard({ ask }: { ask: Ask }) {
   const answer = useApp((state) => state.answer)
-  return ask.kind === "permission" ? <PermissionCard ask={ask} answer={answer} /> : <FormCard ask={ask} answer={answer} />
+  switch (ask.kind) {
+    case "permission":
+      return <PermissionCard ask={ask} answer={answer} />
+    case "form":
+      return <FormCard ask={ask} answer={answer} />
+    case "question":
+      return <QuestionCard ask={ask} answer={answer} />
+  }
 }

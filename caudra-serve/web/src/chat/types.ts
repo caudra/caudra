@@ -12,6 +12,7 @@ import type {
   ToolKind,
 } from "@agentclientprotocol/sdk"
 
+import type { AskedQuestion, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 import type { StructuredTool, StructuredEvent, StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
@@ -90,6 +91,19 @@ export type Ask =
       message: string
       schema: ElicitationSchema
       /** It stands in for a form too long to show, so it can only be declined. */
+      replaced?: boolean
+    }
+  | {
+      /** A shared native session's question, which every attached client
+       * shows and the first answer settles. */
+      kind: "question"
+      requestId: RequestId
+      /** The owner's id for it, which its resolution names. */
+      nativeId: string
+      message: string
+      questions: AskedQuestion[]
+      source: QuestionSource | null
+      subagentId: string | null
       replaced?: boolean
     }
 

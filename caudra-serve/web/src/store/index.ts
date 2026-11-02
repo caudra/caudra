@@ -7,6 +7,7 @@ import { createBrowserSlice, type BrowserState } from "@/store/browser"
 import { createBtwSlice, type BtwState } from "@/store/btw"
 import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
+import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
@@ -20,6 +21,7 @@ export * from "@/store/browser"
 export * from "@/store/btw"
 export * from "@/store/changes"
 export * from "@/store/composer"
+export * from "@/store/controls"
 export * from "@/store/devices"
 export * from "@/store/nodes"
 export * from "@/store/projects"
@@ -37,6 +39,7 @@ export type AppState = ShellState &
   BtwState &
   ChangesState &
   ComposerState &
+  ControlsState &
   ChatState &
   SessionsState &
   ProjectsState &
@@ -55,6 +58,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createChangesSlice()(...slice),
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage)(...slice),
+    ...createControlsSlice()(...slice),
     ...createSessionsSlice(deps.fetch, deps.storage)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice(deps)(...slice),
