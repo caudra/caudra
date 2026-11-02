@@ -145,6 +145,9 @@ export interface ChatState {
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
   retryPrompt: (sessionId: string) => Promise<void>
+  /** Forks `id`, before `messageId` if given, and opens the child, which
+   * loads before it takes prompts. The draft the owner handed it goes in its
+   * composer, and its warning shows there. */
   forkSession: (id: string, messageId?: string) => Promise<void>
   renameOpenSession: (params: RenameParams) => Promise<{ title: string }>
   canRenameSession: () => boolean
@@ -1128,6 +1131,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const through = await connect(target)
         const cwd = get().sessions[id]?.cwd ?? (await link(target).api.directory(id)).cwd
         const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(messageId ? { messageId } : {}) })
+        get().receiveFork(forked.sessionId, forked._meta)
         get().open({ id: forked.sessionId, cwd, title: get().sessions[id]?.title ?? null, ...target })
         void get().refreshSessions()
       },

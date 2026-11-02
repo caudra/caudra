@@ -4,14 +4,17 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED } from "@/acp/btw"
 import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT, WORKFLOW_CONTROL } from "@/acp/controls"
+import { fromText, PromptAttribution } from "@/composer/prompt-actions"
 import { SessionControls } from "@/controls/button"
 import ControlsPanel from "@/controls/panel"
+import { ForkWarning } from "@/sessions/fork-button"
 import { StoreContext, type AppStore } from "@/store"
 import {
   ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF,
   HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES,
   listing,
   opened,
+  PHONE,
   SESSION,
   until,
 } from "@/test/owner-agent"
@@ -35,6 +38,12 @@ const AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER = {
   asked: { asideId: String(RUN_ID), runId: RUN_ID },
   ended: { sessionId: SESSION, asideId: String(RUN_ID), outcome: "answered", answer: ANSWER },
 }
+const SESSION_FORK = "session/fork"
+const SESSION_LOAD = "session/load"
+const CHILD = "child-1"
+const FORK_DRAFT = "try the release again"
+const FORK_WARNING = "The child shares the working tree with its parent."
+const FORK_ADOPTED_OFFER = { draft: [{ type: "text", text: FORK_DRAFT }], warning: FORK_WARNING, loadRequired: true }
 const TUI_ONLY_SECTIONS = ["Goal", "Model and effort", "Undo the last revert"]
 const ADOPTED_SECTIONS = [...TUI_ONLY_SECTIONS, "Engage autopilot", "Workflows", "Automations"]
 
@@ -100,6 +109,35 @@ test("a live switch keeps the task it targets", async () => {
   await store.getState().liveSwitch(SESSION, { taskId: TASK_ID, model: MODEL })
 
   expect(agent.requests(LIVE_SWITCH)).toEqual([{ sessionId: SESSION, taskId: TASK_ID, model: MODEL }])
+})
+
+test("a native fork opens and loads its child, with the owner's draft in its composer and its warning shown", async () => {
+  const [store, agent] = await adopted()
+  agent.answers[SESSION_FORK] = { sessionId: CHILD, _meta: { caudra: { features: ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF, fork: FORK_ADOPTED_OFFER } } }
+
+  await store.getState().forkSession(SESSION)
+  await until(() => store.getState().sessions[CHILD]?.readiness === "ready")
+
+  expect(store.getState().activeSessionId).toBe(CHILD)
+  expect(agent.requests(SESSION_LOAD)).toContainEqual(expect.objectContaining({ sessionId: CHILD }))
+  expect(store.getState().drafts[CHILD]?.text).toBe(FORK_DRAFT)
+  expect(rendered(store, createElement(ForkWarning, { sessionId: CHILD }))).toContain(FORK_WARNING)
+})
+
+test("a prompt another controller sent shows who sent it", async () => {
+  const [store, agent] = await adopted()
+
+  agent.push({
+    method: "session/update",
+    params: {
+      sessionId: SESSION,
+      update: { sessionUpdate: "user_message_chunk", messageId: PROMPT_ID, content: { type: "text", text: QUESTION } },
+      _meta: { caudra: { controller: { id: "c1", label: PHONE } } },
+    },
+  })
+  await until(() => store.getState().attributions[SESSION] !== undefined)
+
+  expect(rendered(store, createElement(PromptAttribution, { sessionId: SESSION, messageKey: `user:${PROMPT_ID}` }))).toContain(fromText(PHONE))
 })
 
 test("a side question about a task names its run when stopped and shows the final answer", async () => {

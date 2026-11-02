@@ -10,6 +10,23 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } 
 import { chatOpenFor, sessionFeatures, StoreContext, useApp, withheld } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 
+const USER_KEY = "user:"
+
+export function fromText(label: string): string {
+  return `From ${label}`
+}
+
+/** Who sent this prompt, when another controller of the session sent it. */
+export function PromptAttribution({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
+  const label = useApp((state) => state.attributions[sessionId]?.[messageKey.slice(USER_KEY.length)])
+  if (label === undefined || !messageKey.startsWith(USER_KEY)) return null
+  return (
+    <p className="text-xs text-muted-foreground" data-testid="prompt-from">
+      {fromText(label)}
+    </p>
+  )
+}
+
 export function EditPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
   const store = useContext(StoreContext)!
   const rewind = useApp((state) => state.rewindPrompt)
@@ -87,7 +104,7 @@ export function RevertPromptAction({ sessionId, messageKey }: { sessionId: strin
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState<RestoreMode>("both")
   const { said, pending, run } = useControl()
-  if (!supported || !messageKey.startsWith("user:")) return null
+  if (!supported || !messageKey.startsWith(USER_KEY)) return null
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -116,7 +133,7 @@ export function RevertPromptAction({ sessionId, messageKey }: { sessionId: strin
           <Button
             className="min-h-11"
             disabled={pending || !ready}
-            onClick={() => void run(() => revert(sessionId, messageKey.slice("user:".length), mode))}
+            onClick={() => void run(() => revert(sessionId, messageKey.slice(USER_KEY.length), mode))}
           >
             Revert
           </Button>
