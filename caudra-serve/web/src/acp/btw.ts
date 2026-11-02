@@ -12,7 +12,8 @@ export const btwAskSchema = z.object({
   question: z.string(),
   newThread: z.boolean().optional()
 })
-export const btwAskedSchema = z.object({ asideId: z.string() })
+/** A native owner names the run answering, which a stop must name. */
+export const btwAskedSchema = z.object({ asideId: z.string(), runId: z.number().int().nonnegative().optional() })
 export const btwCancelledSchema = z.object({ cancelled: z.boolean() })
 const toolStatusSchema = z.enum(["running", "completed", "failed"])
 export const btwUpdateSchema = z.discriminatedUnion("type", [
@@ -37,3 +38,4 @@ export const btwEndedSchema = z.object({
 export type BtwToolStatus = z.infer<typeof toolStatusSchema>
 export type BtwUpdate = z.infer<typeof btwUpdateSchema>
 export type BtwEnded = z.infer<typeof btwEndedSchema>
+export type BtwAsked = z.infer<typeof btwAskedSchema>

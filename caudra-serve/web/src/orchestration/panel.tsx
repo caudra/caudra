@@ -3,6 +3,7 @@ import { useCallback, useMemo, useState } from "react"
 import { BoundedText } from "@/chat/tool-card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { TaskControls } from "@/controls/task-controls"
 import { usePanel } from "@/router"
 import { chatConnectionOf, sessionFeatures, sessionNode, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
@@ -357,6 +358,9 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                       Update the server to guide or replace subagent turns.
                     </p>
                   ))}
+                {selected.kind === "agent" && (
+                  <TaskControls sessionId={sessionId} taskId={selected.task_id} ready={!readOnly && !error} />
+                )}
                 {selected.kind === "agent" &&
                   (features.includes(TRANSCRIPT_FEATURE) ? (
                     <Transcript

@@ -1,0 +1,122 @@
+import { expect, test } from "bun:test"
+import { createElement, type ReactElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+
+import { BTW_ASK, BTW_CANCEL, BTW_ENDED } from "@/acp/btw"
+import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT, WORKFLOW_CONTROL } from "@/acp/controls"
+import { SessionControls } from "@/controls/button"
+import ControlsPanel from "@/controls/panel"
+import { StoreContext, type AppStore } from "@/store"
+import {
+  ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF,
+  HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES,
+  listing,
+  opened,
+  SESSION,
+  until,
+} from "@/test/owner-agent"
+
+const WORKFLOW_RUN = "run-1"
+const TASK_ID = "native-task"
+const RUN_ID = 17
+const MODEL = "anthropic/claude-sonnet"
+const QUESTION = "what does the retry loop back off to?"
+const ANSWER = "Thirty seconds, doubling from one."
+const PROMPT_ID = "m4"
+const INTERNAL_ERROR = -32603
+const UNKNOWN_RUN = `unknown workflow run "${WORKFLOW_RUN}"`
+const WORKFLOW_ERRORS_KEEP_THEIR_TYPED_DETAIL = {
+  code: INTERNAL_ERROR,
+  message: UNKNOWN_RUN,
+  data: { error: { kind: "unknown_run", detail: { run_id: WORKFLOW_RUN } } },
+}
+const REFUSED_GOALS_KEEP_THE_OWNERS_REASON = { status: "refused", reason: "held", detail: null }
+const AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER = {
+  asked: { asideId: String(RUN_ID), runId: RUN_ID },
+  ended: { sessionId: SESSION, asideId: String(RUN_ID), outcome: "answered", answer: ANSWER },
+}
+const TUI_ONLY_SECTIONS = ["Goal", "Model and effort", "Undo the last revert"]
+const ADOPTED_SECTIONS = [...TUI_ONLY_SECTIONS, "Engage autopilot", "Workflows", "Automations"]
+
+function adopted() {
+  return opened(listing(ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF))
+}
+
+function rendered(store: AppStore, element: ReactElement): string {
+  store.getInitialState = store.getState
+  return renderToStaticMarkup(createElement(StoreContext.Provider, { value: store }, element))
+}
+
+test("a headless session offers no session controls", async () => {
+  const [store] = await opened(listing(HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES))
+
+  expect(rendered(store, createElement(SessionControls, { sessionId: SESSION }))).toBe("")
+  const panel = rendered(store, createElement(ControlsPanel, { sessionId: SESSION, close: () => undefined }))
+  for (const section of ADOPTED_SECTIONS) expect(panel).not.toContain(section)
+})
+
+test("an adopted session offers each control it lists, and retry only while a retry waits", async () => {
+  const [store, agent] = await adopted()
+  const panel = () => rendered(store, createElement(ControlsPanel, { sessionId: SESSION, close: () => undefined }))
+
+  for (const section of ADOPTED_SECTIONS) expect(panel()).toContain(section)
+  expect(panel()).not.toContain("Retry now")
+  agent.push({ method: "_caudra/event", params: { sessionId: SESSION, event: { type: "retry", attempt: 2, message: "overloaded", delay_ms: 4000 } } })
+  await until(() => store.getState().sessionControls[SESSION]?.runtime.retry !== null)
+
+  expect(panel()).toContain("Attempt 2 failed: overloaded. Trying again in 4s.")
+})
+
+test("a workflow control the owner refuses fails with the owner's words", async () => {
+  const [store, agent] = await adopted()
+  agent.refusals[WORKFLOW_CONTROL] = WORKFLOW_ERRORS_KEEP_THEIR_TYPED_DETAIL
+
+  const cancelled = store.getState().workflowControl(SESSION, { action: "cancel", runId: WORKFLOW_RUN })
+
+  await expect(cancelled).rejects.toThrow(UNKNOWN_RUN)
+  expect(agent.requests(WORKFLOW_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "cancel", runId: WORKFLOW_RUN } }])
+})
+
+test("a goal the owner refuses says why", async () => {
+  const [store, agent] = await adopted()
+  agent.answers[GOAL_CONTROL] = REFUSED_GOALS_KEEP_THE_OWNERS_REASON
+
+  expect(await store.getState().setGoal(SESSION, "ship it")).toBe("Goal refused: prompts are held.")
+  expect(agent.requests(GOAL_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "set", condition: "ship it" } }])
+})
+
+test("a revert names the prompt and the restore mode, and a TUI preview says nothing changed", async () => {
+  const [store, agent] = await adopted()
+  agent.answers[SESSION_REVERT] = { status: "preview" }
+
+  expect(await store.getState().revert(SESSION, PROMPT_ID, "files")).toBe("The TUI shows a preview of the revert. Nothing changed yet.")
+  expect(agent.requests(SESSION_REVERT)).toEqual([{ sessionId: SESSION, itemId: PROMPT_ID, mode: "files" }])
+})
+
+test("a live switch keeps the task it targets", async () => {
+  const [store, agent] = await adopted()
+  agent.answers[LIVE_SWITCH] = {}
+
+  await store.getState().liveSwitch(SESSION, { taskId: TASK_ID, model: MODEL })
+
+  expect(agent.requests(LIVE_SWITCH)).toEqual([{ sessionId: SESSION, taskId: TASK_ID, model: MODEL }])
+})
+
+test("a side question about a task names its run when stopped and shows the final answer", async () => {
+  const [store, agent] = await adopted()
+  agent.answers[BTW_ASK] = AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER.asked
+  agent.answers[BTW_CANCEL] = { cancelled: false }
+
+  await store.getState().askBtw(SESSION, QUESTION, TASK_ID)
+  await store.getState().stopBtw(SESSION)
+  agent.push({ method: BTW_ENDED, params: AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER.ended })
+  await until(() => store.getState().btwThreads[SESSION]?.exchanges[0]?.outcome === "answered")
+
+  expect(agent.requests(BTW_ASK)).toEqual([{ sessionId: SESSION, question: QUESTION, taskId: TASK_ID }])
+  expect(agent.requests(BTW_CANCEL)).toEqual([{ sessionId: SESSION, runId: RUN_ID }])
+  expect(store.getState().btwThreads[SESSION].exchanges[0]).toMatchObject({
+    taskId: TASK_ID,
+    runId: RUN_ID,
+    steps: [{ type: "text", text: ANSWER }],
+  })
+})

@@ -2,9 +2,13 @@ import { useContext, useState } from "react"
 import { toast } from "sonner"
 
 import { NEWER_SERVER, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
+import { REVERT_FEATURE } from "@/acp/controls"
+import { RESTORE_MODES } from "@/controls/model"
+import { SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { chatOpenFor, sessionFeatures, StoreContext, useApp, withheld } from "@/store"
+import type { RestoreMode } from "@/store/controls"
 
 export function EditPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
   const store = useContext(StoreContext)!
@@ -67,6 +71,54 @@ export function EditPromptAction({ sessionId, messageKey }: { sessionId: string;
             }}
           >
             Edit prompt
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** Reverts the session to before this prompt, in the restore mode picked:
+ * the conversation, the files, or both, as the TUI's revert does. */
+export function RevertPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
+  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(REVERT_FEATURE))
+  const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
+  const revert = useApp((state) => state.revert)
+  const [open, setOpen] = useState(false)
+  const [mode, setMode] = useState<RestoreMode>("both")
+  const { said, pending, run } = useControl()
+  if (!supported || !messageKey.startsWith("user:")) return null
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button size="sm" variant="ghost" className="mt-1 min-h-11 px-2 text-xs text-muted-foreground" disabled={!ready}>
+          Revert
+        </Button>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogTitle>Revert to before this prompt?</DialogTitle>
+        <DialogDescription>
+          This restores the conversation, the files, or both to how they were before this prompt, in every tab. Controls
+          can undo it.
+        </DialogDescription>
+        <select className={SELECT_STYLE} aria-label="Restore" value={mode} onChange={(event) => setMode(event.target.value as RestoreMode)}>
+          {Object.entries(RESTORE_MODES).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <SaidLine said={said} />
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" className="min-h-11" disabled={pending} onClick={() => setOpen(false)}>
+            Close
+          </Button>
+          <Button
+            className="min-h-11"
+            disabled={pending || !ready}
+            onClick={() => void run(() => revert(sessionId, messageKey.slice("user:".length), mode))}
+          >
+            Revert
           </Button>
         </div>
       </DialogContent>

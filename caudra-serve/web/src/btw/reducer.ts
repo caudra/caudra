@@ -10,6 +10,10 @@ export interface BtwExchange {
   /** `null` for a question another tab asked. */
   question: string | null
   asideId: string | null
+  /** The native run answering, which a stop names. */
+  runId?: number
+  /** The task it asks about, or none for the conversation. */
+  taskId?: string
   steps: BtwStep[]
   outcome: "pending" | BtwEnded["outcome"]
   error?: string
@@ -22,8 +26,8 @@ export interface BtwThread {
 }
 
 export type BtwAction =
-  | { type: "asked"; key: string; question: string }
-  | { type: "accepted"; key: string; asideId: string }
+  | { type: "asked"; key: string; question: string; taskId?: string }
+  | { type: "accepted"; key: string; asideId: string; runId?: number }
   | { type: "refused"; key: string; error: string }
   | { type: "update"; update: BtwUpdate }
   | { type: "ended"; ended: BtwEnded }
@@ -35,6 +39,11 @@ export const EMPTY_THREAD: BtwThread = { exchanges: [], fresh: false }
 
 export function btwRunning(thread: BtwThread): boolean {
   return thread.exchanges.some((exchange) => exchange.outcome === "pending")
+}
+
+/** The native run a stop names: the one still answering, if its owner named it. */
+export function btwRunId(thread: BtwThread): number | undefined {
+  return thread.exchanges.findLast((exchange) => exchange.outcome === "pending")?.runId
 }
 
 function foreign(asideId: string): BtwExchange {
@@ -84,6 +93,7 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
             key: action.key,
             question: action.question,
             asideId: null,
+            ...(action.taskId === undefined ? {} : { taskId: action.taskId }),
             steps: [],
             outcome: "pending"
           }
@@ -101,6 +111,7 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
               ? {
                   ...exchange,
                   asideId: action.asideId,
+                  ...(action.runId === undefined ? {} : { runId: action.runId }),
                   steps: early?.steps ?? [],
                   outcome: early?.outcome ?? "pending",
                   error: early?.error

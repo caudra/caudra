@@ -2,6 +2,7 @@ import { XIcon } from "lucide-react"
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
+import { BTW_TASKS_FEATURE } from "@/acp/controls"
 import {
   BTW_STOPPED,
   btwRunning,
@@ -16,7 +17,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { usePhoneLayout } from "@/hooks/use-mobile"
-import { chatOpenFor, useApp } from "@/store"
+import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 
 const NEAR_END_PX = 80
 
@@ -46,6 +47,11 @@ function Exchange({ exchange }: { exchange: BtwExchange }) {
       <p className="ml-auto w-fit max-w-[90%] rounded-lg bg-muted px-3 py-2 whitespace-pre-wrap">
         {exchange.question ?? <span className="text-muted-foreground">{OTHER_TAB_QUESTION}</span>}
       </p>
+      {exchange.taskId !== undefined && (
+        <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-task">
+          About task {exchange.taskId}
+        </p>
+      )}
       {exchange.steps.map((step, index) => (
         <Step key={index} step={step} stepKey={`${exchange.key}:${index}`} />
       ))}
@@ -73,7 +79,8 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const thread = useApp((state) => state.btwThreads[sessionId] ?? EMPTY_THREAD)
   const askBtw = useApp((state) => state.askBtw)
-  const btwCancel = useApp((state) => state.btwCancel)
+  const stopBtw = useApp((state) => state.stopBtw)
+  const native = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_TASKS_FEATURE))
   const receiveBtw = useApp((state) => state.receiveBtw)
   const ready = useApp(
     (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
@@ -187,22 +194,24 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           data-testid="btw-input"
         />
         <div className="flex flex-wrap justify-end gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            className="min-h-11"
-            disabled={running || thread.exchanges.length === 0}
-            onClick={() => receiveBtw(sessionId, { type: "new-thread" })}
-          >
-            New thread
-          </Button>
+          {!native && (
+            <Button
+              type="button"
+              variant="ghost"
+              className="min-h-11"
+              disabled={running || thread.exchanges.length === 0}
+              onClick={() => receiveBtw(sessionId, { type: "new-thread" })}
+            >
+              New thread
+            </Button>
+          )}
           {running && (
             <Button
               type="button"
               variant="outline"
               className="min-h-11"
               onClick={() =>
-                void btwCancel(sessionId).catch((error: unknown) =>
+                void stopBtw(sessionId).catch((error: unknown) =>
                   toast.error(
                     error instanceof Error ? error.message : "Could not stop the side question."
                   )

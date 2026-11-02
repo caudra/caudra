@@ -1,41 +1,31 @@
 import { expect, test } from "bun:test"
-import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import {
-  CANCEL_FEATURE,
   CANCEL_IDLE_TEXT,
   CANCEL_STALE_TEXT,
-  COMPACT_FEATURE,
   COMPACT_PROMPT,
   NATIVE_QUESTION,
   QUESTION_RESOLVED,
   QUEUE_CHANGED,
   QUEUE_EDITING_TEXT,
   QUEUE_LANES_FEATURE,
-  QUEUE_LIST,
   QUEUE_STALE_TEXT,
   SESSION_BOUNDARY,
   SESSION_CANCEL,
   questionReply,
 } from "@/acp/controls"
-import type { AcpSocket } from "@/acp/socket"
 import { EDITING_TEXT } from "@/composer/lanes"
 import { OwnerQueue } from "@/composer/owner-queue"
-import { controlsOf, createAppStore, sessionFeatures, StoreContext, type AppStore } from "@/store"
+import { controlsOf, sessionFeatures, StoreContext } from "@/store"
+import { adoptedListing, FEATURES, notices, opened, OwnerAgent, PHONE, REVISION, SESSION, until } from "@/test/owner-agent"
 
-const SESSION = "s1"
-const DIR = "/proj"
 const RUN = 7
 const NEXT_RUN = 8
-const REVISION = 3
-const FEATURES = [QUEUE_LANES_FEATURE, CANCEL_FEATURE, COMPACT_FEATURE]
 const QUEUE_MOVE = "_caudra/queue/move"
 const QUESTION_ID = "q-1"
 const ASKED = 41
-const PHONE = "Phone"
-const SETTLE_TIMEOUT_MS = 2000
 const PLAIN_CANCEL = "session/cancel"
 const HALF_WRITTEN = "half written"
 const CANCEL_REQUEST = "$/cancel_request"
@@ -44,82 +34,6 @@ const CLOSED_UNANSWERED = "Question closed without an answer."
 const CANCELLATION_REPORTS_THE_OWNER_RECEIPT_AS_SUCCESS = {
   stale: { status: "stale", currentRunId: NEXT_RUN },
   idle: { status: "idle" },
-}
-
-type Request = { id?: number | string; method: string; params: Record<string, unknown> }
-
-function adoptedListing(revision: number) {
-  return {
-    revision,
-    delivery: "separate",
-    items: [{ id: 1, messageId: "m1", lane: "queue", controller: { id: "c1", label: PHONE }, summary: "next", editing: false }],
-  }
-}
-
-/** An adopted owner's server, which answers each control as `answers` says. */
-class OwnerAgent {
-  received: Request[] = []
-  replies: AnyMessage[] = []
-  answers: Record<string, unknown> = {
-    initialize: { protocolVersion: PROTOCOL_VERSION, agentCapabilities: {} },
-    "session/new": { sessionId: SESSION, _meta: { caudra: { features: FEATURES } } },
-    "session/load": { _meta: { caudra: { features: FEATURES } } },
-    [QUEUE_LIST]: adoptedListing(REVISION),
-  }
-  private controller!: ReadableStreamDefaultController<AnyMessage>
-
-  socket(): AcpSocket {
-    const readable = new ReadableStream<AnyMessage>({ start: (opened) => void (this.controller = opened) })
-    const writable = new WritableStream<AnyMessage>({
-      write: (message) => {
-        if (!("method" in message)) {
-          this.replies.push(message)
-          return
-        }
-        const request = message as Request
-        this.received.push(request)
-        if ("id" in message && request.method in this.answers) {
-          this.controller.enqueue({ jsonrpc: "2.0", id: message.id, result: this.answers[request.method] } as AnyMessage)
-        }
-      },
-    })
-    return { stream: { readable, writable }, closed: new Promise(() => undefined), close: () => undefined }
-  }
-
-  push(message: Record<string, unknown>) {
-    this.controller.enqueue({ jsonrpc: "2.0", ...message } as AnyMessage)
-  }
-
-  requests(method: string): Record<string, unknown>[] {
-    return this.received.filter((request) => request.method === method).map((request) => request.params)
-  }
-}
-
-async function until(check: () => boolean) {
-  const deadline = Date.now() + SETTLE_TIMEOUT_MS
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error("timed out")
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  }
-}
-
-async function opened(agent = new OwnerAgent()): Promise<[AppStore, OwnerAgent]> {
-  const store = createAppStore({
-    fetch: async () => Response.json({ ticket: "ticket" }),
-    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
-    openSocket: async () => agent.socket(),
-    route: { read: () => null, write: () => undefined },
-    schedule: (flush) => queueMicrotask(flush),
-    newPromptId: () => crypto.randomUUID(),
-    setTimeout: () => () => undefined,
-  })
-  await store.getState().newSession(DIR)
-  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
-  return [store, agent]
-}
-
-function notices(store: AppStore): string[] {
-  return store.getState().sessions[SESSION].items.flatMap((item) => (item.type === "notice" ? [item.text] : []))
 }
 
 test("a session's own controls stand in for what its server lists", async () => {

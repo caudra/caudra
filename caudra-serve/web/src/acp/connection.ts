@@ -59,7 +59,7 @@ import { outputPageSchema, structuredEventNotificationSchema, type OutputPage, t
 import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 import { taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
-import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwUpdateSchema, type BtwEnded, type BtwUpdate } from "@/acp/btw"
+import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwUpdate } from "@/acp/btw"
 import { SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changesPageSchema, type ChangeDiff, type ChangesPage, type ChangesRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
 import type { Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
@@ -156,7 +156,8 @@ export interface AcpChannel {
   control: (sessionId: string, method: string, params: Record<string, unknown>) => Promise<unknown>
   /** Cancels run `runId`, or the current run without one. */
   cancelRun: (sessionId: string, runId: number | null) => Promise<CancelOutcome | null>
-  btwAsk: (sessionId: string, question: string, newThread: boolean, taskId?: string) => Promise<string>
+  /** Asks a side question about the conversation, or about task `taskId`. */
+  btwAsk: (sessionId: string, question: string, newThread: boolean, taskId?: string) => Promise<BtwAsked>
   btwCancel: (sessionId: string, runId?: number) => Promise<boolean>
   sessionChanges: (sessionId: string, request: ChangesRequest) => Promise<ChangesPage>
   changeDiff: (sessionId: string, messageId: string, path: string) => Promise<ChangeDiff>
@@ -372,7 +373,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     cancelRun: async (sessionId, runId) =>
       cancelOutcome(await agent.request(SESSION_CANCEL, { sessionId, ...(runId === null ? {} : { _meta: { caudra: { runId } } }) })),
     btwAsk: async (sessionId, question, newThread, taskId) =>
-      btwAskedSchema.parse(await agent.request(BTW_ASK, { sessionId, question, ...(newThread ? { newThread } : {}), ...(taskId === undefined ? {} : { taskId }) })).asideId,
+      btwAskedSchema.parse(await agent.request(BTW_ASK, { sessionId, question, ...(newThread ? { newThread } : {}), ...(taskId === undefined ? {} : { taskId }) })),
     btwCancel: async (sessionId, runId) =>
       btwCancelledSchema.parse(await agent.request(BTW_CANCEL, { sessionId, ...(runId === undefined ? {} : { runId }) })).cancelled,
     sessionChanges: async (sessionId, request) =>

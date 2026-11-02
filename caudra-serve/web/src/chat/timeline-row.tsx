@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MediaRow } from "@/media/row"
 import { documentMedia, mediaKey } from "@/media/model"
-import { EditPromptAction, RetryPromptAction } from "@/composer/prompt-actions"
+import { EditPromptAction, RetryPromptAction, RevertPromptAction } from "@/composer/prompt-actions"
 import { ForkButton } from "@/sessions/fork-button"
 import { TaskLink } from "@/orchestration/task-link"
 
@@ -188,6 +188,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
           </Button>
           {item.role === "user" && sessionId && <EditPromptAction sessionId={sessionId} messageKey={item.key} />}
           {item.role === "user" && sessionId && <RetryPromptAction sessionId={sessionId} messageKey={item.key} />}
+          {item.role === "user" && sessionId && <RevertPromptAction sessionId={sessionId} messageKey={item.key} />}
           {item.role === "user" && <ForkButton messageKey={item.key} />}
         </article>
       )
