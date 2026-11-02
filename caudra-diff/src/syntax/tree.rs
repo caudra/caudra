@@ -342,15 +342,16 @@ fn inspect(tree: &ParsedTree, bytes: usize, budget: &mut Budget) -> Result<(), F
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+    use workcell_source_languages::Language;
 
     use super::Tree;
     use crate::syntax::{budget::Budget, language::Grammar};
 
     const TREE: &str = "normalization preserves syntax and literal contents, but excludes trivia";
 
-    #[test_case(Grammar::Rust, "fn f(){x();}", "fn f() {\n  x();\n}\n", true; "formatting")]
-    #[test_case(Grammar::Python, "if x:\n    a()\n    b()\n", "if x:\n    a()\nb()\n", false; "semantic indentation")]
-    #[test_case(Grammar::Python, "x = 'a b'\n", "x = 'a  b'\n", false; "literal whitespace")]
+    #[test_case(Grammar::Language(Language::Rust), "fn f(){x();}", "fn f() {\n  x();\n}\n", true; "formatting")]
+    #[test_case(Grammar::Language(Language::Python), "if x:\n    a()\n    b()\n", "if x:\n    a()\nb()\n", false; "semantic indentation")]
+    #[test_case(Grammar::Language(Language::Python), "x = 'a b'\n", "x = 'a  b'\n", false; "literal whitespace")]
     fn tree_identity(grammar: Grammar, before: &str, after: &str, expected: bool) {
         let budget = &mut Budget::deterministic();
         let before = Tree::parse(before, grammar, budget).unwrap();

@@ -1,0 +1,10 @@
+=== before
+fun describe(numbers: List<Int>): String {
+    val total = numbers.[-sum-]()
+    return "$total items"
+}
+=== after
+fun describe(numbers: List<Int>): String {
+    val total = numbers.{+count+}()
+    return "$total items"
+}

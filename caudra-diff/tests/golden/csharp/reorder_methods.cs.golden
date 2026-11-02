@@ -1,0 +1,42 @@
+=== before
+class Lines
+{
+<~    static bool IsBlank(string line)
+    {
+        return line.Trim().Length == 0;
+    }
+
+~>    static int Count(string text)
+    {
+        var total = 0;
+        foreach (var line in text.Split('\n'))
+        {
+            if (!IsBlank(line))
+            {
+                total++;
+            }
+        }
+        return total;
+    }
+}
+=== after
+class Lines
+{
+    static int Count(string text)
+    {
+        var total = 0;
+        foreach (var line in text.Split('\n'))
+        {
+            if (!IsBlank(line))
+            {
+                total++;
+            }
+        }
+        return total;
+    }
+<~
+    static bool IsBlank(string line)
+    {
+        return line.Trim().Length == 0;
+    }
+~>}

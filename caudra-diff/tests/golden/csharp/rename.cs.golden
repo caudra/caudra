@@ -1,0 +1,32 @@
+=== before
+class Tally
+{
+    static int Count(string[] words)
+    {
+        var [-total-] = 0;
+        foreach (var word in words)
+        {
+            if (word.Length > 0)
+            {
+                [-total-]++;
+            }
+        }
+        return [-total-];
+    }
+}
+=== after
+class Tally
+{
+    static int Count(string[] words)
+    {
+        var {+sum+} = 0;
+        foreach (var word in words)
+        {
+            if (word.Length > 0)
+            {
+                {+sum+}++;
+            }
+        }
+        return {+sum+};
+    }
+}

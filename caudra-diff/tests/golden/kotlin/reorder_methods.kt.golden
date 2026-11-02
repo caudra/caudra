@@ -1,0 +1,32 @@
+=== before
+class Lines {
+<~    fun isBlank(line: String): Boolean {
+        return line.trim().isEmpty()
+    }
+
+~>    fun count(text: String): Int {
+        var total = 0
+        for (line in text.lines()) {
+            if (!isBlank(line)) {
+                total++
+            }
+        }
+        return total
+    }
+}
+=== after
+class Lines {
+    fun count(text: String): Int {
+        var total = 0
+        for (line in text.lines()) {
+            if (!isBlank(line)) {
+                total++
+            }
+        }
+        return total
+    }
+<~
+    fun isBlank(line: String): Boolean {
+        return line.trim().isEmpty()
+    }
+~>}

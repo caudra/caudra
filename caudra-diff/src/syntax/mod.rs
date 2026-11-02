@@ -87,6 +87,7 @@ mod tests {
     use std::ops::Range;
 
     use test_case::test_case;
+    use workcell_source_languages::Language;
 
     use super::{Budget, Grammar, run};
     use crate::{ChangeKind, Diff, DiffLine, FallbackReason, SpanKind, emphasis_ranges, span_text};
@@ -126,23 +127,23 @@ mod tests {
             .collect()
     }
 
-    #[test_case(Grammar::Rust, "fn f() { let name = value; }\n", "fn f() { let title = value; }\n", &["name"], &["title"]; "rename")]
-    #[test_case(Grammar::Python, "sum(numbers)\n", "len(numbers)\n", &["sum"], &["len"]; "callee replacement")]
-    #[test_case(Grammar::TypeScript, "const n = sum(numbers);\n", "const n = len(numbers);\n", &["sum"], &["len"]; "typescript callee")]
+    #[test_case(Grammar::Language(Language::Rust), "fn f() { let name = value; }\n", "fn f() { let title = value; }\n", &["name"], &["title"]; "rename")]
+    #[test_case(Grammar::Language(Language::Python), "sum(numbers)\n", "len(numbers)\n", &["sum"], &["len"]; "callee replacement")]
+    #[test_case(Grammar::Language(Language::TypeScript), "const n = sum(numbers);\n", "const n = len(numbers);\n", &["sum"], &["len"]; "typescript callee")]
     #[test_case(Grammar::Tsx, "const a = <Box title=\"old\" />;\n", "const a = <Box title=\"new\" />;\n", &["old"], &["new"]; "tsx")]
-    #[test_case(Grammar::JavaScript, "const a = <Box title=\"old\" />;\n", "const a = <Box title=\"new\" />;\n", &["old"], &["new"]; "jsx in javascript")]
-    #[test_case(Grammar::Python, "\"\"\"A long documentation string with an old word.\"\"\"\n", "\"\"\"A long documentation string with an updated word.\"\"\"\n", &["old"], &["updated"]; "docstring word")]
+    #[test_case(Grammar::Language(Language::JavaScript), "const a = <Box title=\"old\" />;\n", "const a = <Box title=\"new\" />;\n", &["old"], &["new"]; "jsx in javascript")]
+    #[test_case(Grammar::Language(Language::Python), "\"\"\"A long documentation string with an old word.\"\"\"\n", "\"\"\"A long documentation string with an updated word.\"\"\"\n", &["old"], &["updated"]; "docstring word")]
     fn marks_only_edits(grammar: Grammar, before: &str, after: &str, old: &[&str], new: &[&str]) {
         let diff = syntax(grammar, before, after);
         assert_eq!(changed(&diff, false), old, "{CHANGED}: {diff:?}");
         assert_eq!(changed(&diff, true), new, "{CHANGED}: {diff:?}");
     }
 
-    #[test_case(Grammar::Rust, "const DOC: &str = r#\"\n", "\"#;\n", 0; "raw_string_start")]
-    #[test_case(Grammar::Rust, "const DOC: &str = r#\"\n", "\"#;\n", ATOM_LINES / 2; "raw_string_middle")]
-    #[test_case(Grammar::Rust, "const DOC: &str = r#\"\n", "\"#;\n", ATOM_LINES - 1; "raw_string_end")]
-    #[test_case(Grammar::Python, "\"\"\"\n", "\"\"\"\n", ATOM_LINES / 2; "docstring")]
-    #[test_case(Grammar::TypeScript, "/*\n", "*/\n", ATOM_LINES / 2; "comment")]
+    #[test_case(Grammar::Language(Language::Rust), "const DOC: &str = r#\"\n", "\"#;\n", 0; "raw_string_start")]
+    #[test_case(Grammar::Language(Language::Rust), "const DOC: &str = r#\"\n", "\"#;\n", ATOM_LINES / 2; "raw_string_middle")]
+    #[test_case(Grammar::Language(Language::Rust), "const DOC: &str = r#\"\n", "\"#;\n", ATOM_LINES - 1; "raw_string_end")]
+    #[test_case(Grammar::Language(Language::Python), "\"\"\"\n", "\"\"\"\n", ATOM_LINES / 2; "docstring")]
+    #[test_case(Grammar::Language(Language::TypeScript), "/*\n", "*/\n", ATOM_LINES / 2; "comment")]
     fn large_atoms_keep_unchanged_words(grammar: Grammar, open: &str, close: &str, edited: usize) {
         let body = (0..ATOM_LINES)
             .map(|line| format!("word{line} remains unchanged in this long source literal.\n"))
@@ -162,8 +163,8 @@ mod tests {
         assert_eq!(changed(&diff, true), ["updated"], "{CHANGED}");
     }
 
-    #[test_case(Grammar::Python, "PROBE = \"\"\"first\nsecond\nthird\nlast\n\"\"\"\n", "SWEEP = \"sweep\"\nPROBE = \"\"\"first\nsecond\nnew\nthird\nlast\n\"\"\"\n"; "assignment_before_docstring")]
-    #[test_case(Grammar::TypeScript, "const probe = `first\nsecond\nthird\nlast`;\n", "const sweep = `sweep`;\nconst probe = `first\nsecond\nnew\nthird\nlast`;\n"; "declaration_before_template")]
+    #[test_case(Grammar::Language(Language::Python), "PROBE = \"\"\"first\nsecond\nthird\nlast\n\"\"\"\n", "SWEEP = \"sweep\"\nPROBE = \"\"\"first\nsecond\nnew\nthird\nlast\n\"\"\"\n"; "assignment_before_docstring")]
+    #[test_case(Grammar::Language(Language::TypeScript), "const probe = `first\nsecond\nthird\nlast`;\n", "const sweep = `sweep`;\nconst probe = `first\nsecond\nnew\nthird\nlast`;\n"; "declaration_before_template")]
     fn recovers_the_similar_sibling(grammar: Grammar, before: &str, after: &str) {
         let diff = syntax(grammar, before, after);
         let changed_lines = diff
@@ -181,7 +182,7 @@ mod tests {
     #[test_case("fn a() { work(); }\n", "fn a() { work(); }\nfn b() { work(); }\n", &[]; "copy")]
     #[test_case("fn a() { work(); }\nfn b() { other(); }\n", "fn b() { other(); }\nfn a() { work(); }\nfn a() { work(); }\n", &[]; "ambiguous duplicate")]
     fn move_links(before: &str, after: &str, expected: &[(Range<usize>, Range<usize>)]) {
-        let diff = syntax(Grammar::Rust, before, after);
+        let diff = syntax(Grammar::Language(Language::Rust), before, after);
         let actual: Vec<_> = diff
             .moves
             .iter()
@@ -192,7 +193,7 @@ mod tests {
 
     #[test_case("fn f() { first(a,b,c,d,e,f); second(g,h,i,j,k,l); }\n", "fn f() { second(g,h,i,j,k,l); first(a,b,c,d,e,f); }\n"; "inline reorder")]
     fn moves_inside_a_changed_line(before: &str, after: &str) {
-        let diff = syntax(Grammar::Rust, before, after);
+        let diff = syntax(Grammar::Language(Language::Rust), before, after);
         assert_eq!(diff.moves.len(), 1, "{MIXED_MOVE}: {diff:?}");
         for line in &diff.hunks[0].lines {
             if let DiffLine::Added(spans) | DiffLine::Removed(spans) = line {
@@ -210,7 +211,7 @@ mod tests {
     #[test_case("fn f() {}  \n", "fn f() {}\n", "  "; "trailing spaces")]
     #[test_case("  \n", " \n", "  "; "whitespace only")]
     fn trailing_trivia_is_not_a_code_edit(before: &str, after: &str, expected: &str) {
-        let diff = syntax(Grammar::Rust, before, after);
+        let diff = syntax(Grammar::Language(Language::Rust), before, after);
         let DiffLine::Reindented { before, .. } = &diff.hunks[0].lines[0] else {
             panic!("{CHANGED}: {diff:?}");
         };
@@ -230,9 +231,14 @@ mod tests {
     fn equal_tokens_skip_matching(before: &str, after: &str, kind: ChangeKind) {
         let mut budget = Budget::deterministic();
         budget.match_nodes = 0;
-        let diff = run(Grammar::Rust, before, after, &mut budget)
-            .0
-            .expect(PARSE);
+        let diff = run(
+            Grammar::Language(Language::Rust),
+            before,
+            after,
+            &mut budget,
+        )
+        .0
+        .expect(PARSE);
         assert!(diff.moves.is_empty(), "{MOVED}");
         assert_eq!(diff.hunks[0].kind, kind, "{CHANGED}");
         assert!(
@@ -255,7 +261,14 @@ mod tests {
             budget.tree_nodes = tree_nodes;
             budget.match_nodes = match_nodes;
             assert_eq!(
-                run(Grammar::Rust, before, "fn g() {}", &mut budget).0.err(),
+                run(
+                    Grammar::Language(Language::Rust),
+                    before,
+                    "fn g() {}",
+                    &mut budget
+                )
+                .0
+                .err(),
                 Some(expected),
                 "{BUDGET}"
             );
@@ -265,7 +278,7 @@ mod tests {
     #[test_case("fn f() { let café = 1; }\r\n", "fn f() { let café = 2; }\r\n", 20..21; "crlf")]
     #[test_case("fn f() { let café = 1; }", "fn f() { let café = 2; }", 20..21; "no final newline")]
     fn byte_labels_become_character_ranges(before: &str, after: &str, expected: Range<usize>) {
-        let diff = syntax(Grammar::Rust, before, after);
+        let diff = syntax(Grammar::Language(Language::Rust), before, after);
         let spans = diff
             .hunks
             .iter()

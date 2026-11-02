@@ -213,6 +213,7 @@ pub(super) fn lis(values: &[usize], budget: &mut Budget) -> Result<Vec<usize>, F
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+    use workcell_source_languages::Language;
 
     use super::{Budget, Tree, detect};
     use crate::syntax::{Grammar, matching};
@@ -223,8 +224,10 @@ mod tests {
     #[test_case("fn a() { first(); }\nfn b() { second(); }\n", "fn b() { second(); }\nfn a() { first(); }\n"; "conflicting_container_and_leaf_matches")]
     fn move_tokens_agree_with_their_counterparts(before: &str, after: &str) {
         let mut budget = Budget::deterministic();
-        let before = Tree::parse(before, Grammar::Rust, &mut budget).expect(PARSE);
-        let after = Tree::parse(after, Grammar::Rust, &mut budget).expect(PARSE);
+        let before =
+            Tree::parse(before, Grammar::Language(Language::Rust), &mut budget).expect(PARSE);
+        let after =
+            Tree::parse(after, Grammar::Language(Language::Rust), &mut budget).expect(PARSE);
         let mut map = matching::match_trees(&before, &after, &mut budget).expect(PARSE);
         let old = before.children(0);
         let new = after.children(0);

@@ -1,0 +1,12 @@
+=== before
+import gleam/list
+
+pub fn total(values: List(Int)) -> Int {
+  list.fold(values, 0, fn([-acc-], value) { [-acc-] + value })
+}
+=== after
+import gleam/list
+
+pub fn total(values: List(Int)) -> Int {
+  list.fold(values, 0, fn({+sum+}, value) { {+sum+} + value })
+}

@@ -428,6 +428,7 @@ fn push_equal(ops: &mut Vec<DiffOp>, old: usize, new: usize) {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+    use workcell_source_languages::Language;
 
     use super::{
         Budget, DiffLine, Mapping, Moves, Tree, aligned_hunks, baseline_pairs, hunks, refine_pairs,
@@ -444,8 +445,10 @@ mod tests {
     #[test_case("old();\n#[test]\n#[ignore]\n", "new();\n#[test]\n#[ignore]\n", 2; "duplicate_attributes")]
     fn equal_gap_lines_stay_unchanged(before: &str, after: &str, unchanged: usize) {
         let mut budget = Budget::deterministic();
-        let before = Tree::parse(before, Grammar::Rust, &mut budget).expect(PARSE);
-        let after = Tree::parse(after, Grammar::Rust, &mut budget).expect(PARSE);
+        let before =
+            Tree::parse(before, Grammar::Language(Language::Rust), &mut budget).expect(PARSE);
+        let after =
+            Tree::parse(after, Grammar::Language(Language::Rust), &mut budget).expect(PARSE);
         let map = Mapping {
             before: vec![None; before.nodes.len()],
             after: vec![None; after.nodes.len()],
@@ -489,7 +492,8 @@ mod tests {
     #[test_case("fn one() {}\nfn two() {}\nfn three() {}\n"; "equal_pair_inside_a_move")]
     fn floor_does_not_anchor_moved_lines(source: &str) {
         let mut budget = Budget::deterministic();
-        let tree = Tree::parse(source, Grammar::Rust, &mut budget).expect(PARSE);
+        let tree =
+            Tree::parse(source, Grammar::Language(Language::Rust), &mut budget).expect(PARSE);
         let mut old = vec![SpanKind::Plain; source.len()];
         let new = vec![SpanKind::Plain; source.len()];
         old[tree.lines[1].clone()].fill(SpanKind::Moved(MoveId(0)));
@@ -523,8 +527,10 @@ mod tests {
     #[test_case("fn f() {}", "    fn f() {}"; "unmarked_edge_of_move_range")]
     fn whitespace_pairs_do_not_inherit_a_neighboring_move(before: &str, after: &str) {
         let mut budget = Budget::deterministic();
-        let before = Tree::parse(before, Grammar::Rust, &mut budget).expect(PARSE);
-        let after = Tree::parse(after, Grammar::Rust, &mut budget).expect(PARSE);
+        let before =
+            Tree::parse(before, Grammar::Language(Language::Rust), &mut budget).expect(PARSE);
+        let after =
+            Tree::parse(after, Grammar::Language(Language::Rust), &mut budget).expect(PARSE);
         let old = vec![SpanKind::Changed; before.source.len()];
         let new = vec![SpanKind::Changed; after.source.len()];
         let hunks = aligned_hunks(

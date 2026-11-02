@@ -1,0 +1,14 @@
+=== before
+def library(name, srcs):
+    native.cc_library(
+        name = name,
+        srcs = srcs,
+        copts = ["[-O2-]"],
+    )
+=== after
+def library(name, srcs):
+    native.cc_library(
+        name = name,
+        srcs = srcs,
+        copts = ["{+O3+}"],
+    )

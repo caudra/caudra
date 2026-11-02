@@ -1,0 +1,32 @@
+=== before
+class Lines {
+<~    static boolean isBlank(String line) {
+        return line.trim().isEmpty();
+    }
+
+~>    static int count(String text) {
+        int total = 0;
+        for (String line : text.split("\n")) {
+            if (!isBlank(line)) {
+                total++;
+            }
+        }
+        return total;
+    }
+}
+=== after
+class Lines {
+    static int count(String text) {
+        int total = 0;
+        for (String line : text.split("\n")) {
+            if (!isBlank(line)) {
+                total++;
+            }
+        }
+        return total;
+    }
+<~
+    static boolean isBlank(String line) {
+        return line.trim().isEmpty();
+    }
+~>}
