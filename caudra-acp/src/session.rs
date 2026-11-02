@@ -860,7 +860,8 @@ impl EventPump {
         let mut announced = OpenCalls::new();
         // The plan a streaming `todo_write` is writing, and the last one stored.
         let mut plans = PlanDrafts::default();
-        // The assistant message being streamed, which names its chunks.
+        // The assistant message being streamed, which names its chunks until
+        // its turn or run ends, so no later message reuses a stopped one's id.
         let mut reply: Option<MessageCursor> = None;
         // The run serving the owed prompt, once its start or one of its
         // events named it.
@@ -1274,6 +1275,7 @@ impl EventPump {
                     delay_ms,
                 } if updates.notices => translate::retry_notice(attempt, message, delay_ms),
                 AgentEvent::Done { reason, .. } => {
+                    reply = None;
                     if let Some(id) = compaction.take() {
                         let status = translate::compaction_outcome(&reason);
                         turn.update(
@@ -1301,6 +1303,7 @@ impl EventPump {
                     continue;
                 }
                 AgentEvent::Error { message } => {
+                    reply = None;
                     if let Some(id) = compaction.take() {
                         let failed = translate::compaction_update(
                             &id,
@@ -1826,6 +1829,8 @@ mod tests {
     const READ_KIND: &str = "read";
     const TITLE: &str = "Rename foo to bar";
     const END_MARKER: &str = "end of events";
+    const REPLY_TEXT: &str = "partial reply";
+    const SUMMARY_TEXT: &str = "conversation summary";
     const COMPACTION_FAILURE: &str = "summary request failed";
     const RETRY_MESSAGE: &str = "overloaded";
     const RETRY_ATTEMPT: u32 = 2;
@@ -2546,6 +2551,37 @@ mod tests {
         let live = chunks(live.iter().map(|frame| &frame["params"]["update"]));
         assert!(!live.is_empty());
         assert_eq!(live, chunks(&replayed));
+    }
+
+    #[test_case(vec![done(DoneReason::Cancelled)] ; "stopped_turn")]
+    #[test_case(vec![failed()] ; "failed_turn")]
+    #[test_case(vec![turn_complete(TURN_COST), done(DoneReason::EndTurn)] ; "completed_turn")]
+    fn a_summary_after_a_turn_ended_never_reuses_its_reply_id(end: Vec<AgentEvent>) {
+        let (pending, _cancel_rx, cancel) = prompted();
+        let reply = CaudraId::generate();
+        let events = streamed_blocks(reply, &[said(REPLY_TEXT)])
+            .into_iter()
+            .chain(end)
+            .chain([
+                AgentEvent::Compacting,
+                AgentEvent::TextDelta {
+                    text: SUMMARY_TEXT.into(),
+                },
+            ])
+            .collect();
+        let frames = pump_frames(
+            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
+            events,
+        );
+
+        let chunks = chunks(frames.iter().map(|frame| &frame["params"]["update"]));
+        let [(_, reply_id, _), (_, summary_id, summary)] = chunks.as_slice() else {
+            panic!("the reply's chunk, then the summary's: {chunks:?}");
+        };
+        assert_eq!(*reply_id, reply.to_string());
+        assert_eq!(*summary, SUMMARY_TEXT);
+        assert!(summary_id.is_string(), "{summary_id}");
+        assert_ne!(summary_id, reply_id);
     }
 
     #[test_case(done(DoneReason::Cancelled), "result" ; "cancelled_turn")]
