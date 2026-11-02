@@ -10,8 +10,8 @@ use crate::components::command_text::tests::{
 use crate::components::prompt_progress::PROMPT_PROGRESS_LABEL;
 use crate::components::task_card::COMMAND_LABEL;
 use crate::components::tool_display::{
-    AWAITING_APPROVAL, CARD_AFFORDANCE, FOLLOWING, NOTICE_PREFIX, PAUSED, WRITING_PROMPT,
-    scroll_footer_text, task_details,
+    AWAITING_APPROVAL, CARD_AFFORDANCE, FOLLOWING, NOTICE_PREFIX, PAUSED, THINKING_SIGIL,
+    WRITING_PROMPT, scroll_footer_text, task_details,
 };
 use crate::inline_image::tests::{PIXEL_SYMBOL, decode_queued, png_bytes, png_source};
 use crate::markdown::TRUNCATION_PREFIX;
@@ -4034,7 +4034,7 @@ fn title_only_open_streaming_thinking_still_copies_its_header() {
 
     assert_eq!(
         panel.extract_selection_text(&selection, area),
-        "Thinking: Solo trace"
+        format!("{THINKING_SIGIL} Thinking: Solo trace")
     );
 }
 
@@ -6838,6 +6838,8 @@ fn streaming_reasoning_panel() -> MessagesPanel {
 
 const THINKING_RAN_FOR: Duration = Duration::from_millis(1_200);
 const THINKING_LIVE_HEADER: &str = "Thinking · 1.2s";
+const SPINNER_TAKES_THE_SLOT: &str =
+    "a running thought's spinner stands where its sigil does, never beside it";
 
 #[test]
 fn streaming_reasoning_shows_a_spinner_and_tenths_timer() {
@@ -6853,6 +6855,10 @@ fn streaming_reasoning_shows_a_spinner_and_tenths_timer() {
 
     assert!(SPINNER_GLYPHS.chars().any(|glyph| text.contains(glyph)));
     assert!(text.contains(THINKING_LIVE_HEADER), "{text}");
+    assert!(
+        !text.contains(THINKING_SIGIL),
+        "{SPINNER_TAKES_THE_SLOT}: {text}"
+    );
 }
 
 /// A collapsed block reveals nothing, so believing its typewriter would pin
@@ -8800,7 +8806,7 @@ fn compact_reasoning_reports_its_summary_and_duration() {
     assert_eq!(panel.segment_heights(), vec![1]);
     assert_eq!(
         first_line_text(&panel, 0),
-        "Thought: Weighing options · 9.7s"
+        format!("{THINKING_SIGIL} Thought: Weighing options · 9.7s")
     );
 }
 
@@ -8823,28 +8829,44 @@ fn reasoning_titles_require_a_leading_standalone_bold_block(
     assert_eq!(summary.body, expected_body);
 }
 
-#[test]
-fn active_and_completed_reasoning_have_distinct_headers() {
-    let line_text = |line: &Line<'_>| {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>()
-    };
-    assert_eq!(
-        line_text(&thought_line(reasoning_summary("**Reviewing**").title, None, false)[0]),
-        "Thinking: Reviewing"
-    );
-    assert_eq!(
-        line_text(
-            &thought_line(
-                reasoning_summary("plain body").title,
-                Some(Duration::from_secs(2)),
-                true
-            )[0]
+const THOUGHT_LEAD_MSG: &str =
+    "a thought opens on its sigil unless a running clock puts the spinner in that slot";
+/// The sigil or spinner frame, then its gap: where every header's label starts.
+const THOUGHT_LABEL_COLUMN: usize = 2;
+
+#[test_case(Some("Reviewing"), None, false, true, "Thinking: Reviewing" ; "live_without_a_clock")]
+#[test_case(Some("Reviewing"), Some(Duration::from_secs(2)), false, false, "Thinking: Reviewing · 2.0s" ; "live_with_a_clock")]
+#[test_case(None, Some(Duration::from_secs(2)), true, true, "Thought · 2.0s" ; "settled")]
+#[test_case(None, None, true, true, "Thought" ; "settled_untimed")]
+fn a_thought_header_opens_on_its_lead_slot(
+    title: Option<&str>,
+    duration: Option<Duration>,
+    done: bool,
+    sigil: bool,
+    label: &str,
+) {
+    let line = &thought_line(title, duration, done)[0];
+    let lead = line.spans[0].content.as_ref();
+    let rest: String = line.spans[1..]
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+
+    match sigil {
+        true => assert_eq!(lead, format!("{THINKING_SIGIL} "), "{THOUGHT_LEAD_MSG}"),
+        false => assert!(
+            lead.chars()
+                .next()
+                .is_some_and(|glyph| SPINNER_GLYPHS.contains(glyph)),
+            "{THOUGHT_LEAD_MSG}: {lead:?}"
         ),
-        "Thought · 2.0s"
+    }
+    assert_eq!(
+        line.spans[0].width(),
+        THOUGHT_LABEL_COLUMN,
+        "{THOUGHT_LEAD_MSG}"
     );
+    assert_eq!(rest, label);
 }
 
 #[test]
@@ -8877,7 +8899,10 @@ fn untimed_reasoning_drops_the_duration_suffix() {
     panel.push(msg);
     rebuild(&mut panel);
 
-    assert_eq!(first_line_text(&panel, 0), "Thought");
+    assert_eq!(
+        first_line_text(&panel, 0),
+        format!("{THINKING_SIGIL} Thought")
+    );
 }
 
 /// Density is a claim about tool calls. Reasoning is how the answer was
@@ -8949,8 +8974,7 @@ fn reasoning_boundary_completes_one_block_and_starts_another() {
 #[test_case(Duration::from_secs(125), "Thought: t · 2m 5s" ; "minutes_split_from_seconds")]
 fn thought_durations_are_formatted_by_magnitude(duration: Duration, expected: &str) {
     let line = &thought_line(Some("t"), Some(duration), true)[0];
-    let text: String = line
-        .spans
+    let text: String = line.spans[1..]
         .iter()
         .map(|span| span.content.as_ref())
         .collect();

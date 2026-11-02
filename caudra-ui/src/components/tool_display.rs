@@ -353,6 +353,9 @@ pub const CARD_AFFORDANCE: &str = "click for the card";
 const RAW_VIEW_LABEL: &str = "raw";
 const COMPACT_LOAD_PREFIX: &str = "↳ Loaded ";
 const COMPACT_FALLBACK_SIGIL: char = '⚙';
+/// What reasoning opens on where a tool would open on its sigil: the chat's
+/// thought header and a subagent's thinking row.
+pub(crate) const THINKING_SIGIL: char = '✻';
 const COMPACT_ARG_LIMIT: usize = 3;
 /// Short enough that three of them still leave the header readable, and that a
 /// payload argument cannot become the row.
@@ -506,11 +509,13 @@ pub(super) fn activity_detail(activity: &SubagentActivity) -> Option<String> {
 }
 
 /// The sigil an activity row opens on, so it reads like the row above it and
-/// the rows below it. A phase that is not a call has no tool to name, and
-/// falling back to the unknown-tool sigil would assert one that never ran.
+/// the rows below it. Reasoning has its own; any other phase that is not a
+/// call has no tool to name, and falling back to the unknown-tool sigil would
+/// assert one that never ran.
 pub(super) fn activity_sigil(activity: &SubagentActivity, tense: Tense) -> Option<char> {
     match activity {
         SubagentActivity::Tool { name, .. } => Some(compact_sigil_label(name, tense).0),
+        SubagentActivity::Thinking { .. } => Some(THINKING_SIGIL),
         _ => None,
     }
 }
@@ -7343,10 +7348,10 @@ mod tests {
                 format!("{continuation}{TREE_TRUNK}{TREE_BRANCH}→ Reading {HISTORY_READ}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_BRANCH}$ Run {HISTORY_RUN}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_LAST}⌕ Grep {HISTORY_GREP}"),
-                format!("{continuation}{TREE_BRANCH}{HISTORY_THOUGHT}"),
+                format!("{continuation}{TREE_BRANCH}{THINKING_SIGIL} {HISTORY_THOUGHT}"),
                 format!("{continuation}{TREE_BRANCH}⇶ Batched {HISTORY_SECOND}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_LAST}$ Running {LONG_SUMMARY}"),
-                format!("{continuation}{TREE_LAST}{HISTORY_THINKING}"),
+                format!("{continuation}{TREE_LAST}{THINKING_SIGIL} {HISTORY_THINKING}"),
             ],
             "{HISTORY_TREE_MSG}"
         );
@@ -7931,6 +7936,8 @@ mod tests {
         }
         let fallback = UnicodeWidthStr::width(COMPACT_FALLBACK_SIGIL.to_string().as_str());
         assert_eq!(fallback, 1, "{SIGIL_WIDTH_MSG}: the unknown-tool sigil");
+        let thinking = UnicodeWidthStr::width(THINKING_SIGIL.to_string().as_str());
+        assert_eq!(thinking, 1, "{SIGIL_WIDTH_MSG}: the reasoning sigil");
     }
 
     /// The table used to hand `task` and `batch` one glyph and `shell` and
@@ -7939,6 +7946,10 @@ mod tests {
     #[test]
     fn no_two_tools_share_a_sigil_outside_a_declared_family() {
         for (index, (tool, entry)) in COMPACT_TOOLS.iter().enumerate() {
+            assert_ne!(
+                entry.sigil, THINKING_SIGIL,
+                "{SIGIL_CLASH_MSG}: {tool} reads as reasoning"
+            );
             if SHARED_SIGILS.contains(&entry.sigil) {
                 continue;
             }

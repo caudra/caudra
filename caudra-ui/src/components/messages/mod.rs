@@ -12,10 +12,11 @@ use self::thinking::ThinkingWindow;
 use layout::{SegmentChrome, SegmentKind};
 
 use super::tool_display::{
-    AUTOPILOT_BODY_INDENT, DECISION_PREFIX, RenderCtx, ScrollTail, ToolLines, append_annotation,
-    assistant_style, autopilot_style, build_instructions_lines, build_tool_lines, clock_ticks,
-    done_style, draws_live_script, error_style, keeps_clock, names_tool, notice_style,
-    returned_result, shell_job, thinking_style, truncate_to_header, user_style,
+    AUTOPILOT_BODY_INDENT, DECISION_PREFIX, RenderCtx, ScrollTail, THINKING_SIGIL, ToolLines,
+    append_annotation, assistant_style, autopilot_style, build_instructions_lines,
+    build_tool_lines, clock_ticks, done_style, draws_live_script, error_style, keeps_clock,
+    names_tool, notice_style, returned_result, shell_job, thinking_style, truncate_to_header,
+    user_style,
 };
 use super::{
     DisplayMessage, DisplayRole, DisplaySource, GoalTone, ToolProgress, ToolRole, ToolStatus,
@@ -6825,14 +6826,11 @@ fn thought_line(title: Option<&str>, duration: Option<Duration>, done: bool) -> 
     } else {
         theme.todo_in_progress
     };
-    let mut spans = Vec::new();
-    if !done && let Some(duration) = duration {
-        spans.push(Span::styled(
-            spinner_str(duration.as_millis()),
-            theme.spinner,
-        ));
-    }
-    spans.push(Span::styled(label, header_style));
+    let lead = match duration {
+        Some(duration) if !done => Span::styled(spinner_str(duration.as_millis()), theme.spinner),
+        _ => Span::styled(format!("{THINKING_SIGIL} "), header_style),
+    };
+    let mut spans = vec![lead, Span::styled(label, header_style)];
     if let Some(title) = title {
         spans.push(Span::styled(format!(": {title}"), header_style));
     }
