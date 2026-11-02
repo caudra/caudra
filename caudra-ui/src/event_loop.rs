@@ -1912,6 +1912,7 @@ enum Wake {
     Control(usize, Box<RuntimeRequest>),
     Automation(usize, Box<AutomationEvent>),
     Background,
+    RunFinished,
     Delivery(usize, Box<DeliveryReply>),
     Shell(usize, ShellEvent),
     Warn(String),
@@ -2570,6 +2571,10 @@ impl<'t> EventLoop<'t> {
             if rt.handles.background.is_some() {
                 sel = sel.recv(&rt.handles.background_wake_rx, |_| Some(Wake::Background));
             }
+            let run_finished = rt.handles.queue.run_finished();
+            if !run_finished.is_disconnected() {
+                sel = sel.recv(run_finished, |_| Some(Wake::RunFinished));
+            }
             if !rt.handles.agent_rx.is_disconnected() {
                 sel = rt.handles.agent_rx.select(sel, move |res| {
                     res.ok()
@@ -2601,7 +2606,7 @@ impl<'t> EventLoop<'t> {
                 session.notifications.on_automation_event(&event);
                 let _ = session.app.handle_automation_event(*event);
             }
-            Wake::Background => {}
+            Wake::Background | Wake::RunFinished => {}
             Wake::Delivery(index, reply) => {
                 if let Err(failure) = self.sessions[index].app.apply_delivery_reply(*reply) {
                     self.sessions[index].app.delivery_failed(

@@ -2542,19 +2542,40 @@ mod tests {
                             loop {
                                 let next = future::race(
                                     async {
-                                        Ok(runtime.handles.control_rx.recv_async().await.unwrap())
+                                        Some(Ok(runtime
+                                            .handles
+                                            .control_rx
+                                            .recv_async()
+                                            .await
+                                            .unwrap()))
                                     },
-                                    async {
-                                        Err(runtime.handles.agent_rx.recv_async().await.unwrap())
-                                    },
+                                    future::race(
+                                        async {
+                                            Some(Err(runtime
+                                                .handles
+                                                .agent_rx
+                                                .recv_async()
+                                                .await
+                                                .unwrap()))
+                                        },
+                                        async {
+                                            let finished =
+                                                runtime.handles.queue.run_finished().recv_async();
+                                            if finished.await.is_err() {
+                                                future::pending::<()>().await;
+                                            }
+                                            None
+                                        },
+                                    ),
                                 )
                                 .await;
                                 match next {
-                                    Ok(request) => runtime.apply_control(request, ctx),
-                                    Err(event) => {
+                                    Some(Ok(request)) => runtime.apply_control(request, ctx),
+                                    Some(Err(event)) => {
                                         let actions = runtime.handle_agent(Box::new(event));
                                         assert!(actions.is_none_or(|actions| actions.is_empty()));
                                     }
+                                    None => {}
                                 }
                                 let ready = runtime.app.status == Status::Idle
                                     && !runtime.app.awaiting_input()

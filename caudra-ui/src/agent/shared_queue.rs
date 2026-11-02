@@ -17,6 +17,7 @@ use caudra_agent::{
     PromptAdmission, QueueDelivery, QueueItemId, QueueRevision, QueuedInterrupt, editable_queue,
 };
 use caudra_storage::sessions::StoredMode;
+use flume::{Receiver, Sender};
 
 use crate::components::input::{InputState, Submission};
 use crate::components::queue_panel::QueueEntry;
@@ -188,6 +189,7 @@ pub(crate) struct QueueSender {
     execution_mode: Arc<Mutex<AgentMode>>,
     processing: Arc<AtomicBool>,
     adoption: AdoptionSlot,
+    run_finished: Receiver<()>,
 }
 
 pub(crate) struct QueueReceiver {
@@ -201,6 +203,10 @@ pub(crate) struct QueueReceiver {
     execution_mode: Arc<Mutex<AgentMode>>,
     processing: Arc<AtomicBool>,
     adoption: AdoptionSlot,
+    /// A run's `Done` reaches the owner before [`Self::finish_run`] clears
+    /// `processing`, so readiness the owner asserts on seeing it is refused.
+    /// Finishing the run wakes the owner to assert it again.
+    run_finished: Sender<()>,
 }
 
 type SharedDispatchGuard = Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>;
@@ -226,6 +232,7 @@ pub(crate) fn queue() -> (QueueSender, QueueReceiver) {
     let dispatch_guard = SharedDispatchGuard::default();
     let next_ready = Arc::new(AtomicBool::new(true));
     let adoption = AdoptionSlot::default();
+    let (run_finished_tx, run_finished_rx) = flume::bounded(1);
     (
         QueueSender {
             dispatch_guard: dispatch_guard.clone(),
@@ -238,6 +245,7 @@ pub(crate) fn queue() -> (QueueSender, QueueReceiver) {
             execution_mode: Arc::clone(&execution_mode),
             processing: Arc::clone(&processing),
             adoption: Arc::clone(&adoption),
+            run_finished: run_finished_rx,
         },
         QueueReceiver {
             dispatch_guard,
@@ -250,6 +258,7 @@ pub(crate) fn queue() -> (QueueSender, QueueReceiver) {
             execution_mode,
             processing,
             adoption,
+            run_finished: run_finished_tx,
         },
     )
 }
@@ -661,6 +670,10 @@ impl QueueSender {
         self.processing.load(Ordering::Acquire)
     }
 
+    pub(crate) fn run_finished(&self) -> &Receiver<()> {
+        &self.run_finished
+    }
+
     pub(crate) fn delivery(&self) -> QueueDelivery {
         self.queue.delivery()
     }
@@ -901,6 +914,7 @@ impl QueueReceiver {
             self.pause();
         }
         self.clear_active_run();
+        let _ = self.run_finished.try_send(());
         proceed
     }
 
@@ -1311,6 +1325,23 @@ mod tests {
         assert_eq!(claimed.len(), count);
         assert_eq!(claimed[0].0, first);
         assert!(claimed.iter().all(|(_, item)| item.run_id() == 1));
+    }
+
+    #[test]
+    fn readiness_refused_before_the_run_finishes_is_asked_for_again() {
+        let (sender, receiver) = queue();
+        sender.push(msg(false));
+        let next = sender.push(msg(false));
+        assert_eq!(receiver.claim_idle(0).len(), 1);
+        receiver.hold_next_turn();
+        sender.allow_next_turn(true);
+        assert!(sender.run_finished().is_empty());
+
+        assert!(receiver.finish_run(0, false));
+        assert!(receiver.claim_idle(0).is_empty());
+        sender.run_finished().try_recv().unwrap();
+        sender.allow_next_turn(true);
+        assert_eq!(receiver.claim_idle(0)[0].0, next);
     }
 
     #[test_case(false; "compact_before_next")]
