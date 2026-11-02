@@ -15,6 +15,7 @@ pub use components::command::{BUILTIN_COMMANDS, BuiltinCommand, ChatScope};
 pub use components::docs_link::DocsTopic;
 pub use components::keybindings;
 mod config_problems;
+mod diff_worker;
 mod exit_summary;
 pub use exit_summary::ExitSummary;
 mod highlight;
@@ -36,6 +37,7 @@ mod theme;
 pub use theme::{BUNDLED_THEMES, DEFAULT_THEME, THEME_PAIRS};
 mod tty_query;
 pub mod update;
+mod worker_pool;
 
 mod agent;
 mod event_loop;

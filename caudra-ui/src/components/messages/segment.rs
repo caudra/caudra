@@ -555,10 +555,40 @@ impl Segment {
         self.rows = tl.rows;
         self.set_source(tl.source);
         for index in 0..self.highlights.len() {
-            if let Some(paint) = self.highlights[index].paint.clone() {
-                self.paint_cached(index, &paint);
+            self.forget_other_text(index);
+            if let Some(paint) = self.highlights[index].paint.clone()
+                && !self.paint_cached(index, &paint)
+                && paint.request.matches(&self.highlights[index].request)
+            {
+                self.highlights[index].paint = None;
             }
             self.schedule_highlight(index, worker);
+        }
+    }
+
+    /// Drops a job that was sent for the same request but other text. The
+    /// same output can draw new rows, as a diff card does once its syntax
+    /// diff lands, and a job for the old rows would leave the new ones plain.
+    fn forget_other_text(&mut self, index: usize) {
+        let cached = &mut self.highlights[index];
+        let stale = cached.pending.as_ref().is_some_and(|pending| {
+            pending.request.matches(&cached.request)
+                && self
+                    .lines
+                    .get(cached.request.region.range.clone())
+                    .is_none_or(|lines| {
+                        lines.len() != pending.text.len()
+                            || lines.iter().zip(&pending.text).any(|(line, text)| {
+                                !line
+                                    .spans
+                                    .iter()
+                                    .flat_map(|span| span.content.bytes())
+                                    .eq(text.bytes())
+                            })
+                    })
+        });
+        if stale {
+            cached.pending = None;
         }
     }
 

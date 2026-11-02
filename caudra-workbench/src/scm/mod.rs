@@ -14,6 +14,7 @@ pub use caudra_files::scm::{backend, repo};
 pub mod commit;
 pub mod diff;
 pub mod graph;
+pub(crate) mod syntax_diffs;
 pub mod tree;
 
 use std::collections::{HashMap, HashSet};
@@ -834,16 +835,13 @@ impl Scm {
         self.armed = None;
     }
 
-    /// The rendered diff for the selected change, and the path it belongs to.
-    pub fn selected_diff(&self) -> Result<Option<(Change, diff::Diff)>, ScmError> {
+    /// The selected change, and its two sides.
+    pub fn selected_sides(&self) -> Result<Option<(Change, String, String)>, ScmError> {
         let Some((repo, change)) = self.repo.as_ref().zip(self.selected_change()) else {
             return Ok(None);
         };
         let (old, new) = repo.sides(&change.relative, change.staged)?;
-        Ok(Some((
-            change.clone(),
-            diff::unified(&change.relative, &old, &new),
-        )))
+        Ok(Some((change.clone(), old, new)))
     }
 
     /// The path under a commit the cursor is on, and the commit listing it.
@@ -856,21 +854,17 @@ impl Scm {
         self.log.get(commit).zip(self.commit_file(commit, index))
     }
 
-    /// The rendered diff for that one path, read against the commit's first
-    /// parent. Only this path's blobs are fetched.
-    pub fn selected_commit_file_diff(
+    /// The two sides of that one path, read against the commit's first parent.
+    /// Only this path's blobs are fetched.
+    pub fn selected_commit_file_sides(
         &self,
-    ) -> Result<Option<(Commit, CommitPath, diff::Diff)>, ScmError> {
+    ) -> Result<Option<(Commit, CommitPath, String, String)>, ScmError> {
         let Some((repo, (commit, file))) = self.repo.as_ref().zip(self.selected_commit_file())
         else {
             return Ok(None);
         };
         let (old, new) = repo.commit_sides(&commit.id, &file.relative)?;
-        Ok(Some((
-            commit.clone(),
-            file.clone(),
-            diff::unified(&file.relative, &old, &new),
-        )))
+        Ok(Some((commit.clone(), file.clone(), old, new)))
     }
 
     /// The marks the explorer paints at the end of its rows. A path changed in

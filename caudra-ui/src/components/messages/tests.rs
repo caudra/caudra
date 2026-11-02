@@ -13,6 +13,7 @@ use crate::components::tool_display::{
     AWAITING_APPROVAL, CARD_AFFORDANCE, FOLLOWING, NOTICE_PREFIX, PAUSED, THINKING_SIGIL,
     WRITING_PROMPT, scroll_footer_text, task_details,
 };
+use crate::diff_worker::SyntaxDiffs;
 use crate::inline_image::tests::{PIXEL_SYMBOL, decode_queued, png_bytes, png_source};
 use crate::markdown::TRUNCATION_PREFIX;
 use crate::repaint::expect::{OWED, QUIET};
@@ -2465,6 +2466,137 @@ fn search_text_diff_output_includes_hunks() {
     rebuild(&mut panel);
     let text = seg_search(&panel, "t1");
     assert!(text.contains("- old") && text.contains("+ new"));
+}
+
+const SCOPED_PATH: &str = "src/shape.rs";
+const SCOPED_BEFORE: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
+/// The row only the syntax engine draws: the definition a hunk sits in.
+const SCOPE_HEADER: &str = "fn area(&self) -> u32 {";
+const SYNTAX_DIFF_QUEUED: &str = "a card drawn from the line engine queues its syntax diff";
+const LINE_ENGINE_FIRST: &str = "a card is drawn from the line engine until its syntax diff lands";
+const SYNTAX_DIFF_DRAWN: &str = "a card is rebuilt with its syntax diff once it lands";
+const ONE_JOB_PER_CHANGE: &str = "cards showing the same change share one syntax diff job";
+const LANDING_QUEUES_NOTHING: &str = "a card rebuilt for a landed diff queues no job of its own";
+const LANDED_DIFF_HIGHLIGHTED: &str = "a card rebuilt with its syntax diff is highlighted, not left plain by the job for its old rows";
+
+fn edit_done(id: &str, after: &str) -> ToolDoneEvent {
+    ToolDoneEvent {
+        id: id.into(),
+        tool: FILE_EDIT_TOOL_NAME.into(),
+        output: ToolOutput::Diff {
+            path: SCOPED_PATH.into(),
+            before: SCOPED_BEFORE.into(),
+            after: after.into(),
+            summary: String::new(),
+        },
+        ..done(id)
+    }
+}
+
+/// A panel whose syntax diffs and highlights only run when the test says.
+fn manual_diff_panel(cards: &[(&str, &str)]) -> MessagesPanel {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.syntax_diffs = SyntaxDiffs::manual();
+    panel.hl_worker = RenderWorker::manual();
+    for (id, after) in cards {
+        panel.tool_start(start(id, FILE_EDIT_TOOL_NAME));
+        panel.tool_done(edit_done(id, after));
+    }
+    rebuild(&mut panel);
+    panel
+}
+
+#[test]
+fn a_diff_card_is_rebuilt_with_its_syntax_diff_once_it_lands() {
+    let after = SCOPED_BEFORE.replace("a + b", "a + b + 1");
+    let mut panel = manual_diff_panel(&[("t1", &after)]);
+
+    assert!(
+        !seg_text(&panel, "t1").contains(SCOPE_HEADER),
+        "{LINE_ENGINE_FIRST}"
+    );
+    assert_eq!(panel.syntax_diffs.queued(), 1, "{SYNTAX_DIFF_QUEUED}");
+
+    panel.syntax_diffs.finish_next();
+    assert_eq!(panel.tick(), Dirty::YES, "{SYNTAX_DIFF_DRAWN}");
+
+    assert!(
+        seg_text(&panel, "t1").contains(SCOPE_HEADER),
+        "{SYNTAX_DIFF_DRAWN}"
+    );
+    assert_eq!(panel.syntax_diffs.queued(), 0, "{LANDING_QUEUES_NOTHING}");
+    assert!(!panel.syntax_diffs.is_pending(), "{LANDING_QUEUES_NOTHING}");
+}
+
+fn deliver_highlights(panel: &mut MessagesPanel) {
+    while panel.hl_worker.queued() > 0 {
+        let result = panel.hl_worker.render_next();
+        if let Some(seg) = panel
+            .cache
+            .segments_mut()
+            .iter_mut()
+            .find(|seg| seg.matches_pending_highlight(result.id))
+        {
+            seg.apply_highlight_result(
+                result.id,
+                result.lines,
+                result.rows,
+                result.source_rows,
+                &panel.hl_worker,
+            );
+        }
+    }
+}
+
+fn spans_on(panel: &MessagesPanel, tool_id: &str, text: &str) -> usize {
+    panel
+        .cache
+        .segments()
+        .iter()
+        .find(|seg| seg.tool_id.as_deref() == Some(tool_id))
+        .unwrap()
+        .lines()
+        .iter()
+        .find(|line| line.to_string().contains(text))
+        .map_or(0, |line| line.spans.len())
+}
+
+#[test_case(false ; "while_the_line_rows_await_their_colours")]
+#[test_case(true ; "after_the_line_rows_were_coloured")]
+fn a_card_rebuilt_with_its_syntax_diff_is_highlighted(line_rows_coloured: bool) {
+    let added = "a + b + 3";
+    let after = SCOPED_BEFORE.replace("a + b", added);
+    let mut panel = manual_diff_panel(&[("t1", &after)]);
+    if line_rows_coloured {
+        deliver_highlights(&mut panel);
+    }
+    panel.syntax_diffs.finish_next();
+    assert_eq!(panel.tick(), Dirty::YES, "{SYNTAX_DIFF_DRAWN}");
+    let plain = spans_on(&panel, "t1", added);
+
+    deliver_highlights(&mut panel);
+
+    assert!(
+        spans_on(&panel, "t1", added) > plain,
+        "{LANDED_DIFF_HIGHLIGHTED}"
+    );
+}
+
+#[test]
+fn cards_showing_one_change_share_its_syntax_diff() {
+    let after = SCOPED_BEFORE.replace("a + b", "a + b + 2");
+    let mut panel = manual_diff_panel(&[("t1", &after), ("t2", &after)]);
+
+    assert_eq!(panel.syntax_diffs.queued(), 1, "{ONE_JOB_PER_CHANGE}");
+    panel.syntax_diffs.finish_next();
+    assert_eq!(panel.tick(), Dirty::YES, "{SYNTAX_DIFF_DRAWN}");
+
+    for id in ["t1", "t2"] {
+        assert!(
+            seg_text(&panel, id).contains(SCOPE_HEADER),
+            "{SYNTAX_DIFF_DRAWN}"
+        );
+    }
 }
 
 #[test]

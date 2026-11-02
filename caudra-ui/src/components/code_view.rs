@@ -1,13 +1,15 @@
 pub use caudra_agent::card::{CardPolicy, ScrollWindow};
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::animation::live_elapsed;
-use crate::highlight::{fallback_span, highlight_line};
+use crate::highlight::{TAB_SPACES, fallback_span, highlight_line};
 use crate::inline_image::{self, ImageRef, ImageSpan};
 use crate::markdown::{
     LinkMap, expand_notice, should_truncate, text_to_wrapped, truncation_notice,
@@ -49,6 +51,7 @@ use caudra_diff::{
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
 use caudra_providers::TokenScale;
+use lru::LruCache;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -103,6 +106,10 @@ const GREP_SUMMARY_INDENT: &str = "  ";
 /// is rebuilt on every resize and theme change, so that cost is paid again
 /// each time.
 const MAX_REDIFF_LINES: usize = 4096;
+/// A card is drawn plain and then highlighted, and rebuilt on every resize and
+/// theme change, so each change keeps its syntax diff for the next draw
+/// instead of matching its two sides again.
+const DIFF_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 /// Opens a hunk, numbered or not: a patch streamed before it ran marks its
 /// chunks without saying where in the file they land.
 const HUNK_MARKER: &str = "@@";
@@ -644,6 +651,38 @@ fn hunk_extents(hunks: &[DiffHunk]) -> (usize, usize) {
     })
 }
 
+static SYNTAX_DIFFS: LazyLock<Mutex<LruCache<u64, Arc<Diff>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(DIFF_CACHE_ENTRIES)));
+
+fn syntax_diffs() -> MutexGuard<'static, LruCache<u64, Arc<Diff>>> {
+    SYNTAX_DIFFS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a change's syntax diff is cached under.
+pub(crate) fn diff_key(path: &Path, before: &str, after: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (path, before, after).hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(crate) fn has_syntax_diff(key: u64) -> bool {
+    syntax_diffs().contains(&key)
+}
+
+pub(crate) fn store_syntax_diff(key: u64, diff: Diff) {
+    syntax_diffs().put(key, Arc::new(diff));
+}
+
+/// The syntax diff once [`store_syntax_diff`] has it, and the line engine's
+/// until then. Matching syntax can take half a second, which a card drawn on
+/// the UI thread cannot wait for.
+fn shown_diff(path: &Path, before: &str, after: &str) -> Arc<Diff> {
+    let cached = syntax_diffs()
+        .get(&diff_key(path, before, after))
+        .map(Arc::clone);
+    cached.unwrap_or_else(|| Arc::new(diff(None, before, after)))
+}
+
 /// The rows of a diff, and the badge its card's header carries.
 fn render_diff(
     syntax: Option<&'static SyntaxReference>,
@@ -652,13 +691,13 @@ fn render_diff(
     after: &str,
     width: u16,
 ) -> (Vec<Line<'static>>, Option<&'static str>) {
-    let shown = diff(Some(path), before, after);
+    let shown = shown_diff(path, before, after);
     let badge = shown.badge();
-    let Diff { hunks, moves, .. } = shown;
+    let Diff { hunks, moves, .. } = shown.as_ref();
     if hunks.is_empty() {
         return (Vec::new(), badge);
     }
-    let (before_max, after_max) = hunk_extents(&hunks);
+    let (before_max, after_max) = hunk_extents(hunks);
     let gutter = DiffGutter::new(before_max, after_max, width);
 
     let mut walkers = syntax.map(|s| (FileWalker::new(before, s), FileWalker::new(after, s)));
@@ -683,7 +722,7 @@ fn render_diff(
                 Some(&mut cursor),
                 gutter,
                 width,
-                &moves,
+                moves,
             ));
         }
     }
@@ -4795,7 +4834,13 @@ fn merge_syntax_with_diff(
             SpanKind::Changed | SpanKind::Whitespace => emphasis,
             SpanKind::Moved(_) => moved,
         };
-        ds.text.chars().map(move |_| bg)
+        ds.text.chars().flat_map(move |c| {
+            let columns = match c {
+                '\t' => TAB_SPACES.len(),
+                _ => 1,
+            };
+            iter::repeat_n(bg, columns)
+        })
     });
 
     let mut current_text = String::new();
@@ -4835,7 +4880,8 @@ mod tests {
     use crate::components::command_text::tests::{
         assert_command_coloured, coloured, styled_characters,
     };
-    use crate::components::tool_display::{AWAITING_APPROVAL, WRITING_COMMAND};
+    use crate::components::tool_display::{AWAITING_APPROVAL, HighlightRequest, WRITING_COMMAND};
+    use crate::diff_worker::SyntaxDiffs;
     use crate::markdown::{EXPAND_AFFORDANCE, TRUNCATION_PREFIX};
     use crate::provenance::Provenance;
     use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
@@ -4872,6 +4918,11 @@ mod tests {
 
     const READ_MAX_LINES: usize = 5;
     const TEST_RS: &str = "test.rs";
+    const TAB_DRIFT: &str = "emphasis after a tab must stay on the characters that changed";
+    const DIFF_RECOMPUTED: &str = "a redraw of the same change must reuse its diff";
+    const LINE_ENGINE_FIRST: &str = "a card drawn before its syntax diff lands shows the line diff";
+    const SYNTAX_DIFF_LANDS: &str = "a card drawn after its syntax diff lands shows it";
+    const LANDING_CARD: &str = "landing";
     const HTML_PREVIEW_TITLE: &str = "Preview title";
     const HTML_PREVIEW_BYTES: u64 = 27;
     const TASK_CONTROL_TOOL: &str = "task_control";
@@ -4882,6 +4933,31 @@ mod tests {
     const RHAI_CODE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"é\";";
     const RHAI_BEFORE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"old\";";
     const RHAI_PATCH: &str = "@@ -1,4 +1,4 @@\n /* comment\n let hidden = true;\n */\n-let message = \"old\";\n+let message = \"é\";\n";
+
+    /// Runs the job a diff card queues for its syntax diff, as the panel's
+    /// worker would, and caches what it found.
+    fn land_syntax_diff(path: &str, before: &str, after: &str) {
+        let output = Arc::new(ToolOutput::Diff {
+            path: path.to_owned(),
+            before: before.to_owned(),
+            after: after.to_owned(),
+            summary: String::new(),
+        });
+        let requests: Vec<HighlightRequest> =
+            render_tool_content(None, Some(&output), false, RenderLimits::default())
+                .highlights
+                .into_iter()
+                .map(|region| HighlightRequest {
+                    region,
+                    input: None,
+                    output: Some(Arc::clone(&output)),
+                })
+                .collect();
+        let mut diffs = SyntaxDiffs::manual();
+        diffs.request(LANDING_CARD, &requests);
+        diffs.finish_next();
+        diffs.landed();
+    }
 
     fn assert_rhai_code_content(input: Option<&ToolInput>, output: Option<&ToolOutput>) {
         let syntax = caudra_highlight::syntax_set()
@@ -5690,10 +5766,13 @@ mod tests {
     const SCOPED_BEFORE: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
     const NARROW_SCOPE_WIDTH: u16 = 16;
 
-    #[test_case(UNCONSTRAINED_WIDTH, "...  fn area(&self) -> u32 {" ; "whole")]
+    const SCOPE_HEADER: &str = "...  fn area(&self) -> u32 {";
+
+    #[test_case(UNCONSTRAINED_WIDTH, SCOPE_HEADER ; "whole")]
     #[test_case(NARROW_SCOPE_WIDTH, "...  fn area(&s\u{2026}" ; "cut_to_the_body")]
     fn a_hunk_names_the_definition_it_sits_in(width: u16, expected: &str) {
         let after = SCOPED_BEFORE.replace("a + b", "a + c");
+        land_syntax_diff(TEST_RS, SCOPED_BEFORE, &after);
         let lines = render_diff(None, Path::new(TEST_RS), SCOPED_BEFORE, &after, width).0;
 
         assert_eq!(line_text(&lines[0]), expected, "{SCOPE_ROW}: {lines:?}");
@@ -6057,6 +6136,58 @@ mod tests {
         assert_eq!(result[0].style.bg, Some(Color::Red));
         assert_eq!(result[1].content.as_ref(), "de");
         assert_eq!(result[1].style.bg, Some(Color::Green));
+    }
+
+    #[test]
+    fn merge_syntax_with_diff_counts_a_tab_as_its_expanded_columns() {
+        let base = Style::new().bg(Color::Red);
+        let emph = Style::new().bg(Color::Green);
+        let syn = vec![Span::styled(format!("{TAB_SPACES}ab"), Style::new())];
+        let diff = vec![
+            plain("\ta"),
+            DiffSpan {
+                text: "b".into(),
+                kind: SpanKind::Changed,
+            },
+        ];
+        let result = merge_syntax_with_diff(&syn, &diff, base, emph);
+        let emphasized: String = result
+            .iter()
+            .filter(|span| span.style.bg == Some(Color::Green))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(emphasized, "b", "{TAB_DRIFT}");
+    }
+
+    #[test]
+    fn a_diff_card_reuses_the_diff_of_an_unchanged_change() {
+        let (path, before, after) = ("cached.rs", "fn a() {}\n", "fn b() {}\n");
+        land_syntax_diff(path, before, after);
+        let first = shown_diff(Path::new(path), before, after);
+        let again = shown_diff(Path::new(path), before, after);
+        assert!(Arc::ptr_eq(&first, &again), "{DIFF_RECOMPUTED}");
+    }
+
+    #[test]
+    fn a_diff_card_draws_the_line_engine_until_its_syntax_diff_lands() {
+        let path = "landing.rs";
+        let after = SCOPED_BEFORE.replace("a + b", "a + d");
+        let first_row = || {
+            line_text(
+                &render_diff(
+                    None,
+                    Path::new(path),
+                    SCOPED_BEFORE,
+                    &after,
+                    UNCONSTRAINED_WIDTH,
+                )
+                .0[0],
+            )
+        };
+
+        assert_ne!(first_row(), SCOPE_HEADER, "{LINE_ENGINE_FIRST}");
+        land_syntax_diff(path, SCOPED_BEFORE, &after);
+        assert_eq!(first_row(), SCOPE_HEADER, "{SYNTAX_DIFF_LANDS}");
     }
 
     #[test]

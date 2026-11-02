@@ -68,6 +68,7 @@ use scm::backend::{
     Error as ScmBackendError, Event as ScmEvent,
 };
 use scm::repo::Commit;
+use scm::syntax_diffs::SyntaxDiffs;
 use scm::{MIN_SECTION_ROWS, Scm, Section};
 use scroll::{Scrollbar, ScrollbarMouse};
 use search::Search;
@@ -550,6 +551,7 @@ pub struct Workbench {
     editor: Editor,
     palette: QuickOpen,
     scm: Scm,
+    syntax_diffs: SyntaxDiffs,
     search: Search,
     remote_backend: Option<BackendDriver>,
     remote_scm: Option<ScmDriver>,
@@ -644,6 +646,7 @@ impl Workbench {
             editor: Editor::default(),
             palette: QuickOpen::default(),
             scm: Scm::default(),
+            syntax_diffs: SyntaxDiffs::default(),
             search: Search::default(),
             remote_backend: None,
             remote_scm: None,
@@ -1146,6 +1149,12 @@ impl Workbench {
         self.transfer.connection_active() || self.backend_busy()
     }
 
+    /// Whether a diff on screen still waits for its syntax rows. Apart from
+    /// [`Self::is_busy`] because nothing has to wait for them.
+    pub fn is_diffing(&self) -> bool {
+        self.syntax_diffs.is_pending()
+    }
+
     pub fn backend_busy(&self) -> bool {
         !self.remote_pending.is_empty()
             || !self.pending_save.is_empty()
@@ -1202,8 +1211,9 @@ impl Workbench {
         let host_watched = self.absorb_host_changes();
         let searched = self.search.tick();
         let scrolled = self.edge_scroll();
+        let diffed = self.land_syntax_diffs();
         (
-            remote || remote_scm || watched || host_watched || searched || scrolled,
+            remote || remote_scm || watched || host_watched || searched || scrolled || diffed,
             self.flash.take(),
         )
     }
@@ -3972,27 +3982,17 @@ impl Workbench {
             self.open_remote_change_diff();
             return;
         }
-        let diff = match self.scm.selected_diff() {
-            Ok(Some(diff)) => diff,
+        let (change, old, new) = match self.scm.selected_sides() {
+            Ok(Some(sides)) => sides,
             Ok(None) => return,
             Err(error) => {
                 self.flash = Some(error.to_string());
                 return;
             }
         };
-        let (change, rendered) = diff;
         let side = if change.staged { STAGED } else { WORKING };
-        let title = rendered.titled(format!(
-            "{} \u{2194} {side}",
-            self.relative(&change.path).display()
-        ));
-        self.drag = Drag::None;
-        self.editor.push(Tab::synthetic(
-            &change.path,
-            title,
-            rendered.rows,
-            self.theme_generation,
-        ));
+        let title = format!("{} \u{2194} {side}", self.relative(&change.path).display());
+        self.push_diff_tab(&change.path, &change.relative, title, old, new);
         self.focus = Focus::Editor;
         // A diff names a real file, so the explorer has somewhere to go even
         // though the pane it was opened from is the one already in place.
@@ -4065,7 +4065,7 @@ impl Workbench {
             self.open_remote_commit_diff();
             return;
         }
-        let opened = match self.scm.selected_commit_file_diff() {
+        let (commit, file, old, new) = match self.scm.selected_commit_file_sides() {
             Ok(Some(opened)) => opened,
             Ok(None) => return,
             Err(error) => {
@@ -4076,17 +4076,42 @@ impl Workbench {
         let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
             return;
         };
-        let (commit, file, rendered) = opened;
-        let title = rendered.titled(format!("{} \u{2194} {}", file.relative, commit.id));
+        let title = format!("{} \u{2194} {}", file.relative, commit.id);
         let path = workdir.join(&commit.id).join(&file.relative);
-        self.drag = Drag::None;
-        self.editor.push(Tab::synthetic(
-            &path,
-            title,
-            rendered.rows,
-            self.theme_generation,
-        ));
+        self.push_diff_tab(&path, &file.relative, title, old, new);
         self.focus = Focus::Editor;
+    }
+
+    /// Opens a change on the line engine's rows, which are ready at once, and
+    /// queues the syntax rows [`Self::land_syntax_diffs`] swaps in.
+    fn push_diff_tab(&mut self, tab: &Path, file: &str, title: String, old: String, new: String) {
+        let rendered = scm::diff::line_unified(file, &old, &new);
+        let shown = rendered.titled(title.clone());
+        let token = self.syntax_diffs.send(file, title, old, new);
+        self.drag = Drag::None;
+        self.editor.push(
+            Tab::synthetic(tab, shown, rendered.rows, self.theme_generation).awaiting_diff(token),
+        );
+    }
+
+    /// Hands each landed syntax diff to the tab still waiting for it, in the
+    /// editor or the transfer panel. A tab that was closed or now shows
+    /// something else waits for none, and the rows are dropped.
+    fn land_syntax_diffs(&mut self) -> bool {
+        let mut changed = false;
+        for landed in self.syntax_diffs.landed() {
+            if let Some(tab) = self
+                .editor
+                .tabs_mut()
+                .iter_mut()
+                .chain(self.transfer.diff_tab_mut())
+                .find(|tab| tab.awaits_diff(landed.token))
+            {
+                tab.land_diff(landed.title, landed.rows);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn run_remote_mutation(&mut self, mutation: ScmMutation) {
@@ -4881,8 +4906,8 @@ mod tests {
         Layout, LocalSourceError, MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS,
         MIN_SIDEBAR_WIDTH, MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, PaintedMarkdown,
         RENDERED_READ_ONLY, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section, SectionRect,
-        SidebarView, Tab, TabLabel, Target, Toggle, Workbench, WorkbenchAction, WorkbenchPath,
-        WorkbenchStyles, keys, layout, layout_sections, scm,
+        SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench, WorkbenchAction,
+        WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections, scm,
     };
     use crate::chrome::ELLIPSIS;
     use crate::editor::{VisualRow, buffer::Buffer, render};
@@ -5111,6 +5136,13 @@ mod tests {
     /// What [`repository`] commits, and so what a discard has to bring back.
     const INDEXED_TEXT: &str = "one\ntwo\nthree\n";
     const REWRITTEN_TEXT: &str = "ruined\n";
+    const SHAPE_FILE: &str = "shape.rs";
+    const SCOPED_TEXT: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
+    /// The row only the syntax engine draws: the definition the hunk sits in.
+    const SCOPE_ROW: &str = "fn area(&self) -> u32 {";
+    const LINE_ROWS_FIRST: &str = "a diff tab opens on the line engine's rows";
+    const SYNTAX_ROWS_LANDED: &str = "a diff tab takes its syntax rows once they land";
+    const STALE_ROWS_DROPPED: &str = "syntax rows for a tab that moved on are dropped";
     /// What [`nested_repository`] commits.
     const NESTED_TEXT: &str = "one\n";
     /// Longer than what was committed: a rewrite of the same length within the
@@ -7610,6 +7642,64 @@ mod tests {
         workbench.scm.refresh();
         draw(workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT);
         path
+    }
+
+    /// A repository whose only unstaged change is an edit inside a Rust
+    /// function, with its syntax diffs run only when the test says.
+    fn scoped_change() -> (TempDir, Workbench) {
+        let (dir, mut workbench) = repository();
+        workbench.syntax_diffs = SyntaxDiffs::manual();
+        let path = dir.path().join(SHAPE_FILE);
+        fs::write(&path, SCOPED_TEXT).expect("a file");
+        workbench.scm.stage_path("a.txt").expect("staging");
+        workbench.scm.stage_path(SHAPE_FILE).expect("staging");
+        fs::write(&path, SCOPED_TEXT.replace("a + b", "a + b + 1")).expect("an edit");
+        workbench.scm.refresh();
+        workbench.scm.select(Section::Unstaged, Some(0));
+        (dir, workbench)
+    }
+
+    fn shows_scope(workbench: &Workbench) -> bool {
+        workbench
+            .editor
+            .active()
+            .and_then(Tab::diff_rows)
+            .is_some_and(|rows| rows.iter().any(|row| row.text.contains(SCOPE_ROW)))
+    }
+
+    #[test]
+    fn a_diff_tab_opens_on_line_rows_and_takes_its_syntax_rows_when_they_land() {
+        let (_dir, mut workbench) = scoped_change();
+
+        workbench.open_diff();
+        assert!(!shows_scope(&workbench), "{LINE_ROWS_FIRST}");
+        assert!(workbench.is_diffing(), "{LINE_ROWS_FIRST}");
+
+        workbench.syntax_diffs.finish_next();
+        workbench.tick();
+        assert!(shows_scope(&workbench), "{SYNTAX_ROWS_LANDED}");
+        assert!(!workbench.is_diffing(), "{SYNTAX_ROWS_LANDED}");
+    }
+
+    #[test_case(true ; "closed")]
+    #[test_case(false ; "reopened")]
+    fn syntax_rows_for_a_tab_that_moved_on_are_dropped(closed: bool) {
+        let (_dir, mut workbench) = scoped_change();
+        workbench.open_diff();
+        match closed {
+            true => drop(workbench.editor.close_active()),
+            false => workbench.open_diff(),
+        }
+
+        workbench.syntax_diffs.finish_next();
+
+        assert!(!workbench.land_syntax_diffs(), "{STALE_ROWS_DROPPED}");
+        assert!(!shows_scope(&workbench), "{STALE_ROWS_DROPPED}");
+        if !closed {
+            workbench.syntax_diffs.finish_next();
+            assert!(workbench.land_syntax_diffs(), "{SYNTAX_ROWS_LANDED}");
+            assert!(shows_scope(&workbench), "{SYNTAX_ROWS_LANDED}");
+        }
     }
 
     #[test]

@@ -13,8 +13,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use caudra_diff::{
-    Counterpart, DiffHunk, DiffLine, MovePair, counterpart, diff, emphasis_ranges, is_moved_line,
-    moved_ranges, span_text,
+    Counterpart, Diff as ComputedDiff, DiffHunk, DiffLine, MovePair, counterpart, diff,
+    emphasis_ranges, is_moved_line, moved_ranges, span_text,
 };
 use caudra_highlight::{Highlighter, StyledSegment};
 use caudra_workspace::{ScmDiffLine, ScmDiffLineKind};
@@ -153,8 +153,20 @@ fn colours_at(side: &SideColours, line: usize) -> Vec<StyledSegment> {
 type SideColours = HashMap<usize, Vec<StyledSegment>>;
 type Sides = (SideColours, SideColours);
 
+/// The rows of a change, matched by syntax where the file's language allows.
+/// That can take half a second, so a tab opens on [`line_unified`] and takes
+/// these from a worker.
 pub fn unified(path: &str, old: &str, new: &str) -> Diff {
-    let computed = diff(Some(Path::new(path)), old, new);
+    rendered(path, old, new, diff(Some(Path::new(path)), old, new))
+}
+
+/// The rows of a change matched line by line, which is quick enough to open a
+/// tab on.
+pub fn line_unified(path: &str, old: &str, new: &str) -> Diff {
+    rendered(path, old, new, diff(None, old, new))
+}
+
+fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
     let mut diff = Diff {
         badge: computed.badge(),
         ..Diff::default()
