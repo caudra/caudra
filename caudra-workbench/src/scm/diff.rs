@@ -13,8 +13,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use caudra_diff::{
-    Counterpart, DiffHunk, DiffLine, MovePair, counterpart, diff, emphasis_ranges, moved_ranges,
-    span_text,
+    Counterpart, DiffHunk, DiffLine, MovePair, counterpart, diff, emphasis_ranges, is_moved_line,
+    moved_ranges, span_text,
 };
 use caudra_highlight::{Highlighter, StyledSegment};
 use caudra_workspace::{ScmDiffLine, ScmDiffLineKind};
@@ -43,17 +43,10 @@ pub struct DiffRow {
     pub after: Option<usize>,
     pub emphasis: Vec<Range<usize>>,
     pub moved: Vec<Range<usize>>,
+    /// Whether the whole line moved, so it takes the move mark and band.
+    pub moved_line: bool,
     pub counterpart: Option<Counterpart>,
     pub segments: Vec<StyledSegment>,
-}
-
-impl DiffRow {
-    pub(crate) fn is_moved(&self) -> bool {
-        (!self.moved.is_empty() || self.counterpart.is_some())
-            && self.text.chars().enumerate().all(|(index, ch)| {
-                ch.is_whitespace() || self.moved.iter().any(|range| range.contains(&index))
-            })
-    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -293,6 +286,7 @@ fn row(
         after,
         emphasis: emphasis_ranges(spans),
         moved: moved_ranges(spans),
+        moved_line: is_moved_line(spans),
         counterpart: counterpart(moves, before, after),
         segments,
     }
@@ -300,14 +294,12 @@ fn row(
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
-
     use caudra_workspace::{ScmDiffLine, ScmDiffLineKind, WorkspacePath};
     use test_case::test_case;
 
     use super::{DiffKind, DiffRow, IDENTICAL, structured, unified, windows};
 
-    const MOVE_BAND: &str = "partial moves retain their added or removed line band";
+    const MOVE_BAND: &str = "a blank line inside a moved block takes the move mark";
 
     const PATH: &str = "x.rs";
     const LARGE: usize = 5_000;
@@ -324,17 +316,24 @@ mod tests {
     const BADGED: &str = "a tab names the kind of change every hunk shares";
     const SCOPED: &str = "a hunk whose definition is out of view is headed by its first line";
 
-    #[test_case("move keep", Some(0..4), false; "partial move")]
-    #[test_case("move", Some(0..4), true; "whole move")]
-    #[test_case("  café", Some(2..6), true; "unicode and indentation")]
-    #[test_case("keep", None, false; "no move")]
-    fn move_bands_cover_only_whole_lines(text: &str, moved: Option<Range<usize>>, expected: bool) {
-        let row = DiffRow {
-            text: text.to_owned(),
-            moved: moved.into_iter().collect(),
-            ..DiffRow::default()
-        };
-        assert_eq!(row.is_moved(), expected, "{MOVE_BAND}");
+    #[test]
+    fn a_blank_line_inside_a_moved_block_is_marked_moved() {
+        let moved =
+            "fn moved() {\n    let first = compute(1, 2);\n\n    let second = compute(3, 4);\n}\n";
+        let kept = "fn kept() {\n    let value = 10;\n    let doubled = value * 2;\n    let tripled = value * 3;\n    doubled + tripled\n}\n";
+        let diff = unified(
+            PATH,
+            &format!("{moved}\n{kept}"),
+            &format!("{kept}\n{moved}"),
+        );
+        let inner_blanks: Vec<&DiffRow> = diff
+            .rows
+            .windows(3)
+            .filter(|rows| rows[0].moved_line && rows[2].moved_line && rows[1].text.is_empty())
+            .map(|rows| &rows[1])
+            .collect();
+        assert!(!inner_blanks.is_empty(), "{MOVE_BAND}");
+        assert!(inner_blanks.iter().all(|row| row.moved_line), "{MOVE_BAND}");
     }
 
     #[test]
