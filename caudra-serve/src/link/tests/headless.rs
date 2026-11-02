@@ -8,6 +8,8 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
@@ -27,13 +29,13 @@ use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(unix)]
-use super::told_status;
 use super::{
     Agent, ECHOES_INPUT, ENTER, FILE, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE, LABEL_FIELD,
     NEVER_ECHOED, NEW_SESSION, NODES_PATH, ORIGINAL, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION,
     REPLY, Rig, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git,
 };
+#[cfg(unix)]
+use super::{PID_FIELD, told_status};
 #[cfg(unix)]
 use crate::acp_socket::NODE_FIELD;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
@@ -557,6 +559,11 @@ fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: 
             .all(|instance| instance[PROCESS_KIND_FIELD] == TUI_KIND)
     );
     assert_ne!(instances[0][INSTANCE_FIELD], instances[1][INSTANCE_FIELD]);
+    assert!(
+        instances
+            .iter()
+            .all(|instance| instance[PID_FIELD] == process::id())
+    );
     let first_status = told_status(&rig, |status| {
         status[SESSION_FIELD] == first_session.to_string()
     });
@@ -566,6 +573,7 @@ fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: 
     for status in [&first_status, &second_status] {
         assert_eq!(status[HELD_BY_FIELD][KIND_FIELD], TUI_KIND);
         assert_eq!(status[HELD_BY_FIELD][NODE_FIELD], id);
+        assert_eq!(status[HELD_BY_FIELD][PID_FIELD], process::id());
     }
     assert_ne!(
         first_status[HELD_BY_FIELD][INSTANCE_FIELD],

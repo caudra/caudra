@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -91,6 +91,7 @@ const SELF_FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
 const LINK_LOST: u16 = 4001;
 const REVOKED: u16 = 4003;
 const ID_FIELD: &str = "id";
+const PID_FIELD: &str = "pid";
 const URLS_FIELD: &str = "urls";
 const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
@@ -1046,7 +1047,9 @@ fn status_names_each_sessions_node_and_marks_a_lost_nodes_sessions_offline() {
     assert_eq!(told["node"], Value::from(linked.id.as_str()));
     assert_eq!(told["held_by"]["node"], Value::from(linked.id.as_str()));
     assert_eq!(told["held_by"][KIND_FIELD], HEADLESS_KIND);
+    assert_eq!(told["held_by"][PID_FIELD], process::id());
     assert_eq!(offline["node"], Value::from(linked.id.as_str()));
+    assert_eq!(offline["held_by"][PID_FIELD], process::id());
 }
 
 #[test]

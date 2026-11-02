@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs::Permissions;
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::unix::fs::PermissionsExt;
+use std::process;
 use std::sync::Arc;
 
 use caudra_link::control::{Counter, Hello, ProcessKind};
@@ -72,6 +73,7 @@ fn options(identity: &PublicIdentity, process_kind: ProcessKind) -> LinkOptions 
             noise_key: identity.x25519_public.clone(),
             instance: random_id().unwrap(),
             process_kind,
+            pid: process::id(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             link_versions: BTreeSet::from([WIRE_VERSION]),
             native_version: None,

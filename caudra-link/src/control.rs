@@ -115,6 +115,8 @@ pub struct Hello {
     pub noise_key: PublicKey,
     pub instance: Locator,
     pub process_kind: ProcessKind,
+    /// Display information only. The instance ID identifies the process.
+    pub pid: u32,
     pub app_version: String,
     pub link_versions: BTreeSet<u16>,
     pub native_version: Option<u32>,
@@ -272,10 +274,10 @@ pub enum Message {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Envelope {
+struct Envelope<T> {
     v: u16,
     #[serde(flatten)]
-    message: Message,
+    message: T,
 }
 
 impl Message {
@@ -298,15 +300,16 @@ impl Message {
         if bytes.len() > MAX_CONTROL_MESSAGE {
             return Err(LinkError::Oversized);
         }
-        let envelope: Envelope = serde_json::from_slice(bytes)?;
+        let envelope: Envelope<Value> = serde_json::from_slice(bytes)?;
         if envelope.v != WIRE_VERSION {
             return Err(LinkError::Closed(CloseCode::VersionMismatch));
         }
-        if matches!(&envelope.message, Self::Inventory { sessions, .. } if sessions.iter().any(|session| session.private))
+        let message = serde_json::from_value(envelope.message)?;
+        if matches!(&message, Self::Inventory { sessions, .. } if sessions.iter().any(|session| session.private))
         {
             return Err(LinkError::Protocol("private sessions cannot be announced"));
         }
-        Ok(envelope.message)
+        Ok(message)
     }
 
     fn bulk(&self) -> bool {

@@ -16,6 +16,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -141,6 +142,7 @@ impl HubAuthenticator for Trust {
 struct Attached {
     instance: Locator,
     process_kind: ProcessKind,
+    pid: u32,
     app_version: String,
     linked_at: u64,
     epoch: u64,
@@ -150,6 +152,7 @@ struct Attached {
 /// A session a node announced, as it last told it.
 struct Announced {
     holder: Holder,
+    pid: u32,
     state: Option<PaneState>,
     offline: bool,
 }
@@ -387,6 +390,7 @@ impl LinkHub {
                             node: id.clone(),
                             instance: announced.holder.instance.to_string(),
                             kind: announced.holder.kind.clone(),
+                            pid: announced.pid,
                         },
                         announced.state,
                         announced.offline,
@@ -445,6 +449,7 @@ impl LinkHub {
         node.instances.push(Attached {
             instance: hello.instance.clone(),
             process_kind: hello.process_kind.clone(),
+            pid: hello.pid,
             app_version: hello.app_version.clone(),
             linked_at: now_ms(),
             epoch,
@@ -554,6 +559,14 @@ impl LinkHub {
         let Some(node) = linked.get_mut(id) else {
             return;
         };
+        let Some(attached) = node
+            .instances
+            .iter()
+            .find(|attached| attached.instance == *instance)
+        else {
+            return;
+        };
+        let pid = attached.pid;
         let mut kept: BTreeMap<CaudraId, Option<PaneState>> = BTreeMap::new();
         let instances = &node.instances;
         node.sessions.retain(|session, announced| {
@@ -574,6 +587,7 @@ impl LinkHub {
                 session,
                 Announced {
                     holder: announced.holder,
+                    pid,
                     state: kept.get(&session).copied().flatten(),
                     offline: false,
                 },
@@ -662,6 +676,7 @@ fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked
             .map(|attached| InstanceView {
                 instance: attached.instance.to_string(),
                 process_kind: attached.process_kind.clone(),
+                pid: attached.pid,
                 app_version: attached.app_version.clone(),
                 linked_at: attached.linked_at,
             })
@@ -696,6 +711,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         noise_key: identity.x25519_public.clone(),
         instance,
         process_kind: kind,
+        pid: process::id(),
         app_version: VERSION.to_owned(),
         link_versions: BTreeSet::from([WIRE_VERSION]),
         native_version: None,

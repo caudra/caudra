@@ -76,6 +76,7 @@ pub(crate) struct NodeView {
 pub(crate) struct InstanceView {
     pub instance: String,
     pub process_kind: ProcessKind,
+    pub pid: u32,
     pub app_version: String,
     pub linked_at: u64,
 }

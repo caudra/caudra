@@ -65,6 +65,9 @@ const CONCURRENT_WRITES: usize = 32;
 const UNAVAILABLE: &str = "Caudra processes cannot link to this server.";
 const GROUP_WRITABLE_MODE: u32 = 0o775;
 const STATE_PARENT: &str = "/home/user/.local/state";
+const PRE_PID_WIRE_VERSION: u16 = 2;
+const PROCESS_ID: u32 = 3141;
+const PID_FIELD: &str = "pid";
 
 fn private_tempdir() -> io::Result<TempDir> {
     let mut builder = Builder::new();
@@ -224,6 +227,7 @@ fn hello(identity: &PublicIdentity) -> Hello {
         noise_key: identity.x25519_public.clone(),
         instance: random_id().unwrap(),
         process_kind: ProcessKind::Headless,
+        pid: PROCESS_ID,
         app_version: APP_VERSION.into(),
         link_versions: BTreeSet::from([WIRE_VERSION]),
         native_version: Some(NATIVE_PROTOCOL),
@@ -664,6 +668,41 @@ fn framing_rejects_before_allocating(length: usize) {
     let capacity = bytes.capacity();
     assert!(RecordCodec.decode(&mut bytes).is_err());
     assert_eq!(bytes.capacity(), capacity);
+}
+
+#[test_case(PRE_PID_WIRE_VERSION, CloseCode::VersionMismatch; "v2_hello_without_pid")]
+#[test_case(WIRE_VERSION, CloseCode::ProtocolError; "v3_requires_pid")]
+fn hello_version_is_checked_before_its_fields(version: u16, expected: CloseCode) {
+    let identity = NodeIdentity::generate().unwrap();
+    let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
+    wire["v"] = version.into();
+    wire.as_object_mut().unwrap().remove(PID_FIELD);
+
+    let error = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+
+    assert_eq!(error.close_code(), expected);
+}
+
+#[test_case(0; "zero")]
+#[test_case(u32::MAX; "largest")]
+fn process_id_is_display_information_not_identity(pid: u32) {
+    let identity = NodeIdentity::generate().unwrap();
+    let local = hello(identity.public());
+    let peer = Hello {
+        pid,
+        ..local.clone()
+    };
+
+    peer.verify_identity(identity.public()).unwrap();
+    assert_eq!(
+        local.negotiate(&peer, Counter(0)).unwrap().link_version,
+        WIRE_VERSION
+    );
+    let message = Message::Hello(peer);
+    assert_eq!(
+        Message::decode(&message.encode().unwrap()).unwrap(),
+        message
+    );
 }
 
 #[test_case(false; "supported")]

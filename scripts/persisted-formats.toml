@@ -31,6 +31,7 @@ kind = "record"
 name = "link-wire"
 path = "caudra-link/src/lib.rs"
 const = "WIRE_VERSION"
+# v3 requires Hello.pid; process IDs are display information, not identity.
 kind = "protocol"
 
 [[tracked]]
@@ -308,6 +309,11 @@ reason = "Limit on generated image file name suffixes"
 path = "caudra-acp/src/e2e.rs"
 const = "PROTOCOL_VERSION"
 reason = "Test harness, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_PID_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]
 path = "src/cmd/node/e2e.rs"

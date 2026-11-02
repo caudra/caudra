@@ -211,6 +211,7 @@ pub(crate) struct HeldBy {
     pub node: String,
     pub instance: String,
     pub kind: ProcessKind,
+    pub pid: u32,
 }
 
 /// One session, as a stream tells it.
