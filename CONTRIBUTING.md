@@ -49,6 +49,13 @@ Cargo-compiling targets depend on `js-guest` automatically: `build`, `check`, `r
 
 A debug build keeps its own config, sessions, sign-ins, and logs in `caudra-debug` directories, such as `~/.config/caudra-debug/`. Your everyday Caudra keeps using its own, and the two share only project `.caudra/` directories. Sign in once inside the debug build with `make run ARGS='-- auth login'`. The `run` target passes `ARGS` to Cargo, so arguments for Caudra go after the `--`. To choose another directory name, set `CAUDRA_NAMESPACE`.
 
+### Git hooks
+
+Run `make hooks` once per clone. It points `core.hooksPath` at `scripts/githooks/` in the main checkout, so every worktree of the clone uses the same hooks.
+
+- `pre-push` refuses a push that adds a binary file over 256 KiB or any file over 8 MiB. It checks every commit in the push, so a file that a later commit deletes still counts. It skips objects that a remote-tracking branch already has. If a large file belongs in the repository, add its path or a glob to `scripts/large-files-allowlist.txt`, one per line. CI runs the same check on pull requests and on pushes to `main` and `release/**`, so `git push --no-verify` does not get a file past it.
+- `post-checkout` runs when `git worktree add` creates a worktree. It copies `target/js-guest/` from the main checkout, so the new worktree neither rebuilds the QuickJS guest nor downloads TypeScript again. It also hard-links the build artifacts of registry crates from `target/debug/`.
+
 ## Everyday commands
 
 The `Makefile` holds the commands that CI runs:

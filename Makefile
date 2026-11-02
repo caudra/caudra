@@ -17,7 +17,7 @@ export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-.PHONY: help js-guest incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -26,6 +26,7 @@ help:
 		'  make run            Run Caudra (Cargo flags via ARGS)' \
 		'  make install        Install Caudra' \
 		'  make install-fast   Install using the release-fast profile' \
+		'  make hooks          Install the repository git hooks for every worktree' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
 		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 10G)' \
 		'  make check          Type-check workspace tests' \
@@ -58,6 +59,9 @@ help:
 		'Program arguments: make run ARGS="-- auth login"' \
 		'Web UI: Make builds embed it with bun, or from CAUDRA_WEB_UI_DIST; opt out with WEB_UI=0' \
 		'Compiler cache: Cargo runs through sccache when installed; opt out with SCCACHE='
+
+hooks:
+	git config core.hooksPath "$$(dirname "$$(git rev-parse --path-format=absolute --git-common-dir)")/scripts/githooks"
 
 js-guest:
 	$(PYTHON) scripts/build-js-guest.py
@@ -121,6 +125,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
 	$(PYTHON) scripts/test-web-ui-stamp.py
+	$(PYTHON) scripts/test-githooks.py
 
 formats-lint:
 	$(PYTHON) scripts/persisted-formats.py lint
