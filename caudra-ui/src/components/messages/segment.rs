@@ -1,7 +1,7 @@
 use crate::inline_image::ImageSpan;
 use crate::markdown::{DiagramSpan, LinkMap};
 use crate::provenance::Provenance;
-use crate::render_worker::RenderWorker;
+use crate::render_worker::{JobTicket, RenderWorker};
 use crate::theme;
 
 use super::super::code_view::{BodySource, ChildChips, CodeBlock, RowTarget, ScrollSpan};
@@ -68,7 +68,7 @@ struct HighlightPaint {
 }
 
 struct PendingHighlight {
-    id: u64,
+    ticket: JobTicket,
     request: HighlightRequest,
     text: Vec<String>,
 }
@@ -601,7 +601,7 @@ impl Segment {
                 .is_none_or(|paint| !paint.request.matches(&cached.request))
         {
             cached.pending = Some(PendingHighlight {
-                id: worker.send(cached.request.clone()),
+                ticket: worker.send(cached.request.clone()),
                 request: cached.request.clone(),
                 text: self.lines[cached.request.region.range.clone()]
                     .iter()
@@ -632,7 +632,7 @@ impl Segment {
             cached
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.id == id)
+                .is_some_and(|pending| pending.ticket.id == id)
         })
     }
 
@@ -648,7 +648,7 @@ impl Segment {
             cached
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.id == id)
+                .is_some_and(|pending| pending.ticket.id == id)
         }) else {
             return;
         };
@@ -1386,6 +1386,7 @@ mod tests {
     const EXPECT_FRESH: &str = "highlighting must not replace current live rows";
     const EXPECT_SHAPE: &str = "highlighting cannot change text, height, or targets";
     const EXPECT_PAINT: &str = "syntax colors must be applied";
+    const EXPECT_SKIPPED: &str = "only the request still wanted may be rendered";
     const EXPECT_COALESCED: &str = "only the in-flight request and newest desired source survive";
     const STREAM_CODE: &str = "fn main() {\n\tlet café = \"日本語  ";
     const APPENDS: &[&str] = &["hello", " world\";", "\n\tprintln!(\"{café}\");\n}"];
@@ -1540,7 +1541,7 @@ mod tests {
             let fallback = linked_input_lines(&code, script, MOVED_PREFIX, NARROW_WIDTH);
             assert_source_frame(&seg, &fallback, syntax, NARROW_WIDTH);
             assert_eq!(worker.queued(), 1, "{EXPECT_COALESCED}");
-            let id = seg.highlights[0].pending.as_ref().unwrap().id;
+            let id = seg.highlights[0].pending.as_ref().unwrap().ticket.id;
             assert_eq!(*pending.get_or_insert(id), id, "{EXPECT_COALESCED}");
         }
     }
@@ -1647,7 +1648,7 @@ mod tests {
             &worker,
             false,
         );
-        let id = seg.highlights[0].pending.as_ref().unwrap().id;
+        let id = seg.highlights[0].pending.as_ref().unwrap().ticket.id;
         let mut code = STREAM_CODE.to_owned();
         for append in APPENDS {
             code.push_str(append);
@@ -1669,7 +1670,7 @@ mod tests {
         assert_ne!(seg.lines, before, "{EXPECT_PAINT}");
         assert_eq!(worker.queued(), 1, "{EXPECT_COALESCED}");
         let pending = seg.highlights[0].pending.as_ref().unwrap();
-        assert_ne!(pending.id, id);
+        assert_ne!(pending.ticket.id, id);
         assert_eq!(pending.request.input_source().unwrap(), code);
         assert_eq!(
             seg.lines
@@ -1697,6 +1698,25 @@ mod tests {
             text,
             "{EXPECT_SHAPE}"
         );
+    }
+
+    #[test]
+    fn a_replaced_request_is_skipped_by_the_worker() {
+        let worker = RenderWorker::manual();
+        let mut seg = Segment::default();
+        seg.apply_highlight(
+            input_lines(CODE, false, PREFIX, NARROW_WIDTH),
+            &worker,
+            false,
+        );
+        seg.apply_highlight(
+            input_lines(CHANGED_CODE, false, PREFIX, NARROW_WIDTH),
+            &worker,
+            false,
+        );
+        assert_eq!(worker.queued(), 2, "{EXPECT_COALESCED}");
+        assert!(worker.render_next().lines.is_empty(), "{EXPECT_SKIPPED}");
+        assert!(!worker.render_next().lines.is_empty(), "{EXPECT_SKIPPED}");
     }
 
     #[test]
@@ -1821,7 +1841,7 @@ mod tests {
             false,
         );
         let request = seg.highlights[0].request.clone();
-        let id = seg.highlights[0].pending.as_ref().unwrap().id;
+        let id = seg.highlights[0].pending.as_ref().unwrap().ticket.id;
         let result = request.region.render(request.sources().0, None);
         let fallback = seg.lines.clone();
         seg.apply_highlight_result(
@@ -1859,7 +1879,7 @@ mod tests {
             false,
         );
         let request = seg.highlights[0].request.clone();
-        let id = seg.highlights[0].pending.as_ref().unwrap().id;
+        let id = seg.highlights[0].pending.as_ref().unwrap().ticket.id;
         seg.update_with_reuse(
             code_tool_lines(CODE, MOVED_PREFIX, LIVE_AFTER, WIDTH),
             &worker,
@@ -1912,7 +1932,7 @@ mod tests {
             &worker,
             false,
         );
-        let id = seg.highlights[0].pending.as_ref().unwrap().id;
+        let id = seg.highlights[0].pending.as_ref().unwrap().ticket.id;
         let request = seg.highlights[0].request.clone();
         let (code, width) = if resized {
             (CODE, NARROW_WIDTH)
@@ -1947,7 +1967,7 @@ mod tests {
             &worker,
             false,
         );
-        let id = seg.highlights[0].pending.as_ref().unwrap().id;
+        let id = seg.highlights[0].pending.as_ref().unwrap().ticket.id;
         seg.highlights[0].theme_gen = theme::generation().wrapping_sub(1);
         seg.update_with_reuse(
             code_tool_lines(CODE, PREFIX, LIVE_BEFORE, WIDTH),
@@ -1971,7 +1991,7 @@ mod tests {
             &worker,
             false,
         );
-        let id = seg.highlights[0].pending.as_ref().unwrap().id;
+        let id = seg.highlights[0].pending.as_ref().unwrap().ticket.id;
         let range = seg.highlights[0].request.region.range.clone();
         let mut lines = seg.lines[range.clone()].to_vec();
         let mut rows = seg.rows[range].to_vec();

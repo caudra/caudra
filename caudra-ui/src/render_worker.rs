@@ -1,7 +1,8 @@
 //! Thread pool for syntax highlighting. Threads scale up to CPU count. Jobs
 //! carry monotonic u64 IDs so callers can discard stale results.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use crate::components::code_view::{BodySource, RowTarget};
@@ -16,10 +17,19 @@ const THREAD_NAME: &str = "render";
 struct RenderJob {
     id: u64,
     request: HighlightRequest,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl RenderJob {
     fn render(self) -> RenderResult {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return RenderResult {
+                id: self.id,
+                lines: Vec::new(),
+                rows: Vec::new(),
+                source_rows: None,
+            };
+        }
         let (input, output) = self.request.sources();
         let content = self.request.region.render(input, output);
         RenderResult {
@@ -43,6 +53,20 @@ pub struct RenderResult {
     pub source_rows: Option<Vec<LineProvenance>>,
 }
 
+/// The claim on a queued job. Dropping it, because the segment it was for was
+/// redrawn or went away, lets a worker skip the job instead of parsing a file
+/// whose result nothing will read.
+pub struct JobTicket {
+    pub id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for JobTicket {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(0);
 
 pub struct RenderWorker {
@@ -59,10 +83,15 @@ impl RenderWorker {
         }
     }
 
-    pub fn send(&self, request: HighlightRequest) -> u64 {
+    pub fn send(&self, request: HighlightRequest) -> JobTicket {
         let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
-        self.pool.send(RenderJob { id, request });
-        id
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.pool.send(RenderJob {
+            id,
+            request,
+            cancelled: Arc::clone(&cancelled),
+        });
+        JobTicket { id, cancelled }
     }
 
     pub fn try_recv(&self) -> Option<RenderResult> {

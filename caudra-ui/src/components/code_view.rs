@@ -523,6 +523,10 @@ fn render_code(
 struct FileWalker<'a> {
     lines: LinesWithEndings<'a>,
     pos: usize,
+    /// Lines stepped over that the parser has not read yet. Reading them is
+    /// the cost of a file, and a side that never colours a row after them,
+    /// as the old side of a pure addition does not, never pays it.
+    unread: usize,
     hl: caudra_highlight::Highlighter,
 }
 
@@ -531,27 +535,31 @@ impl<'a> FileWalker<'a> {
         Self {
             lines: LinesWithEndings::from(content),
             pos: 1,
+            unread: 0,
             hl: caudra_highlight::Highlighter::for_syntax(syntax),
         }
     }
 
-    /// Advances the parser without keeping styled output (for lines we
-    /// skip over in the diff). Debug-asserts if we run past EOF.
-    fn skip(&mut self) -> bool {
-        let Some(line) = self.lines.next() else {
-            debug_assert!(
-                false,
-                "FileWalker::skip called past EOF at pos {}",
-                self.pos
-            );
-            return false;
-        };
-        self.hl.advance(line);
+    /// Steps over a line the diff does not colour. The parser reads it only
+    /// when a later line needs the state it leaves behind.
+    fn skip(&mut self) {
         self.pos += 1;
-        true
+        self.unread += 1;
     }
 
+    /// Debug-asserts if we run past EOF.
     fn highlight_next(&mut self) -> Option<Vec<Span<'static>>> {
+        for _ in 0..std::mem::take(&mut self.unread) {
+            let Some(line) = self.lines.next() else {
+                debug_assert!(
+                    false,
+                    "FileWalker::skip stepped past EOF at pos {}",
+                    self.pos
+                );
+                return None;
+            };
+            self.hl.advance(line);
+        }
         let Some(line) = self.lines.next() else {
             debug_assert!(
                 false,
@@ -567,9 +575,7 @@ impl<'a> FileWalker<'a> {
 
     fn skip_to(&mut self, target: usize) {
         while self.pos < target {
-            if !self.skip() {
-                return;
-            }
+            self.skip();
         }
         debug_assert_eq!(
             self.pos, target,
@@ -686,6 +692,11 @@ fn shown_diff(path: &Path, before: &str, after: &str) -> Arc<Diff> {
 /// The rows of a diff, what a click on each of them toggles, and the badge its
 /// card's header carries. A run of formatting-only lines draws as one summary
 /// row until `views` holds it open, and a click on either form toggles it.
+///
+/// Syntax colour is spent only on the first `coloured_rows` rows: the card
+/// keeps no more than that, and colouring a row means parsing the whole file
+/// above it on both sides, which for a large rewrite is seconds of work for
+/// rows nobody sees.
 fn render_diff(
     syntax: Option<&'static SyntaxReference>,
     path: &Path,
@@ -693,6 +704,7 @@ fn render_diff(
     after: &str,
     width: u16,
     views: &BatchViews,
+    coloured_rows: usize,
 ) -> (
     Vec<Line<'static>>,
     Vec<Option<RowTarget>>,
@@ -738,6 +750,9 @@ fn render_diff(
                 cursor.0 += usize::from(on_before);
                 cursor.1 += usize::from(on_after);
                 continue;
+            }
+            if lines.len() > coloured_rows {
+                walkers = None;
             }
             if let Some((before, after)) = walkers.as_mut() {
                 before.skip_to(cursor.0);
@@ -4442,6 +4457,7 @@ pub fn render_tool_content(
             after,
             ..
         }) => {
+            let diff_rows_kept = limits.budget.max(DIFF_CARD_LINES);
             let (diff_lines, diff_rows, diff_badge) = render_diff(
                 highlight.then(|| caudra_highlight::syntax_for_path(path)),
                 Path::new(path),
@@ -4449,10 +4465,11 @@ pub fn render_tool_content(
                 after,
                 limits.width,
                 &limits.views,
+                diff_rows_kept,
             );
             output_rows = diff_rows;
             badge = diff_badge;
-            capped(diff_lines, limits.budget.max(DIFF_CARD_LINES))
+            capped(diff_lines, diff_rows_kept)
         }
         Some(ToolOutput::Patch { files }) => capped(
             render_patch(files, highlight, limits.width),
@@ -5739,6 +5756,7 @@ mod tests {
             "keep\nnew\n",
             body,
             &BatchViews::default(),
+            usize::MAX,
         )
         .0;
         let widths: Vec<usize> = lines.iter().map(line_width).collect();
@@ -5763,6 +5781,7 @@ mod tests {
             "keep\nnew\n",
             80,
             &BatchViews::default(),
+            usize::MAX,
         )
         .0;
         let context = &lines[0];
@@ -5784,6 +5803,7 @@ mod tests {
             "fn f() {\n    body\n}\n",
             width,
             &BatchViews::default(),
+            usize::MAX,
         )
         .0;
         let reindented = lines
@@ -5812,6 +5832,7 @@ mod tests {
             after,
             UNCONSTRAINED_WIDTH,
             &BatchViews::default(),
+            usize::MAX,
         )
         .0
         .iter()
@@ -5847,6 +5868,7 @@ mod tests {
             &after,
             width,
             &BatchViews::default(),
+            usize::MAX,
         )
         .0;
 
@@ -5877,6 +5899,7 @@ mod tests {
             MOVED_AFTER,
             MOVED_WIDTH,
             &BatchViews::default(),
+            usize::MAX,
         )
         .0;
         let moved: Vec<&Line> = lines
@@ -6028,6 +6051,7 @@ mod tests {
             after,
             UNCONSTRAINED_WIDTH,
             &BatchViews::default(),
+            usize::MAX,
         )
         .0;
 
@@ -6049,12 +6073,52 @@ mod tests {
             after,
             UNCONSTRAINED_WIDTH,
             &BatchViews::default(),
+            usize::MAX,
         )
         .0;
 
         let expected = fg_in_context("test.rs", "/*\ndoc\n", "fn x() {}", "fn");
         assert_eq!(diff_fg(&lines, "fn x() {}"), expected);
     }
+
+    #[test]
+    fn a_diff_card_spends_colour_only_on_the_rows_it_keeps() {
+        let before = "fn a() { let x = 1; }\nfn b() { let x = 1; }\nfn c() { let x = 1; }\n";
+        let after = before.replace("= 1", "= 2");
+        let draw = |syntax, coloured_rows| {
+            render_diff(
+                syntax,
+                Path::new(TEST_RS),
+                before,
+                &after,
+                UNCONSTRAINED_WIDTH,
+                &BatchViews::default(),
+                coloured_rows,
+            )
+            .0
+        };
+        let syntax = Some(caudra_highlight::syntax_for_path(TEST_RS));
+        let plain = draw(None, usize::MAX);
+        let whole = draw(syntax, usize::MAX);
+        let kept = draw(syntax, KEPT_ROWS);
+
+        assert_eq!(plain.len(), kept.len(), "{COLOUR_BUDGET}");
+        assert_ne!(
+            whole[KEPT_ROWS + 1],
+            plain[KEPT_ROWS + 1],
+            "{COLOUR_BUDGET}"
+        );
+        assert_eq!(kept[..=KEPT_ROWS], whole[..=KEPT_ROWS], "{COLOUR_BUDGET}");
+        assert_eq!(
+            kept[KEPT_ROWS + 1..],
+            plain[KEPT_ROWS + 1..],
+            "{COLOUR_BUDGET}"
+        );
+    }
+
+    const KEPT_ROWS: usize = 1;
+    const COLOUR_BUDGET: &str =
+        "rows past the kept ones must be drawn plain, the rest as if the budget were not there";
 
     const RUST_PATCH: &str = "@@ -1,2 +1,2 @@\n fn f() {}\n-let old = 1;\n+let new = 2;\n";
     const CONTEXT: &str = "fn f() {}";
@@ -6259,6 +6323,7 @@ mod tests {
                     &after,
                     UNCONSTRAINED_WIDTH,
                     &BatchViews::default(),
+                    usize::MAX,
                 )
                 .0[0],
             )
@@ -6292,6 +6357,7 @@ mod tests {
                 REFLOW_AFTER,
                 UNCONSTRAINED_WIDTH,
                 views,
+                usize::MAX,
             );
             let texts: Vec<String> = lines.iter().map(line_text).collect();
             (texts, rows)
@@ -6327,6 +6393,7 @@ mod tests {
             after,
             UNCONSTRAINED_WIDTH,
             &BatchViews::default(),
+            usize::MAX,
         );
 
         assert!(
