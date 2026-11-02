@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -40,6 +41,7 @@ use crate::devices::DEVICES_PATH;
 use crate::instance::ServerUrl;
 use crate::node::{SELF_NODE, SELF_PREFIX};
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
+use crate::sessions::SessionVisibility;
 use crate::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions,
     IdleClose, Limits, ListedSession, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed,
@@ -113,6 +115,19 @@ pub(crate) struct TestServer {
 impl TestServer {
     pub(crate) fn start() -> Self {
         Self::start_with(SERVE_LIMITS)
+    }
+
+    pub(crate) fn start_restricted() -> (Self, Arc<Echo>) {
+        let (host, _detaches) = Echo::new();
+        host.show_only([]);
+        let server = Self::start_hosting(host.clone(), |state_dir| {
+            Projects::new(
+                state_dir.clone(),
+                Backend::git(Some(state_dir.path().join(WORKTREES_DIRECTORY))),
+                host.clone(),
+            )
+        });
+        (server, host)
     }
 
     pub(crate) fn start_with(limits: Limits) -> Self {
@@ -444,6 +459,7 @@ pub(crate) struct Echo {
     detached: Sender<()>,
     open: Vec<OpenSession>,
     stopping: Vec<CaudraId>,
+    visible: Mutex<Option<HashSet<CaudraId>>>,
 }
 
 impl Echo {
@@ -464,14 +480,27 @@ impl Echo {
             detached,
             open,
             stopping,
+            visible: Mutex::new(None),
         };
         (Arc::new(echo), detaches)
+    }
+
+    pub(crate) fn show_only(&self, sessions: impl IntoIterator<Item = CaudraId>) {
+        *self.visible.lock().unwrap() = Some(sessions.into_iter().collect());
     }
 }
 
 impl HostSessions for Echo {
     fn open_sessions(&self) -> Option<Vec<OpenSession>> {
         Some(self.open.clone())
+    }
+
+    fn session_visibility(&self) -> SessionVisibility {
+        self.visible
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(SessionVisibility::All, SessionVisibility::Only)
     }
 
     fn claim(&self, _: &Path) -> Option<HostClaim> {

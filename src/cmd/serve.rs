@@ -16,8 +16,8 @@ use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity,
     CLOSING_WITHIN, Claim, Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession,
     NO_HUB_LINE, NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server,
-    StatusFeed, TerminalSessions, VERSION, invite_node, no_pair_line, node_lines, pair_lines,
-    pid_line, print_line, revoke_node, sessions_may_run,
+    SessionVisibility, StatusFeed, TerminalSessions, VERSION, invite_node, no_pair_line,
+    node_lines, pair_lines, pid_line, print_line, revoke_node, sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -84,6 +84,24 @@ impl SharedHost {
 }
 
 impl HostSessions for SharedHost {
+    fn session_visibility(&self) -> SessionVisibility {
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.tui_cwd.is_some())
+        {
+            SessionVisibility::Only(
+                self.open_sessions()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|session| session.id)
+                    .collect(),
+            )
+        } else {
+            SessionVisibility::All
+        }
+    }
+
     /// Asks the host without holding it, so a stop never waits on the answer,
     /// and counts an answer that comes once the stop began as none.
     fn open_sessions(&self) -> Option<Vec<OpenSession>> {

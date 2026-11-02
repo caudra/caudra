@@ -106,7 +106,7 @@ pub use projects::{CLOSING_WITHIN, Projects};
 pub use removals::{Holders, HostClaim, IdleClose};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
-pub use sessions::HostSessions;
+pub use sessions::{HostSessions, SessionVisibility};
 pub use status::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 
 /// "CAUDR" on a phone keypad. Unassigned at IANA and below the ephemeral

@@ -64,6 +64,10 @@ pub trait HostSessions: Send + Sync {
     /// `None` once the host is stopping, which never means none is open.
     fn open_sessions(&self) -> Option<Vec<OpenSession>>;
 
+    fn session_visibility(&self) -> SessionVisibility {
+        SessionVisibility::All
+    }
+
     /// Refuses the host's new starts inside the worktree at `root` until the
     /// claim is dropped. `None` once the host is stopping.
     fn claim(&self, root: &Path) -> Option<HostClaim>;
@@ -80,6 +84,20 @@ pub trait HostSessions: Send + Sync {
     /// Whether it closed now. A host that keeps every session closes none.
     fn close_unclaimed(&self, _session: CaudraId, _opener: u64) -> bool {
         false
+    }
+}
+
+pub enum SessionVisibility {
+    All,
+    Only(HashSet<CaudraId>),
+}
+
+impl SessionVisibility {
+    pub(crate) fn contains(&self, session: CaudraId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(sessions) => sessions.contains(&session),
+        }
     }
 }
 
@@ -356,7 +374,11 @@ impl SearchRequest {
     /// `session/list` lists answer, each with the directory it lists them
     /// in, so a page opens a match where it opens a listed session. A local
     /// session's hit names that directory as its project. Blocks.
-    fn run(self, state_dir: &StateDir) -> Result<Vec<SessionMatch>, SessionError> {
+    fn run(
+        self,
+        state_dir: &StateDir,
+        visible: &SessionVisibility,
+    ) -> Result<Vec<SessionMatch>, SessionError> {
         let scope = match &self.project {
             Some(project) => {
                 let (_, scope) = ProjectScope::local(project);
@@ -379,7 +401,9 @@ impl SearchRequest {
             ..HistoryQuery::new(self.words, scope)
         };
         let database = SessionDatabase::open_read_only(state_dir)?;
-        let hits = database.search_history(&query)?.hits;
+        let hits = database
+            .search_history_where(&query, |session| visible.contains(session))?
+            .hits;
         let mut arrangements = database.arrangements()?;
         Ok(hits
             .into_iter()
@@ -406,13 +430,17 @@ fn listed_sessions(
 
 /// Every directory a listed session runs in, newest activity first. A store
 /// not made yet holds none. Blocks.
-fn listed_projects(state_dir: &StateDir) -> Result<Vec<String>, SessionError> {
+fn listed_projects(
+    state_dir: &StateDir,
+    visible: &SessionVisibility,
+) -> Result<Vec<String>, SessionError> {
     let database = match SessionDatabase::open_read_only(state_dir) {
         Err(SessionError::Storage(StorageError::NotFound(_))) => return Ok(Vec::new()),
         opened => opened?,
     };
     let mut seen = HashSet::new();
     Ok(listed_sessions(&database)?
+        .filter(|location| visible.contains(location.id))
         .filter_map(|location| seen.insert(location.cwd.clone()).then_some(location.cwd))
         .collect())
 }
@@ -425,8 +453,13 @@ pub(crate) async fn search(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<SessionMatch>>, SessionsRefusal> {
     let request = SearchRequest::parse(query.as_deref().unwrap_or_default())?;
-    let state_dir = state.state_dir.clone();
-    let matches = task::spawn_blocking(move || request.run(&state_dir)).await??;
+    let matches = task::spawn_blocking(move || {
+        let mut matches = request.run(&state.state_dir, &state.host.session_visibility())?;
+        let visible = state.host.session_visibility();
+        matches.retain(|hit| visible.contains(hit.id));
+        Ok::<_, SessionError>(matches)
+    })
+    .await??;
     Ok(Json(matches))
 }
 
@@ -439,8 +472,16 @@ pub(crate) async fn arrange(
     Json(change): Json<SessionChange>,
 ) -> Result<Json<SessionPlacement>, SessionsRefusal> {
     let rearrangement = Rearrangement::try_from(change)?;
-    let state_dir = state.state_dir.clone();
-    let placement = task::spawn_blocking(move || rearrangement.apply(&state_dir, &id)).await??;
+    let placement = task::spawn_blocking(move || {
+        let session = id
+            .parse::<SessionRef>()
+            .map_err(|_| SessionsRefusal::UnknownSession(id.clone()))?;
+        if !state.host.session_visibility().contains(session.id()) {
+            return Err(SessionsRefusal::UnknownSession(id));
+        }
+        rearrangement.apply(&state.state_dir, &id)
+    })
+    .await??;
     Ok(Json(placement))
 }
 
@@ -450,8 +491,10 @@ pub(crate) async fn arrange(
 pub(crate) async fn projects(
     State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<String>>, SessionsRefusal> {
-    let state_dir = state.state_dir.clone();
-    let projects = task::spawn_blocking(move || listed_projects(&state_dir)).await??;
+    let projects = task::spawn_blocking(move || {
+        listed_projects(&state.state_dir, &state.host.session_visibility())
+    })
+    .await??;
     Ok(Json(projects))
 }
 
@@ -486,17 +529,20 @@ pub(crate) fn split_holders(
     holders: impl FnOnce() -> Vec<LeasedSession>,
     host: &dyn HostSessions,
 ) -> (HashSet<CaudraId>, Vec<HeldSession>) {
+    let visible = host.session_visibility();
     let before = host.open_sessions();
     let holders = holders();
     let own: HashSet<CaudraId> = before
         .into_iter()
         .chain(host.open_sessions())
         .flatten()
+        .filter(|open| visible.contains(open.id))
         .map(|open| open.id)
         .collect();
     let this_process = process::id();
     let elsewhere = holders
         .into_iter()
+        .filter(|held| visible.contains(held.id))
         .filter(|LeasedSession { id, pid }| !own.contains(id) && *pid != Some(this_process))
         .map(|LeasedSession { id, pid }| HeldSession::new(id, pid))
         .collect();
@@ -581,9 +627,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::SERVE_LIMITS;
     use crate::acp_socket::SOCKET_LIMITS;
-    use crate::grouped::{GroupedSession, SessionPage};
-    use crate::projects::SESSION_PATH;
+    use crate::grouped::{GroupedSession, PROJECT_SESSIONS_PATH, SessionPage};
+    use crate::projects::{self, SESSION_PATH};
     use crate::removals::IdleClose;
+    use crate::take_over::TAKE_OVER_PATH;
     use crate::test_server::{Echo, Reply, TestServer, self_path};
 
     const MODEL: &str = "test/model";
@@ -620,6 +667,10 @@ pub(crate) mod tests {
     const FIXTURE_CWD: &str = "/work/project";
     const FIXTURE_TIME: i64 = 1_793_000_000;
     const FIXTURE_ARCHIVED_AT: u64 = 1_793_000_600;
+    const ID_FIELD: &str = "id";
+    const SESSIONS_FIELD: &str = "sessions";
+    const NEXT_CURSOR_FIELD: &str = "nextCursor";
+    const PRIVATE_ID: &str = "<session>";
 
     /// A stored message the index reads as it reads the agent's own.
     #[derive(Clone, Serialize, Deserialize)]
@@ -1036,6 +1087,119 @@ pub(crate) mod tests {
         assert_eq!(search_ids(&server, SEARCHED, None), [listed]);
     }
 
+    #[test_case(false; "visible_search")]
+    #[test_case(true; "archived_search")]
+    fn restricted_search_filters_before_ranking_and_projects(archived: bool) {
+        let (server, host) = TestServer::start_restricted();
+        let (_public, cwd) = project();
+        let (_private, private_cwd) = project();
+        let listed = seed(&server.state_dir, &cwd, GOOD);
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        for _ in 0..=SEARCH_LIMIT {
+            let hidden = seed(&server.state_dir, &private_cwd, BEST);
+            if archived {
+                database.set_archived(hidden, true).unwrap();
+            }
+        }
+        host.show_only([listed]);
+        if archived {
+            database.set_archived(listed, true).unwrap();
+        }
+
+        let found: Vec<SessionMatch> = get_ok(
+            &server,
+            &archived_search_path(if archived {
+                ARCHIVED_ONLY
+            } else {
+                UNARCHIVED_ONLY
+            }),
+        );
+        assert_eq!(found.iter().map(|hit| hit.id).collect::<Vec<_>>(), [listed]);
+        assert_eq!(found[0].title, GOOD);
+        assert_eq!(
+            get_ok::<Vec<String>>(&server, PROJECTS_PATH),
+            [cwd.to_str().unwrap()]
+        );
+        host.show_only([]);
+        assert!(get_ok::<Vec<String>>(&server, PROJECTS_PATH).is_empty());
+        assert!(search_ids(&server, SEARCHED, None).is_empty());
+    }
+
+    #[test]
+    fn restricted_project_pages_exclude_hidden_titles_and_cursors() {
+        let (server, host) = TestServer::start_restricted();
+        let (_dir, cwd) = project();
+        let listed = seed(&server.state_dir, &cwd, GOOD);
+        for _ in 0..PAST_A_PAGE {
+            seed(&server.state_dir, &cwd, BEST);
+        }
+        host.show_only([listed]);
+
+        let projects: Value = get_ok(&server, projects::PROJECTS_PATH);
+        let [project] = projects.as_array().unwrap().as_slice() else {
+            panic!("{projects}");
+        };
+        assert_eq!(project[SESSIONS_FIELD].as_array().unwrap().len(), 1);
+        assert_eq!(project[SESSIONS_FIELD][0][ID_FIELD], listed.to_string());
+        let path = PROJECT_SESSIONS_PATH.replace("{id}", project[ID_FIELD].as_str().unwrap());
+        let page: Value = get_ok(&server, &path);
+        assert_eq!(page[SESSIONS_FIELD].as_array().unwrap().len(), 1);
+        assert_eq!(
+            page[SESSIONS_FIELD][0][ID_FIELD],
+            SessionRef::from(listed).to_string()
+        );
+        assert!(page[NEXT_CURSOR_FIELD].is_null());
+        assert!(!page.to_string().contains(BEST));
+
+        host.show_only([]);
+        assert!(get_ok::<Vec<Value>>(&server, projects::PROJECTS_PATH).is_empty());
+        assert_eq!(get(&server, &path).status, StatusCode::NOT_FOUND);
+    }
+
+    #[test_case(Method::GET, false; "directory")]
+    #[test_case(Method::PATCH, false; "arrangement")]
+    #[test_case(Method::POST, true; "take_over")]
+    fn restricted_session_routes_treat_hidden_ids_as_unknown(method: Method, take_over: bool) {
+        let (server, _host) = TestServer::start_restricted();
+        let (_dir, cwd) = project();
+        let hidden = seed(&server.state_dir, &cwd, BEST);
+        let unknown = CaudraId::generate();
+        let token = server.device_token();
+        let replies = [hidden, unknown].map(|id| {
+            let session = SessionRef::from(id).to_string();
+            let route = if take_over {
+                TAKE_OVER_PATH
+            } else {
+                SESSION_PATH
+            };
+            let reply = server.send(
+                method.clone(),
+                &self_path(&route.replace("{id}", &session)),
+                |request| {
+                    let request = request.bearer_auth(&token);
+                    if take_over {
+                        request.json(&json!({"when": "idle"}))
+                    } else if method == Method::PATCH {
+                        request.json(&json!({"title": RENAMED}))
+                    } else {
+                        request
+                    }
+                },
+            );
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+            reply.body.replace(&session, PRIVATE_ID)
+        });
+        assert_eq!(replies[0], replies[1]);
+        assert_eq!(
+            SessionDatabase::open_state(&server.state_dir)
+                .unwrap()
+                .local_session_locations()
+                .unwrap()[0]
+                .title,
+            BEST
+        );
+    }
+
     /// Every directory a listed session runs in, newest activity first, even
     /// one whose sessions are all older than a page of another's.
     #[test]
@@ -1191,6 +1355,22 @@ pub(crate) mod tests {
         let held: Value = get_ok(&server, HELD_PATH);
 
         assert_eq!(held[0][TAKE_OVER_FIELD], json!(RELEASE_SUPPORTED));
+    }
+
+    #[test]
+    fn restricted_held_sessions_exclude_private_leases() {
+        let (server, host) = TestServer::start_restricted();
+        let visible = CaudraId::generate();
+        let hidden = CaudraId::generate();
+        let visible_holder = LeaseHolder::spawn(&server.state_dir, visible);
+        let _hidden_holder = LeaseHolder::spawn(&server.state_dir, hidden);
+        host.show_only([visible]);
+        assert_eq!(
+            get_ok::<Vec<HeldSession>>(&server, HELD_PATH),
+            [HeldSession::new(visible, visible_holder.named_pid())]
+        );
+        host.show_only([]);
+        assert!(get_ok::<Vec<HeldSession>>(&server, HELD_PATH).is_empty());
     }
 
     /// A host running `own` while `open` says so.

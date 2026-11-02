@@ -125,6 +125,15 @@ impl Collector {
 
 impl SessionDatabase {
     pub fn search_history(&self, query: &HistoryQuery) -> Result<HistoryPage, SessionError> {
+        self.search_history_where(query, |_| true)
+    }
+
+    /// Filters sessions before counting matches, filling the page, or reading snippets.
+    pub fn search_history_where(
+        &self,
+        query: &HistoryQuery,
+        visible: impl Fn(CaudraId) -> bool,
+    ) -> Result<HistoryPage, SessionError> {
         let connection = self.connection();
         let terms = terms(&query.text);
         if terms.is_empty() && !query.text.trim().is_empty() {
@@ -132,13 +141,14 @@ impl SessionDatabase {
         }
         let mut collector = Collector::new(query);
         if terms.is_empty() {
-            scan(connection, query, None, &mut collector)?;
+            scan(connection, query, None, &mut collector, &visible)?;
         } else {
             scan(
                 connection,
                 query,
                 Some(&terms.join(ALL_TERMS)),
                 &mut collector,
+                &visible,
             )?;
             if terms.len() > 1 && !collector.full() {
                 scan(
@@ -146,6 +156,7 @@ impl SessionDatabase {
                     query,
                     Some(&terms.join(ANY_TERM)),
                     &mut collector,
+                    &visible,
                 )?;
             }
         }
@@ -388,6 +399,7 @@ fn scan(
     query: &HistoryQuery,
     expression: Option<&str>,
     collector: &mut Collector,
+    visible: &impl Fn(CaudraId) -> bool,
 ) -> Result<(), SessionError> {
     let (filter, mut values) = filters(query)?;
     let order = match query.sort {
@@ -417,7 +429,10 @@ fn scan(
         if query.listed_only && !Path::new(&row.get::<_, String>(CWD_COLUMN)?).is_absolute() {
             continue;
         }
-        collector.offer(candidate(row)?);
+        let candidate = candidate(row)?;
+        if visible(candidate.reference.session) {
+            collector.offer(candidate);
+        }
     }
     Ok(())
 }
@@ -926,6 +941,36 @@ mod tests {
         assert_eq!(page.hits.len(), 1);
         assert_eq!(page.matched, 1);
         assert_eq!(page.hits[0].reference.session, fork.id);
+    }
+
+    #[test_case("retry"; "matching_terms")]
+    #[test_case(""; "blank_query")]
+    fn session_visibility_precedes_deduplication_paging_and_counts(text: &str) {
+        let (_temp, mut database) = database();
+        let shared = user(RETRY_LOOP);
+        let original = session_with(PROJECT, TITLE, vec![shared.clone()]);
+        let mut fork = session_with(OTHER_PROJECT, TITLE, vec![shared, user(ONLY_RETRY)]);
+        fork.updated_at = original.updated_at + 1;
+        database.save(&original, None).unwrap();
+        database.save(&fork, None).unwrap();
+        catch_up(&database, &HistoryScope::All);
+        let query = HistoryQuery {
+            limit: 1,
+            ..query(text)
+        };
+
+        let page = database
+            .search_history_where(&query, |id| id == original.id)
+            .unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].reference.session, original.id);
+        assert_eq!(page.hits[0].project, PROJECT);
+        assert_eq!(page.matched, 1);
+        assert!(!page.more);
+        assert_eq!(
+            database.search_history_where(&query, |_| false).unwrap(),
+            HistoryPage::default()
+        );
     }
 
     #[test]

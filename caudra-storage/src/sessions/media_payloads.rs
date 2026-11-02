@@ -28,9 +28,10 @@ use tracing::{info, warn};
 
 use super::{
     MIGRATION, MigrationEvent, SESSIONS_DB_FILE, SessionDatabase, SessionError, compress_payload,
-    decompress_payload, from_i64, immutable_database_uri, to_i64,
+    decompress_payload, from_i64, id_from_row, immutable_database_uri, to_i64,
 };
 use crate::backups::BACKUPS_DIR;
+use crate::id::CaudraId;
 use crate::media::{
     MEDIA_GRACE, MediaCheckReport, MediaError, MediaHash, MediaHealth, MediaPruneReport,
     MediaStore, StoredImage, referenced_media,
@@ -40,6 +41,7 @@ use crate::{StateDir, StorageError, atomic_write_permissions};
 
 /// The first schema whose payloads hold media references.
 pub(super) const MEDIA_SCHEMA: i64 = 44;
+const MEDIA_SESSION_COLUMN: usize = 1;
 const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const INLINE_TYPE: &str = "base64";
 /// What a payload holding an inline image must contain, as serde writes it.
@@ -638,11 +640,22 @@ pub(crate) struct MediaCleanupReport {
 
 impl SessionDatabase {
     pub fn references_html_render(&self, hash: &MediaHash) -> Result<bool, SessionError> {
+        self.references_html_render_where(hash, |_| true)
+    }
+
+    pub fn references_html_render_where(
+        &self,
+        hash: &MediaHash,
+        visible: impl Fn(CaudraId) -> bool,
+    ) -> Result<bool, SessionError> {
         let mut select = self.connection().prepare(
-            "SELECT payload FROM tool_outputs WHERE session_id IN (SELECT id FROM sessions)",
+            "SELECT payload, session_id FROM tool_outputs WHERE session_id IN (SELECT id FROM sessions)",
         )?;
         let mut rows = select.query([])?;
         while let Some(row) = rows.next()? {
+            if !visible(id_from_row(row, MEDIA_SESSION_COLUMN)?) {
+                continue;
+            }
             let payload: Vec<u8> = row.get(0)?;
             let payload = decompress_payload(&payload, "tool_outputs.payload")?;
             let output = serde_json::from_str(&payload).map_err(|error| {
@@ -661,14 +674,22 @@ impl SessionDatabase {
     /// Checks current session payloads, excluding global state, archives and backups.
     /// A scan avoids keeping grants alive after a session or its history is removed.
     pub fn references_media(&self, hash: &MediaHash) -> Result<bool, SessionError> {
+        self.references_media_where(hash, |_| true)
+    }
+
+    pub fn references_media_where(
+        &self,
+        hash: &MediaHash,
+        visible: impl Fn(CaudraId) -> bool,
+    ) -> Result<bool, SessionError> {
         let transaction = self.connection().unchecked_transaction()?;
         let mut found = HashSet::new();
         for column in &IMAGE_COLUMNS {
             let query = if column.table == "sessions" {
-                format!("SELECT {} FROM sessions", column.payload)
+                format!("SELECT {}, id FROM sessions", column.payload)
             } else if column.keys.first() == Some(&"session_id") {
                 format!(
-                    "SELECT {} FROM {} WHERE session_id IN (SELECT id FROM sessions)",
+                    "SELECT {}, session_id FROM {} WHERE session_id IN (SELECT id FROM sessions)",
                     column.payload, column.table
                 )
             } else {
@@ -677,6 +698,9 @@ impl SessionDatabase {
             let mut select = transaction.prepare(&query)?;
             let mut rows = select.query([])?;
             while let Some(row) = rows.next()? {
+                if !visible(id_from_row(row, MEDIA_SESSION_COLUMN)?) {
+                    continue;
+                }
                 referenced_media(&column.read(row, 0)?, &mut found);
                 if found.contains(hash) {
                     return Ok(true);

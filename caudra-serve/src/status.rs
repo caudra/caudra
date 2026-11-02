@@ -506,6 +506,7 @@ impl Sources {
         let asked_at = Instant::now();
         polls.spawn_blocking(move || {
             let (own, elsewhere) = split_holders(|| session_holders(&state_dir), host.as_ref());
+            let visible = host.session_visibility();
             let stopping = if own.is_empty() {
                 HashSet::new()
             } else {
@@ -517,7 +518,11 @@ impl Sources {
                 own,
                 stopping,
                 elsewhere: elsewhere.into_iter().map(|held| held.id).collect(),
-                listed: terminals.listed(),
+                listed: terminals
+                    .listed()
+                    .into_iter()
+                    .filter(|session| visible.contains(session.id))
+                    .collect(),
             };
             (asked_at, seen)
         });
@@ -963,6 +968,32 @@ mod tests {
         ];
         expected.sort_by_key(|status| status.session);
         assert_eq!(snapshot, expected);
+    }
+
+    #[test]
+    fn restricted_status_excludes_hidden_open_and_terminal_sessions() {
+        let visible = CaudraId::generate();
+        let hidden = CaudraId::generate();
+        let terminal = CaudraId::generate();
+        let (host, _detaches) = Echo::hosting(
+            [visible, hidden]
+                .map(|id| OpenSession { id, cwd: None })
+                .to_vec(),
+        );
+        host.show_only([visible]);
+        let terminals = Arc::new(Terminals::default());
+        terminals.list(vec![listed(terminal, working())]);
+        let feed = StatusFeed::new(terminals);
+        feed.hosted(visible, blocked());
+        feed.hosted(hidden, working());
+        let server = TestServer::start_with_status(SERVE_LIMITS, host.clone(), feed);
+
+        assert_eq!(
+            Events::open(&server).snapshot(&server),
+            [SessionStatus::new(visible, Holder::Server, Some(blocked()))]
+        );
+        host.show_only([]);
+        assert!(Events::open(&server).snapshot(&server).is_empty());
     }
 
     #[test]

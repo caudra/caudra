@@ -334,6 +334,16 @@ pub fn reconcile_repository(
     state_dir: &StateDir,
     repository: &RepositoryKey,
 ) -> Result<Vec<MovedBack>, SessionError> {
+    reconcile_repository_where(state_dir, repository, |_| true)
+}
+
+/// Reconciles only the admitted sessions, retaining records and project usage
+/// while any excluded sessions remain in a removed worktree.
+pub fn reconcile_repository_where(
+    state_dir: &StateDir,
+    repository: &RepositoryKey,
+    admitted: impl Fn(CaudraId) -> bool,
+) -> Result<Vec<MovedBack>, SessionError> {
     let members = checkout::members(repository);
     let mut database = SessionDatabase::open_state(state_dir)?;
     let removed = record(&mut database, repository, &members)?;
@@ -346,6 +356,7 @@ pub fn reconcile_repository(
             Path::new(&root),
             &worktree,
             &members,
+            &admitted,
         )?;
         if report.stranded == 0 {
             settled.push((root, worktree));
@@ -451,6 +462,7 @@ fn move_back(
     root: &Path,
     worktree: &RecordedWorktree,
     members: &[CheckoutMember],
+    admitted: &impl Fn(CaudraId) -> bool,
 ) -> Result<MovedBack, SessionError> {
     let targets = targets(root, worktree, members);
     let found_there = |session: &SessionLocation| {
@@ -503,6 +515,10 @@ fn move_back(
         let mut moved_to = None;
         let mut stranded = 0;
         for (session, chosen) in &sessions {
+            if !admitted(session.id) {
+                stranded += 1;
+                continue;
+            }
             let destination = chosen
                 .clone()
                 .filter(|destination| destination.is_dir())

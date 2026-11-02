@@ -438,9 +438,14 @@ async fn open(
     tokio::task::spawn_blocking(move || -> Result<MediaFile, Refusal> {
         let database =
             SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
+        let visible = state.host.session_visibility();
         let referenced = match delivery {
-            Delivery::Html => database.references_html_render(&hash),
-            Delivery::Download | Delivery::Play | Delivery::Svg => database.references_media(&hash),
+            Delivery::Html => {
+                database.references_html_render_where(&hash, |id| visible.contains(id))
+            }
+            Delivery::Download | Delivery::Play | Delivery::Svg => {
+                database.references_media_where(&hash, |id| visible.contains(id))
+            }
         };
         if !referenced.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
             return Err(StatusCode::NOT_FOUND.into());
@@ -567,6 +572,7 @@ mod tests {
     use caudra_agent::code::output::{CodeCall, CodeOutput, HostedResult};
     use caudra_agent::tools::native::html_render;
     use caudra_agent::{StoredSession, ToolOutput};
+    use caudra_storage::id::CaudraId;
     use caudra_storage::media::{MediaHash, MediaStore};
     use caudra_storage::sessions::SessionDatabase;
     use http::header::{
@@ -660,13 +666,14 @@ mod tests {
         path
     }
 
-    fn save(server: &TestServer, output: ToolOutput) {
+    fn save(server: &TestServer, output: ToolOutput) -> CaudraId {
         let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
         session.insert_tool_output(CALL.into(), output);
         SessionDatabase::open_state(&server.state_dir)
             .unwrap()
             .save(&session, None)
             .unwrap();
+        session.id
     }
 
     fn ticket_reply(server: &TestServer, path: &str, minting: &str, token: &str) -> Value {
@@ -725,6 +732,57 @@ mod tests {
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
         assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], CSP);
         assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
+    }
+
+    #[test_case(HTML.as_bytes(), FRAME_TICKET; "html_frame")]
+    #[test_case(SVG.as_bytes(), SVG_FRAME_TICKET; "svg_frame")]
+    #[test_case(VIDEO, PLAY_TICKET; "video_playback")]
+    fn restricted_media_withdraws_downloads_and_tickets(bytes: &[u8], minting: &str) {
+        let (server, host) = TestServer::start_restricted();
+        let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
+        let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+        let id = save(
+            &server,
+            ToolOutput::HtmlRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+            },
+        );
+        host.show_only([id]);
+        let token = server.device_token();
+        let url = ticket(&server, &path, minting, &token);
+        assert_eq!(
+            server
+                .send(Method::GET, &path, |request| request.bearer_auth(&token))
+                .status,
+            StatusCode::OK
+        );
+
+        host.show_only([]);
+        for path in [
+            path.clone(),
+            format!("{SELF_PREFIX}{PREFIX}{}", MediaHash::of(FIXTURE_BYTES)),
+        ] {
+            assert_eq!(
+                server
+                    .send(Method::GET, &path, |request| request.bearer_auth(&token))
+                    .status,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                server
+                    .send(Method::POST, &format!("{path}/{minting}"), |request| {
+                        request.bearer_auth(&token)
+                    })
+                    .status,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            server.send(Method::GET, &url, |request| request).status,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test_case(HTML, "text/html; charset=utf-8"; "html")]

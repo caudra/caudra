@@ -582,6 +582,10 @@ pub(crate) async fn take_over(
         .parse::<SessionRef>()
         .map_err(|_| TakeOverRefusal::Unknown)?
         .id();
+    let host = Arc::clone(&state.host);
+    if !task::spawn_blocking(move || host.session_visibility().contains(session)).await? {
+        return Err(TakeOverRefusal::Unknown);
+    }
     let _hold = lifetime.hold(HAND_OVER_WITHIN + ANSWER_SLACK);
     state
         .take_overs

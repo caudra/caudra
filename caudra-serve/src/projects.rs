@@ -47,7 +47,7 @@ use crate::removals::{
     Holders, HostClaim, IdleClose, Removals, Unsettled, Working, inside, judged,
 };
 use crate::roots::Roots;
-use crate::sessions::HostSessions;
+use crate::sessions::{HostSessions, SessionVisibility};
 use crate::terminal::{Terminals, Unclaimed};
 
 pub(crate) const PROJECTS_PATH: &str = "/projects";
@@ -117,6 +117,8 @@ pub(crate) enum ProjectError {
     UnknownWorktree(String),
     #[error("there is no saved session {0}")]
     UnknownSession(String),
+    #[error("Remove worktrees from the TUI or from `caudra node`")]
+    TuiWorktreeRemoval,
     #[error("{} is not a git repository", .0.display())]
     NotARepository(PathBuf),
     #[error("{} is the main checkout, which cannot be removed", .0.display())]
@@ -182,7 +184,7 @@ impl ProjectError {
             | Self::NotADirectory { .. }
             | Self::BadCursor(_)
             | Self::BadArchived(_) => StatusCode::BAD_REQUEST,
-            Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
+            Self::OutsideRoots(_) | Self::TuiWorktreeRemoval => StatusCode::FORBIDDEN,
             Self::UnknownProject(_) | Self::UnknownWorktree(_) | Self::UnknownSession(_) => {
                 StatusCode::NOT_FOUND
             }
@@ -580,6 +582,7 @@ pub struct Projects {
 #[derive(Clone)]
 pub(crate) struct SessionDirectories {
     storage: StateDir,
+    host: Arc<dyn HostSessions>,
     removals: Arc<Removals>,
     within: Duration,
 }
@@ -593,8 +596,12 @@ impl SessionDirectories {
     ) -> Result<Option<StoredCwd>, Unsettled<ProjectError>> {
         let read = || {
             let storage = self.storage.clone();
+            let host = Arc::clone(&self.host);
             async move {
                 task::spawn_blocking(move || {
+                    if !host.session_visibility().contains(session) {
+                        return Ok(None);
+                    }
                     Ok(SessionDatabase::open_state(&storage)?.session_cwd(session)?)
                 })
                 .await?
@@ -761,6 +768,7 @@ impl Projects {
     pub(crate) fn directories(&self) -> SessionDirectories {
         SessionDirectories {
             storage: self.storage.clone(),
+            host: Arc::clone(&self.host),
             removals: Arc::clone(&self.removals),
             within: self.settle_within(),
         }
@@ -787,7 +795,9 @@ impl Projects {
     /// [`Self::list`], once the sessions left in worktrees removed since have
     /// moved out, as the next change to their repository would move them.
     pub(crate) fn listing(&self) -> Result<Vec<Project>, ProjectError> {
-        if let Err(error) = recorded::reconcile_removed(&self.storage) {
+        if matches!(self.host.session_visibility(), SessionVisibility::All)
+            && let Err(error) = recorded::reconcile_removed(&self.storage)
+        {
             tracing::warn!(%error, "could not move sessions out of removed worktrees");
         }
         self.list()
@@ -799,16 +809,21 @@ impl Projects {
             state::get(&self.storage, SCOPE_GLOBAL, ADDED_PROJECTS)?.unwrap_or_default();
         let open = self.host.open_sessions().unwrap_or_default();
         let sessions = SessionDatabase::open_state(&self.storage)?.local_session_locations()?;
+        let visible = self.host.session_visibility();
         let mut found: BTreeMap<PathBuf, Found> = BTreeMap::new();
-        let directories = added
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(open.iter().filter_map(|session| session.cwd.as_deref()));
+        let directories = added.iter().map(PathBuf::as_path).chain(
+            open.iter()
+                .filter(|session| visible.contains(session.id))
+                .filter_map(|session| session.cwd.as_deref()),
+        );
         for (root, repository) in directories.filter_map(locate) {
             found.entry(root).or_default().repository = repository;
         }
         let mut located: HashMap<String, Option<(PathBuf, Option<RepositoryKey>)>> = HashMap::new();
-        for session in sessions {
+        for session in sessions
+            .into_iter()
+            .filter(|session| visible.contains(session.id))
+        {
             let place = located
                 .entry(session.cwd.clone())
                 .or_insert_with(|| locate(Path::new(&session.cwd)));
@@ -897,7 +912,9 @@ impl Projects {
                 carry: false,
             },
         )?;
-        if let Err(error) = recorded::reconcile_repository(&self.storage, &repository) {
+        if let Err(error) = recorded::reconcile_repository_where(&self.storage, &repository, |id| {
+            self.host.session_visibility().contains(id)
+        }) {
             tracing::warn!(%error, root = %created.root.display(), "could not record worktrees");
         }
         Ok(Worktree {
@@ -925,6 +942,9 @@ impl Projects {
     /// next listing moves any that could not move now, and are forgotten when
     /// git leaves the worktree in place.
     pub(crate) fn remove(&self, worktree_id: &str) -> Result<(), ProjectError> {
+        if matches!(self.host.session_visibility(), SessionVisibility::Only(_)) {
+            return Err(ProjectError::TuiWorktreeRemoval);
+        }
         let (project, worktree) = self.worktree(worktree_id)?;
         if worktree.main {
             return Err(ProjectError::MainCheckout(worktree.root));
@@ -1406,6 +1426,7 @@ mod tests {
     use caudra_storage::sessions::{
         OpenSession, Session, SessionDatabase, SessionError, SessionLease, TitleSource,
     };
+    use caudra_storage::worktrees;
     use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError};
     use http::{Method, StatusCode};
     use serde::{Deserialize, Serialize};
@@ -1419,9 +1440,7 @@ mod tests {
         WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, named, path_id, worktree_status,
     };
     use crate::auth::LOCALHOST;
-    use crate::grouped::PROJECT_SESSIONS_PATH;
-    #[cfg(unix)]
-    use crate::grouped::WORKTREE_SESSIONS_PATH;
+    use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     #[cfg(unix)]
     use crate::removals::Wait;
     use crate::removals::{Holders, IdleClose};
@@ -1429,8 +1448,8 @@ mod tests {
     #[cfg(unix)]
     use crate::terminal::{OpenRequest, TerminalId, TerminalRefusal, Terminals};
     use crate::test_server::{
-        FakeHost, Hosted, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by, projects_of,
-        self_path,
+        Echo, FakeHost, Hosted, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by,
+        projects_of, self_path,
     };
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError, Server};
 
@@ -2969,6 +2988,122 @@ mod tests {
 
         assert!(matches!(error, ProjectError::MainCheckout(root) if root == main));
         assert!(main.is_dir());
+    }
+
+    #[test_case(false; "no_hidden_sessions")]
+    #[test_case(true; "hidden_sessions")]
+    fn restricted_worktree_removal_has_one_refusal(hidden: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let (host, _detaches) = Echo::new();
+        host.show_only([]);
+        let server = TestServer::start_hosting(host.clone(), |state_dir| {
+            if hidden {
+                save_session(state_dir, &linked, EVIL_TITLE);
+            }
+            let projects = Projects::new(state_dir.clone(), Backend::git(None), host);
+            projects.add(&main).unwrap();
+            projects
+        });
+
+        for id in [path_id(&linked), path_id(Path::new(FOREIGN))] {
+            let (status, body) = signed_in(
+                &server,
+                Method::DELETE,
+                &WORKTREE_PATH.replace("{id}", &id),
+                None,
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body.trim(), ProjectError::TuiWorktreeRemoval.message());
+        }
+        assert!(linked.is_dir());
+    }
+
+    #[test]
+    fn restricted_worktree_creation_reconciles_only_visible_sessions() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (host, _detaches) = Echo::new();
+        let mut saved = None;
+        let server = TestServer::start_hosting(host.clone(), |state_dir| {
+            let projects = Projects::new(
+                state_dir.clone(),
+                Backend::git(Some(fixture.path(LINKED))),
+                host.clone(),
+            );
+            let project = projects.add(&main).unwrap();
+            let created = projects.create(&project.id, Some(BRANCH), None).unwrap();
+            let visible = save_session(state_dir, &created.root, TITLE);
+            let hidden = save_session(state_dir, &created.root, OTHER_TITLE);
+            git(
+                &main,
+                &["worktree", "remove", created.root.to_str().unwrap()],
+            );
+            host.show_only([visible]);
+            saved = Some((visible, hidden, created.root));
+            projects
+        });
+        let (visible, hidden, removed) = saved.unwrap();
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            &PROJECT_WORKTREES_PATH.replace("{id}", &path_id(&main)),
+            Some(json!({"branch": OTHER_BRANCH})),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        assert_eq!(
+            database.local_session_cwd(visible).unwrap().as_deref(),
+            main.to_str()
+        );
+        assert_eq!(
+            database.local_session_cwd(hidden).unwrap().as_deref(),
+            removed.to_str()
+        );
+
+        worktrees::reconcile_removed(&server.state_dir).unwrap();
+        assert_eq!(
+            database.local_session_cwd(hidden).unwrap().as_deref(),
+            main.to_str()
+        );
+    }
+
+    #[test_case(false; "main_checkout")]
+    #[test_case(true; "linked_checkout")]
+    fn restricted_worktree_pages_hide_other_sessions(linked_page: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let cwd = if linked_page { &linked } else { &main };
+        let (host, _detaches) = Echo::new();
+        let mut visible = None;
+        let server = TestServer::start_hosting(host.clone(), |state_dir| {
+            let id = save_session(state_dir, cwd, TITLE);
+            save_session(state_dir, cwd, OTHER_TITLE);
+            host.show_only([id]);
+            visible = Some(id);
+            let projects = Projects::new(state_dir.clone(), Backend::git(None), host);
+            projects.add(&main).unwrap();
+            projects
+        });
+        let route = if linked_page {
+            WORKTREE_SESSIONS_PATH
+        } else {
+            PROJECT_SESSIONS_PATH
+        };
+        let path = route.replace("{id}", &path_id(cwd));
+        let (status, body) = signed_in(&server, Method::GET, &path, None);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let page: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page[SESSIONS_FIELD].as_array().unwrap().len(), 1);
+        assert_eq!(
+            page[SESSIONS_FIELD][0][ID_FIELD],
+            SessionRef::from(visible.unwrap()).to_string()
+        );
+        assert!(!body.contains(OTHER_TITLE));
     }
 
     #[test]
