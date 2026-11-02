@@ -473,7 +473,7 @@ export default function OrchestrationPanel() {
       </p>
     )
   if (!supported) return <p className="p-4 text-sm text-muted-foreground">{TASK_REFUSAL}</p>
-  if (readiness !== "ready" && readiness !== "held")
+  if (readiness !== "ready")
     return (
       <p className="p-4 text-sm text-muted-foreground">Reopen this session to inspect its tasks.</p>
     )

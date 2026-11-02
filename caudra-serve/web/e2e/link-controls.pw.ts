@@ -54,7 +54,7 @@ async function stop(child: ChildProcess) {
   try { await ended } finally { clearTimeout(force) }
 }
 
-test("a same-state auto-linked TUI takes browser prompts and approvals without follow", async ({ page }, info) => {
+test("a same-state TUI accepts linked prompts and approvals, then Take over after unlinking", async ({ page }, info) => {
   test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
   test.setTimeout(90_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -173,6 +173,20 @@ allow_new_sessions = false
     await expect.poll(() => page.evaluate((id) => window.linkStatuses[id], status.session)).toMatchObject({ node: "self", holder: "terminal" })
     const fallback = await page.evaluate((id) => window.linkStatuses[id], status.session)
     expect(fallback!.held_by).toBeUndefined()
+
+    await page.goto(`/sessions/${status.session}`)
+    const held = page.getByTestId("held-banner")
+    await expect(held).toContainText(`TUI (pid ${pid})`)
+    await expect(page.getByTestId("prompt")).toBeDisabled()
+    await expect(page.getByText(IMAGE_REPLY, { exact: true })).toHaveCount(0)
+    await expect(page.getByTestId("take-over-now")).toBeVisible()
+    await page.getByTestId("take-over").click()
+    await expect(held).toHaveCount(0)
+    await expect(page.getByTestId("prompt")).toBeEnabled()
+    await expect(page.getByText(NODE_REPLY, { exact: true })).toBeVisible()
+    await expect.poll(() => page.evaluate((id) => window.linkStatuses[id], status.session)).toMatchObject({ node: "self", holder: "server" })
+    expect(sockets.flatMap((socket) => socket.methods)).not.toContain("_caudra/session/read")
+    expect(sockets.flatMap((socket) => socket.methods)).not.toContain("_caudra/session/unfollow")
   } finally {
     await stop(tui)
     await info.attach("native-tui", { body: screen + "\n" + stderr, contentType: "text/plain" })

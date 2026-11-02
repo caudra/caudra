@@ -273,8 +273,8 @@ function Session({ session }: { session: ChatSession }) {
       </header>
       <CardContext value={context}><MessageList key={session.id} items={session.items} sessionId={session.id} running={running} turnFooter={turnFooter} /></CardContext>
       <div className="flex flex-col gap-2 px-4 empty:hidden">
-        {session.readiness === "held" && session.heldBy !== null && (
-          <HeldBanner session={session} holder={session.heldBy} />
+        {session.readiness === "held" && session.blockedBy !== null && (
+          <HeldBanner session={session} holder={session.blockedBy} />
         )}
         {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner worktree={session.closedFor} />}
         {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}

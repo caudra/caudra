@@ -10,8 +10,6 @@ const DIR = "/proj"
 const PROMPT = "p1"
 const OTHER_PROMPT = "p2"
 const STOPPED_TEXT = "Stopped."
-const HOLDER_PID = 7
-const REPLACEMENT_PID = 8
 const PAUSED = "Remote control is paused in this process"
 const REQUEST = 1000
 
@@ -197,58 +195,8 @@ test("a consumed queue prompt with an unknown message id inserts one message", (
   expect(session.items[0]?.key).toBe(`user:${messageId}`)
 })
 
-function thought(messageId: string, text: string): ChatEvent {
-  return { type: "update", update: { sessionUpdate: "agent_thought_chunk", messageId, content: { type: "text", text } } }
-}
-
 const texts = (session: ChatSession) =>
   session.items.map((item) => (item.type === "message" ? [item.role, item.text] : [item.type, item.key]))
-
-test("a followed message storage now holds shows its stored text once, in the place it streamed to", () => {
-  const streamed = reduce(emptySession(SESSION, DIR), [
-    chunk("earlier", "Done before."),
-    thought("m1:thought:0", "Thinking"),
-    chunk("m1", "Hel"),
-    toolCall("call"),
-    chunk("m1", "lo"),
-  ])
-
-  const stored = reduce(streamed, [
-    { type: "retire", messageIds: ["m1"] },
-    thought("m1:thought:0", "Thinking it over"),
-    chunk("m1", "Hello there"),
-    toolCall("call"),
-  ])
-
-  expect(texts(stored)).toEqual([
-    ["agent", "Done before."],
-    ["thought", "Thinking it over"],
-    ["agent", "Hello there"],
-    ["tool", "tool:call"],
-  ])
-})
-
-test.each([
-  [HOLDER_PID, true],
-  [REPLACEMENT_PID, false],
-  [null, false],
-] as const)("ownership metadata for pid %s retains take-over only for the same known holder", (pid, takeOver) => {
-  const held = reduce(emptySession(SESSION, DIR), [
-    { type: "held", holder: { pid: HOLDER_PID, takeOver: true } },
-  ])
-
-  expect(reduce(held, [{ type: "held", holder: { pid } }]).heldBy).toEqual({ pid, takeOver })
-})
-
-test("a session its holder let go of says so until it shows held or ready again", () => {
-  const holder = { pid: 7 }
-  const released = reduce(emptySession(SESSION, DIR), [{ type: "held", holder }, { type: "released" }])
-
-  expect(released.released).toBe(true)
-  expect(reduce(released, [{ type: "reset" }]).released).toBe(true)
-  expect(reduce(released, [{ type: "held", holder }]).released).toBe(false)
-  expect(reduce(released, [{ type: "ready" }]).released).toBe(false)
-})
 
 test("a reset clears the transcript and live state but keeps the pickers", () => {
   const configOptions = [

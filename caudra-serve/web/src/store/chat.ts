@@ -2,13 +2,13 @@ import { RequestError, type ContentBlock, type SessionInfo } from "@agentclientp
 import type { StateCreator } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
-import { followMark, interrupted, interruptionOpen, notFollowedReason, omittedCount } from "@/acp/meta"
+import { interrupted, interruptionOpen, omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { messageId, RETRY_FEATURE, NEWER_SERVER, type QueueChange } from "@/acp/composer"
 import { draftFromBlocks } from "@/composer/draft"
 import { rewoundSession } from "@/composer/rewind"
-import { emptySession, NOT_FOLLOWED_TEXT, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
+import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Ask, ChatEvent, ChatSession, Holder, RequestId, TakeOverWhen } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import { LINK_END_TEXT, linkEnd, type LinkEnd } from "@/lib/link-end"
@@ -171,14 +171,14 @@ export interface ChatState {
   /** Opens the shown session in `cwd`, when the server does not list it. */
   openIn: (cwd: string) => void
   /** Shows a session the server lists, loading it unless it shows already;
-   * one that failed or showed read-only is loaded again. */
+   * one that failed or was held elsewhere is loaded again. */
   open: (session: Pick<ListedSession, "id" | "title"> & { cwd: string | null } & Partial<InstanceTarget>) => void
   /** Connects again to a linked node whose link ended for good. */
   reconnectNode: (node: NodeId, instance?: string) => void
   /** Closes a session the page shows and stops showing it, so another
    * program may open it. */
   release: (sessionId: string) => Promise<void>
-  /** Asks the terminal holding a session the page shows read-only to let
+  /** Asks the terminal holding a session it is not serving here to let
    * go of it as `when` says, then loads it here. Throws what the server
    * said when the terminal keeps it. */
   takeOver: (sessionId: string, when: TakeOverWhen) => Promise<void>
@@ -258,12 +258,6 @@ export function cancelAnswer(ask: Ask): AskAnswer {
     : { action: "cancel" }
 }
 
-/** One read of a session to follow it, by the channel it went through: its identity tells it
- * from a later read of the same session. */
-interface Following {
-  through: AcpChannel
-}
-
 /** The page's chat socket to one node, and what rides on it. */
 interface Link {
   channel: AcpChannel | null
@@ -339,13 +333,6 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Sessions whose load the server closed the socket on as too big to
      * send, which no reconnect loads again until the user opens them. */
     const tooBig = new Set<string>()
-    /** The mark each followed session last cleared for, which every chunk of one stored update
-     * carries but which clears what streamed only once. */
-    const appliedMarks = new Map<string, string>()
-    /** The read each session was last read to follow by on the open channel and not yet let go
-     * of, whatever became of it: each one goes is unfollowed, and a dropped channel lets go of
-     * them all. An earlier read that fails or goes unfollowed forgets only itself. */
-    const followed = new Map<string, Following>()
     /** The closed sessions the page is asking the server where they moved. */
     const reopening = new Set<string>()
     const asking = bounded(DIRECTORY_ASKS_AT_ONCE)
@@ -502,23 +489,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         btwUpdate: (update) => get().receiveBtw(update.sessionId, { type: "update", update }),
         btwEnded: (ended) => get().receiveBtw(ended.sessionId, { type: "ended", ended }),
         models: (models) => setModels(target, models),
-        update: ({ sessionId, update, _meta }) => {
+        update: ({ sessionId, update }) => {
           if (update.sessionUpdate === "available_commands_update") {
             set({ commands: { ...get().commands, [sessionId]: update.availableCommands } })
-          }
-          const { reset, retire, markId, holder } = followMark(_meta)
-          const applied = markId !== null && appliedMarks.get(sessionId) === markId
-          if (markId !== null) {
-            appliedMarks.set(sessionId, markId)
-          }
-          if (reset && !applied) {
-            deliver(sessionId, { type: "reset" })
-          }
-          if (retire.length > 0 && !applied) {
-            deliver(sessionId, { type: "retire", messageIds: retire })
-          }
-          if (holder !== undefined && !applied) {
-            deliver(sessionId, holder === null ? { type: "released" } : { type: "held", holder })
           }
           deliver(sessionId, { type: "update", update })
         },
@@ -559,14 +532,6 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       }
     }
 
-    /** Stops following a session read `through` its channel, before it loads or goes. */
-    function unfollow(through: AcpChannel | null, sessionId: string) {
-      if (through !== null && followed.get(sessionId)?.through === through) {
-        followed.delete(sessionId)
-        void through.unfollow(sessionId).catch(() => undefined)
-      }
-    }
-
     async function ticket(): Promise<string> {
       const token = deps.storage.getItem(DEVICE_TOKEN)
       const response = await deps.fetch(TICKET_PATH, {
@@ -594,9 +559,6 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       }
       own.channel = null
       const onNode = (sessionId: string) => linkOf(sessionId) === own
-      for (const [sessionId, following] of [...followed]) {
-        if (following.through === lost) followed.delete(sessionId)
-      }
       for (const ask of own.asks) {
         ask.abort()
       }
@@ -788,40 +750,16 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       }
     }
 
-    /** Reads what a session another process holds stored, which then shows
-     * read-only. */
-    function read(through: AcpChannel, sessionId: string, cwd: string, holder: Holder) {
-      return async (): Promise<ChatEvent[]> => {
-        const following: Following = { through }
-        followed.set(sessionId, following)
-        const forget = () => {
-          if (followed.get(sessionId) === following) {
-            followed.delete(sessionId)
-          }
-        }
-        let answer: unknown
-        try {
-          answer = await through.readSession(sessionId, cwd)
-        } catch (error) {
-          forget()
-          throw error
-        }
-        if (notFollowedReason(answer) === null) {
-          return [{ type: "held", holder }]
-        }
-        forget()
-        return [
-          { type: "held", holder },
-          { type: "notice", text: NOT_FOLLOWED_TEXT },
-        ]
-      }
-    }
-
     /** The process the server says holds `sessionId`, or one it cannot name. */
     async function holderOf(sessionId: string): Promise<Holder> {
       const held = await linkOf(sessionId).api.held().catch(() => [])
       const holder = held.find((session) => session.id === sessionId)
-      return { pid: holder?.pid ?? null, takeOver: holder?.takeOver ?? false }
+      const status = get().statuses[sessionId]
+      return {
+        pid: holder?.pid ?? null,
+        kind: status?.held_by?.kind ?? (holder?.takeOver || status?.holder === "terminal" ? "tui" : "process"),
+        takeOver: holder?.takeOver ?? false,
+      }
     }
 
     /** Replays a session once, and says whether what it replayed shows. It
@@ -837,8 +775,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       try {
         const settled = await request()
         if (current()) {
-          const fallback = settled.filter((event) => event.type === "held" || event.type === "interruption")
-          const after = settled.filter((event) => event.type !== "held" && event.type !== "interruption")
+          const fallback = settled.filter((event) => event.type === "interruption")
+          const after = settled.filter((event) => event.type !== "interruption")
           for (const event of [{ type: "reset" } as const, ...fallback, ...held, ...after]) {
             enqueue(sessionId, event)
           }
@@ -876,8 +814,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Fetches a session again rather than replaying what the page missed:
      * the load replays the transcript, then the running turn. A load the
      * server cannot take yet waits and tries again, unless the channel drops
-     * meanwhile and the next one loads it, up to `TRY_AGAIN_ATTEMPTS` times
-     * for the load and as many for the read of a session held elsewhere. A
+     * meanwhile and the next one loads it, up to `TRY_AGAIN_ATTEMPTS` times. A
      * failure stays with its session, so it shows only while that session
      * is open, and the next load clears it. A session the address named
      * loads where the server says it runs, under the name the server lists:
@@ -905,8 +842,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       const own = linkOf(sessionId)
       const latest = () => restorations.get(sessionId) === restoration
       const current = () => latest() && own.channel === through && linkOf(sessionId) === own
-      unfollow(through, sessionId)
-      patch(sessionId, { readiness: "loading", failure: null })
+      patch(sessionId, { readiness: "loading", failure: null, blockedBy: null })
       let cwd: string | null = null
       try {
         const listed = session.cwd === null ? await locate(through, sessionId) : null
@@ -947,8 +883,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       if (!current()) {
         return
       }
-      let request = loaded(through, sessionId, cwd)
-      let reading = false
+      const request = loaded(through, sessionId, cwd)
       for (let attempt = 1; ; attempt++) {
         try {
           if (await replay(sessionId, request, current)) {
@@ -956,7 +891,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           }
           return
         } catch (error) {
-          if (!reading && heldElsewhere(error)) {
+          if (heldElsewhere(error)) {
+            if (!current()) return
+            const blockedBy = get().statuses[sessionId]?.held_by ? null : await holderOf(sessionId)
+            if (!current()) return
             const owner = get().statuses[sessionId]?.held_by
             if (owner) {
               const session = get().sessions[sessionId]
@@ -966,13 +904,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
               }
               throw error
             }
-            reading = true
-            request = read(through, sessionId, cwd, await holderOf(sessionId))
-            if (!current()) {
-              return
-            }
-            attempt = 0
-            continue
+            patch(sessionId, { readiness: "held", blockedBy, interrupted: null, catchingUp: false })
+            return
           }
           if (!refusedForNow(error) || attempt >= TRY_AGAIN_ATTEMPTS) {
             throw error
@@ -1162,7 +1095,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       listTasks: async (sessionId) => {
         const through = channelOf(sessionId)
-        if (!through || !["ready", "held"].includes(get().sessions[sessionId]?.readiness)) throw new Error(NOT_CONNECTED)
+        if (!through || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
         if (!supports(sessionId, LIST_FEATURE)) throw new Error(NEWER_SERVER)
         return explained(through.listTasks(sessionId))
       },
@@ -1174,7 +1107,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       taskTranscript: async (sessionId, taskId, cursor) => {
         const through = channelOf(sessionId)
-        if (!through || !["ready", "held"].includes(get().sessions[sessionId]?.readiness)) throw new Error(NOT_CONNECTED)
+        if (!through || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
         if (!supports(sessionId, TRANSCRIPT_FEATURE)) throw new Error(NEWER_SERVER)
         return explained(through.taskTranscript(sessionId, taskId, cursor))
       },
@@ -1330,11 +1263,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (session.readiness === "ready") {
           await closeOn(through, sessionId)
         }
-        unfollow(through, sessionId)
         restorations.delete(sessionId)
         tooBig.delete(sessionId)
         settledAsks.delete(sessionId)
-        appliedMarks.delete(sessionId)
         const { activeSessionId } = get()
         set({
           sessions: Object.fromEntries(Object.entries(get().sessions).filter(([id]) => id !== sessionId)),

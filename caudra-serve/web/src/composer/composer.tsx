@@ -61,7 +61,7 @@ import type { ListedSession } from "@/sessions/api"
 
 import "@/composer/composer.css"
 
-export const HELD_PLACEHOLDER = "Read-only while it is open in a terminal."
+export const HELD_PLACEHOLDER = "Open in another process. Take it over or close it there to continue."
 export const CLOSED_PLACEHOLDER = "Closed. Reopen it to go on."
 const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
 const NO_COMMANDS: AvailableCommand[] = []

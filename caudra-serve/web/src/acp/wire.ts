@@ -18,11 +18,6 @@ export const INTERRUPTION_ENDED = "_caudra/interruption/ended"
 export const SUBAGENT_SPAWNED = "_caudra/subagent/spawned"
 export const SUBAGENT_PROGRESS = "_caudra/subagent/progress"
 export const SUBAGENT_FINISHED = "_caudra/subagent/finished"
-/** Caudra's request that replays a stored session without opening it, and with `follow` shows what
- * the process holding it does next. */
-export const SESSION_READ = "_caudra/session/read"
-/** Stops following a session read with `follow`. */
-export const SESSION_UNFOLLOW = "_caudra/session/unfollow"
 export const SESSION_CLOSE = "session/close"
 export const CHILD_WORK_METHODS = [
   SUBAGENT_SPAWNED,
