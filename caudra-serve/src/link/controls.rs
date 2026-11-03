@@ -33,7 +33,7 @@ pub struct LinkedHubStatus {
     pub id: String,
     pub label: String,
     pub phase: LinkPhase,
-    pub viewers: usize,
+    pub clients: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,14 +70,14 @@ impl LinkActivity {
                     id,
                     label,
                     phase,
-                    viewers: 0,
+                    clients: 0,
                 });
             }
             true
         });
     }
 
-    pub(super) fn viewer(&self, hub: &Hub) -> Viewer {
+    pub(super) fn client(&self, hub: &Hub) -> Client {
         let id = match hub {
             Hub::Paired { id, .. } => id.clone(),
             #[cfg(unix)]
@@ -85,26 +85,26 @@ impl LinkActivity {
         };
         self.0.send_modify(|hubs| {
             if let Some(hub) = hubs.iter_mut().find(|hub| hub.id == id) {
-                hub.viewers += 1;
+                hub.clients += 1;
             }
         });
-        Viewer {
+        Client {
             activity: self.clone(),
             id,
         }
     }
 }
 
-pub(super) struct Viewer {
+pub(super) struct Client {
     activity: LinkActivity,
     id: String,
 }
 
-impl Drop for Viewer {
+impl Drop for Client {
     fn drop(&mut self) {
         self.activity.0.send_modify(|hubs| {
             if let Some(hub) = hubs.iter_mut().find(|hub| hub.id == self.id) {
-                hub.viewers = hub.viewers.saturating_sub(1);
+                hub.clients = hub.clients.saturating_sub(1);
             }
         });
     }
@@ -243,7 +243,7 @@ mod tests {
 
     #[test_case(LinkPhase::Connecting; "reconnecting")]
     #[test_case(LinkPhase::Revoked; "revoked")]
-    fn viewers_follow_channel_lifetimes_even_after_a_phase_change(phase: LinkPhase) {
+    fn clients_follow_channel_lifetimes_even_after_a_phase_change(phase: LinkPhase) {
         let activity = LinkActivity::default();
         let hub = Hub::Paired {
             id: HUB.into(),
@@ -254,15 +254,15 @@ mod tests {
         changes.borrow_and_update();
         activity.phase(&hub, LinkPhase::Connected);
         assert!(!changes.has_changed().unwrap());
-        let first = activity.viewer(&hub);
-        let second = activity.viewer(&hub);
-        assert_eq!(activity.0.borrow()[0].viewers, 2);
+        let first = activity.client(&hub);
+        let second = activity.client(&hub);
+        assert_eq!(activity.0.borrow()[0].clients, 2);
         activity.phase(&hub, phase.clone());
         drop(first);
-        assert_eq!(activity.0.borrow()[0].viewers, 1);
+        assert_eq!(activity.0.borrow()[0].clients, 1);
         assert_eq!(activity.0.borrow()[0].phase, phase);
         drop(second);
-        assert_eq!(activity.0.borrow()[0].viewers, 0);
+        assert_eq!(activity.0.borrow()[0].clients, 0);
         assert!(changes.has_changed().unwrap());
     }
 }

@@ -169,7 +169,7 @@ impl LinkControl for Controls {
     fn status(&self) -> LinkStatus {
         let status = self.0.status();
         let policy = self.0.policy();
-        let viewers: usize = status.hubs.iter().map(|hub| hub.viewers).sum();
+        let clients: usize = status.hubs.iter().map(|hub| hub.clients).sum();
         let label = if !status.enabled {
             "ADE · off".to_owned()
         } else if status.paused {
@@ -179,7 +179,7 @@ impl LinkControl for Controls {
             .iter()
             .any(|hub| hub.phase == LinkPhase::Connected)
         {
-            format!("ADE · {viewers} viewers")
+            format!("ADE · {}", client_count(clients))
         } else {
             "ADE · offline".to_owned()
         };
@@ -196,7 +196,11 @@ impl LinkControl for Controls {
                 LinkPhase::Removed => "removed".to_owned(),
                 LinkPhase::Failed(error) => error,
             };
-            lines.push(format!("{}: {phase}, {} viewers", hub.label, hub.viewers));
+            lines.push(format!(
+                "{}: {phase}, {}",
+                hub.label,
+                client_count(hub.clients)
+            ));
         }
         let roots = policy
             .policy
@@ -302,6 +306,13 @@ fn update_directory_policy(
     })
 }
 
+fn client_count(clients: usize) -> String {
+    match clients {
+        1 => "1 client".to_owned(),
+        count => format!("{count} clients"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -324,7 +335,7 @@ mod tests {
 
     #[cfg(unix)]
     use super::{LINKING_UNAVAILABLE, start};
-    use super::{POLICY_FAILED, update_directory_policy};
+    use super::{POLICY_FAILED, client_count, update_directory_policy};
     #[cfg(unix)]
     use crate::cmd::tui::login_placeholder_model;
 
@@ -335,6 +346,13 @@ mod tests {
     const GROUP_WRITABLE_MODE: u32 = 0o770;
     #[cfg(unix)]
     const MODE_MASK: u32 = 0o777;
+
+    #[test_case(0, "0 clients"; "none")]
+    #[test_case(1, "1 client"; "one")]
+    #[test_case(2, "2 clients"; "several")]
+    fn client_counts_agree_in_number(clients: usize, expected: &str) {
+        assert_eq!(client_count(clients), expected);
+    }
 
     #[cfg(unix)]
     #[test_case(true; "one_warning_when_enabled")]

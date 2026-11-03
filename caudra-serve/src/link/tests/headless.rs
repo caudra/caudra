@@ -91,8 +91,8 @@ const STOPPED_TUI: &str = "disconnecting or revoking a TUI stopped its host";
 const RUNNING_HEADLESS: &str = "stopping a headless node left its host running";
 const SECOND_ROOT: &str = "second-root";
 const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
-const VIEWER_NOT_COUNTED: &str = "the ACP viewer was not counted";
-const VIEWER_NOT_REMOVED: &str = "the closed ACP viewer stayed counted";
+const CLIENT_NOT_COUNTED: &str = "the ACP client was not counted";
+const CLIENT_NOT_REMOVED: &str = "the closed ACP client stayed counted";
 const OFF_INITIALIZE_ID: u64 = 1;
 const ALLOW_NEW_FIELD: &str = "allow_new_sessions";
 const MODE_FIELD: &str = "max_permission_mode";
@@ -1167,7 +1167,7 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
     let initialized = rig.exchange(&mut acp, json!({"jsonrpc": "2.0", "id": OFF_INITIALIZE_ID, "method": INITIALIZE, "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
     assert!(initialized.last().unwrap()[RESULT_FIELD].is_object());
     let control = first.control();
-    eventually(VIEWER_NOT_COUNTED, || control.status().hubs[0].viewers == 1);
+    eventually(CLIENT_NOT_COUNTED, || control.status().hubs[0].clients == 1);
     control.set_enabled(false).unwrap();
     assert!(!first.policy().snapshot().enabled);
     for socket in [&mut socket, &mut acp] {
@@ -1192,7 +1192,7 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
             })
         })
     });
-    eventually(VIEWER_NOT_REMOVED, || control.status().hubs[0].viewers == 0);
+    eventually(CLIENT_NOT_REMOVED, || control.status().hubs[0].clients == 0);
     assert_eq!(control.status().hubs[0].phase, LinkPhase::Disabled);
     control.set_enabled(true).unwrap();
     eventually(NEVER_LISTED_INSTANCES, || {

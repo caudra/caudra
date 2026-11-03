@@ -196,9 +196,9 @@ async fn serve_channel(
         }
     };
     let id = channel.id();
-    let _viewer = activity
+    let _client = activity
         .filter(|_| acp)
-        .map(|(activity, hub)| activity.viewer(&hub));
+        .map(|(activity, hub)| activity.client(&hub));
     let serving = async {
         if acp {
             serve_acp(channel, served.node.as_ref(), header.controller).await;

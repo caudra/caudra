@@ -2945,8 +2945,8 @@ mod tests {
 
     const FLASH_TTL: Duration = Duration::from_secs(3600);
     const FLASH_MSG: &str = "Copied";
-    const LINK_LABEL: &str = "ADE · 2 viewers";
-    const LINK_DETAIL: &str = "work: connected, 2 viewers";
+    const LINK_LABEL: &str = "ADE · 2 clients";
+    const LINK_DETAIL: &str = "work: connected, 2 clients";
     const DEFAULT_FLASH_TTL: Duration = Duration::from_millis(DEFAULT_FLASH_DURATION_MS);
     const SHORT_FLASH_TTL: Duration = Duration::from_secs(3);
     const BEFORE_SHORT_FLASH: Duration = Duration::from_secs(2);
