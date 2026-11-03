@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 
 import {
   CANCEL_IDLE_TEXT,
+  CANCEL_NOT_ISSUED_TEXT,
   CANCEL_STALE_TEXT,
   NO_RUNTIME,
   QUESTION_DECLINED_REPLY,
@@ -124,6 +125,7 @@ test.each([
   [{ status: "cancelled", runId: RUN }, null],
   [{ status: "stale", currentRunId: NEXT_RUN }, CANCEL_STALE_TEXT],
   [{ status: "stale", currentRunId: null }, CANCEL_STALE_TEXT],
+  [{ status: "notIssued" }, CANCEL_NOT_ISSUED_TEXT],
   [{ status: "idle" }, CANCEL_IDLE_TEXT],
 ])("a fenced cancel answered %p shows %p", (cancel, text) => {
   const outcome = cancelOutcome({ _meta: { caudra: { cancel } } })

@@ -381,6 +381,7 @@ pub(crate) fn reply_cancel(
                 CancelOutcome::Stale { current } => {
                     json!({"status": "stale", "currentRunId": current})
                 }
+                CancelOutcome::NotIssued => json!({"status": "notIssued"}),
                 CancelOutcome::Idle => json!({"status": "idle"}),
             };
             ext_response(&json!({"_meta": {META_NAMESPACE: {"cancel": detail}}}))
@@ -976,6 +977,7 @@ mod tests {
     #[test_case(Some(RUN), CancelOutcome::Stale { current: Some(NEXT_RUN) }, json!({"status": "stale", "currentRunId": NEXT_RUN}); "stale")]
     #[test_case(Some(RUN), CancelOutcome::Stale { current: None }, json!({"status": "stale", "currentRunId": null}); "stale_while_idle")]
     #[test_case(None, CancelOutcome::Idle, json!({"status": "idle"}); "idle")]
+    #[test_case(Some(NEXT_RUN), CancelOutcome::NotIssued, json!({"status": "notIssued"}); "not_issued")]
     #[test_case(Some(RUN), CancelOutcome::Cancelled { run_id: RUN }, json!({"status": "cancelled", "runId": RUN}); "cancelled")]
     fn cancellation_reports_the_owner_receipt_as_success(
         run: Option<u64>,

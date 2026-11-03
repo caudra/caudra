@@ -168,7 +168,7 @@ Every request below takes `sessionId`. A `?` marks an optional field. Workflow, 
 | `_caudra/session/unrevert` | None | The same status shape as revert |
 | `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation |
 | `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
-| `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, or `{status: "idle"}`. A stale id never cancels a later run. An id the owner admitted but has not started yet is answered `cancelled`, and that run starts cancelled |
+| `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, `{status: "notIssued"}`, or `{status: "idle"}`. A stale id never cancels a later run. An id the owner has handed out but not started yet is answered `cancelled`, and that run starts cancelled. An id the owner has not handed out is answered `notIssued` and cancels nothing, so it never stops the run that takes that id later |
 | `_caudra/btw/ask` | `question`, `taskId?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
 | `_caudra/btw/cancel` | `runId` | `{cancelled}`. The id must name the native aside, so a late stop cannot cancel its replacement |
 

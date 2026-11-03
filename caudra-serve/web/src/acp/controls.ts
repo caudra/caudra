@@ -44,6 +44,7 @@ export const QUEUE_EDITING_TEXT = "That prompt is open in the TUI editor, so it 
 export const QUEUE_UNCHANGED_TEXT = "That change did not apply. The queue shows its current state."
 export const CANCEL_STALE_TEXT = "That run had already ended, so nothing was stopped."
 export const CANCEL_IDLE_TEXT = "Nothing was running, so nothing was stopped."
+export const CANCEL_NOT_ISSUED_TEXT = "No run has that id yet, so nothing was stopped."
 export const TUI_CONTROLLER = "TUI"
 export const QUESTION_DISMISSED_REPLY = "dismissed"
 export const QUESTION_DECLINED_REPLY = "declined"
@@ -143,6 +144,7 @@ export function controllerLabel(controller: Controller | null): string {
 const cancelSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("cancelled"), runId: count }),
   z.object({ status: z.literal("stale"), currentRunId: count.nullable() }),
+  z.object({ status: z.literal("notIssued") }),
   z.object({ status: z.literal("idle") }),
 ])
 export type CancelOutcome = z.infer<typeof cancelSchema>
@@ -155,7 +157,16 @@ export function cancelOutcome(result: unknown): CancelOutcome | null {
 
 /** The quiet line a cancel that stopped nothing shows. */
 export function cancelText(outcome: CancelOutcome): string | null {
-  return outcome.status === "stale" ? CANCEL_STALE_TEXT : outcome.status === "idle" ? CANCEL_IDLE_TEXT : null
+  switch (outcome.status) {
+    case "cancelled":
+      return null
+    case "stale":
+      return CANCEL_STALE_TEXT
+    case "notIssued":
+      return CANCEL_NOT_ISSUED_TEXT
+    case "idle":
+      return CANCEL_IDLE_TEXT
+  }
 }
 
 export const boundarySchema = z.object({

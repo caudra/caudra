@@ -202,6 +202,14 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
         self.changed.notify(usize::MAX);
     }
 
+    /// Drops the pending cancels `stale` picks that nothing registered under.
+    pub fn forget_pending(&self, stale: impl Fn(&K) -> bool) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, entry| !(entry.registrations.is_empty() && stale(id)));
+    }
+
     pub fn remove(&self, id: &K) {
         self.entries
             .lock()

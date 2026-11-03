@@ -6,7 +6,8 @@ use crate::{CancelMap, CancelToken, ConversationControl};
 
 /// How every front end cancels its runs. A run is armed under its id before
 /// anyone hears of it, so a cancel naming an older run never reaches a newer
-/// one, and a cancel naming a run not started yet waits for it.
+/// one, and a cancel naming an issued run not started yet waits for it. A
+/// cancel naming an id not issued yet is dropped.
 #[derive(Default)]
 pub struct RunCancels {
     runs: CancelMap<u64>,
@@ -23,6 +24,16 @@ struct RunState {
     /// Runs below it never start: they ended, or were dropped with a
     /// cancelled run.
     min_run_id: u64,
+    /// The highest id handed out: a queued run's, or the one after the
+    /// latest run started, which whatever starts next takes. With
+    /// `min_run_id`, the last id a cancel may name.
+    issued: u64,
+}
+
+impl RunState {
+    fn last_issued(&self) -> u64 {
+        self.issued.max(self.min_run_id)
+    }
 }
 
 /// The cancel registration of one run, retired on drop.
@@ -38,13 +49,15 @@ impl RunCancels {
         &self.control
     }
 
-    /// Registers `run_id` as the running run. A cancel that named it before
-    /// it started leaves the returned token already cancelled.
+    /// Registers `run_id` as the running run and issues the id after it. A
+    /// cancel that named it before it started leaves the returned token
+    /// already cancelled.
     pub fn arm(self: &Arc<Self>, run_id: u64) -> ArmedRun {
         let (trigger, token) = CancelToken::new();
         let mut state = self.lock();
         self.runs.insert(run_id, trigger);
         state.current = Some(run_id);
+        state.issued = state.issued.max(run_id + 1);
         drop(state);
         ArmedRun {
             cancels: Arc::clone(self),
@@ -53,9 +66,17 @@ impl RunCancels {
         }
     }
 
-    /// Cancels the run `target` names, or marks one not started yet so it
-    /// starts cancelled. A run that already ended is left alone and answered
-    /// `Stale`, without stopping anything.
+    /// Hands `run_id` to a run not armed yet, so a cancel naming it waits for
+    /// it.
+    pub fn issue(&self, run_id: u64) {
+        let mut state = self.lock();
+        state.issued = state.issued.max(run_id);
+    }
+
+    /// Cancels the run `target` names, or marks an issued one not started
+    /// yet so it starts cancelled. A run that already ended is left alone and
+    /// answered `Stale`, and an id not issued yet `NotIssued`, both without
+    /// stopping anything.
     pub fn cancel(&self, target: CancelTarget) -> CancelOutcome {
         let state = self.lock();
         let outcome = match target {
@@ -73,6 +94,9 @@ impl RunCancels {
                 return CancelOutcome::Stale {
                     current: state.current,
                 };
+            }
+            CancelTarget::Run(run_id) if run_id > state.last_issued() => {
+                return CancelOutcome::NotIssued;
             }
             CancelTarget::Run(run_id) => CancelOutcome::Cancelled { run_id },
         };
@@ -115,10 +139,13 @@ impl RunCancels {
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// No run below `run_id` starts any more, so a cancel naming one is stale.
+    /// No run below `run_id` starts any more, so a cancel naming one is
+    /// stale, and one left waiting for one is dropped.
     pub fn retire_below(&self, run_id: u64) {
         let mut state = self.lock();
         state.min_run_id = state.min_run_id.max(run_id);
+        let min_run_id = state.min_run_id;
+        self.runs.forget_pending(|pending| *pending < min_run_id);
     }
 
     fn lock(&self) -> MutexGuard<'_, RunState> {
@@ -161,6 +188,7 @@ mod tests {
     use super::*;
 
     const RUN: u64 = 7;
+    const FAR_RUN: u64 = 1000;
     /// Each race may land either way; every way must hold.
     const RACES: usize = 64;
     const CONTROLLERS: usize = 2;
@@ -234,15 +262,45 @@ mod tests {
 
     #[test_case(None ; "while_idle")]
     #[test_case(Some(RUN - 1) ; "while_an_earlier_run_runs")]
-    fn a_cancel_before_the_run_starts_reaches_it(running: Option<u64>) {
+    fn a_cancel_before_an_issued_run_starts_reaches_it(running: Option<u64>) {
         let cancels = cancels();
         let earlier = running.map(|run_id| cancels.arm(run_id));
+        cancels.issue(RUN);
 
         let outcome = cancels.cancel(CancelTarget::Run(RUN));
         drop(earlier);
 
         assert_eq!(outcome, CancelOutcome::Cancelled { run_id: RUN });
         assert!(cancels.arm(RUN).token().is_cancelled());
+    }
+
+    #[test_case(None ; "while_idle")]
+    #[test_case(Some(RUN) ; "while_a_run_runs")]
+    fn an_id_not_issued_yet_is_refused_and_spares_the_run_that_takes_it(running: Option<u64>) {
+        let cancels = cancels();
+        let running = running.map(|run_id| cancels.arm(run_id));
+        let epoch = cancels.epoch();
+
+        let outcome = cancels.cancel(CancelTarget::Run(FAR_RUN));
+
+        assert_eq!(outcome, CancelOutcome::NotIssued);
+        assert_eq!(cancels.epoch(), epoch, "a refused cancel stops nothing");
+        assert!(running.is_none_or(|run| !run.token().is_cancelled()));
+        cancels.issue(FAR_RUN);
+        assert!(!cancels.arm(FAR_RUN).token().is_cancelled());
+    }
+
+    /// A cancel waiting for a run that a cancelled run took down with it
+    /// never reaches a later run reusing the id.
+    #[test]
+    fn retiring_an_id_drops_the_cancel_waiting_for_it() {
+        let cancels = cancels();
+        cancels.issue(RUN);
+        cancels.cancel(CancelTarget::Run(RUN));
+
+        cancels.retire_below(RUN + 1);
+
+        assert!(!cancels.arm(RUN).token().is_cancelled());
     }
 
     #[test]

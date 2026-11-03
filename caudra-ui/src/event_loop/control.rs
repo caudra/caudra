@@ -846,8 +846,14 @@ impl SessionRuntime {
     pub(super) fn cancel_run(&mut self, run_id: u64) {
         self.notifications.reset();
         self.pause_peer_work();
+        self.issue_app_runs();
         let _ = self.handles.run_command(AgentCommand::Cancel { run_id });
         self.app.stop_background_work();
+    }
+
+    /// The app hands out run ids, so every id up to its own is issued.
+    fn issue_app_runs(&self) {
+        self.handles.cancels.issue(self.app.run_id);
     }
 
     /// The app knows which run is live, since it admits them. The agent's
@@ -863,6 +869,9 @@ impl SessionRuntime {
                 Some(run_id) => run_id,
                 None => return CancelOutcome::Idle,
             },
+            CancelTarget::Run(run_id) if run_id > self.app.run_id => {
+                return CancelOutcome::NotIssued;
+            }
             CancelTarget::Run(run_id)
                 if run_id == self.app.run_id && (current.is_some() || draining) =>
             {
@@ -870,6 +879,7 @@ impl SessionRuntime {
             }
             CancelTarget::Run(_) => return CancelOutcome::Stale { current },
         };
+        self.issue_app_runs();
         self.handles.cancels.cancel(CancelTarget::Run(run_id))
     }
 
@@ -1157,7 +1167,7 @@ mod tests {
     const FUTURE_RUN: u64 = 9;
 
     #[test_case(CancelTarget::Run(PREVIOUS_RUN), true, CancelOutcome::Stale { current: Some(CURRENT_RUN) }; "old_run")]
-    #[test_case(CancelTarget::Run(FUTURE_RUN), true, CancelOutcome::Stale { current: Some(CURRENT_RUN) }; "future_run")]
+    #[test_case(CancelTarget::Run(FUTURE_RUN), true, CancelOutcome::NotIssued; "future_run")]
     #[test_case(CancelTarget::Run(CURRENT_RUN), true, CancelOutcome::Cancelled { run_id: CURRENT_RUN }; "matching_run")]
     #[test_case(CancelTarget::Current, true, CancelOutcome::Cancelled { run_id: CURRENT_RUN }; "current")]
     #[test_case(CancelTarget::Current, false, CancelOutcome::Idle; "idle")]
@@ -2982,10 +2992,10 @@ mod tests {
                     .unwrap();
                 let run_id = runtime.app.run_id;
                 client.send(json!({"id": CANCEL, "method": "_caudra/session/cancel", "params": {"sessionId": runtime.id(), "_meta": {"caudra": {"runId": run_id + 1}}}})).await;
-                let stale = drive(&mut runtime, &ctx, client.response(CANCEL)).await;
+                let refused = drive(&mut runtime, &ctx, client.response(CANCEL)).await;
                 assert_eq!(
-                    stale["result"]["_meta"]["caudra"]["cancel"],
-                    json!({"status": "stale", "currentRunId": run_id})
+                    refused["result"]["_meta"]["caudra"]["cancel"],
+                    json!({"status": "notIssued"})
                 );
                 if native {
                     assert_eq!(

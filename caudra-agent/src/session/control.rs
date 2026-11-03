@@ -61,8 +61,15 @@ pub enum CancelTarget {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CancelOutcome {
-    Cancelled { run_id: u64 },
-    Stale { current: Option<u64> },
+    Cancelled {
+        run_id: u64,
+    },
+    Stale {
+        current: Option<u64>,
+    },
+    /// No run has that id yet, so the cancel is dropped rather than left to
+    /// wait for whichever run later takes it.
+    NotIssued,
     Idle,
 }
 

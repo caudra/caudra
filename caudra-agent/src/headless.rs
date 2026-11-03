@@ -6243,6 +6243,7 @@ mod tests {
     const REVISED_TODO: &str = "backfill the rows";
     const CHANGE_PROMPT: &str = "change the files";
     const CONTROL_RUN_ID: u64 = 42;
+    const FAR_RUN_ID: u64 = 1000;
     const FIRST_RUN: u64 = 0;
     const THINKING_OFF: &str = "off";
     const UNKNOWN_THINKING: &str = "ludicrous";
@@ -6539,6 +6540,7 @@ mod tests {
     #[test_case(Some(CONTROL_RUN_ID), CancelTarget::Current, CancelOutcome::Cancelled { run_id: CONTROL_RUN_ID }; "current_while_running")]
     #[test_case(Some(CONTROL_RUN_ID), CancelTarget::Run(CONTROL_RUN_ID), CancelOutcome::Cancelled { run_id: CONTROL_RUN_ID }; "the_running_run")]
     #[test_case(Some(CONTROL_RUN_ID), CancelTarget::Run(CONTROL_RUN_ID - 1), CancelOutcome::Stale { current: Some(CONTROL_RUN_ID) }; "an_ended_run")]
+    #[test_case(Some(CONTROL_RUN_ID), CancelTarget::Run(FAR_RUN_ID), CancelOutcome::NotIssued; "an_id_not_issued_yet")]
     fn headless_cancel_receipts_name_the_run_they_reached(
         running: Option<u64>,
         target: CancelTarget,

@@ -1604,6 +1604,7 @@ mod tests {
     const STEER_TEXT: &str = "rename baz too";
     const STEER_PROMPT_ID: &str = "steer-prompt";
     const TURN_RUN: u64 = 1;
+    const FAR_RUN: u64 = 1000;
     const MAX_TOKENS: &str = "max_tokens";
     const END_MARKER: &str = "end of events";
     const ANSWERED_ONCE: &str = "a prompt is answered exactly once";
@@ -2240,6 +2241,7 @@ mod tests {
     #[test_case(Some(TURN_RUN), json!({"status": "cancelled", "runId": TURN_RUN}), true; "the_announced_run")]
     #[test_case(Some(TURN_RUN - 1), json!({"status": "stale", "currentRunId": TURN_RUN}), false; "an_ended_run")]
     #[test_case(Some(TURN_RUN + 1), json!({"status": "cancelled", "runId": TURN_RUN + 1}), false; "a_run_not_started_yet")]
+    #[test_case(Some(FAR_RUN), json!({"status": "notIssued"}), false; "an_id_not_issued_yet")]
     #[test_case(None, json!({"status": "cancelled", "runId": TURN_RUN}), true; "no_run_id")]
     fn a_spawned_cancel_stops_only_the_run_it_names(
         named: Option<u64>,
@@ -2279,8 +2281,12 @@ mod tests {
             stops_turn
         );
         drop(running);
-        let next = cancels.arm(TURN_RUN + 1);
-        assert_eq!(next.token().is_cancelled(), named == Some(TURN_RUN + 1));
+        for later in [TURN_RUN + 1, FAR_RUN] {
+            assert_eq!(
+                cancels.arm(later).token().is_cancelled(),
+                expected == json!({"status": "cancelled", "runId": later})
+            );
+        }
     }
 
     fn cancel_request(id: i64) -> Value {
