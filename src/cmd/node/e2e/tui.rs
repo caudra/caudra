@@ -49,7 +49,6 @@ const POLL_BUDGET: Duration = Duration::from_millis(20);
 const PRIVATE_MODE: u32 = 0o700;
 const BUFFER_BYTES: usize = 8192;
 const SCREEN_LIMIT: usize = 1 << 17;
-const NATIVE_STACK_BYTES: usize = 8 << 20;
 const ALT_SCREEN: &str = "\x1b[?1049h";
 const DEVICE_ATTRIBUTES_REQUEST: &[u8] = b"\x1b[c";
 const DEVICE_ATTRIBUTES_REPLY: &[u8] = b"\x1b[?62;22c";
@@ -93,7 +92,6 @@ impl Tui {
         command.env("TERM", "xterm-256color");
         command.env("SHELL", "/bin/sh");
         command.env("LANG", "C.UTF-8");
-        command.env("RUST_MIN_STACK", NATIVE_STACK_BYTES.to_string());
         command.env(ROLE, "tui");
         command.env(TEST_EXE, env::current_exe().unwrap());
         command.env(TEST_NAME, name);
