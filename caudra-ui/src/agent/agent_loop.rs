@@ -5,10 +5,8 @@ use crate::app::background_delivery::DeliveryFence;
 use crate::app::file_revert::RecorderSlot;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::agent;
-use caudra_agent::agent::cache_warming::{CacheWarmer, WarmStop, WarmerContext, WarmerRef};
+use caudra_agent::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
 use caudra_agent::agent::task_runner::{HostExtras, ModelResolver, WorkflowHostContext};
-use caudra_agent::agent::{ActiveContext, StandingState};
-use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::CodeSession;
 use caudra_agent::code::render::RenderHost;
@@ -28,30 +26,27 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::secrets::SecretVaults;
-use caudra_agent::session::EnvelopeSender;
-use caudra_agent::session::LiveSettings;
 use caudra_agent::session::turn::{
     BoundPrefix, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession, TurnWiring,
     is_automatic_input, is_peer_wake, run_inputs, spawn_mcp_oauth,
 };
+use caudra_agent::session::{
+    Compaction, EnvelopeSender, LiveSettings, Selection, compact_between_runs,
+};
 use caudra_agent::template::{self, Vars};
 use caudra_agent::tools::{
-    FileReadTracker, PathLocks, TASK_TOOL_NAME, ToolAudience, ToolDefinitions, ToolFilter,
-    ToolRegistry,
+    FileReadTracker, PathLocks, ToolAudience, ToolDefinitions, ToolFilter, ToolRegistry,
 };
 use caudra_agent::types::{CompactOutcome, LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, TodoItem};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
-    BackgroundReminderContext, CancelMap, CancelToken, CancelTrigger, ConversationControl,
-    DoneReason, EventSender, GoalHandle, History, InterruptSource, SessionMailbox, SharedHistory,
-    SubagentHistoryStore, ToolOutputLines,
+    AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker, CancelMap,
+    CancelToken, CancelTrigger, ConversationControl, DoneReason, EventSender, GoalHandle, History,
+    InterruptSource, SessionMailbox, SharedHistory, SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_config::{ModelPolicy, ProfileToolPolicy};
 use caudra_lua::EventHandle;
-use caudra_providers::{
-    AgentError, Billing, CacheKey, HistoryItem, Model, RequestOptions, ThinkingConfig,
-};
+use caudra_providers::{AgentError, CacheKey, HistoryItem, Model, RequestOptions, ThinkingConfig};
 use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -470,10 +465,7 @@ impl AgentLoop {
                     event_tx.try_send(AgentEvent::QueueCompactStarted { id, message_id });
                     let (trigger, cancel) = CancelToken::new();
                     self.set_cancel_trigger(run_id, trigger);
-                    let result = cancel
-                        .race(Box::pin(self.do_compact(&event_tx)))
-                        .await
-                        .unwrap_or(Err(AgentError::Cancelled));
+                    let result = Box::pin(self.do_compact(&event_tx, &cancel)).await;
                     self.clear_cancel_trigger(run_id);
                     event_tx.try_send(AgentEvent::QueueCompactFinished {
                         id,
@@ -482,7 +474,7 @@ impl AgentLoop {
                     });
                     result
                 } else {
-                    self.do_compact(&event_tx).await
+                    Box::pin(self.do_compact(&event_tx, &CancelToken::none())).await
                 }
             }
         };
@@ -574,125 +566,27 @@ impl AgentLoop {
         !self.init_cancel.is_cancelled()
     }
 
-    async fn do_compact(&mut self, event_tx: &EventSender) -> Result<(), AgentError> {
-        self.cache_warmer.stop(WarmStop::PrefixChanged);
-        self.assembler.adopt_settings();
-        let slot = self.assembler.model_slot().load_full();
-        let effective_slot = self.assembler.effective_model_slot().load_full();
-        let base = self.assembler.base();
-        let (provider, model) = agent::resolve_compaction_model(
-            &slot.provider,
-            &slot.model,
-            base.timeouts,
-            &base.model_policy,
-        )?;
-        let extractor = agent::resolve_extractor(
-            &base.config,
-            &slot.provider,
-            &slot.model,
-            base.timeouts,
-            &base.model_policy,
-        )
-        .await;
-        let retention = agent::Retention::new(&base.permissions, &self.goal, &self.history);
-        event_tx.send(AgentEvent::Compacting)?;
-        let mut prepared = agent::prepare_compaction(
-            &*provider,
-            &model,
-            &self.history,
-            event_tx,
-            &base.config,
-            extractor.as_ref(),
-            retention,
-            &CancelToken::none(),
-            &self.control.retry_now,
+    async fn do_compact(
+        &mut self,
+        event_tx: &EventSender,
+        cancel: &CancelToken,
+    ) -> Result<(), AgentError> {
+        let selection = Selection::settled(&self.assembler);
+        let usage = compact_between_runs(
+            &mut self.assembler,
+            &mut self.history,
+            Compaction {
+                event_tx,
+                goal: &self.goal,
+                retry_now: &self.control.retry_now,
+                cache_warmer: &self.cache_warmer,
+                selection,
+            },
+            cancel,
         )
         .await?;
-        let spend = prepared.spend;
-        let cost = model.billed_cost(&spend.usage, false);
-        self.goal
-            .record_external_usage(spend.usage, cost, model.billing);
-        self.record_autopilot_spend(event_tx, cost, model.billing);
-        if let Some(extraction) = spend.extraction {
-            self.goal
-                .record_external_usage(extraction.usage, extraction.cost, extraction.billing);
-            self.record_autopilot_spend(event_tx, extraction.cost, extraction.billing);
-        }
-        prepared.validate()?;
-        self.assembler.adopt_settings();
-        let listed = if self.assembler.base().config.task_model_choice {
-            agent::favorite_models(&self.assembler.base().model_policy).await
-        } else {
-            None
-        };
-        let system = self.assembler.context_system().to_owned();
-        let tools = self.assembler.tools().clone();
-        let tool_filter = self.assembler.effective_tool_filter();
-        let mode = self.assembler.mode();
-        let plan = self.assembler.plan().cloned();
-        let options = self.assembler.context_options().clone();
-        let refreshed = self
-            .assembler
-            .refresher(slot.model.clone())
-            .refresh(
-                &prepared.history,
-                ActiveContext {
-                    provider: &effective_slot.provider,
-                    model: &effective_slot.model,
-                    system: &system,
-                    tools: &tools,
-                    tool_filter: &tool_filter,
-                    mode: &mode,
-                    plan: plan.as_ref(),
-                    options: &options,
-                },
-            )
-            .await?;
-        let base = self.assembler.base();
-        let mcp = self.assembler.mcp().cloned().map(|mcp| {
-            if refreshed.tool_filter.is_read_only() {
-                mcp.narrowed(&ToolFilter::ReadOnly(Box::new(ToolFilter::All)))
-            } else {
-                mcp
-            }
-        });
-        let reminders = StandingState {
-            environment: refreshed.environment.as_deref(),
-            instructions: refreshed.instructions.as_deref(),
-            memory: refreshed.memory.as_deref(),
-            configuration: refreshed.configuration.as_deref(),
-            mode_notice: None,
-            mode: &mode,
-            autopilot: base
-                .permissions
-                .autopilot()
-                .map(|handle| handle.is_engaged()),
-            favorites: base.config.task_model_choice
-                && refreshed.tool_filter.matches(TASK_TOOL_NAME),
-            model_policy: &base.model_policy,
-            mcp: mcp.as_ref(),
-            decisions: base.permissions.decisions().is_some(),
-            tools: &refreshed.tool_filter,
-        }
-        .collect_with_favorites(prepared.history.as_slice(), listed);
-        prepared.refresh_reminders(reminders);
-        let automation = base
-            .session_id
-            .as_ref()
-            .and_then(|session| AutomationHandle::lookup(session.id()));
-        prepared.finish(
-            &mut self.history,
-            event_tx,
-            &base.config,
-            BackgroundReminderContext {
-                background: base.background.as_ref(),
-                jobs: None,
-                workflow: base.workflow.as_ref(),
-                automation: automation.as_ref(),
-            },
-        )?;
-        agent::append_post_compaction_instructions(&mut self.history, event_tx, &base.config)?;
         self.restart_memory_pump();
+        let effective_slot = self.assembler.effective_model_slot().load_full();
         self.publish_btw_prompt(
             &effective_slot,
             self.assembler.context_system(),
@@ -700,26 +594,11 @@ impl AgentLoop {
         );
         self.publish_prepared_context(&effective_slot);
         event_tx.send(AgentEvent::Done {
-            usage: spend.usage,
+            usage,
             num_turns: 1,
             reason: DoneReason::EndTurn,
         })?;
         Ok(())
-    }
-
-    /// Spend outside the agent's own turns, which an engaged autopilot counts
-    /// as the goal does. A limit it reaches ends autopilot as the agent's own
-    /// spend would.
-    fn record_autopilot_spend(&self, event_tx: &EventSender, cost: Option<f64>, billing: Billing) {
-        if let Some(ended) = self
-            .assembler
-            .base()
-            .permissions
-            .autopilot()
-            .and_then(|autopilot| autopilot.record_spend(cost, billing, &autopilot.limits()))
-        {
-            event_tx.try_send(ended);
-        }
     }
 
     async fn do_agent_run(

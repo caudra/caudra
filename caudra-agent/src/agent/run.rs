@@ -4834,7 +4834,6 @@ impl<'h> Agent<'h> {
                     ActiveContext {
                         provider: &self.provider,
                         model: &self.model,
-                        system: &self.system,
                         tools: &self.tools,
                         tool_filter: &self.tool_filter,
                         mode: &self.mode,

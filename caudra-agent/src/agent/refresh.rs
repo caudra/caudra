@@ -22,7 +22,6 @@ use crate::{AgentError, AgentMode, autopilot};
 pub struct ActiveContext<'a> {
     pub provider: &'a Arc<dyn Provider>,
     pub model: &'a Model,
-    pub system: &'a str,
     pub tools: &'a Value,
     pub tool_filter: &'a ToolFilter,
     pub mode: &'a AgentMode,

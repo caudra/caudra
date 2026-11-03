@@ -146,7 +146,6 @@ async fn compact(
     } else {
         None
     };
-    let system = assembler.context_system().to_owned();
     let tools = assembler.tools().clone();
     let tool_filter = assembler.effective_tool_filter();
     let refreshed = assembler
@@ -156,7 +155,6 @@ async fn compact(
             ActiveContext {
                 provider: &effective.provider,
                 model: &effective.model,
-                system: &system,
                 tools: &tools,
                 tool_filter: &tool_filter,
                 mode: &mode,
