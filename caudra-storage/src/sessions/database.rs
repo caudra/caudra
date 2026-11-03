@@ -6676,7 +6676,9 @@ fn initialize(
     state_dir: &StateDir,
     retry: Option<&RuntimeRetry<'_>>,
 ) -> Result<(), SessionError> {
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let setup = retry.map_or(ConnectionRetry::Ordinary, ConnectionRetry::Runtime);
+    let version: i64 =
+        setup.run(|| Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?))?;
     if version == SCHEMA_VERSION {
         return configure_current_schema(connection);
     }
@@ -6684,12 +6686,17 @@ fn initialize(
 
     // Caudra initializers serialize on the existing artifact lock, while the
     // SQLite exclusive mode below also excludes non-cooperating connections.
+    // A runtime opener reports the held lock as the busy database it stands
+    // for, so it waits out the initializer like any other SQLite writer.
     let _initialization_lock = if retry.is_some() {
-        lock_session_artifacts_within(state_dir, Duration::ZERO)?.ok_or_else(|| {
-            StorageError::Io(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                INITIALIZATION_LOCKED,
-            ))
+        setup.run(|| {
+            lock_session_artifacts_within(state_dir, Duration::ZERO)?.ok_or_else(|| {
+                SqliteError::SqliteFailure(
+                    SqliteErrorCode::new(ffi::SQLITE_BUSY),
+                    Some(INITIALIZATION_LOCKED.to_owned()),
+                )
+                .into()
+            })
         })?
     } else {
         lock_session_artifacts(state_dir)?
@@ -8088,6 +8095,11 @@ mod tests {
     const FOREIGN_APPLICATION_ID: i64 = 1;
     const INITIALIZER_COUNT: usize = 2;
     const CREATOR_NEVER_LET_GO: &str = "the creator never let go of the database it created";
+    /// The checks a runtime `initialize` makes right after its first refusal:
+    /// it checks before the version read, the artifact lock and `BEGIN`, in
+    /// that order, and again once an attempt is refused.
+    const CHECK_AFTER_LOCK_REFUSAL: usize = 3;
+    const CHECK_AFTER_WRITER_REFUSAL: usize = 4;
     const PERMISSION_PREVIOUS_SCHEMA: i64 = 7;
     const SMALL_OUTPUT_ID: &str = "small";
     const TOMBSTONES_TABLE: &str = "session_tombstones";
@@ -9339,15 +9351,42 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(!artifact.exists());
     }
 
-    #[test]
-    fn runtime_initialization_refuses_held_artifact_lock_without_retry() {
-        let (_temp, state_dir) = state_dir();
-        let _lock = lock_session_artifacts(&state_dir).unwrap();
-        let retry = RuntimeRetry::new(None, &|| false);
-        assert!(
-            matches!(SessionDatabase::open_runtime(&state_dir, &retry), Err(SessionError::Storage(StorageError::Io(error))) if error.kind() == io::ErrorKind::WouldBlock && error.to_string() == INITIALIZATION_LOCKED)
-        );
-        assert_eq!(retry.retries.get(), 0);
+    /// Another opener initializing the database holds the artifact lock until
+    /// the schema is current; a runtime opener waits for it to let go.
+    #[test_case(true; "initializer_lets_go")]
+    #[test_case(false; "cancelled_while_initializer_holds_on")]
+    fn runtime_initialization_waits_for_concurrent_initializer(initializer_lets_go: bool) {
+        let (_temp, state) = state_dir();
+        let mut connection = Connection::open(state.path().join(SESSIONS_DB_FILE)).unwrap();
+        connection.busy_timeout(Duration::ZERO).unwrap();
+        let initializer = RefCell::new(Some(lock_session_artifacts(&state).unwrap()));
+        let checks = Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            let refused = checks.get() == CHECK_AFTER_LOCK_REFUSAL;
+            if refused && initializer_lets_go {
+                initializer.borrow_mut().take().unwrap();
+            }
+            refused && !initializer_lets_go
+        };
+        let retry = RuntimeRetry::new(None, &cancelled);
+
+        let initialized = initialize(&mut connection, &state, Some(&retry));
+
+        assert_eq!(retry.retries.get(), 1);
+        if initializer_lets_go {
+            initialized.unwrap();
+            verify_current_schema(&connection).unwrap();
+        } else {
+            assert!(matches!(
+                initialized,
+                Err(SessionError::RuntimeCancelled { .. })
+            ));
+            let version: i64 = connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 0);
+        }
     }
 
     #[test]
@@ -9363,7 +9402,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let checks = Cell::new(0);
         let cancelled = || {
             checks.set(checks.get() + 1);
-            if checks.get() == 2 {
+            if checks.get() == CHECK_AFTER_WRITER_REFUSAL {
                 writer.borrow_mut().take().unwrap().rollback().unwrap();
             }
             false
