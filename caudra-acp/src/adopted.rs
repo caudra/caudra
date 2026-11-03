@@ -178,7 +178,8 @@ mod tests {
     use crate::server::{Hosting, Incoming};
     use crate::tasks::TASK_GUIDE;
     use crate::test_support::{
-        FRAME_TIMEOUT, PROMPT_ID, SECOND_PROMPT_ID, TestServer, control_request, no_server,
+        FRAME_TIMEOUT, PROMPT_ID, SECOND_PROMPT_ID, TestServer, assert_turn_of, control_request,
+        no_server,
     };
     use caudra_storage::id::CaudraId;
     use flume::Receiver;
@@ -518,7 +519,9 @@ mod tests {
                 task: None,
             })
             .unwrap();
+        let started = test.awaited_message();
         let echo = test.awaited_message();
+        assert_turn_of(&started, &echo);
         assert_eq!(echo["params"]["update"]["content"]["text"], EDITED);
         assert_eq!(echo["params"]["update"]["messageId"], group.to_string());
         assert_eq!(

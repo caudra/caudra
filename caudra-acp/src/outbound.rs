@@ -387,10 +387,10 @@ impl Member {
     }
 }
 
-/// The turn a prompt started, which every connection but the prompter's is
-/// told of while it runs.
+/// The turn a prompt started, which every connection but the one that shows
+/// it from its own prompt is told of while it runs.
 struct OpenTurn {
-    prompter: ConnectionId,
+    shown_by: Option<ConnectionId>,
     session: SessionId,
     prompt_id: String,
     started: Line,
@@ -482,7 +482,7 @@ impl Audience {
     }
 
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
-        if let Some(turn) = self.turn.as_ref().filter(|turn| turn.prompter != id) {
+        if let Some(turn) = self.turn.as_ref().filter(|turn| turn.shown_by != Some(id)) {
             queue.push_line(&turn.started, false);
         }
     }
@@ -1717,22 +1717,26 @@ impl Outbound {
         });
     }
 
-    /// Opens the turn `caller`'s prompt started, telling every other
-    /// connection.
-    pub(crate) fn turn_started(&self, sid: &SessionId, caller: &Caller, prompt_id: &str) {
+    /// Opens the turn prompt `prompt_id` started, telling every connection
+    /// but `shown_by`, which shows it from its own prompt.
+    pub(crate) fn turn_started(
+        &self,
+        sid: &SessionId,
+        shown_by: Option<ConnectionId>,
+        prompt_id: &str,
+    ) {
         let Some(started) = frame(turn_notice(TURN_STARTED_METHOD, sid, prompt_id, None)) else {
             return;
         };
-        let prompter = caller.connection;
         let mut audience = locked(&self.0);
         audience.told_unshown.clear();
         if audience.live_session.is_some() {
-            audience.deliver_transcript(&started, false, None, None, |id, _| id != prompter);
+            audience.deliver_transcript(&started, false, None, None, |id, _| shown_by != Some(id));
         } else {
-            audience.deliver(&started, false, |id, _| id != prompter);
+            audience.deliver(&started, false, |id, _| shown_by != Some(id));
         }
         audience.turn = Some(OpenTurn {
-            prompter,
+            shown_by,
             session: sid.clone(),
             prompt_id: prompt_id.to_owned(),
             started,
@@ -1740,8 +1744,8 @@ impl Outbound {
         audience.tell_activity();
     }
 
-    /// Closes the open turn, telling every connection but the prompter's how
-    /// its prompt was answered.
+    /// Closes the open turn, telling every connection but the one that shows
+    /// it from its own prompt how that prompt was answered.
     pub(crate) fn turn_ended(&self, end: &Result<StopReason, AcpError>) {
         let mut audience = locked(&self.0);
         audience.told_unshown.clear();
@@ -1761,9 +1765,11 @@ impl Outbound {
         );
         if let Some(ended) = frame(notice) {
             if audience.live_session.is_some() {
-                audience.deliver_transcript(&ended, false, None, None, |id, _| id != turn.prompter);
+                audience.deliver_transcript(&ended, false, None, None, |id, _| {
+                    turn.shown_by != Some(id)
+                });
             } else {
-                audience.deliver(&ended, false, |id, _| id != turn.prompter);
+                audience.deliver(&ended, false, |id, _| turn.shown_by != Some(id));
             }
         }
     }
@@ -3083,7 +3089,7 @@ mod tests {
         let told = watched(&session);
         let pending = PendingState::default();
 
-        session.turn_started(&sid(), &prompted(opener), PROMPT_ID);
+        session.turn_started(&sid(), Some(opener), PROMPT_ID);
         session.session_update(&sid(), chunk(LIVE));
         let id = session
             .ask(
@@ -4234,11 +4240,7 @@ mod tests {
         session.session_update(&sid(), tool_call(&id));
         session.session_update(&sid(), tool_done(&id));
         let first_turn = methods_and_calls(&page_frames);
-        let caller = Caller {
-            connection: page_id,
-            request: RequestId::Number(1),
-        };
-        session.turn_started(&sid(), &caller, CALL);
+        session.turn_started(&sid(), Some(page_id), CALL);
         session.session_update(&sid(), tool_call(&id));
 
         let unshown = || (Value::from(UNSHOWN_METHOD), Value::Null);

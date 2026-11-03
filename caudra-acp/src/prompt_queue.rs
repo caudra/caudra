@@ -326,7 +326,7 @@ impl SessionState {
             }
             Submission::Turn(_) | Submission::Compact => Echo {
                 updates: Vec::new(),
-                skips: delivery.echo_skips(caller.connection),
+                skips: delivery.shown_by(caller.connection),
             },
         };
         let compact = matches!(submission, Submission::Compact);
@@ -439,7 +439,7 @@ mod tests {
     use crate::server::{Hosting, Incoming};
     use crate::test_support::{
         AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PROMPT_ID,
-        SECOND_PROMPT_ID, TestServer, control_request, web_fixture,
+        SECOND_PROMPT_ID, TestServer, assert_turn_of, control_request, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
@@ -711,10 +711,11 @@ mod tests {
         events.send(run_event(TURN_RUN, done())).unwrap();
         let interrupted = test.awaited_message();
         assert_eq!(interrupted["id"], PROMPT_ID);
-        let [echo, emptied] = inputs
+        let [started, echo, emptied] = inputs
             .started_turn(&test, &events, NEXT_RUN)
             .try_into()
             .unwrap();
+        assert_turn_of(&started, &echo);
         assert_eq!(echo["params"]["update"]["content"]["text"], SECOND);
         assert_eq!(lanes(&emptied["params"]), [DELIVERY_QUEUE]);
         events.send(run_event(NEXT_RUN, done())).unwrap();
@@ -800,10 +801,11 @@ mod tests {
 
         events.send(run_event(TURN_RUN, done())).unwrap();
         assert_eq!(test.awaited_message()["id"], PROMPT_ID);
-        let [echo, _emptied] = inputs
+        let [started, echo, _emptied] = inputs
             .started_turn(&test, &events, NEXT_RUN)
             .try_into()
             .unwrap();
+        assert_turn_of(&started, &echo);
         assert_eq!(echo["params"]["update"]["content"]["text"], EDITED);
         assert_eq!(echo["params"]["update"]["messageId"], item["messageId"]);
     }

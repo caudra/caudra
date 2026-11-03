@@ -303,7 +303,7 @@ impl SessionState {
     /// What shows `input`, sent as `delivery` asked, to the connections its
     /// echo reaches, unless none could see it.
     pub(crate) fn echo(&self, prompter: &Caller, input: &AgentInput, delivery: Delivery) -> Echo {
-        let skips = delivery.echo_skips(prompter.connection);
+        let skips = delivery.shown_by(prompter.connection);
         let updates = if skips.is_none_or(|skipped| self.outbound.reaches_beyond(skipped)) {
             translate::prompt_echo(input, &MediaStore::new(self.owner.storage()))
         } else {
@@ -1431,7 +1431,7 @@ impl TurnOutput<'_> {
         let (skips, meta) = match admission {
             Some(admission) => {
                 self.outbound
-                    .turn_started(self.sid, &admission.caller, &admission.prompt_id);
+                    .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
                 (admission.echo.skips, Some(admission.meta))
             }
             None => (None, None),
@@ -1494,7 +1494,7 @@ impl TurnOutput<'_> {
         if matches!(self.source, PumpSource::Spawned { .. }) {
             if admission.starts {
                 self.outbound
-                    .turn_started(self.sid, &admission.caller, &admission.prompt_id);
+                    .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
             }
             for update in admission.echo.updates {
                 self.outbound.run_update(

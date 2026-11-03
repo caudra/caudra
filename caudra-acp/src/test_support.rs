@@ -50,11 +50,14 @@ use crate::child_work::Children;
 use crate::claims::Claims;
 use crate::elicitation::ReplyFormat;
 use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
-use crate::outbound::{AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState};
+use crate::outbound::{
+    AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState, TURN_STARTED_METHOD,
+};
 use crate::owner::{Owner, SessionResources};
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
-use crate::turn::{Delivery, Echo, Prompt, PromptDirective, PromptIdentity, Turns};
+use crate::translate::META_NAMESPACE;
+use crate::turn::{Delivery, Echo, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity, Turns};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
@@ -389,6 +392,15 @@ pub(crate) fn owed_request(pending: &PendingState) -> Option<RequestId> {
         .prompts
         .first()
         .map(|owed| owed.caller.request.clone())
+}
+
+/// Asserts `started` opens the turn of the prompt `echo` shows.
+pub(crate) fn assert_turn_of(started: &Value, echo: &Value) {
+    assert_eq!(started["method"], TURN_STARTED_METHOD, "{started:#?}");
+    assert_eq!(
+        started["params"]["promptId"],
+        echo["params"]["_meta"][META_NAMESPACE][META_PROMPT_ID]
+    );
 }
 
 /// A main loop that has already gone, for a pump nothing reroutes.

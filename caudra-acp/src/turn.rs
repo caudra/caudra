@@ -143,8 +143,10 @@ pub(crate) struct Echo {
 }
 
 impl Delivery {
-    /// The connection an echo of a prompt `prompter` sent this way skips.
-    pub(crate) fn echo_skips(self, prompter: ConnectionId) -> Option<ConnectionId> {
+    /// The connection that shows a prompt `prompter` sent this way, and the
+    /// turn it starts, from its own request, so its echo and turn notices
+    /// skip it: the prompter of one sent to start a turn at once.
+    pub(crate) fn shown_by(self, prompter: ConnectionId) -> Option<ConnectionId> {
         (self == Self::Start).then_some(prompter)
     }
 }
@@ -225,7 +227,9 @@ impl Prompt {
 
 /// What the connections are shown once a run takes a prompt in.
 pub(crate) struct Admission {
-    pub(crate) caller: Caller,
+    /// The connection the turn's notices skip, as [`Delivery::shown_by`]
+    /// names it.
+    pub(crate) shown_by: Option<ConnectionId>,
     pub(crate) prompt_id: String,
     /// It starts its turn, which no `_caudra/turn/started` announced yet.
     pub(crate) starts: bool,
@@ -432,7 +436,7 @@ impl Turns {
         prompt.run = Some(run);
         let starts = adopted || (leads && !mem::replace(&mut prompt.started, true));
         Some(Admission {
-            caller: prompt.caller.clone(),
+            shown_by: prompt.delivery.shown_by(prompt.caller.connection),
             prompt_id: prompt.identity.id.clone(),
             starts,
             waited: prompt.delivery != Delivery::Start,

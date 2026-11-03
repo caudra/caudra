@@ -13,6 +13,7 @@ import {
   SESSION_CLOSED,
   SESSION_UNSHOWN,
   STEER_DELIVERY,
+  TURN_ENDED,
   TURN_STARTED,
 } from "@/acp/wire"
 import { PermissionCard } from "@/chat/ask-card"
@@ -77,6 +78,8 @@ const LINKED_DIR = "/somewhere-a-link-chose"
 const PICKED_DIR = "/picked"
 const FIRST_PROMPT = "first"
 const STEER_PROMPT = "steer"
+const QUEUED_PROMPT = "queued"
+const END_TURN = "end_turn"
 const SAID = "earlier prompt"
 const REPLIED = "earlier reply"
 const LISTED_TITLE = "Explain the build"
@@ -704,6 +707,27 @@ test("a prompt sent while a turn runs steers it and shows once the server echoes
 
   agent.push(chunk(SESSION, "user_message_chunk", STEER_PROMPT))
   await until(() => transcript(store).some(([role, text]) => role === "user" && text === STEER_PROMPT))
+})
+
+test("a prompt queued as the turn ends shows the session busy while its own turn runs", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await running(store, agent)
+  const turn = () => store.getState().sessions[SESSION]!.turn
+
+  store.getState().queuePrompt(SESSION, [{ type: "text", text: QUEUED_PROMPT }])
+  await until(() => agent.methods().filter((method) => method === "session/prompt").length === 2)
+  const [first, queued] = agent.received.filter((request) => request.method === "session/prompt")
+  const queuedId = (queued!.params._meta as { promptId: string }).promptId
+  agent.push({ jsonrpc: "2.0", id: first!.id, result: { stopReason: END_TURN } })
+  await until(() => turn() === null)
+  agent.push({ jsonrpc: "2.0", method: TURN_STARTED, params: { sessionId: SESSION, promptId: queuedId } })
+  agent.push(chunk(SESSION, "user_message_chunk", QUEUED_PROMPT))
+  await until(() => transcript(store).some(([role, text]) => role === "user" && text === QUEUED_PROMPT))
+
+  expect(turn()).toEqual({ promptId: queuedId })
+  agent.push({ jsonrpc: "2.0", method: TURN_ENDED, params: { sessionId: SESSION, promptId: queuedId, stopReason: END_TURN } })
+  await until(() => turn() === null)
 })
 
 test("stop cancels the running turn", async () => {

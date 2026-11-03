@@ -1583,8 +1583,9 @@ mod tests {
         CountingGuard, FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING,
         MCP_FIELD, MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
         SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, USER_MESSAGE_CHUNK,
-        allow_once, caller, control_request, effort_model, history_items, mcp_form, no_server, owe,
-        owed_request, permission_manager, project_dir, selected_permission, settled, state_dir,
+        allow_once, assert_turn_of, caller, control_request, effort_model, history_items, mcp_form,
+        no_server, owe, owed_request, permission_manager, project_dir, selected_permission,
+        settled, state_dir,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO};
@@ -2545,10 +2546,11 @@ mod tests {
             owed_request(&test.session().pending),
             Some(RequestId::Number(SECOND_PROMPT_ID))
         );
-        let [echoed, emptied] = inputs
+        let [started, echoed, emptied] = inputs
             .started_turn(&test, &events, NEXT_RUN)
             .try_into()
             .unwrap();
+        assert_turn_of(&started, &echoed);
         assert_steer_echo(&echoed);
         assert_eq!(emptied["method"], QUEUE_CHANGED);
         assert!(inputs.next_steer().is_none(), "the steer left the queue");

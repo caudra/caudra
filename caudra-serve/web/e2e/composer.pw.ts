@@ -227,6 +227,7 @@ test("composer shares its server queue, favourites, file context and rewind acro
         )
     )
     .toBe(true)
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
 
   await input.fill(HOLD_PROMPT)
   await input.press("Enter")

@@ -176,7 +176,7 @@ impl SessionState {
             return Err(invalid_request(RETRY_BUSY));
         }
         self.outbound
-            .turn_started(&self.id(), &caller, &directive.identity.id);
+            .turn_started(&self.id(), Some(caller.connection), &directive.identity.id);
         let controller = pending.turns.controller(caller.connection, &self.outbound);
         pending.turns.wait_for_rewind(Prompt::new(
             rerun.message_id(),

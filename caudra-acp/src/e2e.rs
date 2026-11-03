@@ -1125,6 +1125,7 @@ mod tests {
         CANCEL_REQUEST_METHOD, INTERRUPTION_ENDED_METHOD, REQUEST_RESOLVED_METHOD,
         TURN_ENDED_METHOD, TURN_STARTED_METHOD,
     };
+    use crate::prompt_queue::QUEUE_CHANGED;
     use crate::restore::replay_stored;
     use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
     use crate::session::BINARY_RESOURCE;
@@ -1135,6 +1136,7 @@ mod tests {
     };
     use crate::translate::{META_DOCUMENTS, META_NAMESPACE};
     use crate::transport::MAX_LINE_BYTES;
+    use crate::turn::DELIVERY_QUEUE;
     use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
     const PROJECT: &str = "project";
@@ -1170,6 +1172,7 @@ mod tests {
     const PNG_MIME: &str = "image/png";
     const OTHER_REPLY: &str = "Nothing to rename.";
     const STEER: &str = "and rename baz too";
+    const QUEUED: &str = "then rename qux";
     const EDITED: &str = "rename qux instead";
     const RETRIED_REPLY: &str = "Renamed again.";
     /// Lets a Claude model resolve as one that reads PDFs; nothing is sent with it.
@@ -5121,6 +5124,39 @@ mod tests {
             script.reply(Reply::Text(REPLY));
             seen.extend(observer.until(|frame| frame["method"] == TURN_ENDED_METHOD));
             seen.extend(drained(&mut observer));
+
+            assert_eq!(
+                turn_notices(&seen),
+                started_then_ended(&sid, END_TURN).each_ref()
+            );
+            host.shutdown();
+        });
+    }
+
+    /// A prompt queued behind a running turn leads a turn of its own once
+    /// that one ends. Its client waits for it to run rather than showing it
+    /// as it sends it, so its prompter is told that turn started and how it
+    /// ended, but never of the turn its prompt sent to start one leads.
+    #[test]
+    fn the_prompter_of_a_queued_prompt_is_told_its_turn_started_and_ended() {
+        isolated(|| {
+            let host = Host::start();
+            let mut prompter = host.connect();
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            let first = prompter.prompt(&sid, PROMPT);
+            script.requested();
+
+            let mut params = prompt_params(&sid, QUEUED);
+            params["_meta"] =
+                json!({"promptId": CLIENT_PROMPT_ID, "caudra": {"delivery": DELIVERY_QUEUE}});
+            let queued = prompter.request(methods::SESSION_PROMPT, params);
+            let mut seen = prompter.until(|frame| frame["method"] == QUEUE_CHANGED);
+            script.reply(Reply::Text(REPLY));
+            seen.extend(prompter.until_response(first));
+            script.reply(Reply::Text(REPLY));
+            seen.extend(prompter.until_response(queued));
+            seen.extend(prompter.until(|frame| frame["method"] == TURN_ENDED_METHOD));
 
             assert_eq!(
                 turn_notices(&seen),
