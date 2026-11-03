@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::id::CaudraId;
-use crate::sessions::{SessionDatabase, SessionError};
+use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir, StorageError};
 
 pub const SCOPE_GLOBAL: &str = "global";
+const STATE_READ: &str = "state read";
 const PROJECT_SCOPE_PREFIX: &str = "project:";
 const REMOTE_ASSET_SCOPE_PREFIX: &str = "remote-asset:";
 const WORKSPACE_TABS_KEY: StateKey = StateKey {
@@ -90,12 +91,27 @@ impl StateStore {
     }
 }
 
+/// Waits out a connection that holds the database alone, such as another
+/// Caudra creating or upgrading it, for the runtime contention budget rather
+/// than one busy timeout.
 pub fn get<T: DeserializeOwned>(
     dir: &StateDir,
     scope: &str,
     key: StateKey,
 ) -> Result<Option<T>, StorageError> {
-    StateStore::open(dir, key.class)?.get(scope, key)
+    get_within(dir, scope, key, &RuntimeRetry::new(None, &|| false))
+}
+
+fn get_within<T: DeserializeOwned>(
+    dir: &StateDir,
+    scope: &str,
+    key: StateKey,
+    retry: &RuntimeRetry<'_>,
+) -> Result<Option<T>, StorageError> {
+    let root = dir.for_class(key.class);
+    Ok(retry.run(STATE_READ, || {
+        SessionDatabase::open_state(&root)?.state_get(scope, key.name)
+    })?)
 }
 
 pub fn set<T: Serialize>(
@@ -257,11 +273,16 @@ pub(crate) fn remove_relocated_workspace_tabs(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
+    use rusqlite::Connection;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::sessions::SESSIONS_DB_FILE;
 
     const KEY: StateKey = StateKey {
         name: "test.value",
@@ -272,11 +293,52 @@ mod tests {
         class: StateClass::Volatile,
     };
     const EPHEMERAL_SPLIT: &str = "volatile values must not reach the persistent root";
+    const WAITED_OUT: &str = "a read must wait out a connection holding the database alone";
+    #[cfg(unix)]
+    const OWNER_FILE_MODE: u32 = 0o600;
 
     fn state_dir() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
         let dir = StateDir::from_path(temp.path().to_path_buf());
         (temp, dir)
+    }
+
+    /// A connection holding the database alone, as one creating it does.
+    fn hold_alone(dir: &StateDir) -> Connection {
+        let path = dir.path().join(SESSIONS_DB_FILE);
+        let holder = Connection::open(&path).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(OWNER_FILE_MODE)).unwrap();
+        holder
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        holder
+    }
+
+    /// The holder outlasts the first attempt's whole busy timeout, and lets
+    /// go only once that attempt has failed.
+    #[test]
+    fn a_read_waits_out_a_connection_holding_the_database_alone() {
+        let (_temp, dir) = state_dir();
+        let holder = RefCell::new(Some(hold_alone(&dir)));
+        let checks = Cell::new(0);
+        let release_after_the_first_attempt = || {
+            checks.set(checks.get() + 1);
+            if checks.get() > 1 {
+                holder.take();
+            }
+            false
+        };
+
+        let read = get_within::<u32>(
+            &dir,
+            SCOPE_GLOBAL,
+            KEY,
+            &RuntimeRetry::new(None, &release_after_the_first_attempt),
+        );
+
+        assert_eq!(read.unwrap(), None, "{WAITED_OUT}");
+        assert!(holder.borrow().is_none(), "{WAITED_OUT}");
     }
 
     #[test]
