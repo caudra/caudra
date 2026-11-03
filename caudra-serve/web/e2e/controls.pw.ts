@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, CANCEL_PROMPT, CANCEL_STATUS } from "./model"
+import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, CANCEL_PROMPT, CANCEL_STATUS, UNSCRIPTED_REPLY } from "./model"
 import {
   AUTOMATION_FEATURE,
   AUTOPILOT_FEATURE,
@@ -35,6 +35,7 @@ const OWNER_ONLY = [
   BTW_TASKS_FEATURE,
 ]
 const COMPACTED = "Context compacted"
+const STOPPED = "Stopped."
 const exec = promisify(execFile)
 
 interface Answered {
@@ -126,6 +127,10 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await input.press("Enter")
     await expect(page.getByRole("status").filter({ hasText: COMPACTED })).toBeVisible()
     await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+    const rows = await page.getByTestId("chat").locator('[data-testid="notice"], [data-testid="agent-message"]').allTextContents()
+    const stopped = rows.lastIndexOf(STOPPED)
+    expect(stopped).toBeGreaterThanOrEqual(0)
+    expect(rows.findIndex((text) => text.includes(UNSCRIPTED_REPLY))).toBeGreaterThan(stopped)
     await input.fill(AFTER_COMPACT_PROMPT)
     await input.press("Enter")
     await expect(page.getByText(AFTER_COMPACT_REPLY, { exact: true })).toBeVisible()

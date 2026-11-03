@@ -112,6 +112,7 @@ export const CANCEL_PROMPT = "Read the fixture, then wait for the fenced stop."
 export const CANCEL_STATUS = "The fenced turn is waiting for Stop."
 export const AFTER_COMPACT_PROMPT = "Answer once the context is compacted."
 export const AFTER_COMPACT_REPLY = "The compacted session still answers."
+export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
   turns: [
@@ -223,7 +224,7 @@ export function scriptedModel(record: (entry: unknown) => void) {
       const promptIndex = body.messages.findLastIndex((message) => message.role === "user" && SCENARIOS.some((scenario) => text(message).includes(scenario.prompt)))
       const scenario = SCENARIOS.find((scenario) => promptIndex >= 0 && text(body.messages[promptIndex]).includes(scenario.prompt))
       const completedTools = body.messages.slice(promptIndex + 1).filter((message) => message.role === "tool").length
-      let turn = body.tools?.length && scenario ? scenario.turns[Math.min(completedTools, scenario.turns.length - 1)] : { text: "Web smoke session" }
+      let turn = body.tools?.length && scenario ? scenario.turns[Math.min(completedTools, scenario.turns.length - 1)] : { text: UNSCRIPTED_REPLY }
       if (body.stream && body.tools?.length && scenario?.prompt === RETRY_PROMPT) {
         const prompt = text(body.messages[promptIndex])
         turn = { text: retried.has(prompt) ? RETRY_NEXT_REPLY : RETRY_FIRST_REPLY }
