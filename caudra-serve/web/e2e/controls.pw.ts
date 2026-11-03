@@ -22,11 +22,10 @@ import {
   WORKFLOW_FEATURE,
 } from "../src/acp/controls"
 
-const OWNER_ONLY = [
+const NOT_OFFERED = [
   WORKFLOW_FEATURE,
   AUTOMATION_FEATURE,
   GOAL_FEATURE,
-  AUTOPILOT_FEATURE,
   REVERT_FEATURE,
   UNREVERT_FEATURE,
   LIVE_SWITCH_FEATURE,
@@ -105,9 +104,12 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await expect(input).toBeVisible()
 
     const features = answered.find((entry) => entry.method === "session/new")?.result?._meta?.caudra?.features ?? []
-    expect(features).toEqual(expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE]))
-    expect(features.filter((feature) => OWNER_ONLY.includes(feature))).toEqual([])
-    await expect(page.getByTestId("open-controls")).toHaveCount(0)
+    expect(features).toEqual(expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE, AUTOPILOT_FEATURE]))
+    expect(features.filter((feature) => NOT_OFFERED.includes(feature))).toEqual([])
+    await page.getByTestId("open-controls").click()
+    await expect(page.getByRole("button", { name: "Engage autopilot", exact: true })).toBeVisible()
+    await expect(page.getByLabel("Goal condition")).toHaveCount(0)
+    await page.getByRole("button", { name: "Close session controls", exact: true }).click()
 
     await holdRun(page, CANCEL_PROMPT, 1)
     const first = await stopRun(page, answered)

@@ -45,13 +45,15 @@ function GoalControls({ sessionId, ready, goal, autopilot }: { sessionId: string
     <ControlSection title={goal ? "Goal" : "Autopilot"}>
       {runtime.goal !== null && <p className="text-xs text-muted-foreground">{runtime.goal}</p>}
       {runtime.autopilot && <p className="text-xs text-muted-foreground">{AUTOPILOT_ON}</p>}
-      <Input
-        value={condition}
-        onChange={(event) => setCondition(event.target.value)}
-        aria-label="Goal condition"
-        placeholder={goal ? "What counts as done" : "A goal for autopilot, if any"}
-        className="text-base md:text-sm"
-      />
+      {goal && (
+        <Input
+          value={condition}
+          onChange={(event) => setCondition(event.target.value)}
+          aria-label="Goal condition"
+          placeholder="What counts as done"
+          className="text-base md:text-sm"
+        />
+      )}
       <div className="flex flex-wrap gap-2">
         {goal && (
           <>
