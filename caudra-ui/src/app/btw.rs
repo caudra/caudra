@@ -8,11 +8,12 @@ use std::time::Duration;
 #[cfg(test)]
 use caudra_agent::agent::aside::message_text;
 use caudra_agent::agent::aside::{
-    AsideQuestion, AsideReply, AsideThread, ConversationMark, answer_aside,
+    AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideQuestion, AsideReply, AsideThread,
+    ConversationMark, answer_aside,
 };
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::context::{ContextKey, RequestPrefix};
-use caudra_agent::session::control::{AsideAdmission, AsidePrompt, AsideRequest};
+use caudra_agent::session::control::{AsideAdmission, AsidePrompt, AsideRequest, Controller};
 use caudra_agent::{
     AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender, HistorySnapshot,
 };
@@ -47,6 +48,8 @@ const CHAT_NAME: &str = "/btw";
 /// What the permission prompt says asked, for a call a side question made.
 pub(super) const PERMISSION_ORIGIN: &str = "/btw";
 const STOPPED_NOTE: &str = "Stopped.";
+/// Heads a question another controller of the session asked.
+pub(super) const ASKED_FROM_PREFIX: &str = "Asked from ";
 pub(super) const NOT_IN_BTW: &str = " does not run in /btw";
 pub(super) const STILL_ANSWERING: &str = "/btw is still answering. Send this once it finishes.";
 pub(super) const BACKGROUND_ANSWERED: &str = "/btw answered in the background";
@@ -166,6 +169,8 @@ impl BtwSource {
 /// was read. Closing the window keeps it until it is cleared or the session
 /// changes.
 pub(crate) struct BtwThread {
+    /// What attached clients know the thread by.
+    pub(super) id: u64,
     aside: AsideThread,
     fork: ForkPoint,
     /// The transcript already says the conversation moved on past it.
@@ -174,12 +179,14 @@ pub(crate) struct BtwThread {
 
 impl BtwThread {
     fn new(
+        id: u64,
         prefix: Arc<RequestPrefix>,
         messages: Vec<Message>,
         mark: ConversationMark,
         fork: ForkPoint,
     ) -> Self {
         Self {
+            id,
             aside: AsideThread::new(prefix, messages, mark),
             fork,
             moved_on: false,
@@ -283,6 +290,8 @@ impl RunOwner {
 struct AsideRun {
     id: u64,
     owner: RunOwner,
+    thread: u64,
+    controller: Option<Controller>,
     reply: Receiver<AsideReply>,
     completion: Option<Sender<AsideReply>>,
     /// The approvals it waits on, which go with it.
@@ -314,6 +323,7 @@ pub(crate) struct Btw {
     sender: Sender<Envelope>,
     events: Receiver<Envelope>,
     runs: u64,
+    threads: u64,
     /// Pictures still loading, each for the side question it was pasted into.
     images: Vec<(RunOwner, ImageLoad)>,
 }
@@ -328,6 +338,7 @@ impl Default for Btw {
             sender,
             events,
             runs: 0,
+            threads: 0,
             images: Vec::new(),
         }
     }
@@ -833,6 +844,7 @@ impl App {
                         header,
                         question,
                         reads_a_prompt,
+                        None,
                     )
                 }
                 name => {
@@ -958,7 +970,11 @@ impl App {
         if let Some(side) = self.btw.side.take() {
             self.unmark_btw_cutoff(side.task.as_deref());
         }
-        self.btw = Btw::default();
+        self.btw = Btw {
+            runs: self.btw.runs,
+            threads: self.btw.threads,
+            ..Btw::default()
+        };
     }
 
     /// Reopens what `task`'s conversation kept, if it kept anything. A
@@ -1107,7 +1123,14 @@ impl App {
             return None;
         };
         let fork = self.btw_fork_point(task, &prefix);
-        Some(BtwThread::new(prefix, messages, mark, fork))
+        self.btw.threads += 1;
+        Some(BtwThread::new(
+            self.btw.threads,
+            prefix,
+            messages,
+            mark,
+            fork,
+        ))
     }
 
     /// Where a thread over `task` forks, read as the status bar reads that
@@ -1211,10 +1234,13 @@ impl App {
             AsideRequest::Start {
                 task_id,
                 prompt,
+                controller,
                 reply,
             } => {
                 let started = match prompt {
-                    AsidePrompt::Question(question) => self.start_btw_for(task_id, question),
+                    AsidePrompt::Question(question) => {
+                        self.start_btw_for(task_id, question, controller)
+                    }
                     AsidePrompt::CatchUp(focus) => {
                         let (header, question) = catchup_question(&focus);
                         self.open_btw(
@@ -1222,6 +1248,7 @@ impl App {
                             header,
                             AsideQuestion::text(question),
                             reads_a_prompt,
+                            controller,
                         )
                     }
                 };
@@ -1250,16 +1277,22 @@ impl App {
 
     #[cfg(test)]
     pub(crate) fn start_btw(&mut self, question: String) {
-        self.start_btw_for(self.active_subagent_id().map(str::to_owned), question);
+        self.start_btw_for(self.active_subagent_id().map(str::to_owned), question, None);
     }
 
     /// Keeps an unasked question in the open window's composer.
-    fn start_btw_for(&mut self, task: Option<String>, question: String) -> bool {
+    fn start_btw_for(
+        &mut self,
+        task: Option<String>,
+        question: String,
+        controller: Option<Controller>,
+    ) -> bool {
         if !self.open_btw(
             task,
             question.clone(),
             AsideQuestion::text(question.clone()),
             |_| true,
+            controller,
         ) {
             let draft = InputDraft {
                 text: question,
@@ -1281,19 +1314,22 @@ impl App {
             header,
             AsideQuestion::text(question),
             reads_a_prompt,
+            None,
         );
     }
 
     /// Asks `question` in the thread the target conversation kept, caught
     /// up with it, or in a new one. `answerable` says whether the thread's
     /// view of the conversation gives the question anything to answer from.
-    /// False, with the reason flashed, when it was not asked.
+    /// False, with the reason flashed, when it was not asked. `controller`
+    /// asked it, `None` for this screen.
     fn open_btw(
         &mut self,
         task: Option<String>,
         header: String,
         question: AsideQuestion,
         answerable: fn(&BtwThread) -> bool,
+        controller: Option<Controller>,
     ) -> bool {
         self.close_extract();
         self.close_btw();
@@ -1334,7 +1370,7 @@ impl App {
             return false;
         }
         thread.ask(question);
-        self.stream_btw_answer(header);
+        self.stream_btw_answer(header, controller);
         true
     }
 
@@ -1365,7 +1401,7 @@ impl App {
             Some(context) => thread.ask_clarification(question, context),
             None => thread.ask(question),
         }
-        self.stream_btw_answer(header);
+        self.stream_btw_answer(header, None);
         true
     }
 
@@ -1378,8 +1414,8 @@ impl App {
     }
 
     /// Shows `header` as the question and starts the run that answers the
-    /// thread's pending one.
-    fn stream_btw_answer(&mut self, header: String) {
+    /// thread's pending one, telling every attached client.
+    fn stream_btw_answer(&mut self, header: String, controller: Option<Controller>) {
         let Some(host) = self.task_host.clone() else {
             self.flash(PROMPT_INITIALIZING.into());
             if let Some(thread) = self.btw.thread_mut() {
@@ -1413,23 +1449,53 @@ impl App {
             let _ = reply_tx.send(asked.await);
         })
         .detach();
-        btw.run = Some(AsideRun {
-            id: btw.runs,
-            owner: RunOwner::of(side),
-            reply,
-            completion: None,
-            approvals: HashSet::new(),
-            _stop: stop,
-        });
         if side.context.is_none() {
             side.window.set_footer(SideFooter::FollowUp);
+        }
+        if let Some(controller) = &controller {
+            side.window
+                .push_notice(format!("{ASKED_FROM_PREFIX}{}", controller.label));
         }
         let images: Arc<[ImageSource]> = thread
             .pending_question()
             .map_or_else(Arc::default, |pending| pending.images.clone().into());
-        side.window.chat_mut().show_user_prompt(header, images);
+        side.window
+            .chat_mut()
+            .show_user_prompt(header.clone(), images);
         side.window.begin_run();
+        let run = AsideRun {
+            id: btw.runs,
+            owner: RunOwner::of(side),
+            thread: thread.id,
+            controller,
+            reply,
+            completion: None,
+            approvals: HashSet::new(),
+            _stop: stop,
+        };
+        self.publish_aside(&run, AsideChange::Started { question: header });
+        self.btw.run = Some(run);
         let _ = self.refresh_btw_header();
+    }
+
+    /// Tells every attached client of `run`'s change. A clarification is
+    /// about the question form on this screen, so only this screen shows it.
+    fn publish_aside(&self, run: &AsideRun, change: AsideChange) {
+        let Some(events) = self
+            .restore_event_tx
+            .as_ref()
+            .filter(|_| !run.owner.clarifying)
+        else {
+            return;
+        };
+        let event = AsideEvent {
+            aside_id: run.id,
+            thread_id: run.thread,
+            task_id: run.owner.task.clone(),
+            controller: run.controller.clone(),
+            change,
+        };
+        let _ = events.send_envelope(event.envelope());
     }
 
     /// The side question on the clock: a clarification whose form is gone
@@ -1527,6 +1593,11 @@ impl App {
                 self.permission_prompt.resolve_pending(&request_id);
             }
             event => {
+                if let Some(run) = self.btw.run.as_ref().filter(|_| live)
+                    && let Some(delta) = AsideDelta::of(&event)
+                {
+                    self.publish_aside(run, AsideChange::Update { delta });
+                }
                 let Some(run) = self.btw.run.as_mut().filter(|_| live) else {
                     return;
                 };
@@ -1547,11 +1618,14 @@ impl App {
 
     /// Files the answer in the thread it answers. One that finished behind
     /// a closed window says so, since nothing on screen shows it.
-    fn settle_btw_run(&mut self, (messages, done): AsideReply) {
+    fn settle_btw_run(&mut self, reply: AsideReply) {
         let shown = self.btw.runs_shown();
         let Some(mut run) = self.btw.run.take() else {
             return;
         };
+        let end = AsideEnd::of(&reply);
+        self.publish_aside(&run, AsideChange::Ended { end });
+        let (messages, done) = reply;
         if let Some(completion) = run
             .completion
             .take()
@@ -1600,6 +1674,12 @@ impl App {
         let Some(mut run) = self.btw.run.take() else {
             return;
         };
+        self.publish_aside(
+            &run,
+            AsideChange::Ended {
+                end: AsideEnd::cancelled(),
+            },
+        );
         if let Some(completion) = run.completion.take() {
             let _ = completion.try_send((Vec::new(), Ok(DoneReason::Cancelled)));
         }

@@ -1,4 +1,6 @@
-use super::btw::{CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, NOTHING_TO_CATCH_UP};
+use super::btw::{
+    ASKED_FROM_PREFIX, CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, NOTHING_TO_CATCH_UP,
+};
 use super::*;
 use crate::agent::shared_queue::{self, QueueReceiver};
 use crate::agent::tools_preview_source;
@@ -52,7 +54,9 @@ use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use crate::test_pattern_discovery_report;
 use arc_swap::ArcSwap;
-use caudra_agent::agent::aside::AsideQuestion;
+use caudra_agent::agent::aside::{
+    AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion,
+};
 use caudra_agent::answers::PendingAnswer;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::commits::repo::CommitSummary;
@@ -72,7 +76,7 @@ use caudra_agent::permissions::{
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
 use caudra_agent::session::control::{
-    AsideAdmission, AsidePrompt, AsideRequest, ControlReply, RunController,
+    AsideAdmission, AsidePrompt, AsideRequest, ControlReply, Controller, RunController,
 };
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
@@ -21300,13 +21304,47 @@ fn btw_scripted_app() -> (App, BtwScript) {
 }
 
 fn controlled_aside(app: &mut App, task_id: Option<String>, prompt: AsidePrompt) -> AsideAdmission {
+    aside_asked_by(app, task_id, prompt, None)
+}
+
+fn aside_asked_by(
+    app: &mut App,
+    task_id: Option<String>,
+    prompt: AsidePrompt,
+    controller: Option<Controller>,
+) -> AsideAdmission {
     let (reply, response) = ControlReply::channel();
     app.control_aside(AsideRequest::Start {
         task_id,
         prompt,
+        controller,
         reply,
     });
     response.try_recv().unwrap().unwrap()
+}
+
+/// Gives `app` a session stream and returns what attached clients read off it.
+fn attach_aside_client(app: &mut App) -> flume::Receiver<Envelope> {
+    let (events, received) = flume::unbounded();
+    app.restore_event_tx = Some(EventSender::new(events, RESTORE_RUN_ID));
+    received
+}
+
+fn published_asides(received: &flume::Receiver<Envelope>) -> Vec<AsideEvent> {
+    received
+        .try_iter()
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::Aside(event) => Some(*event),
+            _ => None,
+        })
+        .collect()
+}
+
+fn remote_controller() -> Controller {
+    Controller {
+        id: CaudraId::generate(),
+        label: REMOTE_ASKER.into(),
+    }
 }
 
 fn stop_controlled_aside(app: &mut App, run_id: u64) -> bool {
@@ -21430,6 +21468,85 @@ fn aside_control_refuses_busy_thread_without_replacing_its_completion() {
     assert_eq!(btw_input(&app), BTW_FOLLOW_UP);
     assert!(stop_controlled_aside(&mut app, run_id));
     assert_eq!(completion.try_recv().unwrap().1, Ok(DoneReason::Cancelled));
+}
+
+#[test]
+fn a_remote_aside_streams_to_every_client_under_its_asker() {
+    let (mut app, script) = btw_scripted_app();
+    let received = attach_aside_client(&mut app);
+    let controller = remote_controller();
+    let AsideAdmission::Started { run_id, .. } = aside_asked_by(
+        &mut app,
+        None,
+        AsidePrompt::Question(BTW_QUESTION.into()),
+        Some(controller.clone()),
+    ) else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert!(btw_window_notices(&app).contains(&format!("{ASKED_FROM_PREFIX}{REMOTE_ASKER}")));
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+
+    let published = published_asides(&received);
+    let thread_id = app.btw.thread().unwrap().id;
+    assert!(published.iter().all(|event| event.aside_id == run_id
+        && event.thread_id == thread_id
+        && event.task_id.is_none()
+        && event.controller.as_ref() == Some(&controller)));
+    let changes: Vec<_> = published.into_iter().map(|event| event.change).collect();
+    assert_eq!(
+        changes.first(),
+        Some(&AsideChange::Started {
+            question: BTW_QUESTION.into()
+        })
+    );
+    assert!(changes.contains(&AsideChange::Update {
+        delta: AsideDelta::Text {
+            text: BTW_ANSWER.into()
+        }
+    }));
+    let Some(AsideChange::Ended { end }) = changes.last() else {
+        panic!("{BTW_NOT_ENDED}")
+    };
+    assert_eq!(end.outcome, AsideOutcome::Answered);
+    assert_eq!(end.answer.as_deref(), Some(BTW_ANSWER));
+}
+
+#[test]
+fn a_stopped_task_aside_tells_clients_it_was_cancelled() {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
+    let received = attach_aside_client(&mut app);
+    let AsideAdmission::Started { run_id, .. } = controlled_aside(
+        &mut app,
+        Some(TASK_ID.into()),
+        AsidePrompt::Question(BTW_QUESTION.into()),
+    ) else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert!(stop_controlled_aside(&mut app, run_id));
+
+    let published = published_asides(&received);
+    assert!(published.iter().all(|event| event.aside_id == run_id
+        && event.task_id.as_deref() == Some(TASK_ID)
+        && event.controller.is_none()));
+    assert_eq!(
+        published.last().map(|event| &event.change),
+        Some(&AsideChange::Ended {
+            end: AsideEnd::cancelled()
+        })
+    );
+}
+
+fn btw_window_notices(app: &App) -> Vec<String> {
+    app.btw.window().map_or_else(Vec::new, |window| {
+        let chat = window.chat();
+        (0..chat.message_count())
+            .filter_map(|i| chat.message_at(i))
+            .filter(|m| m.role == DisplayRole::Notice)
+            .map(|m| m.text.clone())
+            .collect()
+    })
 }
 
 /// The questions the `/btw` window shows, oldest first.
@@ -22437,6 +22554,8 @@ fn catchup_in_a_task_chat_summarizes_that_task() {
 }
 
 const BTW_QUESTION: &str = "why sqlite?";
+const REMOTE_ASKER: &str = "ACP 7";
+const BTW_NOT_ENDED: &str = "a published side question must end";
 const BTW_ANSWER: &str = "it ships in the binary";
 const BTW_FOLLOW_UP: &str = "and postgres?";
 const BTW_SECOND_QUESTION: &str = "and duckdb?";

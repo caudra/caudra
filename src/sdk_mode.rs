@@ -3540,6 +3540,7 @@ impl EventPump {
             | AgentEvent::AuthRequired { .. }
             | AgentEvent::SettingsChanged { .. }
             | AgentEvent::AuthRestored
+            | AgentEvent::Aside(_)
             | AgentEvent::SubagentProgress { .. }
             | AgentEvent::SubagentFinished { .. }
             | AgentEvent::SubagentHistory { .. }

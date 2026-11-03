@@ -216,6 +216,7 @@ impl EventLoop<'_> {
             SessionCommand::Aside(AsideRequest::Start {
                 task_id,
                 prompt,
+                controller: None,
                 reply,
             })
         }) {
@@ -256,6 +257,7 @@ impl SessionRuntime {
                 SessionCommand::Aside(AsideRequest::Start {
                     task_id,
                     prompt,
+                    controller: None,
                     reply,
                 })
             },
@@ -1965,6 +1967,7 @@ mod tests {
                 SessionCommand::Aside(AsideRequest::Start {
                     task_id: None,
                     prompt,
+                    controller: None,
                     reply,
                 })
                 .into(),

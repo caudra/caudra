@@ -405,7 +405,8 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::SubagentHistory { .. }
         | AgentEvent::ToolSnapshot { .. }
         | AgentEvent::ToolHeaderSnapshot { .. }
-        | AgentEvent::LiveToolBuf { .. } => None,
+        | AgentEvent::LiveToolBuf { .. }
+        | AgentEvent::Aside(_) => None,
     }
 }
 

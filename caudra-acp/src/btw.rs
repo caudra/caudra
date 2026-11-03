@@ -342,10 +342,15 @@ fn ask_owner(state: &SessionState, caller: Caller, ask: Ask) {
             .outbound
             .reply(caller, Err(invalid_params(RETAINED_THREAD)));
     }
+    let controller = match &state.owner {
+        Owner::Adopted { turns, .. } => Some(locked(turns).controller(caller.connection)),
+        Owner::Spawned { .. } => None,
+    };
     let starting = state.owner.command(|reply| {
         SessionCommand::Aside(AsideRequest::Start {
             task_id: ask.task_id,
             prompt: AsidePrompt::Question(ask.question),
+            controller,
             reply,
         })
     });
@@ -498,6 +503,7 @@ mod tests {
             task_id,
             prompt,
             reply,
+            ..
         })) = control_request(&requests)
         else {
             panic!("expected native aside request")

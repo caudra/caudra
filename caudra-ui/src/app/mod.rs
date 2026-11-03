@@ -5384,6 +5384,9 @@ impl App {
             self.on_workflow_event(*event);
             return vec![];
         }
+        if let AgentEvent::Aside(_) = envelope.event {
+            return vec![];
+        }
         // A workflow agent reports under the workflow's run id like the run
         // itself, so its digest is read here rather than behind the
         // stale-run filter. It has no task header to land on either: the

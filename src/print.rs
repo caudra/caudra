@@ -513,6 +513,7 @@ pub fn run(
             | AgentEvent::SettingsChanged { .. }
             | AgentEvent::AuthRequired { .. }
             | AgentEvent::AuthRestored
+            | AgentEvent::Aside(_)
             | AgentEvent::PermissionRequest(_)
             | AgentEvent::PermissionRequestUpdated(_)
             | AgentEvent::PermissionRequestResolved { .. }

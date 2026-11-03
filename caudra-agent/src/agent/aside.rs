@@ -28,9 +28,11 @@ use crate::tools::{
 use crate::types::{AgentEvent, Envelope};
 use crate::{AgentError, AgentInput, AgentMode, DoneReason};
 
+mod event;
 mod source;
 mod thread;
 
+pub use event::{AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideToolStatus};
 pub use source::{AsideReply, AsideSource, answer_aside};
 pub use thread::{AsideThread, ConversationMark, final_answer, message_text};
 

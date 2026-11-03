@@ -15,6 +15,7 @@ use caudra_storage::sessions::{SessionLease, StoredMode};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
+use serde::Serialize;
 use strum::{EnumIter, IntoEnumIterator};
 
 use crate::agent::aside::AsideReply;
@@ -428,6 +429,8 @@ pub enum AsideRequest {
     Start {
         task_id: Option<String>,
         prompt: AsidePrompt,
+        /// Who asks, `None` for the session's own front end.
+        controller: Option<Controller>,
         reply: ControlReply<AsideAdmission>,
     },
     Stop {
@@ -901,7 +904,7 @@ pub struct QueuedMessage {
     pub paste_ranges: Vec<Range<usize>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Controller {
     pub id: CaudraId,
     pub label: String,

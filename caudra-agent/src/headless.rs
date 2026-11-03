@@ -6797,6 +6797,7 @@ mod tests {
                 SessionCommand::Aside(AsideRequest::Start {
                     task_id: None,
                     prompt,
+                    controller: None,
                     reply,
                 })
                 .into(),
