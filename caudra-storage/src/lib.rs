@@ -377,6 +377,27 @@ fn staged_write(path: &Path, data: &[u8]) -> Result<NamedTempFile, StorageError>
 }
 
 pub fn atomic_write_permissions(path: &Path, data: &[u8], mode: u32) -> Result<(), StorageError> {
+    let tmp = temp_with_permissions(path, data, mode)?;
+    tmp.as_file().sync_all()?;
+    persist(tmp, path)
+}
+
+/// [`atomic_write_permissions`] without its fsyncs, for a record that only
+/// means something while a live process holds a lock beside it: readers see
+/// the old contents or the new, and a crash leaves a record nobody honours.
+pub(crate) fn atomic_write_volatile(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+) -> Result<(), StorageError> {
+    rename_into_place(temp_with_permissions(path, data, mode)?, path)
+}
+
+fn temp_with_permissions(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+) -> Result<NamedTempFile, StorageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(data)?;
@@ -384,30 +405,32 @@ pub fn atomic_write_permissions(path: &Path, data: &[u8], mode: u32) -> Result<(
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
     #[cfg(not(unix))]
     let _ = mode;
-    tmp.as_file().sync_all()?;
-    persist(tmp, path)
+    Ok(tmp)
 }
 
 pub(crate) fn exclusive_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    validate_lock_path(path)?;
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    options
-        .mode(mode)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    let file = open_state_lock(path, mode)?;
     file.lock()?;
     Ok(file)
 }
 
 pub fn try_exclusive_state_lock(path: &Path, mode: u32) -> Result<Option<File>, StorageError> {
+    let file = open_state_lock(path, mode)?;
+    try_lock(file, File::try_lock)
+}
+
+pub(crate) fn shared_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
+    let file = open_state_lock(path, mode)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+pub(crate) fn try_shared_state_lock(path: &Path, mode: u32) -> Result<Option<File>, StorageError> {
+    let file = open_state_lock(path, mode)?;
+    try_lock(file, File::try_lock_shared)
+}
+
+fn open_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     validate_lock_path(path)?;
@@ -422,30 +445,18 @@ pub fn try_exclusive_state_lock(path: &Path, mode: u32) -> Result<Option<File>, 
     let file = options.open(path)?;
     #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(mode))?;
-    match file.try_lock() {
+    Ok(file)
+}
+
+fn try_lock(
+    file: File,
+    lock: fn(&File) -> Result<(), fs::TryLockError>,
+) -> Result<Option<File>, StorageError> {
+    match lock(&file) {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }
-}
-
-pub(crate) fn shared_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    validate_lock_path(path)?;
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    options
-        .mode(mode)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
-    file.lock_shared()?;
-    Ok(file)
 }
 
 pub(crate) fn shared_existing_state_lock(path: &Path) -> Result<File, StorageError> {
@@ -455,12 +466,11 @@ pub(crate) fn shared_existing_state_lock(path: &Path) -> Result<File, StorageErr
 }
 
 pub(crate) fn try_exclusive_existing_state_lock(path: &Path) -> Result<Option<File>, StorageError> {
-    let file = existing_state_lock(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(error)) => Err(error.into()),
-    }
+    try_lock(existing_state_lock(path)?, File::try_lock)
+}
+
+pub(crate) fn try_shared_existing_state_lock(path: &Path) -> Result<Option<File>, StorageError> {
+    try_lock(existing_state_lock(path)?, File::try_lock_shared)
 }
 
 fn existing_state_lock(path: &Path) -> Result<File, StorageError> {
@@ -523,9 +533,19 @@ pub(crate) fn exclusive_state_lock_within(
     mode: u32,
     budget: Duration,
 ) -> Result<Option<File>, StorageError> {
-    let deadline = Instant::now() + budget;
+    lock_until(Instant::now() + budget, || {
+        try_exclusive_state_lock(path, mode)
+    })
+}
+
+/// Retries `attempt` until it takes its lock or `deadline` passes: `None`
+/// while the lock is still held by then.
+pub(crate) fn lock_until(
+    deadline: Instant,
+    mut attempt: impl FnMut() -> Result<Option<File>, StorageError>,
+) -> Result<Option<File>, StorageError> {
     loop {
-        if let Some(file) = try_exclusive_state_lock(path, mode)? {
+        if let Some(file) = attempt()? {
             return Ok(Some(file));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());

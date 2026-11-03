@@ -6,17 +6,17 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::id::CaudraId;
 use crate::{
-    StateClass, StateDir, StorageError, atomic_write_permissions, shared_state_lock,
-    try_exclusive_existing_state_lock, try_exclusive_state_lock,
+    StateClass, StateDir, StorageError, atomic_write_volatile, exclusive_state_lock, lock_until,
+    shared_state_lock, try_exclusive_existing_state_lock, try_exclusive_state_lock,
+    try_shared_existing_state_lock, try_shared_state_lock,
 };
-use crate::{exclusive_state_lock, exclusive_state_lock_within};
 
 use super::{SESSIONS_DB_LOCK_FILE, SessionError};
 
@@ -25,6 +25,7 @@ const SERVE_LOCK_FILE: &str = "caudra.serve.lock";
 const ACTIVE_LEASE_PREFIX: &str = "caudra.db.active-";
 const ACTIVE_LEASE_SUFFIX: &str = ".lock";
 const ACTIVE_LEASE_CATALOG: &str = "caudra.db.active.lock";
+const ACTIVE_LEASE_TURNSTILE: &str = "caudra.db.active.turnstile.lock";
 const OWNER_FILE_MODE: u32 = 0o600;
 const MAX_PID_BYTES: u64 = 16;
 const OWNER_SUFFIX: &str = ".owner";
@@ -34,6 +35,7 @@ const UNKNOWN_OWNER_VERSION: &str = "unsupported session lease owner version";
 const PRIVACY_LOCK_WITHIN: Duration = Duration::from_secs(2);
 
 type LeaseKey = (PathBuf, CaudraId);
+type TryLock = fn(&Path, u32) -> Result<Option<File>, StorageError>;
 
 static PROCESS_LEASES: OnceLock<Mutex<HashSet<LeaseKey>>> = OnceLock::new();
 
@@ -48,6 +50,7 @@ struct LeaseOwner {
 pub struct SessionLease {
     id: CaudraId,
     private: AtomicBool,
+    privacy_write: Mutex<()>,
     process_key: LeaseKey,
     active_path: PathBuf,
     active_lock: Option<File>,
@@ -92,11 +95,9 @@ impl SessionLease {
 
         let state_path = fs::canonicalize(state_dir.path()).map_err(StorageError::from)?;
         let process_key = (state_path, id);
-        let catalog = state_dir.path().join(ACTIVE_LEASE_CATALOG);
         let _catalog_lock = match within {
-            None => exclusive_state_lock(&catalog, OWNER_FILE_MODE)?,
-            Some(within) => exclusive_state_lock_within(&catalog, OWNER_FILE_MODE, within)?
-                .ok_or(SessionError::LeaseLockBusy { within })?,
+            None => write_catalog(state_dir.path())?,
+            Some(within) => catalog_within(state_dir.path(), within, try_exclusive_state_lock)?,
         };
         cleanup_inactive_leases(state_dir, &process_key.0)?;
         {
@@ -128,6 +129,7 @@ impl SessionLease {
         Ok(Self {
             id,
             private: AtomicBool::new(private),
+            privacy_write: Mutex::default(),
             process_key,
             active_path: lock_path,
             active_lock: Some(active_lock),
@@ -143,13 +145,14 @@ impl SessionLease {
         self.private.load(Ordering::Acquire)
     }
 
-    /// Changes only this live lease's browser visibility, with a bounded catalog wait.
+    /// Changes only this live lease's browser visibility. The record is this
+    /// lease's alone and replaced atomically, so no catalog lock is taken:
+    /// a reader sees it either before or after the change.
     pub fn set_private(&self, private: bool) -> Result<(), SessionError> {
-        let catalog = self.process_key.0.join(ACTIVE_LEASE_CATALOG);
-        let _catalog = exclusive_state_lock_within(&catalog, OWNER_FILE_MODE, PRIVACY_LOCK_WITHIN)?
-            .ok_or(SessionError::LeaseLockBusy {
-                within: PRIVACY_LOCK_WITHIN,
-            })?;
+        let _writing = self
+            .privacy_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         write_lease_owner(&self.active_path, private)?;
         self.private.store(private, Ordering::Release);
         Ok(())
@@ -190,8 +193,7 @@ impl std::fmt::Debug for SessionLease {
 impl Drop for SessionLease {
     fn drop(&mut self) {
         if let Some(parent) = self.active_path.parent()
-            && let Ok(_catalog_lock) =
-                exclusive_state_lock(&parent.join(ACTIVE_LEASE_CATALOG), OWNER_FILE_MODE)
+            && let Ok(_catalog_lock) = write_catalog(parent)
             && let Some(file) = self.active_lock.take()
         {
             let _ = fs::remove_file(owner_path(&self.active_path));
@@ -320,15 +322,14 @@ pub fn session_holder(
     within: Duration,
 ) -> Result<Option<HeldSession>, SessionError> {
     let root = state_dir.for_class(StateClass::Persistent);
-    let catalog = root.path().join(ACTIVE_LEASE_CATALOG);
-    let _catalog = match exclusive_state_lock_within(&catalog, OWNER_FILE_MODE, within) {
-        Ok(None) => return Err(SessionError::LeaseLockBusy { within }),
-        locked => locked.ok().flatten(),
+    let _catalog = match catalog_within(root.path(), within, try_shared_state_lock) {
+        Err(busy @ SessionError::LeaseLockBusy { .. }) => return Err(busy),
+        locked => locked.ok(),
     };
     let path = root
         .path()
         .join(format!("{ACTIVE_LEASE_PREFIX}{id}{ACTIVE_LEASE_SUFFIX}"));
-    Ok(matches!(try_exclusive_existing_state_lock(&path), Ok(None)).then(|| held_lease(id, &path)))
+    Ok(matches!(try_shared_existing_state_lock(&path), Ok(None)).then(|| held_lease(id, &path)))
 }
 
 fn held_lease(id: CaudraId, path: &Path) -> HeldSession {
@@ -353,9 +354,7 @@ pub fn private_sessions_within(
     if !root.path().exists() {
         return Ok(HashSet::new());
     }
-    let catalog = root.path().join(ACTIVE_LEASE_CATALOG);
-    let _catalog = exclusive_state_lock_within(&catalog, OWNER_FILE_MODE, within)?
-        .ok_or(SessionError::LeaseLockBusy { within })?;
+    let _catalog = catalog_within(root.path(), within, try_shared_state_lock)?;
     let mut private = HashSet::new();
     for entry in fs::read_dir(root.path()).map_err(StorageError::from)? {
         let entry = entry.map_err(StorageError::from)?;
@@ -364,13 +363,45 @@ pub fn private_sessions_within(
             continue;
         };
         let path = entry.path();
-        if try_exclusive_existing_state_lock(&path)?.is_none()
+        if try_shared_existing_state_lock(&path)?.is_none()
             && read_lease_owner(&path)?.is_some_and(|owner| owner.private)
         {
             private.insert(id);
         }
     }
     Ok(private)
+}
+
+/// Takes the catalog lock to change which leases exist, waiting as long as it
+/// takes. It only passes through the turnstile, so it never holds up a
+/// bounded waiter that already stands there.
+fn write_catalog(root: &Path) -> Result<File, StorageError> {
+    drop(exclusive_state_lock(
+        &root.join(ACTIVE_LEASE_TURNSTILE),
+        OWNER_FILE_MODE,
+    )?);
+    exclusive_state_lock(&root.join(ACTIVE_LEASE_CATALOG), OWNER_FILE_MODE)
+}
+
+/// Takes the catalog lock with `try_lock`, waiting at most `within`.
+///
+/// `flock` keeps no queue, and a waiter that polls loses every hand-off to
+/// one blocked in the kernel, so back-to-back holders could starve it. This
+/// waiter holds the turnstile while it polls instead: every other taker
+/// passes through the turnstile first, so once it stands there only those
+/// already past it can take the catalog before it does.
+fn catalog_within(root: &Path, within: Duration, try_lock: TryLock) -> Result<File, SessionError> {
+    let busy = SessionError::LeaseLockBusy { within };
+    let deadline = Instant::now() + within;
+    let turnstile = root.join(ACTIVE_LEASE_TURNSTILE);
+    let Some(_turnstile) = lock_until(deadline, || {
+        try_exclusive_state_lock(&turnstile, OWNER_FILE_MODE)
+    })?
+    else {
+        return Err(busy);
+    };
+    let catalog = root.join(ACTIVE_LEASE_CATALOG);
+    lock_until(deadline, || try_lock(&catalog, OWNER_FILE_MODE))?.ok_or(busy)
 }
 
 /// Holds the lock every lease acquire and probe takes until dropped, as a
@@ -440,7 +471,7 @@ fn write_lease_owner(lock_path: &Path, private: bool) -> Result<(), StorageError
         pid: process::id(),
         private,
     };
-    atomic_write_permissions(
+    atomic_write_volatile(
         &owner_path(lock_path),
         &serde_json::to_vec(&owner)?,
         OWNER_FILE_MODE,
@@ -563,6 +594,7 @@ fn cleanup_inactive_leases(
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
     use tempfile::TempDir;
@@ -959,6 +991,57 @@ mod tests {
         fs::remove_dir(&sidecar).unwrap();
         lease.set_private(false).unwrap();
         assert!(private_sessions(&storage).unwrap().is_empty());
+    }
+
+    #[test]
+    fn privacy_changes_while_the_catalog_is_held() {
+        let (_temp, storage) = state_dir();
+        let lease = SessionLease::acquire(&storage, CaudraId::generate()).unwrap();
+        let catalog = hold_lease_catalog(&storage).unwrap();
+
+        lease.set_private(true).unwrap();
+        drop(catalog);
+
+        assert!(lease.is_private());
+        assert_eq!(
+            private_sessions(&storage).unwrap(),
+            HashSet::from([lease.id()])
+        );
+    }
+
+    /// Threads that open and close leases back to back keep the catalog
+    /// taken nearly all the time, with a holder always queued in the kernel
+    /// for the next hand-off. A bounded waiter still takes it within the
+    /// budget the TUI and browsers use, because the churn queues behind it.
+    #[test_case(|state| private_sessions_within(state, PRIVACY_LOCK_WITHIN).map(drop) ; "privacy_snapshot")]
+    #[test_case(|state| SessionLease::acquire_within(state, CaudraId::generate(), PRIVACY_LOCK_WITHIN).map(drop) ; "lease_acquire")]
+    fn a_bounded_waiter_is_not_starved_by_back_to_back_holders(
+        wait: fn(&StateDir) -> Result<(), SessionError>,
+    ) {
+        const HOLDERS: usize = 8;
+        const CYCLES_BEFORE_WAITING: usize = 16;
+        let (_temp, storage) = state_dir();
+        let stop = AtomicBool::new(false);
+        let cycles = AtomicUsize::new(0);
+
+        let waited = std::thread::scope(|scope| {
+            for _ in 0..HOLDERS {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Acquire) {
+                        drop(SessionLease::acquire(&storage, CaudraId::generate()).unwrap());
+                        cycles.fetch_add(1, Ordering::Release);
+                    }
+                });
+            }
+            while cycles.load(Ordering::Acquire) < CYCLES_BEFORE_WAITING {
+                std::thread::yield_now();
+            }
+            let waited = wait(&storage);
+            stop.store(true, Ordering::Release);
+            waited
+        });
+
+        assert!(waited.is_ok(), "{waited:?}");
     }
 
     #[test]

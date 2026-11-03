@@ -599,6 +599,8 @@ mod tests {
     use crate::components::Action;
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
+    use crate::loading_screen::LoadProgress;
+    use crate::{AppSession, SessionTab};
 
     const FORK_PROMPT: &str = "Fork this conversation";
     const OTHER_MODEL: &str = "openai/gpt-5-mini";
@@ -894,18 +896,15 @@ mod tests {
 
     #[test_case(false; "same_tab")]
     #[test_case(true; "tab_replaced_before_completion")]
-    fn privacy_publication_waits_off_the_ui_loop_and_serializes_commands(replaced: bool) {
+    fn privacy_publication_serializes_commands_until_its_result_arrives(replaced: bool) {
         smol::block_on(async {
             let (mut runtime, ctx) = idle_runtime_with_context();
             let (host, linked) = host(&runtime, &ctx);
-            let catalog = hold_lease_catalog(&ctx.storage).unwrap();
             runtime.request_link_private(true, &linked).unwrap();
             assert_eq!(
                 runtime.request_link_private(false, &linked).unwrap_err(),
                 PRIVACY_PENDING
             );
-            assert!(!runtime.lease.is_private());
-            drop(catalog);
             if replaced {
                 runtime.app.state.session_mut().id = SessionRef::generate().id();
             }
@@ -920,6 +919,48 @@ mod tests {
             host.shutdown().await.unwrap();
             runtime.handles.cancel();
         });
+    }
+
+    /// Another process keeping the lease catalog through startup neither
+    /// ends the TUI nor shares a private tab it restores.
+    #[test]
+    fn a_busy_lease_catalog_at_startup_keeps_a_private_tab_open_and_unserved() {
+        smol::block_on(Box::pin(async {
+            let (parent, ctx) = idle_runtime_with_context();
+            let (host, linked) = host(&parent, &ctx);
+            let current = &parent.app.state.session;
+            let session = AppSession::new(&current.model, &current.cwd);
+            // Kept here so a failed spawn cannot release the lease while
+            // this thread still holds the catalog that release waits for.
+            let lease =
+                Arc::new(SessionLease::acquire_private(&ctx.storage, session.id, true).unwrap());
+            let catalog = hold_lease_catalog(&ctx.storage).unwrap();
+
+            let spawned = ctx.spawn_runtime(
+                SessionTab {
+                    session,
+                    lease: Arc::clone(&lease),
+                    link_private: true,
+                    cursor: None,
+                },
+                Vec::new(),
+                LoadProgress::SILENT,
+            );
+            drop(catalog);
+            let mut restored = spawned.unwrap();
+            restored.sync_link(&ctx, Some(&linked));
+
+            assert!(restored.link.registration.is_none());
+            assert!(host.sessions().await.is_empty());
+            assert!(
+                private_sessions(&ctx.storage)
+                    .unwrap()
+                    .contains(&restored.id())
+            );
+            host.shutdown().await.unwrap();
+            parent.handles.cancel();
+            restored.handles.cancel();
+        }));
     }
 
     #[test]
