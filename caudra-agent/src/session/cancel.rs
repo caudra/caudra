@@ -1,0 +1,260 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::control::{CancelOutcome, CancelTarget};
+use crate::{CancelMap, CancelToken, ConversationControl};
+
+/// How every front end cancels its runs. A run is armed under its id before
+/// anyone hears of it, so a cancel naming an older run never reaches a newer
+/// one, and a cancel naming a run not started yet waits for it.
+#[derive(Default)]
+pub struct RunCancels {
+    runs: CancelMap<u64>,
+    state: Mutex<RunState>,
+    /// Advances on every stop, so work admitted before it (a goal check-in,
+    /// a workflow start) can tell it was called off.
+    epoch: AtomicU64,
+    control: ConversationControl,
+}
+
+#[derive(Default)]
+struct RunState {
+    current: Option<u64>,
+    /// Runs below it never start: they ended, or were dropped with a
+    /// cancelled run.
+    min_run_id: u64,
+}
+
+/// The cancel registration of one run, retired on drop.
+pub struct ArmedRun {
+    cancels: Arc<RunCancels>,
+    run_id: u64,
+    token: CancelToken,
+}
+
+impl RunCancels {
+    /// The running conversation's live switch and retry-now wake.
+    pub fn control(&self) -> &ConversationControl {
+        &self.control
+    }
+
+    /// Registers `run_id` as the running run. A cancel that named it before
+    /// it started leaves the returned token already cancelled.
+    pub fn arm(self: &Arc<Self>, run_id: u64) -> ArmedRun {
+        let (trigger, token) = CancelToken::new();
+        let mut state = self.lock();
+        self.runs.insert(run_id, trigger);
+        state.current = Some(run_id);
+        drop(state);
+        ArmedRun {
+            cancels: Arc::clone(self),
+            run_id,
+            token,
+        }
+    }
+
+    /// Cancels the run `target` names, or marks one not started yet so it
+    /// starts cancelled. A run that already ended is left alone and answered
+    /// `Stale`, without stopping anything.
+    pub fn cancel(&self, target: CancelTarget) -> CancelOutcome {
+        let state = self.lock();
+        let outcome = match target {
+            CancelTarget::Current => {
+                state
+                    .current
+                    .map_or(CancelOutcome::Idle, |run_id| CancelOutcome::Cancelled {
+                        run_id,
+                    })
+            }
+            CancelTarget::Run(run_id)
+                if run_id < state.min_run_id
+                    || state.current.is_some_and(|current| run_id < current) =>
+            {
+                return CancelOutcome::Stale {
+                    current: state.current,
+                };
+            }
+            CancelTarget::Run(run_id) => CancelOutcome::Cancelled { run_id },
+        };
+        if let CancelOutcome::Cancelled { run_id } = outcome {
+            self.runs.cancel_or_precancel(run_id);
+        }
+        drop(state);
+        self.bump_epoch();
+        outcome
+    }
+
+    /// Cancels the running run and forgets every pending cancel.
+    pub fn cancel_all(&self) {
+        self.runs.cancel_all();
+        self.bump_epoch();
+    }
+
+    /// Cancels the running run alone, for a caller that stops the session's
+    /// work itself.
+    pub fn cancel_running(&self) {
+        if let Some(run_id) = self.lock().current {
+            self.runs.cancel_or_precancel(run_id);
+        }
+    }
+
+    pub fn current(&self) -> Option<u64> {
+        self.lock().current
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// No run below `run_id` starts any more, so a cancel naming one is stale.
+    pub fn retire_below(&self, run_id: u64) {
+        let mut state = self.lock();
+        state.min_run_id = state.min_run_id.max(run_id);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RunState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl ArmedRun {
+    pub fn token(&self) -> &CancelToken {
+        &self.token
+    }
+
+    pub fn run_id(&self) -> u64 {
+        self.run_id
+    }
+
+    /// Ends the run for good: a cancel naming it, or any run before it, is
+    /// stale from now on.
+    pub fn finish(self) {
+        self.cancels.retire_below(self.run_id + 1);
+    }
+}
+
+impl Drop for ArmedRun {
+    fn drop(&mut self) {
+        let mut state = self.cancels.lock();
+        self.cancels.runs.remove(&self.run_id);
+        if state.current == Some(self.run_id) {
+            state.current = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const RUN: u64 = 7;
+
+    fn cancels() -> Arc<RunCancels> {
+        Arc::new(RunCancels::default())
+    }
+
+    #[test]
+    fn cancelling_the_running_run_cancels_its_token() {
+        let cancels = cancels();
+        let run = cancels.arm(RUN);
+
+        let outcome = cancels.cancel(CancelTarget::Run(RUN));
+
+        assert_eq!(outcome, CancelOutcome::Cancelled { run_id: RUN });
+        assert!(run.token().is_cancelled());
+    }
+
+    #[test_case(None ; "while_idle")]
+    #[test_case(Some(RUN - 1) ; "while_an_earlier_run_runs")]
+    fn a_cancel_before_the_run_starts_reaches_it(running: Option<u64>) {
+        let cancels = cancels();
+        let earlier = running.map(|run_id| cancels.arm(run_id));
+
+        let outcome = cancels.cancel(CancelTarget::Run(RUN));
+        drop(earlier);
+
+        assert_eq!(outcome, CancelOutcome::Cancelled { run_id: RUN });
+        assert!(cancels.arm(RUN).token().is_cancelled());
+    }
+
+    #[test]
+    fn a_pre_cancel_spares_the_run_running_now() {
+        let cancels = cancels();
+        let running = cancels.arm(RUN);
+
+        cancels.cancel(CancelTarget::Run(RUN + 1));
+
+        assert!(!running.token().is_cancelled());
+    }
+
+    #[test_case(Some(RUN) ; "while_a_newer_run_runs")]
+    #[test_case(None ; "while_idle")]
+    fn an_ended_run_is_stale_and_stops_nothing(current: Option<u64>) {
+        let cancels = cancels();
+        drop(cancels.arm(RUN - 1));
+        cancels.retire_below(RUN);
+        let running = current.map(|run_id| cancels.arm(run_id));
+        let epoch = cancels.epoch();
+
+        let outcome = cancels.cancel(CancelTarget::Run(RUN - 1));
+
+        assert_eq!(outcome, CancelOutcome::Stale { current });
+        assert_eq!(cancels.epoch(), epoch, "a stale cancel stops nothing");
+        assert!(running.is_none_or(|run| !run.token().is_cancelled()));
+    }
+
+    #[test]
+    fn an_idle_cancel_stops_without_a_run() {
+        let cancels = cancels();
+        let epoch = cancels.epoch();
+
+        assert_eq!(cancels.cancel(CancelTarget::Current), CancelOutcome::Idle);
+        assert!(cancels.epoch() > epoch);
+    }
+
+    /// The mark of a run that ended goes with it, so a later run reusing the
+    /// id (a TUI batch keeps its first entry's id) starts clean.
+    #[test]
+    fn an_ended_run_takes_its_cancel_with_it() {
+        let cancels = cancels();
+        let first = cancels.arm(RUN);
+        cancels.cancel(CancelTarget::Run(RUN));
+        drop(first);
+        assert_eq!(cancels.current(), None);
+
+        let again = cancels.arm(RUN);
+
+        assert!(!again.token().is_cancelled());
+    }
+
+    #[test]
+    fn cancel_all_reaches_the_running_run_and_drops_pending_cancels() {
+        let cancels = cancels();
+        let running = cancels.arm(RUN);
+        cancels.cancel(CancelTarget::Run(RUN + 1));
+
+        cancels.cancel_all();
+
+        assert!(running.token().is_cancelled());
+        drop(running);
+        assert!(!cancels.arm(RUN + 1).token().is_cancelled());
+    }
+
+    #[test]
+    fn cancel_running_leaves_the_epoch_to_its_caller() {
+        let cancels = cancels();
+        let running = cancels.arm(RUN);
+        let epoch = cancels.epoch();
+
+        cancels.cancel_running();
+
+        assert!(running.token().is_cancelled());
+        assert_eq!(cancels.epoch(), epoch);
+    }
+}

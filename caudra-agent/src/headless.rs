@@ -64,7 +64,7 @@ use caudra_workspace::{
     WorkspaceError, WorkspaceSession,
 };
 use event_listener::Event;
-use flume::Receiver;
+use flume::{Receiver, TrySendError};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, error, info, warn};
@@ -91,7 +91,7 @@ use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopi
 use crate::background::{
     BackgroundTasks, BackgroundTransition, MAX_REQUEST_BYTES, SessionWork, guidance_queued,
 };
-use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
+use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::code::resume::{self as interrupted_code, CodeResume};
 use crate::commits;
@@ -100,7 +100,6 @@ use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::memory::compactor::Ledger;
 use crate::mentions;
-use crate::nudge::Nudge;
 use crate::peers::{PeerDescriptor, PeerHost};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
@@ -111,18 +110,18 @@ use crate::restart::{
 };
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    ControlCapabilities, ControlError, ControlReply, GoalRequest, LearnerControl,
-    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
-    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, GoalRequest,
+    LearnerControl, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
+    SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
+    TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
     TurnWiring, run_inputs, spawn_mcp_oauth, tool_names,
 };
 use crate::session::{
-    Compaction, LiveSettings, PrefixPublisher, Selection, SessionSidecars, SidecarDeps,
-    ToolsPreviewSource, compact_between_runs,
+    ArmedRun, Compaction, LiveSettings, PrefixPublisher, RunCancels, Selection, SessionSidecars,
+    SidecarDeps, ToolsPreviewSource, compact_between_runs,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
@@ -2011,6 +2010,10 @@ pub struct InteractiveHandle {
     /// Settings the next run adopts.
     settings: LiveSettings,
     pub answers: Arc<AnswerBroker>,
+    /// The session's runs, each armed under its id before it is announced.
+    pub cancels: Arc<RunCancels>,
+    /// Tells the session's loop to stop its deferred work, as every cancel
+    /// that was not stale does.
     pub cancel_tx: flume::Sender<()>,
     /// The session's subagents by task id, so a host can stop one without
     /// stopping the run that waits on it.
@@ -2125,54 +2128,9 @@ impl SavedRun {
 
 #[derive(Default)]
 struct InteractiveModeRoute {
-    control_epoch: AtomicU64,
     mode: ArcSwapOption<AgentMode>,
     admission: Mutex<()>,
     turn: Mutex<()>,
-    active: StdMutex<Option<CancelTrigger>>,
-}
-
-impl InteractiveModeRoute {
-    fn cancel_run(&self) {
-        self.active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-    }
-}
-
-/// Puts the session's cancel path on the work starting now: a cancel request
-/// cancels it and calls off what the session deferred, until the returned
-/// task is cancelled or the guard drops.
-fn arm_run_cancel(
-    mode_route: &Arc<InteractiveModeRoute>,
-    cancel_rx: &flume::Receiver<()>,
-) -> (CancelToken, ActiveInteractiveRun, smol::Task<()>) {
-    let (trigger, cancel) = CancelToken::new();
-    *mode_route
-        .active
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(trigger);
-    let active = ActiveInteractiveRun(Arc::clone(mode_route));
-    let watch = smol::spawn({
-        let cancel_rx = cancel_rx.clone();
-        let mode_route = Arc::clone(mode_route);
-        async move {
-            if cancel_rx.recv_async().await.is_ok() {
-                mode_route.control_epoch.fetch_add(1, Ordering::AcqRel);
-                mode_route.cancel_run();
-            }
-        }
-    });
-    (cancel, active, watch)
-}
-
-struct ActiveInteractiveRun(Arc<InteractiveModeRoute>);
-
-impl Drop for ActiveInteractiveRun {
-    fn drop(&mut self) {
-        self.0.cancel_run();
-    }
 }
 
 struct BackgroundDelivery {
@@ -3177,13 +3135,13 @@ impl RunControl for InteractiveHandle {
         let capability = command.capability();
         self.require_control(&capability)?;
         match command {
-            AgentCommand::Cancel { .. } | AgentCommand::RetryNow => {
-                return Err(ControlError::Unsupported(capability));
+            AgentCommand::Cancel { run_id } => {
+                self.cancel_run(CancelTarget::Run(run_id));
             }
+            AgentCommand::RetryNow => self.cancels.control().retry_now.notify(),
             AgentCommand::CancelAll => {
-                self.cancel_tx
-                    .try_send(())
-                    .map_err(|_| ControlError::Closed)?;
+                self.cancels.cancel_all();
+                self.stop_work()?;
                 self.subagent_cancels.cancel_all();
             }
             AgentCommand::CancelSubagent { tool_use_id } => {
@@ -3208,7 +3166,8 @@ impl TaskControl for InteractiveHandle {
 impl WorkflowControl for InteractiveHandle {
     fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
         let route = Arc::clone(&self.mode_route);
-        let epoch = route.control_epoch.load(Ordering::Acquire);
+        let cancels = Arc::clone(&self.cancels);
+        let epoch = cancels.epoch();
         let background = self.background.clone();
         let workflow = self.workflow.clone();
         Box::pin(async move {
@@ -3221,7 +3180,7 @@ impl WorkflowControl for InteractiveHandle {
             }
             loop {
                 let admission = route.admission.lock().await;
-                if route.control_epoch.load(Ordering::Acquire) != epoch {
+                if cancels.epoch() != epoch {
                     return Err(WorkflowError::Internal(STALE_WORKFLOW_CONTROL.into()));
                 }
                 if let Some(_turn) = route.turn.try_lock() {
@@ -3406,6 +3365,7 @@ impl InteractiveHandle {
                 );
             }
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
+            SessionCommand::CancelRun { target, reply } => reply.send(Ok(self.cancel_run(target))),
             SessionCommand::SetTitle { title, reply } => {
                 let future = self.set_title(title);
                 smol::spawn(async move {
@@ -3432,7 +3392,6 @@ impl InteractiveHandle {
             | SessionCommand::Queue(_)
             | SessionCommand::Conversation { .. }
             | SessionCommand::SwitchConversation { .. }
-            | SessionCommand::CancelRun { .. }
             | SessionCommand::ResetHistory { .. }
             | SessionCommand::SwitchProfile { .. }
             | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
@@ -3441,8 +3400,7 @@ impl InteractiveHandle {
 
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
         let supported = match capability {
-            UnsupportedControl::CancelRun
-            | UnsupportedControl::RetryNow
+            UnsupportedControl::RetryNow
             | UnsupportedControl::LiveSwitch
             | UnsupportedControl::Queue
             | UnsupportedControl::TaskAttachments
@@ -3467,6 +3425,7 @@ impl InteractiveHandle {
             | UnsupportedControl::Title
             | UnsupportedControl::Answer
             | UnsupportedControl::Rewind
+            | UnsupportedControl::CancelRun
             | UnsupportedControl::CancelAll
             | UnsupportedControl::CancelSubagent
             | UnsupportedControl::CacheWarming
@@ -3501,6 +3460,7 @@ impl InteractiveHandle {
             compact_tx: flume::unbounded().0,
             settings: LiveSettings::default(),
             answers,
+            cancels: Arc::default(),
             cancel_tx: flume::unbounded().0,
             subagent_cancels: Arc::default(),
             model_tx: flume::unbounded().0,
@@ -3578,10 +3538,10 @@ impl InteractiveHandle {
         mode: AgentMode,
         permission_mode: PermissionMode,
     ) -> Result<(), String> {
-        self.mode_route.control_epoch.fetch_add(1, Ordering::AcqRel);
+        self.cancels.bump_epoch();
         let _admission = self.mode_route.admission.lock().await;
         self.mode_route.mode.store(Some(Arc::new(mode)));
-        self.mode_route.cancel_run();
+        self.cancels.cancel_running();
         let _turn = self.mode_route.turn.lock().await;
         let _background_transition = self
             .background
@@ -3602,11 +3562,30 @@ impl InteractiveHandle {
             });
         }
         self.end_autopilot(AutopilotStopper::Interrupt);
-        self.mode_route.control_epoch.fetch_add(1, Ordering::AcqRel);
+        self.cancels.bump_epoch();
         let _admission = self.mode_route.admission.lock().await;
-        self.mode_route.cancel_run();
+        self.cancels.cancel_running();
         let _turn = self.mode_route.turn.lock().await;
         drain_session_work(self.background.as_ref(), self.workflow.as_ref()).await
+    }
+
+    /// Cancels the run `target` names, or one not started yet; either stops
+    /// the session's deferred work once it ends. Idle, it stops that work now.
+    /// A run that already ended is left alone.
+    pub fn cancel_run(&self, target: CancelTarget) -> CancelOutcome {
+        let outcome = self.cancels.cancel(target);
+        if outcome == CancelOutcome::Idle {
+            let _ = self.stop_work();
+        }
+        outcome
+    }
+
+    /// A stop already waiting covers this one.
+    fn stop_work(&self) -> Result<(), ControlError> {
+        match self.cancel_tx.try_send(()) {
+            Err(TrySendError::Disconnected(())) => Err(ControlError::Closed),
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+        }
     }
 
     /// Engages the session's autopilot, owning the active goal when the caller set it.
@@ -4033,6 +4012,11 @@ impl NextInput {
     fn keeps_route(&self) -> bool {
         self.is_automatic() && !matches!(self, Self::Implement)
     }
+
+    /// Whether this may become a run, under the next run id.
+    fn starts_run(&self) -> bool {
+        !matches!(self, Self::Stop | Self::Rewind(_) | Self::Workspace(_))
+    }
 }
 
 async fn spawn_prepared_session(
@@ -4121,6 +4105,7 @@ async fn spawn_prepared_session(
     let answers = Arc::new(AnswerBroker::default());
     let answer_rx = Arc::clone(&answers);
     let (cancel_tx, cancel_rx) = flume::bounded::<()>(1);
+    let cancels = Arc::new(RunCancels::default());
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (workspace_change_tx, workspace_change_rx) = flume::unbounded::<WorkspaceChangeRequest>();
     let (rewind_tx, rewind_rx) = flume::unbounded::<RewindRequest>();
@@ -4502,6 +4487,7 @@ async fn spawn_prepared_session(
     }
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
+        let cancels = Arc::clone(&cancels);
         let subagent_cancels = Arc::clone(&subagent_cancels);
         let events = events.clone();
         let permissions = Arc::clone(&permissions);
@@ -4612,6 +4598,7 @@ async fn spawn_prepared_session(
             let mut run_epoch = 0;
 
             loop {
+                cancels.retire_below(run_id);
                 if background_enabled && input_rx.is_disconnected() {
                     break;
                 }
@@ -4626,7 +4613,7 @@ async fn spawn_prepared_session(
                         || run_id
                             .checked_sub(1)
                             .is_some_and(|last| goal_deferral.deferred(last)))
-                        && mode_route.control_epoch.load(Ordering::Acquire) == run_epoch
+                        && cancels.epoch() == run_epoch
                         && (continuation.is_some()
                             || resumed_checkin
                             || (goal.wait_over() && wait_fallback.is_some()))
@@ -4641,7 +4628,7 @@ async fn spawn_prepared_session(
                 };
                 let goal_waits = || {
                     goal.wait_left().is_some_and(|left| !left.is_zero())
-                        && mode_route.control_epoch.load(Ordering::Acquire) == run_epoch
+                        && cancels.epoch() == run_epoch
                 };
                 // The plan the last run's review chose to implement, while
                 // autopilot is still engaged, nothing stopped the session
@@ -4651,7 +4638,7 @@ async fn spawn_prepared_session(
                         && run_id
                             .checked_sub(1)
                             .is_some_and(|last| plan_handoff.chosen_by(last))
-                        && mode_route.control_epoch.load(Ordering::Acquire) == run_epoch
+                        && cancels.epoch() == run_epoch
                         && continuation.is_some()
                         && input_rx.is_empty()
                 };
@@ -4820,6 +4807,10 @@ async fn spawn_prepared_session(
                     },
                 )
                 .await;
+                // Armed before anything awaits: a cancel naming the run that
+                // just ended stays stale, and one for the current run reaches
+                // this one even before it is announced.
+                let armed = next.starts_run().then(|| cancels.arm(run_id));
                 let admission = mode_route.admission.lock().await;
                 let _turn = mode_route.turn.lock().await;
                 let automatic = next.is_automatic();
@@ -4850,7 +4841,7 @@ async fn spawn_prepared_session(
                         input
                     }
                     NextInput::Stop => {
-                        mode_route.control_epoch.fetch_add(1, Ordering::AcqRel);
+                        cancels.bump_epoch();
                         goal.end_wait();
                         stop_session_work(background.as_ref(), workflow.as_ref()).await;
                         continue;
@@ -4926,8 +4917,10 @@ async fn spawn_prepared_session(
                                 continue;
                             }
                         };
-                        let (cancel, _active_run, cancel_task) =
-                            arm_run_cancel(&mode_route, &cancel_rx);
+                        let Some(compaction) = armed else {
+                            continue;
+                        };
+                        let stop = cancel_on_stop(&cancels, &compaction, &cancel_rx);
                         let cache_warmer = sidecars.cache_warmer();
                         let compacted = compact_between_runs(
                             &mut assembler,
@@ -4935,7 +4928,7 @@ async fn spawn_prepared_session(
                             Compaction {
                                 event_tx: &event_tx,
                                 goal: &goal,
-                                retry_now: &Nudge::default(),
+                                retry_now: &cancels.control().retry_now,
                                 cache_warmer: &cache_warmer,
                                 selection: Selection {
                                     route,
@@ -4944,10 +4937,11 @@ async fn spawn_prepared_session(
                                     options,
                                 },
                             },
-                            &cancel,
+                            compaction.token(),
                         )
                         .await;
-                        cancel_task.cancel().await;
+                        stop.cancel().await;
+                        compaction.finish();
                         let usage = match compacted {
                             Ok(usage) => usage,
                             Err(error) => {
@@ -4963,6 +4957,7 @@ async fn spawn_prepared_session(
                                         message: error.user_message(),
                                     });
                                 }
+                                cancel_rx.drain();
                                 stop_session_work(background.as_ref(), workflow.as_ref()).await;
                                 continue;
                             }
@@ -5263,7 +5258,7 @@ async fn spawn_prepared_session(
                 continuation.get_or_insert_with(|| {
                     (input.mode.clone(), input.thinking.clone(), input.fast)
                 });
-                run_epoch = mode_route.control_epoch.load(Ordering::Acquire);
+                run_epoch = cancels.epoch();
                 let background_messages = delivery
                     .as_ref()
                     .map_or(0, |delivery| delivery.messages.len());
@@ -5329,7 +5324,11 @@ async fn spawn_prepared_session(
                 let input_mode = input.mode.clone();
                 let input_reasoning = (input.thinking.clone(), input.fast);
                 let session_plan = input.session_plan();
-                let (cancel, _active_run, cancel_task) = arm_run_cancel(&mode_route, &cancel_rx);
+                let Some(run) = armed else {
+                    continue;
+                };
+                let stop = cancel_on_stop(&cancels, &run, &cancel_rx);
+                let cancel = run.token().clone();
                 drop(admission);
 
                 assembler.mcp_ready(&cancel).await;
@@ -5360,7 +5359,9 @@ async fn spawn_prepared_session(
                         let _ = error_tx.send(AgentEvent::Error {
                             message: error.user_message(),
                         });
-                        cancel_task.cancel().await;
+                        stop.cancel().await;
+                        run.finish();
+                        cancel_rx.drain();
                         stop_session_work(background.as_ref(), workflow.as_ref()).await;
                         run_id += 1;
                         continue;
@@ -5390,11 +5391,14 @@ async fn spawn_prepared_session(
                 drop(agent);
                 adopt_conversation_route(&assembler, &live_model, route);
                 assembler.finish_turn();
-                cancel_task.cancel().await;
+                stop.cancel().await;
+                let cancelled = cancel.is_cancelled();
+                run.finish();
                 sidecars.after_turn(&assembler);
 
-                if cancel.is_cancelled() || !matches!(result, Ok(DoneReason::EndTurn)) {
-                    mode_route.control_epoch.fetch_add(1, Ordering::AcqRel);
+                if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
+                    cancels.bump_epoch();
+                    cancel_rx.drain();
                     stop_session_work(background.as_ref(), workflow.as_ref()).await;
                 }
 
@@ -5520,6 +5524,7 @@ async fn spawn_prepared_session(
         compact_tx,
         settings,
         answers,
+        cancels,
         cancel_tx,
         subagent_cancels,
         model_tx,
@@ -5557,6 +5562,23 @@ async fn session_title(store: &Mutex<Option<SessionStore>>) -> String {
         .as_ref()
         .map(|store| store.session.title.clone())
         .unwrap_or_default()
+}
+
+/// Puts the session's stop signal on `run` until the returned task is
+/// cancelled. It names the run, so a stop meant for it never reaches a later one.
+fn cancel_on_stop(
+    cancels: &Arc<RunCancels>,
+    run: &ArmedRun,
+    stops: &flume::Receiver<()>,
+) -> smol::Task<()> {
+    let cancels = Arc::clone(cancels);
+    let stops = stops.clone();
+    let run_id = run.run_id();
+    smol::spawn(async move {
+        if stops.recv_async().await.is_ok() {
+            cancels.cancel(CancelTarget::Run(run_id));
+        }
+    })
 }
 
 pub(crate) async fn stop_session_work(
@@ -5733,6 +5755,7 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
 
+    use async_lock::MutexGuard as AsyncMutexGuard;
     use caudra_automation::event::{
         ArmedReason, Event as FiredEvent, EventDetail, GoalVerdict as FinishedVerdict,
     };
@@ -5827,6 +5850,7 @@ mod tests {
     const REVISED_TODO: &str = "backfill the rows";
     const CHANGE_PROMPT: &str = "change the files";
     const CONTROL_RUN_ID: u64 = 42;
+    const FIRST_RUN: u64 = 0;
     const CONTROL_TASK_ID: &str = "control-task";
     const OTHER_CONTROL_TASK_ID: &str = "other-control-task";
     const CONTROL_ANSWER: &str = "controller answer";
@@ -6109,24 +6133,63 @@ mod tests {
         assert!(cancel.is_empty());
     }
 
-    #[test_case(CancelTarget::Current; "current")]
-    #[test_case(CancelTarget::Run(CONTROL_RUN_ID); "fenced")]
-    fn raw_headless_cancel_receipts_are_unsupported_without_an_owner(target: CancelTarget) {
+    #[test_case(None, CancelTarget::Current, CancelOutcome::Idle; "current_while_idle")]
+    #[test_case(Some(CONTROL_RUN_ID), CancelTarget::Current, CancelOutcome::Cancelled { run_id: CONTROL_RUN_ID }; "current_while_running")]
+    #[test_case(Some(CONTROL_RUN_ID), CancelTarget::Run(CONTROL_RUN_ID), CancelOutcome::Cancelled { run_id: CONTROL_RUN_ID }; "the_running_run")]
+    #[test_case(Some(CONTROL_RUN_ID), CancelTarget::Run(CONTROL_RUN_ID - 1), CancelOutcome::Stale { current: Some(CONTROL_RUN_ID) }; "an_ended_run")]
+    fn headless_cancel_receipts_name_the_run_they_reached(
+        running: Option<u64>,
+        target: CancelTarget,
+        outcome: CancelOutcome,
+    ) {
         let (_temp, handle, cancel) = control_handle();
+        let run = running.map(|run_id| handle.cancels.arm(run_id));
         let (reply, response) = ControlReply::channel();
         handle
             .request(SessionCommand::CancelRun { target, reply }.into())
             .unwrap();
-        assert!(matches!(
-            response.try_recv(),
-            Ok(Err(ControlError::Unsupported(
-                UnsupportedControl::CancelRun
-            )))
-        ));
-        assert!(cancel.is_empty());
+
+        let reply = response.try_recv().unwrap().unwrap();
+        assert_eq!(
+            run.is_some_and(|run| run.token().is_cancelled()),
+            matches!(reply, CancelOutcome::Cancelled { .. })
+        );
+        assert_eq!(
+            cancel.try_recv().is_ok(),
+            reply == CancelOutcome::Idle,
+            "only an idle cancel stops the session's work at once"
+        );
+        assert_eq!(reply, outcome);
     }
 
-    #[test_case(AgentCommand::Cancel { run_id: CONTROL_RUN_ID }, UnsupportedControl::CancelRun; "cancel_specific_run")]
+    /// A cancel for a run not started yet waits for it, and one for a run
+    /// that ended leaves the session's work alone.
+    #[test]
+    fn cancel_by_run_id_reaches_a_later_run_and_spares_an_ended_one() {
+        let (_temp, handle, cancel) = control_handle();
+        let control: &dyn RunControl = &handle;
+        handle.cancels.arm(CONTROL_RUN_ID - 1).finish();
+        let epoch = handle.cancels.epoch();
+
+        control
+            .run_command(AgentCommand::Cancel {
+                run_id: CONTROL_RUN_ID - 1,
+            })
+            .unwrap();
+        assert_eq!(handle.cancels.epoch(), epoch, "an ended run stops nothing");
+
+        control
+            .run_command(AgentCommand::Cancel {
+                run_id: CONTROL_RUN_ID,
+            })
+            .unwrap();
+        assert!(handle.cancels.arm(CONTROL_RUN_ID).token().is_cancelled());
+        assert!(
+            cancel.is_empty(),
+            "the run stops the session's work when it ends"
+        );
+    }
+
     #[test_case(AgentCommand::RetryNow, UnsupportedControl::RetryNow; "retry_now")]
     fn unsupported_run_control_has_no_side_effects(
         command: AgentCommand,
@@ -9631,7 +9694,7 @@ return { report: first.output };
 
             handle.compact_tx.send(()).unwrap();
             session.started.recv_async().await.unwrap();
-            handle.cancel_tx.send(()).unwrap();
+            handle.cancel_run(CancelTarget::Current);
             let reason = loop {
                 match handle.event_rx.recv_async().await.unwrap().event {
                     AgentEvent::Done { reason, .. } => break reason,
@@ -9647,6 +9710,78 @@ return { report: first.output };
 
             assert_eq!(reason, DoneReason::Cancelled, "{ENDED}");
             assert_eq!(after, before, "{KEPT}");
+        });
+    }
+
+    async fn run_ended(events: &NativeSubscription) -> DoneReason {
+        loop {
+            let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
+            match envelope.event {
+                AgentEvent::Done { reason, .. } if envelope.subagent.is_none() => return reason,
+                AgentEvent::Error { message } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Holds the session between admitting `prompt` as run `run_id` and
+    /// starting it, until the returned guard drops.
+    async fn admitted<'a>(
+        handle: &'a InteractiveHandle,
+        text: &str,
+        run_id: u64,
+    ) -> AsyncMutexGuard<'a, ()> {
+        let turn = handle.mode_route.turn.lock().await;
+        handle.input_tx.send(prompt(text)).unwrap();
+        while handle.cancels.current() != Some(run_id) {
+            smol::future::yield_now().await;
+        }
+        turn
+    }
+
+    /// A cancel that names the run that just ended, landing after the next
+    /// prompt was taken but before its run started, is stale and leaves that
+    /// run alone; one for the current run stops it before it starts.
+    #[test_case(CancelTarget::Run(FIRST_RUN), CancelOutcome::Stale { current: Some(FIRST_RUN + 1) }, DoneReason::EndTurn; "stale")]
+    #[test_case(CancelTarget::Current, CancelOutcome::Cancelled { run_id: FIRST_RUN + 1 }, DoneReason::Cancelled; "current")]
+    fn a_cancel_in_the_admission_window_reaches_only_the_run_it_names(
+        target: CancelTarget,
+        outcome: CancelOutcome,
+        ended: DoneReason,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+
+            let admission = admitted(&handle, SECOND_PROMPT, FIRST_RUN + 1).await;
+            assert_eq!(handle.cancel_run(target), outcome);
+            drop(admission);
+
+            assert_eq!(run_ended(&handle.event_rx).await, ended);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_cancel_for_a_run_not_started_yet_cancels_it_when_it_starts() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+
+            assert_eq!(
+                handle.cancel_run(CancelTarget::Run(FIRST_RUN + 1)),
+                CancelOutcome::Cancelled {
+                    run_id: FIRST_RUN + 1
+                }
+            );
+            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::Cancelled);
+            shutdown_interactive(handle).await;
         });
     }
 

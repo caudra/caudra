@@ -1,3 +1,4 @@
+mod cancel;
 mod compaction;
 pub mod control;
 pub mod events;
@@ -8,6 +9,7 @@ pub mod sidecars;
 pub mod snapshot;
 pub mod turn;
 
+pub use cancel::{ArmedRun, RunCancels};
 pub use compaction::{Compaction, Selection, compact_between_runs};
 pub use events::{
     EventEncoder, NativeSubscription, RemoteEnvelope, RemoteEvent, RemoteSubscription,
