@@ -386,4 +386,4 @@ Every workflow agent also takes a slot from `task_max_concurrent`, so a batch of
 
 The stream-JSON SDK exposes the same catalog and controls over `control_request` and reports runs as `system` messages. Like the TUI, it starts an automatic parent run for pending completion notices at a safe boundary, including after a normal final answer. See [Headless Mode](/docs/headless/#workflows) for wire events and shutdown behavior.
 
-One-shot `--print` and ACP sessions have no workflow runtime. The `workflow` module is unavailable there.
+Sessions that `caudra acp` starts run workflows too, and the client controls them with [`_caudra/workflow/control`](/docs/acp/#native-session-controls-experimental). One-shot `--print` sessions have no workflow runtime. The `workflow` module is unavailable there.

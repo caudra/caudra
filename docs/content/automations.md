@@ -308,9 +308,9 @@ Scripts can see [autopilot](/docs/autopilot/), and they cannot engage it.
 
 ## Other frontends
 
-SDK sessions run automations too. The client arms and inspects them with controls, and firings arrive as `system` messages. An SDK session shows no prompt to wait on and takes no part in cross-session messaging, so a script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging`, is invalid there. See [Headless Mode](/docs/headless/#automations).
+SDK and ACP sessions run automations too. The client arms and inspects them with controls. Firings arrive as `system` messages in an SDK session and as [`_caudra/event` notifications](/docs/acp/#additional-events) in an ACP session. Neither shows a prompt to wait on or takes part in cross-session messaging, so a script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging`, is invalid there. See [Headless Mode](/docs/headless/#automations) and [ACP](/docs/acp/#native-session-controls-experimental).
 
-One-shot `--print` and ACP sessions run no automations, and both refuse `--automation`.
+One-shot `--print` sessions run no automations. `--print` and `caudra acp` both refuse `--automation`.
 
 ## Patterns
 
