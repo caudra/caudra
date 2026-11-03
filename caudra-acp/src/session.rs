@@ -21,6 +21,7 @@ use caudra_agent::session::control::{
     AgentCommand, AutomationControl, CancelOutcome, CancelTarget, ControlError, ControlReply,
     SessionCommand, SessionControl, UnsupportedControl,
 };
+use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
     NativeSubscription, RunCancels, SessionEvent, SessionResourceSlot, SessionSnapshot,
 };
@@ -33,7 +34,7 @@ use caudra_agent::types::{
 };
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
-    QueueItemId, SteeringQueue,
+    QueueItemId,
 };
 use caudra_automation::request::SessionSignal;
 use caudra_automation::snapshot::{AutomationEvent, PauseSource};
@@ -334,11 +335,13 @@ impl SessionState {
             else {
                 return Err(invalid_request(STEER_COMPACT));
             };
+            let echo = self.echo(&caller, &input, Delivery::Steer);
+            let item = handle.queue.steer(*input).map_err(|_| session_ended())?;
             owed.steers.push(Steer {
-                echo: self.echo(&caller, &input, Delivery::Steer),
+                echo,
                 request: caller,
                 identity: directive.identity,
-                item: handle.steering.push(*input),
+                item,
                 consumed: false,
             });
             return Ok(());
@@ -346,9 +349,9 @@ impl SessionState {
         let (sent, echo) = match self.submission(&request.prompt, directive.message)? {
             Submission::Turn(input) => {
                 let echo = self.echo(&caller, &input, directive.delivery);
-                (handle.input_tx.send(*input).is_ok(), echo)
+                (handle.queue.prompt(*input).is_ok(), echo)
             }
-            Submission::Compact => (handle.compact_tx.send(()).is_ok(), Echo::default()),
+            Submission::Compact => (handle.queue.compact(None, None).is_ok(), Echo::default()),
         };
         if !sent {
             return Err(session_ended());
@@ -483,6 +486,9 @@ impl SessionState {
     /// until the next prompt.
     pub(crate) fn cancel(&self) {
         self.stop_turn(|handle| {
+            if handle.cancels.current().is_some() {
+                handle.queue.generations().call_off();
+            }
             let _ = handle.cancel_tx.try_send(());
         });
     }
@@ -495,10 +501,10 @@ impl SessionState {
         };
         withdraw_asks(self);
         let mut pending = locked(&self.pending);
-        let unstarted = handle.pending_inputs.withdraw() > 0;
+        let unstarted = handle.queue.withdraw_prompts() > 0;
         match pending.prompt.take() {
             Some(owed) if unstarted => {
-                owed.abandon(&self.outbound, &handle.steering, TurnEnd::cancelled());
+                owed.abandon(&self.outbound, &handle.queue, TurnEnd::cancelled());
             }
             Some(mut owed) => {
                 if let Some(next) = owed.next.take() {
@@ -641,7 +647,7 @@ impl SessionState {
             if let Some(owed) = pending.prompt.take() {
                 match &self.owner {
                     Owner::Spawned { handle, .. } => {
-                        owed.abandon(&self.outbound, &handle.steering, TurnEnd::cancelled());
+                        owed.abandon(&self.outbound, &handle.queue, TurnEnd::cancelled());
                     }
                     Owner::Adopted { .. } => owed.detach(&self.outbound, TurnEnd::cancelled()),
                 }
@@ -715,8 +721,7 @@ impl SessionState {
             Owner::Spawned { handle, .. } => PumpSource::Spawned {
                 runs: handle.run_rx.clone(),
                 cancels: Arc::clone(&handle.cancels),
-                input: handle.input_tx.downgrade(),
-                steering: handle.steering.clone(),
+                queue: handle.queue.clone(),
             },
             Owner::Adopted {
                 control,
@@ -819,8 +824,7 @@ pub(crate) enum PumpSource {
     Spawned {
         runs: Receiver<InteractiveRun>,
         cancels: Arc<RunCancels>,
-        input: WeakSender<AgentInput>,
-        steering: SteeringQueue,
+        queue: SessionQueue,
     },
     Adopted {
         control: Arc<dyn SessionControl>,
@@ -1098,11 +1102,9 @@ impl EventPump {
                     owed.agent_gone = true;
                     if let Some(prompt) = owed.prompt.take() {
                         match &source {
-                            PumpSource::Spawned { steering, .. } => prompt.abandon(
-                                &outbound,
-                                steering,
-                                TurnEnd::Failed(session_ended()),
-                            ),
+                            PumpSource::Spawned { queue, .. } => {
+                                prompt.abandon(&outbound, queue, TurnEnd::Failed(session_ended()))
+                            }
                             PumpSource::Adopted { .. } => {
                                 prompt.detach(&outbound, TurnEnd::Failed(session_ended()))
                             }
@@ -1666,13 +1668,10 @@ impl TurnOutput<'_> {
             return self.settle(pending, TurnEnd::cancelled());
         }
         owed.echo = echo;
-        let PumpSource::Spawned { input: sender, .. } = self.source else {
+        let PumpSource::Spawned { queue, .. } = self.source else {
             return;
         };
-        if !sender
-            .upgrade()
-            .is_some_and(|input_tx| input_tx.send(input).is_ok())
-        {
+        if queue.prompt(input).is_err() {
             self.settle(pending, TurnEnd::Failed(session_ended()));
         }
     }
@@ -1681,19 +1680,16 @@ impl TurnOutput<'_> {
         let Some(owed) = pending.prompt.take() else {
             return;
         };
-        let PumpSource::Spawned {
-            steering, input, ..
-        } = self.source
-        else {
+        let PumpSource::Spawned { queue, .. } = self.source else {
             owed.detach(self.outbound, end);
             return;
         };
-        let (end, mut leftovers) = owed.finish(self.outbound, steering, end);
+        let (end, mut leftovers) = owed.finish(self.outbound, queue, end);
         if leftovers.is_empty() && resumes(&end) {
             leftovers.extend(pending.queue.next(self.outbound, self.sid));
         }
         let waiting = !leftovers.is_empty();
-        pending.prompt = resubmit(leftovers, self.sid, self.outbound, steering, input);
+        pending.prompt = resubmit(leftovers, self.sid, self.outbound, queue);
         if pending.prompt.is_none() {
             let end = if waiting { Err(session_ended()) } else { end };
             pending.queue.answer_all(self.outbound, self.sid, &end);
@@ -1881,7 +1877,7 @@ mod tests {
     };
     use caudra_agent::{
         DoneReason, EventSender, History, StoredSession, SubagentEnd, SubagentHistoryStore,
-        SubagentInfo, steering_queue,
+        SubagentInfo,
     };
     use caudra_config::FeatureFlags;
     use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
@@ -1910,9 +1906,9 @@ mod tests {
     use crate::restore::{restored_mode, restored_plan};
     use crate::server::SessionSlot;
     use crate::test_support::{
-        ADVISORY_PROBABILITY, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC, PDF_DATA,
-        PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block, caller,
-        no_server, owed, permission_manager, settled, stored_local_plan,
+        ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC,
+        PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block,
+        caller, no_server, owed, permission_manager, settled, stored_local_plan,
     };
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID, PromptIdentity};
 
@@ -2017,8 +2013,7 @@ mod tests {
             source: PumpSource::Spawned {
                 runs: flume::unbounded().1,
                 cancels: Arc::default(),
-                input: flume::unbounded().0.downgrade(),
-                steering: steering_queue().0,
+                queue: AgentQueue::detached().queue,
             },
             drain_timeout: DRAIN_TIMEOUT,
             outbound,
@@ -2806,11 +2801,8 @@ mod tests {
     #[test_case(UNKNOWN_COMMAND, false ; "unknown_command_is_a_turn")]
     fn a_slash_prompt_reaches_the_entry_point_it_names(text: &str, compacts: bool) {
         let mut test = TestServer::with_session();
-        let (input_tx, input_rx) = flume::unbounded();
-        let (compact_tx, compact_rx) = flume::unbounded();
         let session = test.session_mut();
-        session.headless_mut().input_tx = input_tx;
-        session.headless_mut().compact_tx = compact_tx;
+        let inputs = AgentQueue::attach(session.headless_mut());
         let request = PromptRequest::new(
             session.id(),
             vec![ContentBlock::Text(TextContent::new(text))],
@@ -2818,8 +2810,8 @@ mod tests {
 
         session.prompt(caller(1), &request).unwrap();
 
-        assert_eq!(compact_rx.try_recv().is_ok(), compacts);
-        let turn = input_rx.try_recv().ok().map(|input| input.message);
+        assert_eq!(inputs.compactions(), usize::from(compacts));
+        let turn = inputs.next_prompt().map(|input| input.message);
         assert_eq!(turn.as_deref(), (!compacts).then_some(text));
     }
 

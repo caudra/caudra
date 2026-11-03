@@ -102,6 +102,8 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
                 "queue" | "queue/messageId" if state.owner.spawned().is_some() => {
                     &[UnsupportedControl::Input]
                 }
+                // A native session's prompts wait in ACP's own queue, which has no lanes yet.
+                "queue/lanes" if state.owner.spawned().is_some() => return false,
                 "queue" | "queue/messageId" | "queue/lanes" => &[UnsupportedControl::Queue],
                 "session/fork" if matches!(state.owner, Owner::Adopted { fork: None, .. }) => {
                     return false;

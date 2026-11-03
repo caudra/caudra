@@ -264,14 +264,14 @@ impl Owner {
             return None;
         };
         let InteractiveHandle {
-            input_tx,
+            open,
             cancel_tx,
             task,
             session_lease,
             ..
         } = *handle;
         let _ = cancel_tx.try_send(());
-        drop(input_tx);
+        drop(open);
         task.await;
         Some((session_lease, guard))
     }

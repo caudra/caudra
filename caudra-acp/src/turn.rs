@@ -3,9 +3,11 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, Meta, PromptResponse, SessionId, SessionUpdate, StopReason,
 };
-use caudra_agent::{AgentInput, QueueItemId, SteeringQueue};
+use caudra_agent::session::control::{QueueControl, QueueItem};
+use caudra_agent::session::session_queue::SessionQueue;
+use caudra_agent::{AgentInput, QueueItemId};
 use caudra_storage::id::CaudraId;
-use flume::{Receiver, Sender, WeakSender};
+use flume::{Receiver, Sender};
 use serde_json::{Map, Value, json};
 
 use crate::errors::{invalid_target, session_ended};
@@ -169,8 +171,15 @@ impl Steer {
 pub(crate) struct Leftover {
     request: Caller,
     identity: PromptIdentity,
-    input: AgentInput,
+    run: LeftoverRun,
     echo: Echo,
+}
+
+enum LeftoverRun {
+    Waiting(Box<AgentInput>),
+    /// A steer the session took up on its own once the turn it was sent to
+    /// ended without it.
+    Started(QueueItemId),
 }
 
 impl Leftover {
@@ -183,7 +192,7 @@ impl Leftover {
         Self {
             request,
             identity,
-            input,
+            run: LeftoverRun::Waiting(Box::new(input)),
             echo,
         }
     }
@@ -244,8 +253,8 @@ impl OwedPrompt {
     }
 
     /// Answers the prompt and everything waiting behind it, starting nothing.
-    pub(crate) fn abandon(self, outbound: &Outbound, steering: &SteeringQueue, end: TurnEnd) {
-        let (end, leftovers) = self.finish(outbound, steering, end);
+    pub(crate) fn abandon(self, outbound: &Outbound, queue: &SessionQueue, end: TurnEnd) {
+        let (end, leftovers) = self.finish(outbound, queue, end);
         for leftover in leftovers {
             leftover.answer(outbound, &end);
         }
@@ -254,15 +263,15 @@ impl OwedPrompt {
     /// Answers the prompt and every steer its turn took with how the turn
     /// ended, and hands back that end and what starts the next turn: the
     /// prompt sent after a cancel, or the steers a turn that stopped
-    /// uncancelled never took. Any other steer leaves the queue and is
-    /// answered with this turn.
+    /// uncancelled never took, the one the session already started first.
+    /// Any other steer leaves the queue and is answered with this turn.
     pub(crate) fn finish(
         self,
         outbound: &Outbound,
-        steering: &SteeringQueue,
+        queue: &SessionQueue,
         end: TurnEnd,
     ) -> (Result<StopReason, AcpError>, Vec<Leftover>) {
-        self.finish_with_queue(outbound, Some(steering), end)
+        self.finish_with_queue(outbound, Some(queue), end)
     }
 
     pub(crate) fn detach(self, outbound: &Outbound, end: TurnEnd) {
@@ -275,7 +284,7 @@ impl OwedPrompt {
     fn finish_with_queue(
         self,
         outbound: &Outbound,
-        steering: Option<&SteeringQueue>,
+        queue: Option<&SessionQueue>,
         end: TurnEnd,
     ) -> (Result<StopReason, AcpError>, Vec<Leftover>) {
         let end = match end {
@@ -295,13 +304,16 @@ impl OwedPrompt {
             }
         };
         let resumable = resumes(&end);
+        let cancelled = matches!(end, Ok(StopReason::Cancelled));
+        let mut started = Vec::new();
         let mut leftovers: Vec<Leftover> = self.next.into_iter().collect();
         for steer in self.steers {
-            let untaken = (!steer.consumed)
-                .then(|| steering.and_then(|steering| steering.remove(steer.item)))
-                .flatten();
+            let untaken = match queue {
+                Some(queue) if !steer.consumed => Some(withdraw(queue, steer.item)),
+                _ => None,
+            };
             match untaken {
-                Some(input) if resumable => {
+                Some(Some(input)) if resumable => {
                     leftovers.push(Leftover::new(
                         steer.request,
                         steer.identity,
@@ -309,11 +321,27 @@ impl OwedPrompt {
                         steer.echo,
                     ));
                 }
+                // Gone from the queue untaken: the session started it on its own.
+                Some(None) if !cancelled => started.push(Leftover {
+                    request: steer.request,
+                    identity: steer.identity,
+                    run: LeftoverRun::Started(steer.item),
+                    echo: steer.echo,
+                }),
                 _ => steer.answer(outbound, &end, &self.identity.id),
             }
         }
+        started.extend(leftovers);
         outbound.turn_ended(&end);
-        (end, leftovers)
+        (end, started)
+    }
+}
+
+/// Takes a steer back from the queue, `None` once something took it.
+fn withdraw(queue: &SessionQueue, item: QueueItemId) -> Option<AgentInput> {
+    match queue.sender().remove_id(item)? {
+        QueueItem::Message { input, .. } => Some(*input),
+        QueueItem::Compact { .. } => None,
     }
 }
 
@@ -329,32 +357,52 @@ pub(crate) fn resubmit(
     leftovers: Vec<Leftover>,
     sid: &SessionId,
     outbound: &Outbound,
-    steering: &SteeringQueue,
-    input: &WeakSender<AgentInput>,
+    queue: &SessionQueue,
 ) -> Option<OwedPrompt> {
     let mut leftovers = leftovers.into_iter();
-    let first = leftovers.next()?;
-    let steers = leftovers
-        .map(|leftover| Steer {
+    let Leftover {
+        request,
+        identity,
+        run,
+        echo,
+    } = leftovers.next()?;
+    let rest: Vec<_> = leftovers.collect();
+    let started = match run {
+        LeftoverRun::Started(_) => true,
+        LeftoverRun::Waiting(input) if rest.is_empty() => queue.prompt(*input).is_ok(),
+        // A steer waits ahead of any prompt, so the steers behind it join
+        // the turn it starts only when it waits as one too.
+        LeftoverRun::Waiting(input) => queue.steer(*input).is_ok(),
+    };
+    let mut steers = Vec::new();
+    for leftover in rest {
+        let item = match leftover.run {
+            LeftoverRun::Started(item) => item,
+            LeftoverRun::Waiting(input) => match queue.steer(*input) {
+                Ok(item) => item,
+                Err(_) => {
+                    outbound.reply(leftover.request, Err(session_ended()));
+                    continue;
+                }
+            },
+        };
+        steers.push(Steer {
             request: leftover.request,
             identity: leftover.identity,
-            item: steering.push(leftover.input),
+            item,
             consumed: false,
             echo: leftover.echo,
-        })
-        .collect();
+        });
+    }
     let owed = OwedPrompt {
         steers,
-        ..OwedPrompt::new(first.request, first.identity, first.echo)
+        ..OwedPrompt::new(request, identity, echo)
     };
-    if input
-        .upgrade()
-        .is_some_and(|input| input.send(first.input).is_ok())
-    {
+    if started {
         outbound.turn_started(sid, &owed.request, &owed.identity.id);
         return Some(owed);
     }
-    owed.abandon(outbound, steering, TurnEnd::Failed(session_ended()));
+    owed.abandon(outbound, queue, TurnEnd::Failed(session_ended()));
     None
 }
 

@@ -43,8 +43,8 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
     PendingConversationRevert, SessionArrangement, SessionDatabase, SessionError, SessionLease,
     SessionLocation, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget,
-    StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
-    StoredSubagentOutcome, StoredSubagentTaskSpec, private_sessions,
+    StoredQueuedDraft, StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec,
+    private_sessions,
 };
 use caudra_storage::worktrees::{self, CheckoutSessions};
 use flume::{Receiver, TryRecvError};
@@ -129,22 +129,6 @@ fn plan_target(plan: &PlanState) -> Option<StoredPlanTarget> {
             })
         },
     )
-}
-
-fn stored_queued_prompt(prompt: &PendingPrompt) -> StoredQueuedPrompt {
-    StoredQueuedPrompt {
-        mode: prompt.mode,
-        text: prompt.text.clone(),
-        images: prompt.images.iter().map(StoredImage::from).collect(),
-        paste_ranges: prompt
-            .paste_ranges
-            .iter()
-            .map(|range| StoredPasteRange {
-                start: range.start,
-                end: range.end,
-            })
-            .collect(),
-    }
 }
 
 fn stored_subagent_outcome(outcome: Option<TaskOutcome>) -> StoredSubagentOutcome {
@@ -558,14 +542,10 @@ impl App {
                     end: range.end,
                 })
                 .collect(),
-            queued_messages: queued_prompts.iter().map(stored_queued_prompt).collect(),
+            queued_messages: queued_prompts.iter().map(PendingPrompt::stored).collect(),
             queued_message_admissions: queued_prompts
                 .iter()
-                .map(|prompt| match prompt.admission {
-                    caudra_agent::PromptAdmission::Queue => StoredPromptAdmission::Queue,
-                    caudra_agent::PromptAdmission::Steer => StoredPromptAdmission::Steer,
-                    caudra_agent::PromptAdmission::Interrupt => StoredPromptAdmission::Interrupt,
-                })
+                .map(PendingPrompt::stored_admission)
                 .collect(),
             queued_messages_together: if self.recoverable_queue.is_empty() {
                 self.queue.delivery() == caudra_agent::QueueDelivery::TogetherNextTurn
@@ -575,7 +555,7 @@ impl App {
             held_queued_messages: self
                 .queue
                 .held_prompts()
-                .map(stored_queued_prompt)
+                .map(PendingPrompt::stored)
                 .collect(),
             unsent_subagent_messages: self
                 .unsent_subagent_steers

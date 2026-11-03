@@ -10,16 +10,20 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_storage::sessions::StoredMode;
+use caudra_storage::sessions::{
+    StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission, StoredQueuedPrompt,
+};
 use flume::{Receiver, Sender};
+use tracing::warn;
 
 use crate::session::control::{
-    PendingPrompt, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem, QueueLane,
+    Controller, PendingPrompt, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem, QueueLane,
     QueuedMessage,
 };
 use crate::{
-    AgentInput, AgentMode, EditableQueue, EditableQueueReceiver, ExtractedCommand, InterruptSource,
-    PromptAdmission, QueueDelivery, QueueItemId, QueueRevision, QueuedInterrupt, editable_queue,
+    AgentInput, AgentMode, EditableQueue, EditableQueueReceiver, ExtractedCommand, ImageSource,
+    InterruptSource, PromptAdmission, QueueDelivery, QueueItemId, QueueRevision, QueuedInterrupt,
+    editable_queue,
 };
 
 pub const COMPACT_LABEL: &str = "/compact";
@@ -37,6 +41,26 @@ enum MovementLane {
 }
 
 impl QueueItem {
+    /// A prompt the caller built in full, waiting under `run_id`.
+    pub fn prepared(
+        input: AgentInput,
+        run_id: u64,
+        admission: PromptAdmission,
+        controller: Option<Controller>,
+    ) -> Self {
+        Self::Message {
+            text: input.message.clone(),
+            image_count: input.images.len(),
+            paste_ranges: Vec::new(),
+            input: Box::new(input),
+            run_id,
+            admission,
+            displayed: false,
+            prepared: true,
+            controller,
+        }
+    }
+
     pub fn set_run_id(&mut self, next: u64) {
         match self {
             Self::Message { run_id, .. } | Self::Compact { run_id, .. } => *run_id = next,
@@ -74,6 +98,44 @@ impl QueueItem {
     fn guide_ready(&self, next_ready: bool, execution_mode: &AgentMode) -> bool {
         self.admission() == PromptAdmission::Steer
             && (next_ready || self.mode() == Some(execution_mode))
+    }
+
+    fn is_priority(&self, next_ready: bool, execution_mode: &AgentMode) -> bool {
+        matches!(
+            self,
+            Self::Message {
+                displayed: true,
+                ..
+            }
+        ) || self.admission() == PromptAdmission::Interrupt
+            || self.guide_ready(next_ready, execution_mode)
+    }
+
+    /// The prompt as a save keeps it; `None` for one already shown or a compaction.
+    pub fn pending_prompt(&self) -> Option<PendingPrompt> {
+        match self {
+            Self::Message {
+                text,
+                paste_ranges,
+                input,
+                admission,
+                displayed: false,
+                controller,
+                ..
+            } => Some(PendingPrompt {
+                text: text.clone(),
+                images: input.images.clone(),
+                paste_ranges: paste_ranges.clone(),
+                admission: *admission,
+                controller: controller.clone(),
+                mode: Some(if input.mode.is_planning() {
+                    StoredMode::Plan
+                } else {
+                    StoredMode::Build
+                }),
+            }),
+            Self::Message { .. } | Self::Compact { .. } => None,
+        }
     }
 
     fn into_extracted_command(self, id: QueueItemId) -> ExtractedCommand {
@@ -184,6 +246,59 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl PendingPrompt {
+    pub fn from_stored(prompt: &StoredQueuedPrompt, admission: StoredPromptAdmission) -> Self {
+        Self {
+            text: prompt.text.clone(),
+            images: prompt
+                .images
+                .iter()
+                .filter_map(|image| {
+                    ImageSource::try_from(image.clone())
+                        .inspect_err(|error| warn!(%error, "skipping stored queued image"))
+                        .ok()
+                })
+                .collect(),
+            paste_ranges: prompt
+                .paste_ranges
+                .iter()
+                .map(|range| range.start..range.end)
+                .collect(),
+            admission: match admission {
+                StoredPromptAdmission::Queue => PromptAdmission::Queue,
+                StoredPromptAdmission::Steer => PromptAdmission::Steer,
+                StoredPromptAdmission::Interrupt => PromptAdmission::Interrupt,
+            },
+            mode: prompt.mode,
+            controller: None,
+        }
+    }
+
+    pub fn stored(&self) -> StoredQueuedPrompt {
+        StoredQueuedPrompt {
+            mode: self.mode,
+            text: self.text.clone(),
+            images: self.images.iter().map(StoredImage::from).collect(),
+            paste_ranges: self
+                .paste_ranges
+                .iter()
+                .map(|range| StoredPasteRange {
+                    start: range.start,
+                    end: range.end,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn stored_admission(&self) -> StoredPromptAdmission {
+        match self.admission {
+            PromptAdmission::Queue => StoredPromptAdmission::Queue,
+            PromptAdmission::Steer => StoredPromptAdmission::Steer,
+            PromptAdmission::Interrupt => StoredPromptAdmission::Interrupt,
+        }
+    }
 }
 
 impl QueueControl for QueueSender {
@@ -526,16 +641,12 @@ impl QueueSender {
     pub fn has_priority_input(&self) -> bool {
         let execution_mode = lock(&self.execution_mode);
         let next_ready = self.next_ready.load(Ordering::Acquire);
-        self.queue.has_matching(|item| {
-            matches!(
-                item,
-                QueueItem::Message {
-                    displayed: true,
-                    ..
-                }
-            ) || item.admission() == PromptAdmission::Interrupt
-                || item.guide_ready(next_ready, &execution_mode)
-        })
+        self.queue
+            .has_matching(|item| item.is_priority(next_ready, &execution_mode))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.queue.is_closed()
     }
 
     /// Held until the runtime has finished applying, so the session never
@@ -597,29 +708,7 @@ impl QueueSender {
 
     pub fn pending_prompts(&self) -> Vec<PendingPrompt> {
         self.queue
-            .entries(|_, item, _| match item {
-                QueueItem::Message {
-                    text,
-                    paste_ranges,
-                    input,
-                    admission,
-                    displayed: false,
-                    controller,
-                    ..
-                } => Some(PendingPrompt {
-                    text: text.clone(),
-                    images: input.images.clone(),
-                    paste_ranges: paste_ranges.clone(),
-                    admission: *admission,
-                    controller: controller.clone(),
-                    mode: Some(if input.mode.is_planning() {
-                        StoredMode::Plan
-                    } else {
-                        StoredMode::Build
-                    }),
-                }),
-                QueueItem::Message { .. } | QueueItem::Compact { .. } => None,
-            })
+            .entries(|_, item, _| item.pending_prompt())
             .into_iter()
             .flatten()
             .collect()
@@ -777,9 +866,30 @@ impl QueueReceiver {
         self.processing.store(true, Ordering::Release);
     }
 
+    /// Marks a run the queue did not start as running under `run_id` in
+    /// `mode`, so steers queued under that id reach it at its boundaries.
+    pub fn begin_run(&self, run_id: u64, mode: AgentMode) {
+        let _claim = lock(&self.claim_gate);
+        *lock(&self.execution_mode) = mode;
+        self.active_run_id.store(run_id, Ordering::Relaxed);
+        self.active.store(true, Ordering::Release);
+        self.processing.store(true, Ordering::Release);
+    }
+
     pub fn clear_active_run(&self) {
         self.active.store(false, Ordering::Release);
         self.processing.store(false, Ordering::Release);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.queue.has_matching(|_| true)
+    }
+
+    pub fn has_priority_input(&self) -> bool {
+        let execution_mode = lock(&self.execution_mode);
+        let next_ready = self.next_ready.load(Ordering::Acquire);
+        self.queue
+            .has_matching(|item| item.is_priority(next_ready, &execution_mode))
     }
 
     pub fn finish_run(&self, run_id: u64, failed: bool) -> bool {

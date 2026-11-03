@@ -1528,7 +1528,7 @@ mod tests {
         AgentRequest, ErrorCode, RequestPermissionRequest, ToolCallId, ToolCallUpdate,
         ToolCallUpdateFields,
     };
-    use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
+    use caudra_agent::headless::RemoteEnvironment;
     use caudra_agent::mcp::call::Elicitor;
     use caudra_agent::mentions::Mention;
     use caudra_agent::permissions::PermissionAnswer;
@@ -1541,9 +1541,8 @@ mod tests {
     use caudra_agent::tools::PermissionScopes;
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{
-        AgentInput, CancelToken, DoneReason, ElicitAction, Envelope, EventSender, ExtractedCommand,
-        InterruptSource, QueueItemId, SteeringQueueReceiver, StoredSession, ToolOutput,
-        steering_queue,
+        CancelToken, DoneReason, ElicitAction, Envelope, EventSender, QueueItemId, StoredSession,
+        ToolOutput,
     };
     use caudra_providers::{ContentBlock, Message, Role, TokenUsage};
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
@@ -1581,9 +1580,9 @@ mod tests {
     use crate::server::Hosting;
     use crate::session::{EventPump, LINK_OUTSIDE_TREE};
     use crate::test_support::{
-        ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
-        FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
-        MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
+        ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID,
+        CountingGuard, FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING,
+        MCP_FIELD, MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
         SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, USER_MESSAGE_CHUNK,
         allow_once, caller, control_request, effort_model, history_items, mcp_form, no_server,
         owed, owed_request, permission_manager, project_dir, selected_permission, settled,
@@ -1831,11 +1830,9 @@ mod tests {
         )
     }
 
-    /// Replaces the stub agent's input channel with one the test can read.
-    fn agent_inputs(test: &mut TestServer) -> Receiver<AgentInput> {
-        let (input_tx, inputs) = flume::unbounded();
-        test.session_mut().headless_mut().input_tx = input_tx;
-        inputs
+    /// Gives the stub agent a queue the test takes from.
+    fn agent_inputs(test: &mut TestServer) -> AgentQueue {
+        AgentQueue::attach(test.session_mut().headless_mut())
     }
 
     fn pending_permission(
@@ -2358,7 +2355,7 @@ mod tests {
         };
         let events = pumped(&mut test);
         test.server.handle_message(prompt(PROMPT_ID, &sid));
-        inputs.try_recv().expect("the agent took the prompt");
+        inputs.next_prompt().expect("the agent took the prompt");
 
         test.server.handle_message(cancelling);
 
@@ -2415,7 +2412,6 @@ mod tests {
     fn a_cancel_before_the_agent_took_the_prompt_withdraws_and_answers_it() {
         let mut test = TestServer::with_session();
         let inputs = agent_inputs(&mut test);
-        test.session_mut().headless_mut().pending_inputs = PendingInputs::new(inputs.clone());
         let sid = test.sid.clone();
 
         test.server.handle_message(prompt(PROMPT_ID, &sid));
@@ -2425,7 +2421,7 @@ mod tests {
         assert_eq!(answered["id"], PROMPT_ID);
         assert_eq!(answered["result"]["stopReason"], CANCELLED);
         assert!(answered["result"]["_meta"][META_NAMESPACE][META_PROMPT_ID].is_string());
-        assert!(inputs.is_empty(), "the prompt never reaches the agent");
+        assert_eq!(inputs.prompts(), 0, "the prompt never reaches the agent");
         assert_eq!(owed_request(&test.session().pending), None);
         assert!(test.frames.is_empty(), "{ANSWERED_ONCE}");
     }
@@ -2453,19 +2449,11 @@ mod tests {
         ));
     }
 
-    /// Replaces the stub agent's steering queue with one the test drains as
-    /// the agent's next boundary would.
-    fn agent_steering(test: &mut TestServer) -> SteeringQueueReceiver {
-        let (steering, boundary) = steering_queue();
-        test.session_mut().headless_mut().steering = steering;
-        boundary
-    }
-
-    fn taken_steer(boundary: &SteeringQueueReceiver) -> (QueueItemId, String) {
-        match boundary.poll() {
-            Some(ExtractedCommand::Interrupt(input, _, id)) => (id, input.message),
-            _ => panic!("one steer waits at the boundary"),
-        }
+    fn taken_steer(inputs: &AgentQueue) -> (QueueItemId, String) {
+        let (id, input) = inputs
+            .next_steer()
+            .expect("one steer waits at the boundary");
+        (id, input.message)
     }
 
     fn answers(test: &TestServer, count: usize) -> Vec<Value> {
@@ -2494,7 +2482,6 @@ mod tests {
     fn a_steer_joins_the_running_turn_and_ends_with_it() {
         let mut test = TestServer::with_session();
         let inputs = agent_inputs(&mut test);
-        let boundary = agent_steering(&mut test);
         let sid = test.sid.clone();
         let events = pumped(&mut test);
         test.server.handle_message(prompt(PROMPT_ID, &sid));
@@ -2502,8 +2489,8 @@ mod tests {
         test.server.handle_message(steer(SECOND_PROMPT_ID, &sid));
 
         assert!(test.frames.is_empty(), "a steer is answered with its turn");
-        assert_eq!(inputs.len(), 1, "a steer starts no turn of its own");
-        let (item, message) = taken_steer(&boundary);
+        assert_eq!(inputs.prompts(), 1, "a steer starts no turn of its own");
+        let (item, message) = taken_steer(&inputs);
         assert_eq!(message, STEER_TEXT);
         events
             .send(turn_event(AgentEvent::QueueItemConsumed {
@@ -2540,19 +2527,18 @@ mod tests {
     fn a_steer_the_turn_never_took_starts_the_next_turn() {
         let mut test = TestServer::with_session();
         let inputs = agent_inputs(&mut test);
-        let boundary = agent_steering(&mut test);
         let sid = test.sid.clone();
         let events = pumped(&mut test);
         test.server.handle_message(prompt(PROMPT_ID, &sid));
         test.server.handle_message(steer(SECOND_PROMPT_ID, &sid));
-        assert_eq!(inputs.try_recv().unwrap().message, PROMPT_TEXT);
+        assert_eq!(inputs.next_prompt().unwrap().message, PROMPT_TEXT);
 
         events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
 
         let [prompted] = answers(&test, 1).try_into().unwrap();
         assert_eq!(prompted["id"], PROMPT_ID);
-        assert_eq!(inputs.recv().unwrap().message, STEER_TEXT);
-        assert!(boundary.poll().is_none(), "the steer left the queue");
+        assert_eq!(inputs.awaited_prompt().message, STEER_TEXT);
+        assert!(inputs.next_steer().is_none(), "the steer left the queue");
         assert_eq!(
             owed_request(&test.session().pending),
             Some(RequestId::Number(SECOND_PROMPT_ID))
@@ -2575,7 +2561,7 @@ mod tests {
 
         test.server.handle_message(steer(PROMPT_ID, &sid));
 
-        assert_eq!(inputs.try_recv().unwrap().message, STEER_TEXT);
+        assert_eq!(inputs.next_prompt().unwrap().message, STEER_TEXT);
         assert_eq!(
             owed_request(&test.session().pending),
             Some(RequestId::Number(PROMPT_ID))
@@ -2715,7 +2701,7 @@ mod tests {
 
         test.server.handle_message(prompt(PROMPT_ID, &test.sid));
 
-        assert_eq!(inputs.try_recv().unwrap().message, PROMPT_TEXT);
+        assert_eq!(inputs.next_prompt().unwrap().message, PROMPT_TEXT);
         assert_eq!(
             owed_request(&test.session().pending),
             Some(RequestId::Number(PROMPT_ID))
@@ -2738,7 +2724,7 @@ mod tests {
             error_of(&refused),
             (i32::from(ErrorCode::InvalidRequest), PROMPT_ACTIVE)
         );
-        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs.prompts(), 1);
         assert_eq!(
             owed_request(&test.session().pending),
             Some(RequestId::Number(PROMPT_ID))
@@ -3260,8 +3246,7 @@ mod tests {
     fn cancelling_a_prompt_queued_behind_replay_preserves_response_order(second_reload: bool) {
         let mut test = TestServer::with_session();
         store_history(test.session().headless().session_id.id());
-        let (input, inputs) = flume::unbounded();
-        test.session_mut().headless_mut().input_tx = input;
+        let inputs = agent_inputs(&mut test);
         let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
             step == StartStep::ReadingHistory
         });
@@ -3282,8 +3267,9 @@ mod tests {
             drop(held.next());
             test.settle_next();
         }
-        assert!(
-            inputs.is_empty(),
+        assert_eq!(
+            inputs.prompts(),
+            0,
             "a cancelled queued prompt must never run"
         );
         let mut expected = vec![(PROMPT_ID, Value::Null)];
@@ -3662,8 +3648,7 @@ mod tests {
     #[test_case(true ; "beside_another_connection")]
     fn a_prompt_no_other_connection_could_see_is_not_echoed(beside: bool) {
         let mut test = TestServer::with_session();
-        let (input_tx, _inputs) = flume::unbounded();
-        test.session_mut().headless_mut().input_tx = input_tx;
+        let _inputs = agent_inputs(&mut test);
         if beside {
             let (other, _) = test.connect();
             let connection = test.server.reach(other).unwrap().clone();
@@ -4318,15 +4303,13 @@ mod tests {
                 .contains(GUARD_REFUSED)
         );
         let inputs = {
-            let (input_tx, inputs) = flume::unbounded();
             let Some(SessionSlot::Active(state)) = test.server.sessions.get_mut(&other) else {
                 panic!("the other session is active");
             };
-            state.headless_mut().input_tx = input_tx;
-            inputs
+            AgentQueue::attach(state.headless_mut())
         };
         test.server.handle_message(prompt(SECOND_PROMPT_ID, &other));
-        assert_eq!(inputs.len(), 1, "the other session still takes prompts");
+        assert_eq!(inputs.prompts(), 1, "the other session still takes prompts");
     }
 
     /// A server whose new session failed past resolving a remote runtime that
@@ -4578,7 +4561,7 @@ mod tests {
         }
         test.server.handle_message(prompt(SECOND_PROMPT_ID, &sid));
 
-        let input = inputs.try_recv().unwrap();
+        let input = inputs.next_prompt().unwrap();
         assert_eq!(input.thinking, level);
         assert!(input.fast);
     }
@@ -4694,7 +4677,7 @@ mod tests {
             ]}),
         ));
 
-        let taken = inputs.try_recv().ok().map(|input| input.mentions);
+        let taken = inputs.next_prompt().map(|input| input.mentions);
         if inside {
             assert_eq!(taken, Some(vec![Mention::new(LINKED_FILE, None)]));
         } else {

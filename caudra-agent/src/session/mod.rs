@@ -6,6 +6,7 @@ pub mod events;
 pub mod queue;
 mod resources;
 mod sender;
+pub mod session_queue;
 mod settings;
 pub mod sidecars;
 pub mod snapshot;

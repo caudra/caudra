@@ -34,6 +34,7 @@ use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::choice::PlanPlace;
 use caudra_agent::session::control::WorkflowControl;
+use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session_fork::{ForkTarget, fork_stored_session};
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolRegistry};
@@ -2011,7 +2012,7 @@ pub fn run(params: SdkParams) -> Result<()> {
                         writer.emit_direct_command_result(output, started.elapsed().as_millis())?;
                         continue;
                     }
-                    if handle.input_tx.send(prompts.input(prompt, images)).is_err() {
+                    if handle.queue.prompt(prompts.input(prompt, images)).is_err() {
                         break;
                     }
                 }
@@ -2052,12 +2053,12 @@ pub fn run(params: SdkParams) -> Result<()> {
         Ok(())
     })();
     let InteractiveHandle {
-        input_tx,
+        open,
         cancel_tx,
         task,
         ..
     } = handle;
-    drop(input_tx);
+    drop(open);
     let _ = cancel_tx.try_send(());
     smol::block_on(async {
         task.await;
@@ -2473,7 +2474,7 @@ fn handle_control_request(
                 &handle.goal,
                 handle.autopilot.as_ref(),
                 prompts,
-                &handle.input_tx,
+                &handle.queue,
             );
             handle.write_goal_log();
             writer.emit_answer(&cr.request_id, answer)
@@ -2591,7 +2592,7 @@ fn goal_set(
     goal: &GoalHandle,
     autopilot: Option<&AutopilotHandle>,
     prompts: &PromptContext,
-    input_tx: &Sender<AgentInput>,
+    queue: &SessionQueue,
 ) -> Result<Value, String> {
     let request =
         GoalSetRequest::deserialize(extra).map_err(|error| format!("{GOAL_SET}: {error}"))?;
@@ -2605,7 +2606,7 @@ fn goal_set(
         goal.set_continuation_limit(limit);
     }
     if request.kickoff.unwrap_or(true) {
-        send_goal_kickoff(&active.condition, prompts, input_tx)?;
+        send_goal_kickoff(&active.condition, prompts, queue)?;
     }
     goal_status(goal)
 }
@@ -2614,13 +2615,16 @@ fn goal_set(
 fn send_goal_kickoff(
     condition: &str,
     prompts: &PromptContext,
-    input_tx: &Sender<AgentInput>,
+    queue: &SessionQueue,
 ) -> Result<(), String> {
     let mut input = prompts.input(condition.to_owned(), Vec::new());
     input
         .preamble
         .push(Message::synthetic(goal_kickoff_message(condition)));
-    input_tx.send(input).map_err(|_| SESSION_CLOSED.to_owned())
+    queue
+        .prompt(input)
+        .map(drop)
+        .map_err(|_| SESSION_CLOSED.to_owned())
 }
 
 /// The session's autopilot, refused for a session started without one.
@@ -2653,7 +2657,7 @@ fn autopilot_start(
         .map_err(|error| error.to_string())?;
     handle.engage_autopilot(true);
     if request.kickoff.unwrap_or(true) {
-        send_goal_kickoff(&active.condition, prompts, &handle.input_tx)?;
+        send_goal_kickoff(&active.condition, prompts, &handle.queue)?;
     }
     autopilot_status(autopilot)
 }
@@ -3897,10 +3901,13 @@ mod tests {
     use caudra_agent::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use caudra_agent::permissions::PermissionRequest;
     use caudra_agent::session::SessionEvents;
+    use caudra_agent::session::control::QueueItem;
+    use caudra_agent::session::queue::{QueueReceiver, queue};
     use caudra_agent::tools::PermissionScopes;
     use caudra_agent::types::{Answerer, WORKFLOW_EVENT_RUN_ID};
     use caudra_config::decisions::FeatureMode;
     use caudra_storage::autopilot::AutopilotBudget;
+    use std::iter;
     use std::time::Duration;
 
     use caudra_agent::{
@@ -6184,6 +6191,23 @@ mod tests {
         assert_eq!(pump.cost, spend);
     }
 
+    fn kickoff_queue() -> (SessionQueue, QueueReceiver) {
+        let (sender, receiver) = queue();
+        (
+            SessionQueue::new(sender, Arc::default(), Arc::new(|| None)),
+            receiver,
+        )
+    }
+
+    fn queued_inputs(receiver: &QueueReceiver) -> Vec<AgentInput> {
+        iter::from_fn(|| receiver.claim_idle(0).pop())
+            .filter_map(|(_, item)| match item {
+                QueueItem::Message { input, .. } => Some(*input),
+                QueueItem::Compact { .. } => None,
+            })
+            .collect()
+    }
+
     fn goal_prompts(shared: &Mutex<Shared>) -> PromptContext<'_> {
         PromptContext {
             shared,
@@ -6203,16 +6227,16 @@ mod tests {
         let shared = shared_with_pending(HashMap::new());
         let goal = GoalHandle::default();
         goal.set(OTHER_GOAL_CONDITION).unwrap();
-        let (input_tx, input_rx) = flume::unbounded();
+        let (queue, receiver) = kickoff_queue();
 
-        let reply = goal_set(&request, &goal, None, &goal_prompts(&shared), &input_tx).unwrap();
+        let reply = goal_set(&request, &goal, None, &goal_prompts(&shared), &queue).unwrap();
 
         assert_eq!(goal.active_condition().as_deref(), Some(GOAL_CONDITION));
         assert_eq!(reply["status"], GOAL_ACTIVE);
         assert_eq!(reply["condition"], GOAL_CONDITION);
         assert_eq!(reply["evaluations"], 0);
         assert_eq!(reply["continuation_limit"], GOAL_LIMIT);
-        let queued: Vec<_> = input_rx.try_iter().collect();
+        let queued = queued_inputs(&receiver);
         assert_eq!(queued.len(), usize::from(kickoff));
         if let Some(input) = queued.first() {
             let kickoff = goal_kickoff_message(GOAL_CONDITION);
@@ -6235,14 +6259,14 @@ mod tests {
         let shared = shared_with_pending(HashMap::new());
         let goal = GoalHandle::default();
         goal.set(OTHER_GOAL_CONDITION).unwrap();
-        let (input_tx, input_rx) = flume::unbounded();
+        let (queue, receiver) = kickoff_queue();
 
         let refusal = goal_set(
             &serde_json::json!({"condition": condition}),
             &goal,
             None,
             &goal_prompts(&shared),
-            &input_tx,
+            &queue,
         )
         .unwrap_err();
 
@@ -6251,7 +6275,7 @@ mod tests {
             goal.active_condition().as_deref(),
             Some(OTHER_GOAL_CONDITION)
         );
-        assert!(input_rx.is_empty());
+        assert!(queued_inputs(&receiver).is_empty());
     }
 
     #[test]
@@ -7660,8 +7684,7 @@ mod tests {
     ) {
         let state = TempDir::new().unwrap();
         let mut session = autopilot_session(&state, Some(AutopilotHandle::default()));
-        let (input_tx, input_rx) = flume::unbounded();
-        session.input_tx = input_tx;
+        let receiver = session.take_queue();
         let (writer, out_rx) = sdk_writer();
 
         send_control(&writer, &session, AUTOPILOT_START, request);
@@ -7673,7 +7696,7 @@ mod tests {
         assert_eq!(status["engaged"], true);
         assert_eq!(status["owns_goal"], owns_goal);
         assert_eq!(session.goal.active_condition().as_deref(), goal);
-        assert_eq!(input_rx.try_iter().count(), kickoffs);
+        assert_eq!(queued_inputs(&receiver).len(), kickoffs);
     }
 
     #[test]
@@ -8069,7 +8092,7 @@ mod tests {
         let goal = GoalHandle::default();
         goal.set(OTHER_GOAL_CONDITION).unwrap();
         let autopilot = engaged_autopilot(true);
-        let (input_tx, _input_rx) = flume::unbounded();
+        let (queue, _receiver) = kickoff_queue();
 
         if replaced {
             goal_set(
@@ -8077,7 +8100,7 @@ mod tests {
                 &goal,
                 Some(&autopilot),
                 &goal_prompts(&shared),
-                &input_tx,
+                &queue,
             )
         } else {
             goal_clear(&goal, Some(&autopilot))

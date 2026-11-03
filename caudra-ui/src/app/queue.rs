@@ -14,7 +14,7 @@ use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_m
 use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{StoredMode, StoredPromptAdmission, StoredQueuedPrompt};
+use caudra_storage::sessions::{StoredMode, StoredPromptAdmission};
 
 use super::{Action, App, Status};
 
@@ -1861,14 +1861,14 @@ impl App {
                     .get(index)
                     .copied()
                     .unwrap_or_default();
-                stored_pending_prompt(prompt, admission)
+                PendingPrompt::from_stored(prompt, admission)
             })
             .collect();
         if mem::take(&mut self.queue.hold_next_restore) {
             let held = meta
                 .held_queued_messages
                 .iter()
-                .map(|prompt| stored_pending_prompt(prompt, StoredPromptAdmission::Queue))
+                .map(|prompt| PendingPrompt::from_stored(prompt, StoredPromptAdmission::Queue))
                 .chain(queued.drain(..))
                 .collect();
             self.queue.hold(held);
@@ -2224,36 +2224,6 @@ impl App {
             input: Box::new(input),
             controller,
         }]
-    }
-}
-
-fn stored_pending_prompt(
-    prompt: &StoredQueuedPrompt,
-    admission: StoredPromptAdmission,
-) -> PendingPrompt {
-    PendingPrompt {
-        text: prompt.text.clone(),
-        images: prompt
-            .images
-            .iter()
-            .filter_map(|image| {
-                ImageSource::try_from(image.clone())
-                    .inspect_err(|error| tracing::warn!(%error, "skipping stored queued image"))
-                    .ok()
-            })
-            .collect(),
-        paste_ranges: prompt
-            .paste_ranges
-            .iter()
-            .map(|range| range.start..range.end)
-            .collect(),
-        admission: match admission {
-            StoredPromptAdmission::Queue => PromptAdmission::Queue,
-            StoredPromptAdmission::Steer => PromptAdmission::Steer,
-            StoredPromptAdmission::Interrupt => PromptAdmission::Interrupt,
-        },
-        mode: prompt.mode,
-        controller: None,
     }
 }
 

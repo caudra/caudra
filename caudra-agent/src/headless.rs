@@ -118,6 +118,12 @@ use crate::session::control::{
     TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
     WorkspaceRebindTarget,
 };
+use crate::session::control::{
+    QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
+    QueueRequest, QueuedMessage,
+};
+use crate::session::queue::{QueueReceiver, queue};
+use crate::session::session_queue::{QueueGenerations, SessionQueue};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
     TurnWiring, run_inputs, spawn_mcp_oauth, tool_names,
@@ -133,16 +139,16 @@ use crate::tools::{
     FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolFilter, ToolRegistry,
 };
 use crate::types::{
-    AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, HOST_EVENT_RUN_ID, TodoItem,
+    AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, CompactOutcome, HOST_EVENT_RUN_ID,
+    TodoItem,
 };
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime, WorkspaceRebind};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, ConversationControl,
-    DoneReason, Envelope, EventSender, ExtractedCommand, GoalHandle, HistorySnapshot, ImageSource,
-    InterruptSource, McpHandle, McpSession, PermissionsConfig, SessionMailbox, SharedHistory,
-    SteeringQueue, SteeringQueueReceiver, StoredSession, SubagentHistorySnapshot,
-    SubagentHistoryStore, TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines,
-    open_stored_session, steering_queue,
+    DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, ImageSource, InterruptSource,
+    McpHandle, McpSession, PermissionsConfig, PromptAdmission, QueueConsumedItem, QueueItemId,
+    SessionMailbox, SharedHistory, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore,
+    TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -231,6 +237,9 @@ struct SessionStore {
     /// The session's autopilot, whose engagement every save keeps; `None` leaves the stored
     /// engagement as it is.
     autopilot: Option<AutopilotHandle>,
+    /// The session's queue, which every save keeps; `None` leaves the stored
+    /// queue as it is.
+    queue: Option<SessionQueue>,
 }
 
 impl SessionStore {
@@ -374,6 +383,7 @@ impl SessionStore {
             persisted_subagent_history,
             automations: None,
             autopilot: None,
+            queue: None,
         }
     }
 
@@ -403,6 +413,9 @@ impl SessionStore {
         }
         if let Some(autopilot) = &self.autopilot {
             meta.autopilot = autopilot.stored().map(Box::new);
+        }
+        if let Some(queue) = &self.queue {
+            queue.save(meta);
         }
         let database = self.database()?;
         let mut database = database.lock().unwrap_or_else(|error| error.into_inner());
@@ -2006,16 +2019,12 @@ pub struct InteractiveHandle {
     /// open until a run starts.
     pub interrupted: HeldNotice,
     pub tool_names: Vec<String>,
-    pub input_tx: flume::Sender<AgentInput>,
-    /// The prompts no run has taken yet, which a host withdraws to cancel them
-    /// before they start.
-    pub pending_inputs: PendingInputs,
-    /// Steers the running run: it takes what waits here at its next boundary,
-    /// as the TUI's steering queue does. What no run took stays queued.
-    pub steering: SteeringQueue,
-    /// Compacts the conversation between runs, as the TUI's `/compact` does,
-    /// and reports it as one run ending in `Done`.
-    pub compact_tx: flume::Sender<()>,
+    /// Prompts, steers, interrupts and compactions, claimed in order between
+    /// runs as the TUI's queue is; steers also reach a run at its boundaries.
+    pub queue: SessionQueue,
+    /// Keeps the session open: once every clone is gone, the session ends as
+    /// soon as nothing it can still claim waits.
+    pub open: flume::Sender<()>,
     /// Settings the next run adopts.
     settings: LiveSettings,
     pub answers: Arc<AnswerBroker>,
@@ -2265,56 +2274,13 @@ impl Drop for BackgroundDelivery {
     }
 }
 
-/// The prompts a session's task has not taken yet. Only while the task lives,
-/// so a prompt sent after it ended still fails to send.
-#[derive(Clone, Default)]
-pub struct PendingInputs(Arc<StdMutex<Option<Receiver<AgentInput>>>>);
+/// Closes the session's answers once its task ends; the task's queue
+/// receiver goes with it, so a prompt sent after that fails to send.
+struct CloseAnswers(Arc<AnswerBroker>);
 
-impl PendingInputs {
-    pub fn new(inputs: Receiver<AgentInput>) -> Self {
-        Self(Arc::new(StdMutex::new(Some(inputs))))
-    }
-
-    /// Takes back every prompt no run has started, and says how many.
-    pub fn withdraw(&self) -> usize {
-        self.lock()
-            .as_ref()
-            .map_or(0, |inputs| inputs.drain().count())
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Option<Receiver<AgentInput>>> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
-    }
-}
-
-/// Lets go of the session's input queue once its task ends.
-struct ClosePendingInputs {
-    inputs: PendingInputs,
-    answers: Arc<AnswerBroker>,
-}
-
-impl Drop for ClosePendingInputs {
+impl Drop for CloseAnswers {
     fn drop(&mut self) {
-        self.inputs.lock().take();
-        self.answers.close();
-    }
-}
-
-/// The session's prompt queue as a run sees it: a waiting prompt holds back the goal check and
-/// the guide and peer deliveries a run takes. Each prompt starts a run of its own, so a run never
-/// takes one; it takes only what the host steers it with.
-struct QueuedPrompts {
-    prompts: Receiver<AgentInput>,
-    steering: Arc<SteeringQueueReceiver>,
-}
-
-impl InterruptSource for QueuedPrompts {
-    fn poll(&self) -> Option<ExtractedCommand> {
-        self.steering.poll()
-    }
-
-    fn has_pending_input(&self) -> bool {
-        !self.prompts.is_empty()
+        self.0.close();
     }
 }
 
@@ -2637,6 +2603,35 @@ fn automatic_input(
         mentions: Vec::new(),
         commits: Vec::new(),
         preamble,
+        prompt: None,
+        resume: false,
+        message_id: None,
+    }
+}
+
+/// A queue no session task claims from: the caller holds its receiver.
+#[cfg(any(test, feature = "test-support"))]
+fn detached_queue() -> (SessionQueue, QueueReceiver) {
+    let (sender, receiver) = queue();
+    (
+        SessionQueue::new(sender, Arc::default(), Arc::new(|| None)),
+        receiver,
+    )
+}
+
+/// A prompt a host drafted, in the settings a run takes when it claims it.
+fn drafted_input(message: QueuedMessage) -> AgentInput {
+    AgentInput {
+        message: message.text,
+        mode: AgentMode::Build,
+        plan: None,
+        thinking: ThinkingConfig::Off,
+        fast: false,
+        images: message.images,
+        documents: Vec::new(),
+        mentions: message.mentions,
+        commits: message.commits,
+        preamble: Vec::new(),
         prompt: None,
         resume: false,
         message_id: None,
@@ -3539,11 +3534,7 @@ impl InteractiveHandle {
                 reply.send(Ok(()));
             }
             SessionCommand::SendInput { input, reply } => {
-                reply.send(
-                    self.input_tx
-                        .try_send(*input)
-                        .map_err(|_| ControlError::Closed),
-                );
+                reply.send(self.queue.prompt(*input).map(drop));
             }
             SessionCommand::ReloadSettings { settings, reply } => {
                 self.cache_warmer.set_mode(settings.config.cache_warming);
@@ -3557,12 +3548,9 @@ impl InteractiveHandle {
                     .is_some_and(|learner| learner.run_now())));
             }
             SessionCommand::Compact { reply } => {
-                reply.send(
-                    self.compact_tx
-                        .try_send(())
-                        .map_err(|_| ControlError::Closed),
-                );
+                reply.send(self.queue.compact(None, None).map(drop));
             }
+            SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
             SessionCommand::CancelRun { target, reply } => reply.send(Ok(self.cancel_run(target))),
             SessionCommand::Conversation {
@@ -3637,7 +3625,6 @@ impl InteractiveHandle {
             | SessionCommand::Unrevert { .. }
             | SessionCommand::Fork { .. }
             | SessionCommand::Aside(_)
-            | SessionCommand::Queue(_)
             | SessionCommand::ResetHistory { .. }
             | SessionCommand::SwitchProfile { .. }
             | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
@@ -3646,8 +3633,7 @@ impl InteractiveHandle {
 
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
         let supported = match capability {
-            UnsupportedControl::Queue
-            | UnsupportedControl::TaskAttachments
+            UnsupportedControl::TaskAttachments
             | UnsupportedControl::GoalAdmission
             | UnsupportedControl::AsideThreads
             | UnsupportedControl::LocalWorkspace
@@ -3662,7 +3648,8 @@ impl InteractiveHandle {
             UnsupportedControl::RemoteWorkspace => self.remote_workspace.is_some(),
             UnsupportedControl::Workflow => self.workflow.is_some(),
             UnsupportedControl::Automation => self.automations.is_some(),
-            UnsupportedControl::ReloadSettings
+            UnsupportedControl::Queue
+            | UnsupportedControl::ReloadSettings
             | UnsupportedControl::Input
             | UnsupportedControl::Compact
             | UnsupportedControl::Title
@@ -3686,6 +3673,140 @@ impl InteractiveHandle {
         }
     }
 
+    /// Serves a host's queue request as the TUI does: an edit naming a stale
+    /// revision, or an item a host is still editing, is refused.
+    fn apply_queue_request(&self, request: QueueRequest) {
+        let queue = &self.queue;
+        let sender = queue.sender();
+        let _dispatch = (request.expected_revision().is_some()
+            || matches!(
+                &request,
+                QueueRequest::List { .. } | QueueRequest::WithdrawController { .. }
+            ))
+        .then(|| sender.lock_dispatch());
+        if let Some(expected) = request.expected_revision() {
+            let actual = sender.revision().get();
+            if expected != actual {
+                request.reject(ControlError::StaleQueue { expected, actual });
+                return;
+            }
+            if let QueueRequest::Edit { id, .. }
+            | QueueRequest::Move { id, .. }
+            | QueueRequest::Remove { id, .. }
+            | QueueRequest::SetAdmission { id, .. }
+            | QueueRequest::Hold { id, .. } = &request
+                && queue
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.id == *id && entry.editing)
+            {
+                let id = *id;
+                request.reject(ControlError::QueueEditing { id });
+                return;
+            }
+        }
+        match request {
+            QueueRequest::List { reply } => reply.send(Ok(queue.listing())),
+            QueueRequest::WithdrawController { controller, reply } => {
+                reply.send(Ok(queue.withdraw_controller(controller)));
+            }
+            QueueRequest::Compact {
+                message_id,
+                controller,
+                reply,
+            } => {
+                let queued = queue
+                    .compact(Some(message_id), Some(controller))
+                    .map(|id| QueueOutcome::Queued(self.receipt(id)));
+                self.reply_queue_admission(reply, queued);
+            }
+            QueueRequest::Submit {
+                prompt,
+                admission,
+                controller,
+                reply,
+            } => {
+                let input = match prompt {
+                    QueuePrompt::Draft(message) => drafted_input(message),
+                    QueuePrompt::Prepared(input) => *input,
+                };
+                let next_run = self
+                    .cancels
+                    .current()
+                    .map_or_else(|| self.cancels.min_run_id(), |run_id| run_id + 1);
+                let outcome = match admission {
+                    PromptAdmission::Queue => queue
+                        .submit(input, admission, controller)
+                        .map(|id| QueueOutcome::Queued(self.receipt(id))),
+                    PromptAdmission::Steer => queue
+                        .submit(input, admission, controller)
+                        .map(|id| QueueOutcome::Steered(self.receipt(id))),
+                    PromptAdmission::Interrupt => queue.interrupt(input, controller).map(|id| {
+                        self.cancels.cancel(CancelTarget::Current);
+                        QueueOutcome::Replaced {
+                            id,
+                            run_id: next_run,
+                        }
+                    }),
+                };
+                let outcome = match outcome {
+                    Err(ControlError::Closed) => Ok(QueueOutcome::Refused(QueueRefusal::Closed)),
+                    outcome => outcome,
+                };
+                self.reply_queue_admission(reply, outcome);
+            }
+            QueueRequest::Edit {
+                id, input, reply, ..
+            } => reply.send(Ok(sender.edit_prepared(id, *input))),
+            QueueRequest::BeginEdit { id, reply, .. } => reply.send(Ok(sender.begin_edit(id))),
+            QueueRequest::FinishEdit {
+                id, message, reply, ..
+            } => reply.send(Ok(sender.finish_edit(id, message))),
+            QueueRequest::CancelEdit { id, reply, .. } => reply.send(Ok(sender.cancel_edit(id))),
+            QueueRequest::Move { id, up, reply, .. } => reply.send(Ok(if up {
+                sender.move_up(id)
+            } else {
+                sender.move_down(id)
+            })),
+            QueueRequest::Remove { id, reply, .. } => reply.send(Ok(queue.remove(id))),
+            QueueRequest::SetAdmission {
+                id,
+                admission,
+                reply,
+                ..
+            } => reply.send(Ok(sender.set_admission(id, admission))),
+            QueueRequest::Pause { paused, reply } => {
+                sender.set_paused(paused);
+                reply.send(Ok(()));
+            }
+            QueueRequest::SetDelivery {
+                delivery, reply, ..
+            } => {
+                sender.set_delivery(delivery);
+                sender.wake_dispatch();
+                reply.send(Ok(()));
+            }
+            QueueRequest::Hold { id, reply, .. } => reply.send(Ok(queue.hold(id))),
+        }
+    }
+
+    fn receipt(&self, id: QueueItemId) -> QueueReceipt {
+        QueueReceipt {
+            id,
+            position: self.queue.position(id),
+        }
+    }
+
+    fn reply_queue_admission(
+        &self,
+        reply: ControlReply<QueueAdmission>,
+        outcome: Result<QueueOutcome, ControlError>,
+    ) {
+        self.events.with_sequence(|sequence| {
+            reply.send(outcome.map(|outcome| QueueAdmission { outcome, sequence }));
+        });
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(
         state_dir: StateDir,
@@ -3700,10 +3821,8 @@ impl InteractiveHandle {
             background: None,
             interrupted: HeldNotice::default(),
             tool_names: Vec::new(),
-            input_tx: flume::unbounded().0,
-            pending_inputs: PendingInputs::default(),
-            steering: steering_queue().0,
-            compact_tx: flume::unbounded().0,
+            queue: detached_queue().0,
+            open: flume::unbounded().0,
             settings: LiveSettings::default(),
             answers,
             cancels: Arc::default(),
@@ -3752,6 +3871,14 @@ impl InteractiveHandle {
             remote_workspace: None,
             task: smol::spawn(async {}),
         }
+    }
+
+    /// Gives the session a queue the caller claims from in place of its task.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_queue(&mut self) -> QueueReceiver {
+        let (queue, receiver) = detached_queue();
+        self.queue = queue;
+        receiver
     }
 
     /// The session's learner, while one runs.
@@ -3908,6 +4035,9 @@ impl InteractiveHandle {
         self.end_autopilot(AutopilotStopper::Interrupt);
         self.cancels.bump_epoch();
         let _admission = self.mode_route.admission.lock().await;
+        if self.cancels.current().is_some() {
+            self.queue.generations().call_off();
+        }
         self.cancels.cancel_running();
         let _turn = self.mode_route.turn.lock().await;
         drain_session_work(self.background.as_ref(), self.workflow.as_ref()).await
@@ -3915,8 +4045,17 @@ impl InteractiveHandle {
 
     /// Cancels the run `target` names, or one not started yet; either stops
     /// the session's deferred work once it ends. Idle, it stops that work now.
-    /// A run that already ended is left alone.
+    /// A run that already ended is left alone. What was queued behind the
+    /// running run is dropped with it, as the TUI drops it.
     pub fn cancel_run(&self, target: CancelTarget) -> CancelOutcome {
+        // Called off before the cancel lands, so the loop never claims what
+        // waited behind the run in the moment between the two.
+        if self.cancels.current().is_some_and(|running| match target {
+            CancelTarget::Current => true,
+            CancelTarget::Run(run_id) => run_id == running,
+        }) {
+            self.queue.generations().call_off();
+        }
         let outcome = self.cancels.cancel(target);
         if outcome == CancelOutcome::Idle {
             let _ = self.stop_work();
@@ -4337,8 +4476,13 @@ pub async fn spawn_prepared_persistent_interactive(
 
 /// What the session loop handles next.
 enum NextInput {
-    Prompt(Box<Result<AgentInput, flume::RecvError>>),
-    Compact,
+    Prompt(QueuedPrompts),
+    Compact {
+        id: QueueItemId,
+        message_id: Option<CaudraId>,
+    },
+    /// Every host let go of the session, and nothing it can claim waits.
+    Closed,
     Rewind(RewindRequest),
     Workspace(Box<Result<WorkspaceChangeRequest, flume::RecvError>>),
     Stop,
@@ -4370,7 +4514,129 @@ impl NextInput {
 
     /// Whether this may become a run, under the next run id.
     fn starts_run(&self) -> bool {
-        !matches!(self, Self::Stop | Self::Rewind(_) | Self::Workspace(_))
+        !matches!(
+            self,
+            Self::Stop | Self::Closed | Self::Rewind(_) | Self::Workspace(_)
+        )
+    }
+
+    /// What the queue let the session take: a compaction alone, or prompts
+    /// one run takes in order.
+    fn claimed(claimed: Vec<(QueueItemId, QueueItem)>) -> Self {
+        let mut prompts = QueuedPrompts::default();
+        for (id, item) in claimed {
+            match item {
+                QueueItem::Compact { message_id, .. } => return Self::Compact { id, message_id },
+                QueueItem::Message {
+                    text,
+                    input,
+                    admission,
+                    ..
+                } => {
+                    prompts.interrupting |= admission == PromptAdmission::Interrupt;
+                    prompts.consumed.push(QueueConsumedItem {
+                        id,
+                        message_id: input.message_id,
+                        text,
+                        images: input.images.clone(),
+                    });
+                    prompts.inputs.push(*input);
+                }
+            }
+        }
+        Self::Prompt(prompts)
+    }
+}
+
+/// Prompts claimed together, which one run takes in order.
+#[derive(Default)]
+struct QueuedPrompts {
+    inputs: Vec<AgentInput>,
+    consumed: Vec<QueueConsumedItem>,
+    /// An interrupt took the place of the run before it.
+    interrupting: bool,
+}
+
+impl QueuedPrompts {
+    /// Tells the session's hosts the run took these prompts.
+    fn announce(self, event_tx: &EventSender) -> Vec<AgentInput> {
+        let event = match <[QueueConsumedItem; 1]>::try_from(self.consumed) {
+            Ok(
+                [
+                    QueueConsumedItem {
+                        id,
+                        message_id,
+                        text,
+                        images,
+                    },
+                ],
+            ) => AgentEvent::QueueItemConsumed {
+                id,
+                message_id,
+                text,
+                images,
+            },
+            Err(items) => AgentEvent::QueueBatchConsumed { items },
+        };
+        let _ = event_tx.send(event);
+        self.inputs
+    }
+}
+
+/// A run as the queue sees it, from its start under the current generation
+/// until it ends, whatever ends it.
+struct QueuedRun<'a> {
+    queue: &'a QueueReceiver,
+    generation: u64,
+}
+
+impl<'a> QueuedRun<'a> {
+    fn start(queue: &'a QueueReceiver, generations: &QueueGenerations) -> Self {
+        Self {
+            queue,
+            generation: generations.run_started(),
+        }
+    }
+
+    /// Steers queued in `mode` reach the run at its boundaries from now on.
+    fn steer_in(&self, mode: AgentMode) {
+        self.queue.begin_run(self.generation, mode);
+    }
+}
+
+impl Drop for QueuedRun<'_> {
+    /// A failed run leaves the queue running: no host here resumes a paused one.
+    fn drop(&mut self) {
+        self.queue.finish_run(self.generation, false);
+    }
+}
+
+/// Waits for what the queue lets the session start next, or for every host
+/// to let go of the session while nothing it can claim waits.
+async fn next_claim(
+    queue: &QueueReceiver,
+    generations: &QueueGenerations,
+    closed: &flume::Receiver<()>,
+) -> NextInput {
+    loop {
+        let claimed = queue.claim_idle(generations.current());
+        if !claimed.is_empty() {
+            return NextInput::claimed(claimed);
+        }
+        if closed.is_disconnected() {
+            return NextInput::Closed;
+        }
+        futures_lite::future::or(
+            async {
+                if queue.recv_notify().await.is_err() {
+                    futures_lite::future::pending::<()>().await;
+                }
+            },
+            async {
+                let _ = closed.recv_async().await;
+            },
+        )
+        .await;
     }
 }
 
@@ -4452,11 +4718,7 @@ async fn spawn_prepared_session(
     let (run_tx, run_rx) = flume::unbounded();
     let (agent_tx, agent_rx) = flume::unbounded::<Envelope>();
     let host_events = agent_tx.downgrade();
-    let (input_tx, input_rx) = flume::unbounded::<AgentInput>();
-    let pending_inputs = PendingInputs::new(input_rx.clone());
-    let (steering, steering_rx) = steering_queue();
-    let steering_rx = Arc::new(steering_rx);
-    let (compact_tx, compact_rx) = flume::unbounded::<()>();
+    let (open, closed) = flume::bounded::<()>(0);
     let answers = Arc::new(AnswerBroker::default());
     let answer_rx = Arc::clone(&answers);
     let (cancel_tx, cancel_rx) = flume::bounded::<()>(1);
@@ -4468,6 +4730,14 @@ async fn spawn_prepared_session(
     let (rewind_tx, rewind_rx) = flume::unbounded::<RewindRequest>();
     let (workflow_wake_tx, workflow_wake_rx) = flume::bounded::<()>(1);
     let mode_route = Arc::new(InteractiveModeRoute::default());
+    let (queue_tx, queue_rx) = queue();
+    let generations = Arc::new(QueueGenerations::default());
+    let session_queue = SessionQueue::new(queue_tx, Arc::clone(&generations), {
+        let route = Arc::clone(&mode_route);
+        Arc::new(move || route.mode.load_full().map(|mode| (*mode).clone()))
+    });
+    session_queue.restore(&store.session.meta);
+    store.queue = Some(session_queue.clone());
     let (autopilot, autopilot_fallback) = match params.autopilot.take() {
         Some(AutopilotParams { limits, mode, fast }) => (
             Some(store.restore_autopilot(limits)),
@@ -4859,13 +5129,10 @@ async fn spawn_prepared_session(
         let automations = automations.clone();
         let autopilot = autopilot.clone();
         let host_events = host_events.clone();
-        let pending_inputs = pending_inputs.clone();
         let run_notice = interrupted.clone();
         async move {
-            let _pending_inputs = ClosePendingInputs {
-                inputs: pending_inputs,
-                answers: Arc::clone(&answer_rx),
-            };
+            let _answers = CloseAnswers(Arc::clone(&answer_rx));
+            let queue_rx = Arc::new(queue_rx);
             let event_forwarder = smol::spawn({
                 let store = Arc::clone(&store);
                 let raw_tx = raw_tx.clone();
@@ -4965,7 +5232,7 @@ async fn spawn_prepared_session(
                     let _turn = mode_route.turn.lock().await;
                     adopt_mode(&mode_route, &cancels, &permissions, &background, &workflow).await;
                 }
-                if background_enabled && input_rx.is_disconnected() {
+                if background_enabled && closed.is_disconnected() {
                     break;
                 }
                 // The TUI's check-in rule: the last run deferred its goal
@@ -4983,7 +5250,7 @@ async fn spawn_prepared_session(
                         && (continuation.is_some()
                             || resumed_checkin
                             || (goal.wait_over() && wait_fallback.is_some()))
-                        && input_rx.is_empty()
+                        && queue_rx.is_empty()
                         && goal.snapshot().is_some()
                         && !SessionWork::capture(
                             background.as_ref(),
@@ -5006,7 +5273,7 @@ async fn spawn_prepared_session(
                             .is_some_and(|last| plan_handoff.chosen_by(last))
                         && cancels.epoch() == run_epoch
                         && continuation.is_some()
-                        && input_rx.is_empty()
+                        && queue_rx.is_empty()
                 };
                 // What keeps the session from settling, as its automations see it. Completions
                 // keep the session busy and wait ahead of them only once a continuation lets a
@@ -5029,7 +5296,7 @@ async fn spawn_prepared_session(
                             || work.unavailable
                             || (work.settling && (wakes_deliver || !completions)),
                         [
-                            (!input_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
+                            (!queue_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
                             (wakes_deliver && completions).then_some(SettleBlocker::MailboxWake),
                             ((background_enabled || resumed_checkin) && checkin_due())
                                 .then_some(SettleBlocker::GoalCheckin),
@@ -5065,22 +5332,14 @@ async fn spawn_prepared_session(
                             .await;
                         }
                         futures_lite::future::or(
-                            async { NextInput::Prompt(Box::new(input_rx.recv_async().await)) },
+                            next_claim(&queue_rx, &generations, &closed),
                             futures_lite::future::or(
-                                futures_lite::future::or(
-                                    async {
-                                        if compact_rx.recv_async().await.is_err() {
-                                            futures_lite::future::pending::<()>().await;
-                                        }
-                                        NextInput::Compact
-                                    },
-                                    async {
-                                        match rewind_rx.recv_async().await {
-                                            Ok(request) => NextInput::Rewind(request),
-                                            Err(_) => futures_lite::future::pending().await,
-                                        }
-                                    },
-                                ),
+                                async {
+                                    match rewind_rx.recv_async().await {
+                                        Ok(request) => NextInput::Rewind(request),
+                                        Err(_) => futures_lite::future::pending().await,
+                                    }
+                                },
                                 futures_lite::future::or(
                                     async {
                                         NextInput::Workspace(Box::new(
@@ -5177,6 +5436,9 @@ async fn spawn_prepared_session(
                 // just ended stays stale, and one for the current run reaches
                 // this one even before it is announced.
                 let armed = next.starts_run().then(|| cancels.arm(run_id));
+                let queued_run = next
+                    .starts_run()
+                    .then(|| QueuedRun::start(&queue_rx, &generations));
                 let admission = mode_route.admission.lock().await;
                 let _turn = mode_route.turn.lock().await;
                 adopt_mode(&mode_route, &cancels, &permissions, &background, &workflow).await;
@@ -5194,11 +5456,20 @@ async fn spawn_prepared_session(
                     _ => None,
                 };
                 let delivering = matches!(next, NextInput::Automation);
+                let run_kind = match &next {
+                    NextInput::Prompt(prompts) if prompts.interrupting => RunKind::Initial,
+                    _ => RunKind::Queued,
+                };
+                let mut batched = Vec::new();
                 let mut input = match next {
-                    NextInput::Prompt(received) => {
-                        let Ok(input) = *received else {
-                            break;
+                    NextInput::Prompt(prompts) => {
+                        let mut inputs = prompts
+                            .announce(&EventSender::new(agent_tx.clone(), run_id))
+                            .into_iter();
+                        let Some(input) = inputs.next() else {
+                            continue;
                         };
+                        batched.extend(inputs);
                         if let Some(automations) = &automations {
                             automations.handle.signal(SessionSignal::HumanInput);
                         }
@@ -5207,13 +5478,14 @@ async fn spawn_prepared_session(
                         }
                         input
                     }
+                    NextInput::Closed => break,
                     NextInput::Stop => {
                         cancels.bump_epoch();
                         goal.end_wait();
                         stop_session_work(background.as_ref(), workflow.as_ref()).await;
                         continue;
                     }
-                    NextInput::Compact => {
+                    NextInput::Compact { id, message_id } => {
                         let compaction_run = run_id;
                         let event_tx = EventSender::new(agent_tx.clone(), run_id);
                         run_id += 1;
@@ -5287,6 +5559,10 @@ async fn spawn_prepared_session(
                         let Some(compaction) = armed else {
                             continue;
                         };
+                        if let Some(message_id) = message_id {
+                            let _ =
+                                event_tx.send(AgentEvent::QueueCompactStarted { id, message_id });
+                        }
                         let stop = cancel_on_stop(&cancels, &compaction, &cancel_rx);
                         let cache_warmer = sidecars.cache_warmer();
                         let compacted = compact_between_runs(
@@ -5309,26 +5585,34 @@ async fn spawn_prepared_session(
                         .await;
                         stop.cancel().await;
                         compaction.finish();
-                        let usage = match compacted {
-                            Ok(usage) => usage,
-                            Err(error) => {
-                                if matches!(error, AgentError::Cancelled) {
-                                    let _ = event_tx.send(AgentEvent::Done {
-                                        usage: TokenUsage::default(),
-                                        num_turns: 1,
-                                        reason: DoneReason::Cancelled,
-                                    });
-                                } else {
-                                    error!(%error, "compaction failed");
-                                    let _ = event_tx.send(AgentEvent::Error {
-                                        message: error.user_message(),
-                                    });
-                                }
-                                cancel_rx.drain();
-                                stop_session_work(background.as_ref(), workflow.as_ref()).await;
-                                continue;
-                            }
+                        let (usage, compacted) = match compacted {
+                            Ok(usage) => (usage, Ok(())),
+                            Err(error) => (TokenUsage::default(), Err(error)),
                         };
+                        if let Some(message_id) = message_id {
+                            let _ = event_tx.send(AgentEvent::QueueCompactFinished {
+                                id,
+                                message_id,
+                                outcome: CompactOutcome::of(&compacted),
+                            });
+                        }
+                        if let Err(error) = compacted {
+                            if matches!(error, AgentError::Cancelled) {
+                                let _ = event_tx.send(AgentEvent::Done {
+                                    usage,
+                                    num_turns: 1,
+                                    reason: DoneReason::Cancelled,
+                                });
+                            } else {
+                                error!(%error, "compaction failed");
+                                let _ = event_tx.send(AgentEvent::Error {
+                                    message: error.user_message(),
+                                });
+                            }
+                            cancel_rx.drain();
+                            stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                            continue;
+                        }
                         sidecars.after_compaction(&assembler, &history);
                         if let Some(store) = &mut *store.lock().await
                             && let Err(error) = saved_run.record(compaction_run, || {
@@ -5402,7 +5686,7 @@ async fn spawn_prepared_session(
                         let Some(automations) = &automations else {
                             continue;
                         };
-                        if !input_rx.is_empty() || !automations.due() {
+                        if !queue_rx.is_empty() || !automations.due() {
                             continue;
                         }
                         match &continuation {
@@ -5413,7 +5697,7 @@ async fn spawn_prepared_session(
                         }
                     }
                     NextInput::Rewind(request) => {
-                        let rewound = if !input_rx.is_empty() {
+                        let rewound = if !queue_rx.is_empty() {
                             Err(RewindError::PromptsWaiting)
                         } else if let Some(store) = &mut *store.lock().await {
                             store.rewind_before(&mut history, request.message)
@@ -5435,7 +5719,7 @@ async fn spawn_prepared_session(
                         let Ok(change) = *change else {
                             continue;
                         };
-                        if !input_rx.is_empty()
+                        if !queue_rx.is_empty()
                             || background.as_ref().is_some_and(|tasks| {
                                 tasks.active_count() > 0 || tasks.has_pending()
                             })
@@ -5567,6 +5851,14 @@ async fn spawn_prepared_session(
                 if !automatic {
                     continuation = Some((input.mode.clone(), input.thinking.clone(), input.fast));
                 }
+                for queued in &mut batched {
+                    queued.mode.clone_from(&input.mode);
+                    queued.thinking.clone_from(&input.thinking);
+                    queued.fast = input.fast;
+                }
+                if let Some(queued_run) = &queued_run {
+                    queued_run.steer_in(input.mode.clone());
+                }
                 let started = Instant::now();
                 let workflow_delivery = match &workflow {
                     Some(workflow) => match completion_messages(workflow).await {
@@ -5602,7 +5894,7 @@ async fn spawn_prepared_session(
                 // The runtime records an item delivered as it hands it over, so the claim comes
                 // after everything that could still call this turn off.
                 let claim = match &automations {
-                    Some(automations) if delivering && input_rx.is_empty() => {
+                    Some(automations) if delivering && queue_rx.is_empty() => {
                         automations.claim().await
                     }
                     _ => None,
@@ -5718,10 +6010,9 @@ async fn spawn_prepared_session(
                         )
                         .await?;
                     }
-                    let route = assembler.route(&input.mode, keeps_route).await?;
-                    assembler
-                        .prepare(&history, std::slice::from_mut(&mut input), route)
-                        .await
+                    let route = assembler.route(&input_mode, keeps_route).await?;
+                    batched.insert(0, input);
+                    assembler.prepare(&history, &mut batched, route).await
                 }
                 .await;
                 let turn = match prepared {
@@ -5742,10 +6033,7 @@ async fn spawn_prepared_session(
                 let wiring = TurnWiring {
                     event_tx,
                     answers: Some(Arc::clone(&answer_rx)),
-                    interrupts: Some(Arc::new(QueuedPrompts {
-                        prompts: input_rx.clone(),
-                        steering: Arc::clone(&steering_rx),
-                    })),
+                    interrupts: Some(Arc::clone(&queue_rx) as Arc<dyn InterruptSource>),
                     cancel: cancel.clone(),
                     goal: goal.clone(),
                     code: code.clone(),
@@ -5758,7 +6046,7 @@ async fn spawn_prepared_session(
 
                 sidecars.before_turn(&assembler, &turn).await;
                 let mut agent = assembler.build_agent(&mut history, turn, wiring);
-                let result = run_inputs(&mut agent, vec![input], RunKind::Queued).await;
+                let result = run_inputs(&mut agent, batched, run_kind).await;
                 let route = agent.conversation_route();
                 drop(agent);
                 adopt_conversation_route(&assembler, &live_model, route);
@@ -5890,10 +6178,8 @@ async fn spawn_prepared_session(
         background,
         interrupted,
         tool_names,
-        input_tx,
-        pending_inputs,
-        steering,
-        compact_tx,
+        queue: session_queue,
+        open,
         settings,
         answers,
         cancels,
@@ -6207,7 +6493,7 @@ mod tests {
     use crate::session::control::SessionSettings;
     use crate::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LiveCommand,
-        QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
+        QueueLane, QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
     };
     use crate::session::turn::refreshed_environment;
     #[cfg(unix)]
@@ -6223,7 +6509,9 @@ mod tests {
     use crate::types::{Answerer, QuestionEvent, SubagentInfo, TodoPriority, TodoStatus};
     use crate::workflow::store::WorkflowStore;
     use crate::worktree::git::fixture::{Repository, git};
-    use crate::{GoalResult, GoalVerdict, McpCommand, SettingsChange, TurnCompleteEvent};
+    use crate::{
+        GoalResult, GoalVerdict, McpCommand, QueueDelivery, SettingsChange, TurnCompleteEvent,
+    };
     use caudra_providers::ImageMediaType;
     use caudra_providers::model::ThinkingSupport;
 
@@ -6242,6 +6530,9 @@ mod tests {
     const FIRST_TODO: &str = "draft the schema";
     const REVISED_TODO: &str = "backfill the rows";
     const CHANGE_PROMPT: &str = "change the files";
+    const QUEUE_UNANSWERED: &str = "the session answers a queue request at once";
+    const STALE_CHANGE_APPLIED: &str =
+        "a change against a stale revision leaves the queue as it was";
     const CONTROL_RUN_ID: u64 = 42;
     const FAR_RUN_ID: u64 = 1000;
     const FIRST_RUN: u64 = 0;
@@ -6721,7 +7012,6 @@ mod tests {
     #[test_case(|reply| SessionCommand::ResetHistory { history: Vec::new(), reply }, UnsupportedControl::ResetHistory; "reset_history")]
     #[test_case(|reply| SessionCommand::SwitchProfile { name: CONTROL_LABEL.into(), reply }, UnsupportedControl::SwitchProfile; "switch_profile")]
     #[test_case(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }, UnsupportedControl::Mcp; "mcp")]
-    #[test_case(|reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply }), UnsupportedControl::Queue; "queue_pause")]
     #[test_case(|reply| SessionCommand::RebindWorkspace { target: Box::new(WorkspaceRebindTarget::Local { cwd: PathBuf::from(CONTROL_LABEL), permissions: PermissionsConfig::default() }), reply }, UnsupportedControl::LocalWorkspace; "local_workspace")]
     fn session_control_reports_unsupported_in_its_reply(
         request: fn(ControlReply<()>) -> SessionCommand,
@@ -6928,12 +7218,9 @@ mod tests {
     }
 
     #[test]
-    fn session_control_delivers_input_and_compaction_to_the_existing_channels() {
+    fn session_control_queues_input_and_compaction_in_order() {
         let (_temp, mut handle, _cancel) = control_handle();
-        let (input, inputs) = flume::unbounded();
-        let (compact, compactions) = flume::unbounded();
-        handle.input_tx = input;
-        handle.compact_tx = compact;
+        let queue = handle.take_queue();
         let (reply, response) = ControlReply::channel();
         handle
             .request(
@@ -6945,13 +7232,115 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(response.try_recv(), Ok(Ok(()))));
-        assert_eq!(inputs.try_recv().unwrap().message, CHANGE_PROMPT);
         let (reply, response) = ControlReply::channel();
         handle
             .request(SessionCommand::Compact { reply }.into())
             .unwrap();
         assert!(matches!(response.try_recv(), Ok(Ok(()))));
-        assert_eq!(compactions.try_recv(), Ok(()));
+
+        assert_eq!(
+            claimed_texts(&queue),
+            [CHANGE_PROMPT],
+            "the prompt queued first goes first"
+        );
+        assert!(matches!(
+            queue.claim_idle(0).as_slice(),
+            [(_, QueueItem::Compact { .. })]
+        ));
+    }
+
+    /// The texts of the prompts one claim hands a run, in order.
+    fn claimed_texts(queue: &QueueReceiver) -> Vec<String> {
+        queue
+            .claim_idle(0)
+            .into_iter()
+            .filter_map(|(_, item)| match item {
+                QueueItem::Message { input, .. } => Some(input.message),
+                QueueItem::Compact { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn session_control_pauses_and_resumes_the_queue() {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let queue = handle.take_queue();
+        handle.queue.prompt(prompt(CHANGE_PROMPT)).unwrap();
+        let control: &dyn SessionControl = &handle;
+        assert!(control.capabilities().supports(&UnsupportedControl::Queue));
+
+        for paused in [true, false] {
+            let (reply, response) = ControlReply::channel();
+            control
+                .request(SessionCommand::Queue(QueueRequest::Pause { paused, reply }).into())
+                .unwrap();
+            assert!(matches!(response.try_recv(), Ok(Ok(()))));
+            assert_eq!(claimed_texts(&queue).is_empty(), paused);
+        }
+    }
+
+    fn queue_request<T>(
+        handle: &InteractiveHandle,
+        request: impl FnOnce(ControlReply<T>) -> QueueRequest,
+    ) -> Result<T, ControlError> {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(SessionCommand::Queue(request(reply)).into())
+            .unwrap();
+        response.try_recv().expect(QUEUE_UNANSWERED)
+    }
+
+    enum QueueChange {
+        Edit,
+        Remove,
+        Move,
+    }
+
+    #[test_case(QueueChange::Edit ; "edit")]
+    #[test_case(QueueChange::Remove ; "remove")]
+    #[test_case(QueueChange::Move ; "move")]
+    fn session_control_refuses_a_queue_change_against_a_stale_revision(change: QueueChange) {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let queue = handle.take_queue();
+        let first = handle.queue.prompt(prompt(CHANGE_PROMPT)).unwrap();
+        let stale = handle.queue.listing().revision;
+        handle.queue.prompt(prompt(PROMPT)).unwrap();
+        let current = handle.queue.listing().revision;
+        let expected_revision = Some(stale);
+
+        let refused = match change {
+            QueueChange::Edit => queue_request(&handle, |reply| QueueRequest::Edit {
+                id: first,
+                expected_revision,
+                input: Box::new(prompt(SECOND_PROMPT)),
+                reply,
+            })
+            .map(drop),
+            QueueChange::Remove => queue_request(&handle, |reply| QueueRequest::Remove {
+                id: first,
+                expected_revision,
+                reply,
+            })
+            .map(drop),
+            QueueChange::Move => queue_request(&handle, |reply| QueueRequest::Move {
+                id: first,
+                expected_revision,
+                up: false,
+                reply,
+            })
+            .map(drop),
+        };
+
+        assert!(matches!(
+            refused,
+            Err(ControlError::StaleQueue { expected, actual })
+                if expected == stale && actual == current
+        ));
+        assert_eq!(
+            claimed_texts(&queue),
+            [CHANGE_PROMPT],
+            "{STALE_CHANGE_APPLIED}"
+        );
     }
 
     #[test_case(false; "input")]
@@ -8717,8 +9106,8 @@ return { report: first.output };
     }
 
     async fn shutdown_interactive(handle: InteractiveHandle) {
-        let InteractiveHandle { input_tx, task, .. } = handle;
-        drop(input_tx);
+        let InteractiveHandle { open, task, .. } = handle;
+        drop(open);
         task.await;
     }
 
@@ -8824,7 +9213,7 @@ return { report: first.output };
             let session = WorkflowSession::new(false);
             let handle = session.spawn_session(false, None, false).await;
             let observer = handle.events.subscribe();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, async {
                 loop {
                     let event = handle.event_rx.recv_sequenced_async().await.unwrap();
@@ -8858,7 +9247,7 @@ return { report: first.output };
             };
             let initial = latest();
             assert_eq!(initial.readiness, ContextReadiness::PreparedNextRequest);
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             assert!(latest().usage.messages > initial.usage.messages);
             shutdown_interactive(handle).await;
@@ -8964,7 +9353,7 @@ return { report: first.output };
             let tasks = handle.background.as_ref().unwrap();
             let (_child, _, task_id) = background_child(tasks, CHILD).await;
             for index in 0..=RESPONSE_GROUPS {
-                handle.input_tx.send(prompt(PROMPT)).unwrap();
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
                 wait_for_turn(&handle.event_rx).await;
                 let run = handle.run_rx.recv_async().await.unwrap();
                 assert!(!run.automatic);
@@ -9011,7 +9400,7 @@ return { report: first.output };
             let session = WorkflowSession::new(false);
             let handle = session.spawn_session(false, None, true).await;
             let tasks = handle.background.as_ref().unwrap();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let first = handle.run_rx.recv_async().await.unwrap();
             assert!(!first.automatic);
@@ -9111,7 +9500,7 @@ return { report: first.output };
             let (hold, held) = flume::bounded(0);
             *session.provider.title_hold.lock().unwrap() = Some(hold);
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             within(TITLE_NEVER_ASKED, held.recv_async()).await.unwrap();
 
@@ -9129,7 +9518,7 @@ return { report: first.output };
                 ..WorkflowSession::new(false)
             };
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             let titled = within(TITLE_NEVER_ARRIVED, async {
                 loop {
                     let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
@@ -9162,7 +9551,7 @@ return { report: first.output };
             let handle = session.spawn(false).await;
 
             handle.set_title(USER_TITLE.into()).await.unwrap();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             let proposed = within(TITLE_NEVER_ARRIVED, async {
                 loop {
                     let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
@@ -9189,7 +9578,7 @@ return { report: first.output };
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn_session(false, None, true).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let tasks = handle.background.as_ref().unwrap();
             let (child, starts, task_id) = background_child(tasks, CHILD).await;
@@ -9270,7 +9659,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn_session(false, None, true).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let tasks = handle.background.as_ref().unwrap();
             let _child = background_child(tasks, CHILD).await;
@@ -9278,7 +9667,7 @@ return { report: first.output };
             assert_eq!(tasks.active_count(), 0);
             assert!(!tasks.has_pending());
             handle.cancel_tx.send(()).unwrap();
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             assert_eq!(session.provider.user_prompts(), vec![PROMPT, SECOND_PROMPT]);
             assert!(handle.run_rx.try_iter().all(|run| !run.automatic));
@@ -9357,7 +9746,7 @@ return { report: first.output };
 
             responses.send(text_answer()).unwrap();
             responses.send(goal_met()).unwrap();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             let events = turn_events(&handle.event_rx).await;
             assert!(
                 events
@@ -9415,7 +9804,7 @@ return { report: first.output };
 
             responses.send(text_answer()).unwrap();
             responses.send(goal_met()).unwrap();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             turn_events(&handle.event_rx).await;
             handle.goal.set(OTHER_GOAL).unwrap();
             handle.write_goal_log();
@@ -9471,7 +9860,7 @@ return { report: first.output };
             let handle = session.spawn_session(false, None, true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.goal.set(GOAL).unwrap();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let _child = background_child(tasks, CHILD).await;
             responses.send(text_answer()).unwrap();
@@ -9506,7 +9895,7 @@ return { report: first.output };
             );
 
             responses.send(text_answer()).unwrap();
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
             assert_eq!(runs, [false, true, false]);
@@ -9540,9 +9929,9 @@ return { report: first.output };
             *session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn_session(false, None, true).await;
             handle.goal.set(GOAL).unwrap();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
 
             responses.send(text_answer()).unwrap();
             session.started.recv_async().await.unwrap();
@@ -9578,6 +9967,263 @@ return { report: first.output };
         });
     }
 
+    fn user_texts(messages: &[Message]) -> Vec<&str> {
+        messages
+            .iter()
+            .filter(|message| matches!(message.role, Role::User))
+            .filter_map(Message::first_text_content)
+            .collect()
+    }
+
+    #[test]
+    fn prompts_queued_during_a_run_start_after_it_in_order() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
+
+            for _ in 0..3 {
+                responses.send(text_answer()).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+            }
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                session.provider.user_prompts(),
+                [PROMPT, SECOND_PROMPT, RETRIED_PROMPT]
+            );
+        });
+    }
+
+    #[test]
+    fn together_next_turn_hands_the_waiting_prompts_to_one_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
+            queue_request(&handle, |reply| QueueRequest::SetDelivery {
+                delivery: QueueDelivery::TogetherNextTurn,
+                expected_revision: None,
+                reply,
+            })
+            .unwrap();
+
+            for _ in 0..2 {
+                responses.send(text_answer()).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+            }
+            shutdown_interactive(handle).await;
+
+            let requests = session.provider.requests.lock().unwrap();
+            let [_, batched] = requests.as_slice() else {
+                panic!("expected two requests, got {}", requests.len());
+            };
+            let texts = user_texts(batched);
+            let [second, retried] = [SECOND_PROMPT, RETRIED_PROMPT]
+                .map(|prompt| texts.iter().position(|text| text.contains(prompt)));
+            assert!(
+                second.is_some() && second < retried,
+                "one run takes both prompts in order: {texts:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn an_interrupt_replaces_the_running_turn_and_keeps_the_queue() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+
+            let admission = queue_request(&handle, |reply| QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(Box::new(prompt(RETRIED_PROMPT))),
+                admission: PromptAdmission::Interrupt,
+                controller: None,
+                reply,
+            })
+            .unwrap();
+            assert!(matches!(admission.outcome, QueueOutcome::Replaced { .. }));
+            wait_for_turn(&handle.event_rx).await;
+            for _ in 0..2 {
+                responses.send(text_answer()).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+            }
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                session.provider.user_prompts(),
+                [PROMPT, RETRIED_PROMPT, SECOND_PROMPT]
+            );
+        });
+    }
+
+    #[test]
+    fn a_steer_reaches_the_running_turn_only_in_its_mode() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.steer(prompt(SECOND_PROMPT)).unwrap();
+            handle
+                .queue
+                .steer(AgentInput {
+                    mode: AgentMode::ReadOnly,
+                    ..prompt(RETRIED_PROMPT)
+                })
+                .unwrap();
+
+            for _ in 0..2 {
+                responses.send(text_answer()).unwrap();
+            }
+            wait_for_turn(&handle.event_rx).await;
+            responses.send(text_answer()).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let prompts = session.provider.user_prompts();
+            let [first, steered, own_run] = prompts.as_slice() else {
+                panic!("expected three requests, got {prompts:?}");
+            };
+            assert_eq!(first, PROMPT);
+            assert!(steered.contains(SECOND_PROMPT), "{steered}");
+            assert_eq!(
+                own_run, RETRIED_PROMPT,
+                "a steer in another mode opens its own run"
+            );
+        });
+    }
+
+    #[test]
+    fn a_compaction_queued_between_two_prompts_runs_between_them() {
+        const COMPACTED: &str = "/compact";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.queue.sender().set_paused(true);
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let compaction = CaudraId::generate();
+            handle.queue.compact(Some(compaction), None).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.sender().set_paused(false);
+
+            let mut order = Vec::new();
+            while order.last() != Some(&SECOND_PROMPT.to_owned()) {
+                let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                match envelope.event {
+                    AgentEvent::QueueItemConsumed { text, .. } => order.push(text),
+                    AgentEvent::QueueCompactStarted { message_id, .. } => {
+                        assert_eq!(message_id, compaction);
+                        order.push(COMPACTED.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(order, [PROMPT, COMPACTED, SECOND_PROMPT]);
+        });
+    }
+
+    #[test]
+    fn a_cancel_drops_what_was_queued_behind_the_cancelled_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+
+            assert!(matches!(
+                handle.cancel_run(CancelTarget::Current),
+                CancelOutcome::Cancelled { .. }
+            ));
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
+            responses.send(text_answer()).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(session.provider.user_prompts(), [PROMPT, RETRIED_PROMPT]);
+        });
+    }
+
+    #[test]
+    fn queued_prompts_survive_a_save_and_come_back_held() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.queue.sender().set_paused(true);
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            handle
+                .queue
+                .sender()
+                .set_delivery(QueueDelivery::TogetherNextTurn);
+            shutdown_interactive(handle).await;
+            let saved = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            assert_eq!(
+                saved
+                    .queued_messages
+                    .iter()
+                    .map(|prompt| prompt.text.as_str())
+                    .collect::<Vec<_>>(),
+                [PROMPT, SECOND_PROMPT]
+            );
+            assert!(saved.queued_messages_together);
+
+            let handle = session.spawn(false).await;
+            let listing = handle.queue.listing();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(listing.delivery, QueueDelivery::TogetherNextTurn);
+            assert_eq!(
+                listing
+                    .entries
+                    .iter()
+                    .map(|entry| (
+                        matches!(entry.lane, QueueLane::Held),
+                        entry.summary.as_str()
+                    ))
+                    .collect::<Vec<_>>(),
+                [(true, PROMPT), (true, SECOND_PROMPT)]
+            );
+            let resaved = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            assert!(resaved.queued_messages.is_empty());
+            assert_eq!(
+                resaved
+                    .held_queued_messages
+                    .iter()
+                    .map(|prompt| prompt.text.as_str())
+                    .collect::<Vec<_>>(),
+                [PROMPT, SECOND_PROMPT]
+            );
+        });
+    }
+
     #[test_case(false, PermissionMode::Ask; "idle_build_parent")]
     #[test_case(true, PermissionMode::Ask; "active_build_parent")]
     #[test_case(false, PermissionMode::Auto; "auto_idle_build_parent")]
@@ -9596,7 +10242,7 @@ return { report: first.output };
                 *session.provider.responses.lock().unwrap() = Some(rx);
             }
             let handle = session.spawn_session(false, None, true).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             if active {
                 session.started.recv_async().await.unwrap();
             } else {
@@ -9621,7 +10267,7 @@ return { report: first.output };
             assert!(!tasks.has_pending());
             assert!(child.send(text_answer()).is_err());
             *session.provider.responses.lock().unwrap() = None;
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let (child, _, _) = background_child_in(tasks, PLAN_CHILD, plan).await;
             child.send(text_answer()).unwrap();
@@ -9662,7 +10308,7 @@ return { report: first.output };
                 .set_mode(start.clone(), PermissionMode::Ask)
                 .await
                 .unwrap();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let tasks = handle.background.as_ref().unwrap();
             let (child, _, _) = background_child_in(tasks, CHILD, start).await;
@@ -9738,7 +10384,7 @@ return { report: first.output };
                     )
                     .await
                     .unwrap();
-                handle.input_tx.send(prompt(PROMPT)).unwrap();
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
                 wait_for_turn(&handle.event_rx).await;
                 handle
                     .set_mode(AgentMode::Build, PermissionMode::Yolo)
@@ -9775,7 +10421,7 @@ return { report: first.output };
                     })
                     .unwrap();
             }
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             let done = tool_done(&handle.event_rx, PLAN_CALL).await;
             assert_eq!(done.is_error, !planned, "{:?}", done.output);
             if planned {
@@ -9842,7 +10488,7 @@ return { report: first.output };
                     })
                     .unwrap();
             }
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             let done = tool_done(&handle.event_rx, SESSION_CALL).await;
             assert_eq!(done.is_error, !own, "{:?}", done.output);
             assert_eq!(
@@ -9869,8 +10515,8 @@ return { report: first.output };
     #[test_case(NextInput::GoalCheckin, true, true ; "a_goal_checkin_keeps_the_route")]
     #[test_case(NextInput::Automation, true, true ; "an_automation_keeps_the_route")]
     #[test_case(NextInput::Implement, true, false ; "implementing_a_plan_picks_a_fresh_route")]
-    #[test_case(NextInput::Prompt(Box::new(Ok(prompt(PROMPT)))), false, false ; "a_prompt_picks_a_fresh_route")]
-    #[test_case(NextInput::Compact, false, false ; "a_compaction_is_not_a_continuation")]
+    #[test_case(NextInput::Prompt(QueuedPrompts::default()), false, false ; "a_prompt_picks_a_fresh_route")]
+    #[test_case(NextInput::Compact { id: QueueItemId::new(), message_id: None }, false, false ; "a_compaction_is_not_a_continuation")]
     #[test_case(NextInput::Rewind(rewind_request()), false, false ; "a_rewind_is_not_a_continuation")]
     #[test_case(NextInput::Workspace(Box::new(Err(flume::RecvError::Disconnected))), false, false ; "a_workspace_change_is_not_a_continuation")]
     #[test_case(NextInput::Stop, false, false ; "a_stop_is_not_a_continuation")]
@@ -9934,7 +10580,7 @@ return { report: first.output };
             for mode in [AgentMode::Build, AgentMode::Build, AgentMode::ReadOnly] {
                 let mut input = prompt(PROMPT);
                 input.mode = mode;
-                handle.input_tx.send(input).unwrap();
+                handle.queue.prompt(input).unwrap();
                 wait_for_turn(&handle.event_rx).await;
                 let system = session.provider.systems.lock().unwrap().last().cloned();
                 turns.push((system.unwrap(), slots.latest()));
@@ -10032,7 +10678,7 @@ return { report: first.output };
                 .unwrap();
             responses.send(text_answer()).unwrap();
 
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             tool_done(&handle.event_rx, CODE_CALL).await;
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
@@ -10097,7 +10743,7 @@ return { report: first.output };
                 .unwrap();
             responses.send(text_answer()).unwrap();
 
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             let done = tool_done(&handle.event_rx, SESSION_CALL).await;
             assert_eq!(done.is_error, reload, "{:?}", done.output);
             wait_for_turn(&handle.event_rx).await;
@@ -10128,11 +10774,11 @@ return { report: first.output };
                 )),
             ];
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
-            handle.compact_tx.send(()).unwrap();
+            handle.queue.compact(None, None).unwrap();
             wait_for_turn(&handle.event_rx).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
 
@@ -10161,7 +10807,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let aside = handle.aside.as_ref().unwrap();
             let context = || {
@@ -10172,7 +10818,7 @@ return { report: first.output };
             };
             let (prefix_before, context_before) = (aside.prefix().unwrap(), context());
 
-            handle.compact_tx.send(()).unwrap();
+            handle.queue.compact(None, None).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let (prefix_after, context_after) = (aside.prefix().unwrap(), context());
             shutdown_interactive(handle).await;
@@ -10206,7 +10852,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let before = {
                 let _turn = handle.mode_route.turn.lock().await;
@@ -10216,7 +10862,7 @@ return { report: first.output };
             *session.provider.responses.lock().unwrap() = Some(responses);
             session.started.drain();
 
-            handle.compact_tx.send(()).unwrap();
+            handle.queue.compact(None, None).unwrap();
             session.started.recv_async().await.unwrap();
             handle.cancel_run(CancelTarget::Current);
             let reason = loop {
@@ -10264,7 +10910,7 @@ return { report: first.output };
         run_id: u64,
     ) -> AsyncMutexGuard<'a, ()> {
         let turn = handle.mode_route.turn.lock().await;
-        handle.input_tx.send(prompt(text)).unwrap();
+        handle.queue.prompt(prompt(text)).unwrap();
         while handle.cancels.current() != Some(run_id) {
             smol::future::yield_now().await;
         }
@@ -10284,7 +10930,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
 
             let admission = admitted(&handle, SECOND_PROMPT, FIRST_RUN + 1).await;
@@ -10301,7 +10947,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
 
             assert_eq!(
@@ -10310,7 +10956,7 @@ return { report: first.output };
                     run_id: FIRST_RUN + 1
                 }
             );
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
 
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::Cancelled);
             shutdown_interactive(handle).await;
@@ -10347,7 +10993,7 @@ return { report: first.output };
             let session = WorkflowSession::new(false);
             session.provider.errors.lock().unwrap().push(rate_limited());
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             retry_announced(&handle.event_rx).await;
 
             let (reply, response) = ControlReply::channel();
@@ -10374,7 +11020,7 @@ return { report: first.output };
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let before = handle.permissions.mode();
 
@@ -10394,7 +11040,7 @@ return { report: first.output };
             responses.send(text_answer()).unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
             responses.send(text_answer()).unwrap();
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
             assert_eq!(handle.permissions.mode(), PermissionMode::Ask);
             let planned: Vec<bool> = session
@@ -10451,7 +11097,7 @@ return { report: first.output };
                 panic!("{LOCAL_PLAN}");
             };
             assert!(plan.starts_with(handle.state_dir.persistent_path()));
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
             assert_eq!(select(StoredMode::Build).await.unwrap(), AgentMode::Build);
 
@@ -10484,7 +11130,7 @@ return { report: first.output };
             })
             .await
             .unwrap();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
 
             assert_eq!(thinking.to_string(), SELECTED);
@@ -10558,7 +11204,7 @@ return { report: first.output };
             let billed = session.model.billed_cost(&summary.usage, false);
             responses.send(summary).unwrap();
 
-            handle.compact_tx.send(()).unwrap();
+            handle.queue.compact(None, None).unwrap();
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
 
@@ -10644,7 +11290,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(true);
             let handle = session.spawn_session(true, None, true).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let mut waiting = Box::pin(handle.workflow_control(WorkflowRequest::Start(
                 caudra_workflow::LaunchRequest {
@@ -10763,7 +11409,7 @@ return { report: first.output };
             assert!(!revoked.records.iter().any(PermissionRuleRecord::is_active));
             let stored: StoredSession = database.load(session_id()).unwrap();
             assert_eq!(stored.meta.structured_permission_rules, revoked.records);
-            handle.input_tx.send_async(prompt(PROMPT)).await.unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
             let stored: StoredSession = database.load(session_id()).unwrap();
@@ -10905,17 +11551,17 @@ return { report: first.output };
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
             let rewound = CaudraId::generate();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let second = AgentInput {
                 message_id: Some(rewound),
                 ..prompt(SECOND_PROMPT)
             };
-            handle.input_tx.send(second).unwrap();
+            handle.queue.prompt(second).unwrap();
             wait_for_turn(&handle.event_rx).await;
 
             let before = handle.rewind(named.then_some(rewound)).await.unwrap();
-            handle.input_tx.send(prompt(RETRIED_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
 
             assert_eq!(before.message, rewound);
@@ -10941,8 +11587,8 @@ return { report: first.output };
             let handle = session.spawn(false).await;
             let message = CaudraId::generate();
             handle
-                .input_tx
-                .send(AgentInput {
+                .queue
+                .prompt(AgentInput {
                     message_id: Some(message),
                     ..prompt(PROMPT)
                 })
@@ -10967,7 +11613,7 @@ return { report: first.output };
             };
             assert_eq!(before.message, message);
             assert_eq!(before.text, PROMPT);
-            handle.input_tx.send(prompt(RETRIED_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let requests = session.provider.requests.lock().unwrap();
             let said: Vec<_> = requests
@@ -10986,7 +11632,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let unknown = CaudraId::generate();
 
@@ -11027,8 +11673,8 @@ return { report: first.output };
             session.started.try_recv().expect(AGENT_NEVER_STARTED);
 
             assert_eq!(session.provider.models(), vec![UPDATED_MODEL_ID]);
-            let InteractiveHandle { input_tx, task, .. } = handle;
-            drop(input_tx);
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
             task.await;
         });
     }
@@ -11060,12 +11706,12 @@ return { report: first.output };
             assert!(check().await.is_err());
             assert!(session.provider.models().is_empty());
             service.remove_permissions();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             assert!(check().await.is_ok());
             let requests = session.provider.models().len();
             service.corrupt_permissions();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             loop {
                 if let AgentEvent::Error { .. } = handle.event_rx.recv_async().await.unwrap().event
                 {
@@ -11075,11 +11721,11 @@ return { report: first.output };
             assert_eq!(session.provider.models().len(), requests);
             assert!(check().await.is_err());
             service.remove_permissions();
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             assert!(check().await.is_ok());
-            let InteractiveHandle { input_tx, task, .. } = handle;
-            drop(input_tx);
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
             task.await;
         });
     }
@@ -11092,7 +11738,7 @@ return { report: first.output };
             let session = WorkflowSession::new(false);
             let (workspace, service) = AssetService::permission_fixture();
             let handle = session.spawn_in(false, Some(workspace)).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let before = {
                 let _turn = handle.mode_route.turn.lock().await;
@@ -11110,7 +11756,7 @@ return { report: first.output };
                     .insert(PERMISSION_REQUEST_ID.to_owned(), trigger)
             });
             let failed = corrupt || busy;
-            handle.compact_tx.send(()).unwrap();
+            handle.queue.compact(None, None).unwrap();
             if failed {
                 loop {
                     match handle.event_rx.recv_async().await.unwrap().event {
@@ -11220,7 +11866,7 @@ return { report: first.output };
             service
                 .revision
                 .store(2, std::sync::atomic::Ordering::SeqCst);
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let run = trust_and_start(&workflow).await;
             wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
@@ -11237,8 +11883,8 @@ return { report: first.output };
                     .filter_map(Message::first_text_content)
                     .any(|text| text.contains("nested"))
             );
-            let InteractiveHandle { input_tx, task, .. } = handle;
-            drop(input_tx);
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
             task.await;
         });
     }
@@ -11269,8 +11915,8 @@ return { report: first.output };
             let stored = crate::load_stored_session(session_id(), &session.state_dir).unwrap();
             assert_eq!(stored.cwd, ".");
             assert!(session.provider.models().is_empty());
-            let InteractiveHandle { input_tx, task, .. } = handle;
-            drop(input_tx);
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
             task.await;
         });
     }
@@ -11290,7 +11936,7 @@ return { report: first.output };
             service
                 .revision
                 .store(2, std::sync::atomic::Ordering::SeqCst);
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             loop {
                 let envelope = handle.event_rx.recv_async().await.unwrap();
                 if let AgentEvent::Error { message } = envelope.event {
@@ -11299,8 +11945,8 @@ return { report: first.output };
                 }
             }
             assert_eq!(session.provider.models().len(), 1);
-            let InteractiveHandle { input_tx, task, .. } = handle;
-            drop(input_tx);
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
             task.await;
         });
     }
@@ -11325,9 +11971,9 @@ return { report: first.output };
             );
             assert_eq!(workflow.pending_completions(), 1);
 
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
 
             let prompts = session.provider.user_prompts();
@@ -11351,8 +11997,8 @@ return { report: first.output };
             assert_eq!(workflow.pending_completions(), 0);
             assert!(!workflow.state().runs[0].outbox_pending);
 
-            let InteractiveHandle { input_tx, task, .. } = handle;
-            drop(input_tx);
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
             task.await;
             assert_eq!(
                 workflow.request(WorkflowRequest::List).await,
@@ -11367,7 +12013,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn_session(true, None, enabled).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             if enabled {
                 assert!(!handle.run_rx.recv_async().await.unwrap().automatic);
@@ -11385,7 +12031,7 @@ return { report: first.output };
             } else {
                 assert_eq!(workflow.pending_completions(), 1);
                 assert_eq!(session.provider.requests.lock().unwrap().len(), 2);
-                handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+                handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
                 wait_for_turn(&handle.event_rx).await;
             }
             {
@@ -11478,8 +12124,8 @@ return { report: first.output };
                 .expect(AGENT_NEVER_STARTED);
             assert_eq!(workflow.active_count(), 1);
 
-            let InteractiveHandle { input_tx, task, .. } = handle;
-            drop(input_tx);
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
             task.await;
 
             let store = WorkflowStore::spawn(session.state_dir.clone(), session_id()).unwrap();
@@ -11500,8 +12146,8 @@ return { report: first.output };
             session.features = features;
             let handle = session.spawn(workflow_mode).await;
             assert!(handle.workflow.is_none());
-            let InteractiveHandle { input_tx, task, .. } = handle;
-            drop(input_tx);
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
             task.await;
         });
     }
@@ -11732,12 +12378,12 @@ return { report: first.output };
     /// Ends the session as the SDK does at stdin EOF.
     async fn eof(handle: InteractiveHandle) {
         let InteractiveHandle {
-            input_tx,
+            open,
             cancel_tx,
             task,
             ..
         } = handle;
-        drop(input_tx);
+        drop(open);
         let _ = cancel_tx.try_send(());
         task.await;
     }
@@ -12060,7 +12706,7 @@ return { report: first.output };
             let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
             if mid_run {
-                handle.input_tx.send(prompt(PROMPT)).unwrap();
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
                 session.session.started.recv_async().await.unwrap();
             }
 
@@ -12073,7 +12719,7 @@ return { report: first.output };
                 "{PAUSED_BY_INTERRUPT}"
             );
 
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
             barrier(&automations).await;
             assert!(
@@ -12106,7 +12752,7 @@ return { report: first.output };
             let handle = session.spawn(AutomationsConfig::default()).await;
             let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
 
             let paused = automations
@@ -12166,7 +12812,7 @@ return { report: first.output };
             *session.session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(AutomationsConfig::default()).await;
             let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
             automations.request(arm(COURIER)).await.unwrap();
             firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
@@ -12190,13 +12836,13 @@ return { report: first.output };
             *session.session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(AutomationsConfig::default()).await;
             let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
-            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
             automations.request(arm(GUIDE)).await.unwrap();
             firing(&handle.automation_events, GUIDE, FiringStatus::Completed).await;
             barrier(&automations).await;
             assert_eq!(automations.state().outbox.len(), 1, "{GUIDE_QUEUED}");
-            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
 
             responses.send(unoffered_call()).unwrap();
             session.session.started.recv_async().await.unwrap();
@@ -12268,7 +12914,7 @@ return { report: first.output };
                     fire_id: courier.fire_id,
                 }
             } else {
-                handle.input_tx.send(prompt(PROMPT)).unwrap();
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
                 StartedBy::User
             };
 
@@ -12818,7 +13464,7 @@ return { report: first.output };
                 responses.send(response).unwrap();
             }
 
-            handle.input_tx.send(prompt(PLANNING_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
             let planned = turn_events(&handle.event_rx).await;
             let chosen: Vec<_> = planned
                 .iter()

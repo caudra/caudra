@@ -15,9 +15,15 @@ use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
-use caudra_agent::session::control::{ControlCapabilities, SessionController, SessionRequest};
+use caudra_agent::session::control::{
+    ControlCapabilities, QueueControl, QueueItem, SessionController, SessionRequest,
+};
+use caudra_agent::session::queue::{QueueReceiver, queue};
+use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{SessionReadResources, SessionResourceSlot};
-use caudra_agent::{AgentEvent, AnswerBroker, EventSender};
+use caudra_agent::{
+    AgentEvent, AgentInput, AnswerBroker, EventSender, PromptAdmission, QueueItemId,
+};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
@@ -823,5 +829,89 @@ impl TestServer {
             .recv_timeout(FRAME_TIMEOUT)
             .expect("a message within FRAME_TIMEOUT")
             .message()
+    }
+}
+
+/// A stub agent's queue, which the test takes from as the agent would.
+pub(crate) struct AgentQueue {
+    pub(crate) queue: SessionQueue,
+    receiver: QueueReceiver,
+}
+
+impl AgentQueue {
+    pub(crate) fn detached() -> Self {
+        let (sender, receiver) = queue();
+        Self {
+            queue: SessionQueue::new(sender, Arc::default(), Arc::new(|| None)),
+            receiver,
+        }
+    }
+
+    /// Gives `handle` a queue the test takes from in place of its agent.
+    pub(crate) fn attach(handle: &mut InteractiveHandle) -> Self {
+        let attached = Self::detached();
+        handle.queue = attached.queue.clone();
+        attached
+    }
+
+    fn waiting(&self, admission: PromptAdmission) -> Vec<QueueItemId> {
+        self.queue
+            .sender()
+            .entries(|id, item, _| {
+                matches!(item, QueueItem::Message { .. } if item.admission() == admission)
+                    .then_some(id)
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    fn take(&self, admission: PromptAdmission) -> Option<(QueueItemId, AgentInput)> {
+        let id = *self.waiting(admission).first()?;
+        match self.queue.sender().remove_id(id)? {
+            QueueItem::Message { input, .. } => Some((id, *input)),
+            QueueItem::Compact { .. } => None,
+        }
+    }
+
+    /// The prompt the agent starts its next turn with.
+    pub(crate) fn next_prompt(&self) -> Option<AgentInput> {
+        self.take(PromptAdmission::Queue).map(|(_, input)| input)
+    }
+
+    /// The next prompt, which a task the server spawned may still queue.
+    pub(crate) fn awaited_prompt(&self) -> AgentInput {
+        smol::block_on(future::or(
+            async {
+                loop {
+                    if let Some(input) = self.next_prompt() {
+                        return input;
+                    }
+                    let _ = self.receiver.recv_notify().await;
+                }
+            },
+            async {
+                Timer::after(FRAME_TIMEOUT).await;
+                panic!("a prompt within FRAME_TIMEOUT");
+            },
+        ))
+    }
+
+    /// The steer the agent takes in at its next boundary.
+    pub(crate) fn next_steer(&self) -> Option<(QueueItemId, AgentInput)> {
+        self.take(PromptAdmission::Steer)
+    }
+
+    pub(crate) fn prompts(&self) -> usize {
+        self.waiting(PromptAdmission::Queue).len()
+    }
+
+    pub(crate) fn compactions(&self) -> usize {
+        self.queue
+            .sender()
+            .entries(|_, item, _| matches!(item, QueueItem::Compact { .. }))
+            .into_iter()
+            .filter(|compact| *compact)
+            .count()
     }
 }

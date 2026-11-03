@@ -335,6 +335,11 @@ impl<T> EditableQueue<T> {
         self.notify();
     }
 
+    /// Whether the receiver is gone, so nothing will ever claim an item.
+    pub fn is_closed(&self) -> bool {
+        self.notify_tx.is_disconnected()
+    }
+
     pub fn drain(&self) -> Vec<(QueueItemId, T)> {
         let mut state = lock(&self.state);
         if !state.items.is_empty() || state.delivery != QueueDelivery::Separate {

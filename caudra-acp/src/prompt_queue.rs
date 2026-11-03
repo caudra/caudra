@@ -549,8 +549,8 @@ mod tests {
     use crate::dispatch::SESSION_CANCEL;
     use crate::outbound::CANCEL_REQUEST_METHOD;
     use crate::test_support::{
-        CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, SECOND_PROMPT_ID, TestServer,
-        USER_MESSAGE_CHUNK, control_request, no_server, owed_request, web_fixture,
+        AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, SECOND_PROMPT_ID,
+        TestServer, USER_MESSAGE_CHUNK, control_request, no_server, owed_request, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_QUEUE, META_DELIVERY, META_MESSAGE_ID, META_PROMPT_ID};
@@ -853,14 +853,13 @@ mod tests {
     }
 
     /// A session running a turn, and what its agent is handed next.
-    fn running() -> (TestServer, Receiver<AgentInput>) {
+    fn running() -> (TestServer, AgentQueue) {
         let mut test = TestServer::with_session();
-        let (input_tx, inputs) = flume::unbounded();
-        test.session_mut().headless_mut().input_tx = input_tx;
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
         let sid = test.sid.clone();
         test.server
             .handle_message(prompt(PROMPT_ID, &sid, RUNNING, json!({})));
-        assert_eq!(inputs.try_recv().unwrap().message, RUNNING);
+        assert_eq!(inputs.next_prompt().unwrap().message, RUNNING);
         (test, inputs)
     }
 
@@ -938,7 +937,7 @@ mod tests {
 
         queue_all(&mut test, &[FIRST]);
 
-        assert!(inputs.is_empty(), "a queued prompt waits for the turn");
+        assert_eq!(inputs.prompts(), 0, "a queued prompt waits for the turn");
         assert_eq!(changes(&test), [[FIRST]]);
         events
             .send(turn_event(AgentEvent::Done {
@@ -948,7 +947,7 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(reply(&test, PROMPT_ID)["result"]["stopReason"], END_TURN);
-        assert_eq!(inputs.recv().unwrap().message, FIRST);
+        assert_eq!(inputs.awaited_prompt().message, FIRST);
         assert_eq!(changes(&test), [Vec::<String>::new()]);
         assert_eq!(
             owed_request(&test.session().pending),
@@ -983,7 +982,7 @@ mod tests {
                 .unwrap();
         }
         reply(&test, PROMPT_ID);
-        assert_eq!(inputs.recv().unwrap().message, FIRST);
+        assert_eq!(inputs.awaited_prompt().message, FIRST);
         let frames: Vec<Value> = std::iter::from_fn(|| {
             let message = test.awaited_message();
             (message["id"] != SECOND_PROMPT_ID).then_some(message)
@@ -1031,7 +1030,7 @@ mod tests {
 
         let failed = reply(&test, PROMPT_ID);
         assert_eq!(reply(&test, SECOND_PROMPT_ID)["error"], failed["error"]);
-        assert!(inputs.is_empty(), "no queued prompt runs after a failure");
+        assert_eq!(inputs.prompts(), 0, "no queued prompt runs after a failure");
         assert_eq!(owed_request(&test.session().pending), None);
     }
 
@@ -1245,12 +1244,11 @@ mod tests {
     #[test]
     fn a_queued_prompt_with_no_turn_running_starts_one() {
         let mut test = TestServer::with_session();
-        let (input_tx, inputs) = flume::unbounded();
-        test.session_mut().headless_mut().input_tx = input_tx;
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
 
         queue_all(&mut test, &[FIRST]);
 
-        assert_eq!(inputs.try_recv().unwrap().message, FIRST);
+        assert_eq!(inputs.next_prompt().unwrap().message, FIRST);
         assert!(changes(&test).is_empty());
         assert_eq!(
             owed_request(&test.session().pending),

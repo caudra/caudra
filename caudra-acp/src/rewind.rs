@@ -305,8 +305,8 @@ mod tests {
     use crate::outbound::{BOUNDARY_METHOD, ConnectionId};
     use crate::server::{Hosting, Incoming};
     use crate::test_support::{
-        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PDF_DATA, PDF_URI, PROMPT_ID,
-        TestServer, control_request, no_server, project_dir, state_dir, web_fixture,
+        AgentQueue, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PDF_DATA, PDF_URI,
+        PROMPT_ID, TestServer, control_request, no_server, project_dir, state_dir, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
 
@@ -654,8 +654,7 @@ mod tests {
     #[test]
     fn a_prompt_is_stored_under_the_message_id_its_client_names() {
         let mut test = TestServer::with_session();
-        let (input_tx, inputs) = flume::unbounded();
-        test.session_mut().headless_mut().input_tx = input_tx;
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
         let message = CaudraId::generate();
         let prompt = json!({
             "sessionId": test.sid,
@@ -665,6 +664,6 @@ mod tests {
 
         test.server.handle_message(request(SESSION_PROMPT, prompt));
 
-        assert_eq!(inputs.try_recv().unwrap().message_id, Some(message));
+        assert_eq!(inputs.next_prompt().unwrap().message_id, Some(message));
     }
 }
