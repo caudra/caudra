@@ -13,6 +13,7 @@ use caudra_agent::autopilot::{
     running_engagement,
 };
 use caudra_agent::permissions::AutopilotNote;
+use caudra_agent::session::persist::AutopilotWrite;
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::types::AutopilotEvent;
 use caudra_automation::event::StartedBy;
@@ -49,7 +50,6 @@ use crate::components::command::words::{LOG_ARG, MODEL_ARG, OFF_ARG, STOP_ARG};
 use crate::components::messages::markdown_code_span;
 use crate::components::status_bar::AutopilotChip;
 use crate::components::{Action, DisplayMessage, Overlay, format_elapsed};
-use crate::storage_writer::AutopilotWrite;
 
 const GOAL_COMMAND: &str = "/goal";
 const AUTOPILOT_COMMAND: &str = "/autopilot";

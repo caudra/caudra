@@ -14,6 +14,7 @@ use caudra_agent::peers::{
     ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, bound_label,
     handle_address, literal,
 };
+use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_automation::event::StartedBy;
 use caudra_config::{Feature, InboundPolicy};
@@ -41,7 +42,6 @@ use crate::components::peer_manager::{
 };
 use crate::components::{Action, DisplayMessage, DisplayRole, ExitRequest, Status};
 use crate::repaint::Dirty;
-use crate::storage_writer::StorageWriter;
 
 const UNAVAILABLE: &str = "Cross-session messaging is unavailable for this runtime";
 const REVIEW_REQUIRED: &str =
@@ -1485,7 +1485,7 @@ impl SessionRuntime {
 
     /// Starts saving what the session holds now, for the process taking it
     /// over. Peer messages stop reaching it meanwhile.
-    fn save_for_release(&mut self, writer: &StorageWriter) -> ReleaseSave {
+    fn save_for_release(&mut self, writer: &SessionWriter) -> ReleaseSave {
         self.close_peer();
         self.app.checkpoint_now();
         let saved = Arc::clone(&self.app.state.session);
@@ -2091,7 +2091,7 @@ mod tests {
         use crate::components::Action;
         use crate::load_app_session;
         use crate::sandbox::transfer;
-        use crate::storage_writer::StorageWriter;
+        use caudra_agent::session::persist::SessionWriter;
 
         const SAID: &str = "Fix the flaky build";
         const UNSAVED: &str = "an edit not yet saved";
@@ -2190,7 +2190,7 @@ mod tests {
         }
 
         /// Holds the writer on a job of its own until the sender sends.
-        fn pause(writer: &StorageWriter) -> Sender<()> {
+        fn pause(writer: &SessionWriter) -> Sender<()> {
             let (entered, on_entered) = flume::bounded(1);
             let (resume, resumed) = flume::bounded(1);
             writer.delete(CaudraId::generate(), move |_| {

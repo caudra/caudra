@@ -31,7 +31,6 @@ pub mod repaint;
 pub mod sandbox;
 mod selection;
 pub mod splash;
-mod storage_writer;
 mod theme;
 pub use theme::{BUNDLED_THEMES, DEFAULT_THEME, THEME_PAIRS};
 mod tty_query;

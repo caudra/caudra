@@ -490,13 +490,13 @@ fn set_zone(app: &mut App, zone: SelectionZone, area: Rect) {
     app.zones.push(SelectableZone { area, zone });
 }
 
-fn build_app(dir: StateDir, writer: Arc<StorageWriter>) -> App {
+fn build_app(dir: StateDir, writer: Arc<SessionWriter>) -> App {
     build_app_with_lua(dir, writer, LuaCommandReader::empty())
 }
 
 fn build_app_with_lua(
     dir: StateDir,
-    writer: Arc<StorageWriter>,
+    writer: Arc<SessionWriter>,
     lua_commands: LuaCommandReader,
 ) -> App {
     let model = test_model();
@@ -548,8 +548,8 @@ fn build_app_with_lua(
     )
 }
 
-fn test_writer(dir: StateDir) -> StorageWriter {
-    StorageWriter::new(dir, flume::unbounded().0)
+fn test_writer(dir: StateDir) -> SessionWriter {
+    SessionWriter::new(dir, flume::unbounded().0)
 }
 
 thread_local! {
@@ -615,7 +615,7 @@ fn app_with_hints() -> (App, HintWriterHandle) {
     (app, writer)
 }
 
-pub(crate) fn tempdir_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
+pub(crate) fn tempdir_app() -> (TempDir, StateDir, Arc<SessionWriter>, App) {
     let tmp = private_tempdir();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let writer = Arc::new(test_writer(dir.clone()));
@@ -6328,10 +6328,10 @@ fn usage_screen(app: &mut App) -> String {
 /// restart (`startup`) or `/sessions` does.
 fn reopen(
     mut app: App,
-    writer: Arc<StorageWriter>,
+    writer: Arc<SessionWriter>,
     dir: &StateDir,
     startup: bool,
-) -> (Arc<StorageWriter>, App) {
+) -> (Arc<SessionWriter>, App) {
     app.checkpoint_now();
     let id = app.state.session.id;
     drain_writer(app, writer);
@@ -14624,7 +14624,7 @@ fn checkpoint_persists_observations_without_using_them_as_title() {
     assert_eq!(app.state.session.title, initial_title);
 }
 
-fn drain_writer(app: App, writer: Arc<StorageWriter>) {
+fn drain_writer(app: App, writer: Arc<SessionWriter>) {
     drop(app);
     Arc::try_unwrap(writer)
         .ok()
@@ -15410,7 +15410,7 @@ fn a_session_holding_only_permission_grants_still_restores() {
 
 /// A tab the way the event loop spawns a fresh one: durable, but owed no row
 /// until it holds something.
-fn pending_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
+fn pending_app() -> (TempDir, StateDir, Arc<SessionWriter>, App) {
     let (tmp, dir, writer, mut app) = tempdir_app();
     app.conversation_permissions = ConversationPermissions::Pending;
     (tmp, dir, writer, app)
@@ -31768,7 +31768,7 @@ mod autopilot {
     use crate::components::keybindings::key as kb;
     use crate::components::status_bar::StatusBarHitTarget;
     use crate::components::{Action, DisplayMessage, DisplayRole, Overlay};
-    use crate::storage_writer::AutopilotWrite;
+    use caudra_agent::session::persist::AutopilotWrite;
 
     const AUTOPILOT: &str = "/autopilot";
     const AUTOPILOT_LOG: &str = "/autopilot log";

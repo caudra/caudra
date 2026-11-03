@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use caudra_agent::peers::PeerSession;
 use caudra_storage::account_switches::StoredAccountSwitch;
 use caudra_storage::autopilot::{
     DecisionOutcome, StoredAutopilotDecision, StoredAutopilotEngagement,
@@ -44,7 +43,8 @@ use caudra_storage::usage_ledger::{TurnUsage, UsageLedger};
 use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
 use tracing::warn;
 
-use crate::AppSession;
+use crate::StoredSession;
+use crate::peers::PeerSession;
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
@@ -142,13 +142,13 @@ enum Entry {
 /// snapshot takes over the waiters of the one it replaces: it is causally
 /// later, so its commit is what makes their state durable.
 struct QueuedSave {
-    session: Arc<AppSession>,
+    session: Arc<StoredSession>,
     waiters: Vec<SaveCallback>,
     queued: Instant,
 }
 
 impl Entry {
-    fn save(session: Arc<AppSession>, waiter: Option<SaveCallback>) -> Self {
+    fn save(session: Arc<StoredSession>, waiter: Option<SaveCallback>) -> Self {
         Self::Save(QueuedSave {
             session,
             waiters: waiter.into_iter().collect(),
@@ -213,7 +213,7 @@ pub enum AutopilotWrite {
     Ended(StoredAutopilotEngagement),
 }
 
-pub struct StorageWriter {
+pub struct SessionWriter {
     pending: Pending,
     seeded_cursors: SeededCursors,
     wake: Arc<flume::Sender<()>>,
@@ -230,11 +230,11 @@ pub struct StorageWriter {
     thread: JoinHandle<()>,
     generation: Arc<AtomicU64>,
     permission_mutations: flume::Sender<PermissionWrite>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     failing_save_sync: Mutex<Option<SessionError>>,
 }
 
-impl StorageWriter {
+impl SessionWriter {
     pub fn new(dir: StateDir, warn_tx: flume::Sender<String>) -> Self {
         let pending: Pending = Arc::default();
         let seeded_cursors: SeededCursors = Arc::default();
@@ -315,15 +315,15 @@ impl StorageWriter {
             thread,
             generation,
             permission_mutations,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             failing_save_sync: Mutex::default(),
         }
     }
 
     /// Makes the next `save_sync` fail with `error` without touching storage,
     /// as a locked database would.
-    #[cfg(test)]
-    pub(crate) fn fail_next_save_sync(&self, error: SessionError) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_save_sync(&self, error: SessionError) {
         *self
             .failing_save_sync
             .lock()
@@ -459,7 +459,7 @@ impl StorageWriter {
         }
     }
 
-    pub fn send(&self, session: Arc<AppSession>) {
+    pub fn send(&self, session: Arc<StoredSession>) {
         self.enqueue(session.id, Entry::save(session, None));
     }
 
@@ -473,7 +473,7 @@ impl StorageWriter {
             .insert(cursor.session_id(), cursor);
     }
 
-    pub fn save_sync(&self, session: Arc<AppSession>) -> Result<(), SessionError> {
+    pub fn save_sync(&self, session: Arc<StoredSession>) -> Result<(), SessionError> {
         self.save_acked(session)
             .recv()
             .unwrap_or_else(|_| Err(writer_gone()))
@@ -482,9 +482,9 @@ impl StorageWriter {
     /// Queues `session` here, so it keeps its place among this caller's
     /// saves, and hands back what its commit reports for someone else to
     /// wait on.
-    pub fn save_acked(&self, session: Arc<AppSession>) -> SaveAcknowledgment {
+    pub fn save_acked(&self, session: Arc<StoredSession>) -> SaveAcknowledgment {
         let (done_tx, done_rx) = flume::bounded(1);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(error) = self
             .failing_save_sync
             .lock()
@@ -500,7 +500,7 @@ impl StorageWriter {
 
     pub fn save_sync_timeout(
         &self,
-        session: Arc<AppSession>,
+        session: Arc<StoredSession>,
         timeout: Duration,
     ) -> Result<(), SessionError> {
         self.save_answered(session)
@@ -512,7 +512,7 @@ impl StorageWriter {
     /// receiver once written.
     pub fn save_answered(
         &self,
-        session: Arc<AppSession>,
+        session: Arc<StoredSession>,
     ) -> flume::Receiver<Result<(), SessionError>> {
         let (done_tx, done_rx) = flume::bounded(1);
         self.enqueue(session.id, Entry::save(session, Some(done_tx)));
@@ -1025,8 +1025,8 @@ impl Writer {
     /// save of the session row each one references was queued ahead of it, so
     /// that save is among the snapshots this pass writes before them.
     /// Autopilot's and the goal log's changes leave their queues only once
-    /// written, for [`StorageWriter::unwritten_autopilot`] and
-    /// [`StorageWriter::unwritten_goal_log`].
+    /// written, for [`SessionWriter::unwritten_autopilot`] and
+    /// [`SessionWriter::unwritten_goal_log`].
     fn drain(&mut self, pending: &Pending, tabs: &PendingWorkspaceTabs, usage: &PendingUsage) {
         let request = tabs.lock().unwrap_or_else(|e| e.into_inner()).take();
         let autopilot_writes = snapshot(&self.autopilot_writes);
@@ -1128,7 +1128,7 @@ impl Writer {
     /// of a resumed session finds no cursor and falls back to rewriting every
     /// payload the session holds. A cursor kept from an earlier lineage gives
     /// way: another process may have saved the session after this one let go.
-    fn adopt_seeded_cursor(&mut self, session: &AppSession) {
+    fn adopt_seeded_cursor(&mut self, session: &StoredSession) {
         if self
             .cursors
             .get(&session.id)
@@ -1150,7 +1150,7 @@ impl Writer {
     }
 
     #[cfg(test)]
-    fn write(&mut self, session: &AppSession) -> Result<(), SessionError> {
+    fn write(&mut self, session: &StoredSession) -> Result<(), SessionError> {
         self.write_with_usage(session, &mut Vec::new())
     }
 
@@ -1158,7 +1158,7 @@ impl Writer {
     /// only once that commit carried them.
     fn write_with_usage(
         &mut self,
-        session: &AppSession,
+        session: &StoredSession,
         usage: &mut Vec<QueuedUsage>,
     ) -> Result<(), SessionError> {
         self.adopt_seeded_cursor(session);
@@ -1236,7 +1236,7 @@ impl Writer {
             .get(&id)
             .map(SessionCursor::write_version)
             .max(stored);
-        match AppSession::delete_for_recreation(id, &self.dir, expected) {
+        match StoredSession::delete_for_recreation(id, &self.dir, expected) {
             Ok(version) => (Ok(()), Some(version)),
             Err(SessionError::Storage(StorageError::NotFound(_))) => (Ok(()), None),
             Err(error) => (Err(error), None),
@@ -1399,6 +1399,7 @@ fn retryable(error: &SessionError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caudra_providers::{Message, expand_message};
     use caudra_storage::autopilot::AutopilotEnd;
     use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredDecisionOutcome};
     use caudra_storage::goal_log::{
@@ -1478,6 +1479,12 @@ mod tests {
     const ENGINE_SUMMARY: &str = "3 notes ranked";
     const ENGINE_TOOL_ID: &str = "toolu_1";
 
+    fn push_history_message(session: &mut StoredSession, message: Message) {
+        for item in expand_message(&message, session.messages().last().map(|item| item.id)) {
+            session.push_message(item);
+        }
+    }
+
     fn conversation_permission() -> PermissionRuleRecord {
         PermissionRuleRecord::conversation(StructuredPermissionRule {
             subject: PermissionSubject::Native {
@@ -1498,8 +1505,8 @@ mod tests {
     fn permission_lane_survives_snapshot_coalescing_and_acknowledges_durability() {
         let (_temp, dir) = state_dir();
         let (writer, _warnings) = writer(&dir);
-        let mut session = AppSession::new(MODEL, CWD);
-        crate::push_history_message(&mut session, user_message(0));
+        let mut session = StoredSession::new(MODEL, CWD);
+        push_history_message(&mut session, user_message(0));
         writer.save_sync(Arc::new(session.clone())).unwrap();
         let database = SessionDatabase::open_state(&dir).unwrap();
         let owner = PermissionOwner::Conversation(session.id);
@@ -1524,9 +1531,9 @@ mod tests {
         let release = pause_writer(&writer);
         let first_result = writer.submit_permission_mutation(first.clone()).unwrap();
         let second_result = writer.submit_permission_mutation(second).unwrap();
-        crate::push_history_message(&mut session, user_message(1));
+        push_history_message(&mut session, user_message(1));
         writer.send(Arc::new(session.clone()));
-        crate::push_history_message(&mut session, user_message(2));
+        push_history_message(&mut session, user_message(2));
         writer.send(Arc::new(session.clone()));
         release.send(()).unwrap();
         let receipt = first_result.recv_timeout(DRAIN_TIMEOUT).unwrap().unwrap();
@@ -1539,12 +1546,12 @@ mod tests {
             Some(receipt)
         );
         writer.save_sync(Arc::new(session.clone())).unwrap();
-        let loaded: AppSession = database.load(session.id).unwrap();
+        let loaded: StoredSession = database.load(session.id).unwrap();
         assert_eq!(message_texts(&loaded), message_texts(&session));
         assert_eq!(loaded.meta.structured_permission_rules, vec![original]);
-        crate::push_history_message(&mut session, user_message(3));
+        push_history_message(&mut session, user_message(3));
         writer.save_sync(Arc::new(session.clone())).unwrap();
-        let loaded: AppSession = database.load(session.id).unwrap();
+        let loaded: StoredSession = database.load(session.id).unwrap();
         assert_eq!(loaded.meta.structured_permission_rules.len(), 1);
         assert_eq!(message_texts(&loaded), message_texts(&session));
         writer.shutdown_checked(DRAIN_TIMEOUT).unwrap();
@@ -1554,7 +1561,7 @@ mod tests {
     fn permission_lane_is_bounded_and_lost_ack_is_queryable() {
         let (_temp, dir) = state_dir();
         let (writer, _warnings) = writer(&dir);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         writer.save_sync(Arc::clone(&session)).unwrap();
         let database = SessionDatabase::open_state(&dir).unwrap();
         let owner = PermissionOwner::Conversation(session.id);
@@ -1600,7 +1607,7 @@ mod tests {
     fn permission_coordinator_does_not_keep_a_shutdown_writer_alive() {
         let (_temp, dir) = state_dir();
         let (writer, _warnings) = writer(&dir);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         writer.save_sync(Arc::clone(&session)).unwrap();
         let coordinator = writer.permission_mutation_writer();
         let database = SessionDatabase::open_state(&dir).unwrap();
@@ -1632,7 +1639,7 @@ mod tests {
         let (_temp, dir) = state_dir();
         let (warnings, _warnings) = flume::unbounded();
         let mut writer = bare_writer(&dir, warnings);
-        let session = AppSession::new(MODEL, CWD);
+        let session = StoredSession::new(MODEL, CWD);
         writer.write(&session).unwrap();
         let database = SessionDatabase::open_state(&dir).unwrap();
         let owner = PermissionOwner::Conversation(session.id);
@@ -1691,7 +1698,7 @@ mod tests {
     fn historical_permission_acknowledgment_does_not_recreate_a_deleted_session() {
         let (_temp, dir) = state_dir();
         let (writer, _warnings) = writer(&dir);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         writer.save_sync(Arc::clone(&session)).unwrap();
         let database = SessionDatabase::open_state(&dir).unwrap();
         let owner = PermissionOwner::Conversation(session.id);
@@ -1731,8 +1738,8 @@ mod tests {
     fn permission_revocation_survives_writer_delete_and_stale_recreation() {
         let (_temp, dir) = state_dir();
         let (writer, _warnings) = writer(&dir);
-        let mut session = AppSession::new(MODEL, CWD);
-        crate::push_history_message(&mut session, user_message(0));
+        let mut session = StoredSession::new(MODEL, CWD);
+        push_history_message(&mut session, user_message(0));
         writer.save_sync(Arc::new(session.clone())).unwrap();
         let database = SessionDatabase::open_state(&dir).unwrap();
         let owner = PermissionOwner::Conversation(session.id);
@@ -1773,14 +1780,14 @@ mod tests {
             .unwrap();
         let revoked = database.permission_snapshot(owner.clone()).unwrap();
         writer.delete_sync(session.id).unwrap();
-        crate::push_history_message(&mut session, user_message(1));
+        push_history_message(&mut session, user_message(1));
         writer.save_sync(Arc::new(session.clone())).unwrap();
         let current = database.permission_snapshot(owner).unwrap();
         assert_eq!(current.records, revoked.records);
         assert!(current.records.iter().all(|record| !record.is_active()));
         assert_ne!(current.revision.lineage, revoked.revision.lineage);
         assert!(current.revision.generation > revoked.revision.generation);
-        let loaded: AppSession = database.load(session.id).unwrap();
+        let loaded: StoredSession = database.load(session.id).unwrap();
         assert_eq!(message_texts(&loaded), message_texts(&session));
         writer.shutdown_checked(DRAIN_TIMEOUT).unwrap();
     }
@@ -1820,12 +1827,12 @@ mod tests {
         }
     }
 
-    fn writer(dir: &StateDir) -> (StorageWriter, flume::Receiver<String>) {
+    fn writer(dir: &StateDir) -> (SessionWriter, flume::Receiver<String>) {
         let (warn_tx, warn_rx) = flume::unbounded();
-        (StorageWriter::new(dir.clone(), warn_tx), warn_rx)
+        (SessionWriter::new(dir.clone(), warn_tx), warn_rx)
     }
 
-    fn message_texts(session: &AppSession) -> Vec<String> {
+    fn message_texts(session: &StoredSession) -> Vec<String> {
         caudra_providers::project_messages(session.messages())
             .unwrap()
             .iter()
@@ -1845,7 +1852,7 @@ mod tests {
         std::fs::create_dir(dir.path().join(SESSIONS_DB_FILE)).unwrap();
     }
 
-    fn pause_writer(writer: &StorageWriter) -> flume::Sender<()> {
+    fn pause_writer(writer: &SessionWriter) -> flume::Sender<()> {
         let (entered_tx, entered_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         writer.delete(CaudraId::generate(), move |result| {
@@ -1870,7 +1877,7 @@ mod tests {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
         let release = pause_writer(&writer);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         let id = session.id;
 
         let error = writer
@@ -1884,7 +1891,7 @@ mod tests {
         ));
         release.send(()).unwrap();
         writer.shutdown_checked(DRAIN_TIMEOUT).unwrap();
-        assert!(AppSession::load(id, &dir).is_ok());
+        assert!(StoredSession::load(id, &dir).is_ok());
     }
 
     #[test]
@@ -1892,7 +1899,7 @@ mod tests {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
         let release = pause_writer(&writer);
-        let mut session = AppSession::new(MODEL, CWD);
+        let mut session = StoredSession::new(MODEL, CWD);
         let id = session.id;
         let first = writer.save_acked(Arc::new(session.clone()));
         session.set_title(TITLE.into());
@@ -1902,7 +1909,7 @@ mod tests {
         release.send(()).unwrap();
         first.recv_timeout(DRAIN_TIMEOUT).unwrap().unwrap();
         writer.shutdown_checked(DRAIN_TIMEOUT).unwrap();
-        assert_eq!(AppSession::load(id, &dir).unwrap().title, TITLE);
+        assert_eq!(StoredSession::load(id, &dir).unwrap().title, TITLE);
     }
 
     #[test_case(false; "legacy_save")]
@@ -1914,7 +1921,7 @@ mod tests {
         let (wake, wake_rx) = flume::bounded(1);
         drop(wake_rx);
         writer.wake = Arc::new(wake);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
 
         let error = if timed {
             writer.save_sync_timeout(session, DRAIN_TIMEOUT)
@@ -1964,7 +1971,7 @@ mod tests {
         let (_tmp, dir) = state_dir();
         block_session_database(&dir);
         let (writer, _warn_rx) = writer(&dir);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         let pending = Arc::clone(&writer.pending);
         let (done_tx, done_rx) = flume::bounded(1);
         let entry = Entry::save(Arc::clone(&session), synchronous.then_some(done_tx));
@@ -2064,7 +2071,7 @@ mod tests {
         let release = pause_writer(&writer);
         let pending = Arc::clone(&writer.pending);
         let tabs = Arc::clone(&writer.workspace_tabs);
-        let session = Arc::new(AppSession::new(MODEL, &cwd.to_string_lossy()));
+        let session = Arc::new(StoredSession::new(MODEL, &cwd.to_string_lossy()));
         let id = session.id;
         let (save_tx, save_rx) = flume::bounded(1);
         let (delete_tx, delete_rx) = flume::bounded(1);
@@ -2087,7 +2094,7 @@ mod tests {
 
         save_rx.recv_timeout(DRAIN_TIMEOUT).unwrap().unwrap();
         delete_rx.recv_timeout(DRAIN_TIMEOUT).unwrap().unwrap();
-        assert!(AppSession::load(id, &dir).is_ok());
+        assert!(StoredSession::load(id, &dir).is_ok());
         assert_eq!(
             caudra_storage::state::read_workspace_tabs(&dir, &cwd).unwrap(),
             Some(expected_tabs)
@@ -2105,7 +2112,7 @@ mod tests {
     fn a_completed_change_is_never_older_than_the_generation_it_reports() {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let session = AppSession::new(MODEL, CWD);
+        let session = StoredSession::new(MODEL, CWD);
         let id = session.id;
         let empty = writer.generation();
 
@@ -2129,7 +2136,7 @@ mod tests {
         let before = writer.generation();
 
         writer
-            .save_sync(Arc::new(AppSession::new(MODEL, CWD)))
+            .save_sync(Arc::new(StoredSession::new(MODEL, CWD)))
             .unwrap_err();
 
         assert_eq!(writer.generation(), before, "{GENERATION_RAN_AHEAD}");
@@ -2141,8 +2148,8 @@ mod tests {
     fn shutdown_drains_newest_snapshot_of_every_session() {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let a = AppSession::new("test-model", "/tmp/a");
-        let mut b = AppSession::new("test-model", "/tmp/b");
+        let a = StoredSession::new("test-model", "/tmp/a");
+        let mut b = StoredSession::new("test-model", "/tmp/b");
         let (a_id, b_id) = (a.id, b.id);
         writer.send(Arc::new(a));
         writer.send(Arc::new(b.clone()));
@@ -2150,8 +2157,8 @@ mod tests {
         writer.send(Arc::new(b));
         writer.shutdown(DRAIN_TIMEOUT);
 
-        assert!(AppSession::load(a_id, &dir).is_ok());
-        assert_eq!(AppSession::load(b_id, &dir).unwrap().title, "renamed");
+        assert!(StoredSession::load(a_id, &dir).is_ok());
+        assert_eq!(StoredSession::load(b_id, &dir).unwrap().title, "renamed");
     }
 
     fn decision(seq: u64) -> StoredAutopilotDecision {
@@ -2198,7 +2205,7 @@ mod tests {
     fn autopilot_decisions_are_logged_in_order(saved: bool) {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let session = AppSession::new(MODEL, CWD);
+        let session = StoredSession::new(MODEL, CWD);
         let id = session.id;
         if saved {
             writer.send(Arc::new(session));
@@ -2223,7 +2230,7 @@ mod tests {
     fn the_autopilot_log_is_written_in_the_order_it_was_queued() {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let session = AppSession::new(MODEL, CWD);
+        let session = StoredSession::new(MODEL, CWD);
         let id = session.id;
         let answered = DecisionOutcome::Answered {
             answer: HUMAN_ANSWER.into(),
@@ -2296,7 +2303,7 @@ mod tests {
     fn the_goal_log_is_written_in_the_order_it_was_queued() {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let session = AppSession::new(MODEL, CWD);
+        let session = StoredSession::new(MODEL, CWD);
         let id = session.id;
         writer.send(Arc::new(session));
         for write in [
@@ -2340,7 +2347,7 @@ mod tests {
     fn engine_decisions_are_logged_in_order(saved: bool) {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let session = AppSession::new(MODEL, CWD);
+        let session = StoredSession::new(MODEL, CWD);
         let id = session.id;
         if saved {
             writer.send(Arc::new(session));
@@ -2366,7 +2373,7 @@ mod tests {
     fn delete_discards_pending_snapshot() {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let session = AppSession::new("test-model", "/tmp/c");
+        let session = StoredSession::new("test-model", "/tmp/c");
         let id = session.id;
         writer.send(Arc::new(session));
         let (done_tx, done_rx) = flume::bounded(1);
@@ -2376,7 +2383,7 @@ mod tests {
         writer.shutdown(DRAIN_TIMEOUT);
 
         assert!(done_rx.recv().unwrap().is_ok());
-        assert!(AppSession::load(id, &dir).is_err());
+        assert!(StoredSession::load(id, &dir).is_err());
     }
 
     #[test]
@@ -2386,9 +2393,9 @@ mod tests {
         fs::create_dir(&workspace).unwrap();
         let cwd = workspace.to_string_lossy();
         let (writer, _warn_rx) = writer(&dir);
-        let kept = Arc::new(AppSession::new(MODEL, &cwd));
-        let deleted = Arc::new(AppSession::new(MODEL, &cwd));
-        let unsaved = AppSession::new(MODEL, &cwd);
+        let kept = Arc::new(StoredSession::new(MODEL, &cwd));
+        let deleted = Arc::new(StoredSession::new(MODEL, &cwd));
+        let unsaved = StoredSession::new(MODEL, &cwd);
         let (kept_id, deleted_id, unsaved_id) = (kept.id, deleted.id, unsaved.id);
 
         writer.save_sync(Arc::clone(&deleted)).unwrap();
@@ -2426,12 +2433,12 @@ mod tests {
             fs::create_dir(&cwd).unwrap();
         }
         let (writer, warn_rx) = writer(&dir);
-        let kept = Arc::new(AppSession::new(MODEL, &cwd.to_string_lossy()));
+        let kept = Arc::new(StoredSession::new(MODEL, &cwd.to_string_lossy()));
         let kept_id = kept.id;
         writer.save_sync(kept).unwrap();
         let mut open = vec![kept_id];
         for path in [cwd.join(OTHER_WORKSPACE), destination.clone()] {
-            let session = Arc::new(AppSession::new(MODEL, &path.to_string_lossy()));
+            let session = Arc::new(StoredSession::new(MODEL, &path.to_string_lossy()));
             open.push(session.id);
             writer.save_sync(session).unwrap();
         }
@@ -2475,7 +2482,7 @@ mod tests {
         fs::write(&parent, []).unwrap();
         let stored_cwd = parent.join(OTHER_WORKSPACE);
         let (writer, warn_rx) = writer(&dir);
-        let session = Arc::new(AppSession::new(MODEL, &stored_cwd.to_string_lossy()));
+        let session = Arc::new(StoredSession::new(MODEL, &stored_cwd.to_string_lossy()));
         writer.save_sync(session).unwrap();
         writer.persist_workspace_tabs(cwd.clone(), WorkspaceTabs::default());
 
@@ -2604,7 +2611,7 @@ mod tests {
         let (_tmp, dir) = state_dir();
         let (warn_tx, _warn_rx) = flume::unbounded();
         let mut writer = bare_writer(&dir, warn_tx);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         let pending: Pending = Arc::default();
         lock(&pending).insert(session.id, Entry::save(Arc::clone(&session), None));
         let turns = vec![queued_spend(Some(1.0), 0), queued_spend(second_cost, 0)];
@@ -2635,7 +2642,7 @@ mod tests {
         block_session_database(&dir);
         let (warn_tx, _warn_rx) = flume::unbounded();
         let mut writer = bare_writer(&dir, warn_tx);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         let pending: Pending = Arc::default();
         lock(&pending).insert(session.id, Entry::save(Arc::clone(&session), None));
         let turns = vec![queued_spend(Some(1.0), 0), queued_spend(Some(2.0), 0)];
@@ -2739,7 +2746,7 @@ mod tests {
         ));
         if write_failure {
             writer
-                .save_sync(Arc::new(AppSession::new(MODEL, CWD)))
+                .save_sync(Arc::new(StoredSession::new(MODEL, CWD)))
                 .unwrap();
         }
 
@@ -2754,7 +2761,7 @@ mod tests {
     fn queued_usage_is_drained_before_relocation_and_merged_once() {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         writer.save_sync(Arc::clone(&session)).unwrap();
         let release = pause_writer(&writer);
         writer.record_usage(spend(MODEL, Some(1.0)));
@@ -2784,7 +2791,7 @@ mod tests {
         assert_eq!(result.sessions_moved, 1);
         assert!(result.project_usage.unwrap().buckets_moved > 0);
         assert_eq!(
-            AppSession::load(session.id, &dir).unwrap().cwd,
+            StoredSession::load(session.id, &dir).unwrap().cwd,
             RELOCATION_DESTINATION
         );
         assert!(
@@ -2828,8 +2835,8 @@ mod tests {
     fn deleting_a_session_leaves_its_recorded_spend_behind() {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let mut session = AppSession::new(MODEL, CWD);
-        crate::push_history_message(&mut session, user_message(0));
+        let mut session = StoredSession::new(MODEL, CWD);
+        push_history_message(&mut session, user_message(0));
         let id = session.id;
         writer.save_sync(Arc::new(session)).unwrap();
         writer.record_usage(spend(MODEL, Some(9.0)));
@@ -2838,7 +2845,7 @@ mod tests {
         writer.delete_sync(id).unwrap();
         writer.shutdown(DRAIN_TIMEOUT);
 
-        assert!(AppSession::load(id, &dir).is_err());
+        assert!(StoredSession::load(id, &dir).is_err());
         let rows = UsageLedger::open(&dir).unwrap().buckets(None).unwrap();
         assert_eq!(rows.len(), 1, "{SPEND_OUTLIVES}");
         assert_eq!(rows[0].cost, 10.0, "{SPEND_OUTLIVES}");
@@ -2849,8 +2856,8 @@ mod tests {
     fn synchronous_save_is_visible_before_it_returns(timed: bool) {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
-        let mut session = AppSession::new(MODEL, CWD);
-        crate::push_history_message(&mut session, user_message(0));
+        let mut session = StoredSession::new(MODEL, CWD);
+        push_history_message(&mut session, user_message(0));
         let id = session.id;
 
         if timed {
@@ -2860,14 +2867,14 @@ mod tests {
         }
         .unwrap();
 
-        assert!(AppSession::load(id, &dir).is_ok());
+        assert!(StoredSession::load(id, &dir).is_ok());
         writer.shutdown(DRAIN_TIMEOUT);
     }
 
     #[test]
     fn newer_save_resolves_superseded_delete_callback_once() {
         let pending: Pending = Arc::default();
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         let id = session.id;
         let (done_tx, done_rx) = flume::unbounded();
         let callback = move |result| {
@@ -2888,7 +2895,7 @@ mod tests {
     #[test]
     fn save_sync_and_delete_interleaving_resolves_each_superseded_callback() {
         let pending: Pending = Arc::default();
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         let id = session.id;
         let (save_tx, save_rx) = flume::bounded(1);
         let (delete_tx, delete_rx) = flume::bounded(1);
@@ -2931,23 +2938,23 @@ mod tests {
     #[test]
     fn reopened_log_rewrites_diverged_file_instead_of_appending() {
         let (_tmp, dir) = state_dir();
-        let mut session = AppSession::new(MODEL, CWD);
+        let mut session = StoredSession::new(MODEL, CWD);
         let id = session.id;
         for i in 0..5 {
-            crate::push_history_message(&mut session, user_message(i));
+            push_history_message(&mut session, user_message(i));
         }
         let (first, _first_warn_rx) = writer(&dir);
         first.send(Arc::new(session.clone()));
         first.shutdown(DRAIN_TIMEOUT);
 
         session.truncate_messages(2);
-        crate::push_history_message(
+        push_history_message(
             &mut session,
             caudra_providers::Message::user(RESUMED_MSG.into()),
         );
         session.insert_tool_output(
             TOOL_ID.into(),
-            caudra_agent::ToolOutput::Plain(TOOL_TEXT.to_string().into()),
+            crate::ToolOutput::Plain(TOOL_TEXT.to_string().into()),
         );
         session.set_title(TITLE.into());
 
@@ -2955,14 +2962,14 @@ mod tests {
         second.send(Arc::new(session.clone()));
         second.shutdown(DRAIN_TIMEOUT);
 
-        let loaded = AppSession::load(id, &dir).unwrap();
+        let loaded = StoredSession::load(id, &dir).unwrap();
         assert_eq!(
             message_texts(&loaded),
             [msg_text(0), msg_text(1), RESUMED_MSG.to_string()]
         );
         assert_eq!(loaded.title, TITLE);
         match loaded.tool_outputs().get(TOOL_ID).map(Arc::as_ref) {
-            Some(caudra_agent::ToolOutput::Plain(out)) => assert_eq!(out.text, TOOL_TEXT),
+            Some(crate::ToolOutput::Plain(out)) => assert_eq!(out.text, TOOL_TEXT),
             other => panic!("tool output lost: {other:?}"),
         }
         assert!(second_warn_rx.is_empty());
@@ -2975,7 +2982,7 @@ mod tests {
         let (_tmp, dir) = state_dir();
         block_session_database(&dir);
         let (writer, warn_rx) = writer(&dir);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         let id = session.id;
 
         writer.send(Arc::clone(&session));
@@ -2999,7 +3006,7 @@ mod tests {
         writer.shutdown(DRAIN_TIMEOUT);
 
         assert!(warn_rx.is_empty());
-        assert!(AppSession::load(id, &dir).is_ok());
+        assert!(StoredSession::load(id, &dir).is_ok());
     }
 
     /// A save enqueued after a delete must win: clear a draft and retype it
@@ -3009,19 +3016,19 @@ mod tests {
     fn save_enqueued_after_delete_survives() {
         let (_tmp, dir) = state_dir();
         let (writer, warn_rx) = writer(&dir);
-        let mut session = AppSession::new(MODEL, CWD);
+        let mut session = StoredSession::new(MODEL, CWD);
         let id = session.id;
-        crate::push_history_message(&mut session, user_message(0));
+        push_history_message(&mut session, user_message(0));
         writer.send(Arc::new(session.clone()));
         writer.delete(id, |_| {});
-        crate::push_history_message(
+        push_history_message(
             &mut session,
             caudra_providers::Message::user(RESUMED_MSG.into()),
         );
         writer.send(Arc::new(session));
         writer.shutdown(DRAIN_TIMEOUT);
 
-        let loaded = AppSession::load(id, &dir).unwrap_or_else(|error| {
+        let loaded = StoredSession::load(id, &dir).unwrap_or_else(|error| {
             panic!(
                 "recreated session missing: {error}; warnings: {:?}",
                 warn_rx.try_iter().collect::<Vec<_>>()
@@ -3043,7 +3050,7 @@ mod tests {
         let (_tmp, dir) = state_dir();
         block_session_database(&dir);
         let (writer, warn_rx) = writer(&dir);
-        let session = Arc::new(AppSession::new(MODEL, CWD));
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
         let id = session.id;
 
         writer.send(session);
@@ -3057,7 +3064,7 @@ mod tests {
             writer.shutdown(DRAIN_TIMEOUT);
         }
 
-        assert!(AppSession::load(id, &dir).is_ok());
+        assert!(StoredSession::load(id, &dir).is_ok());
         assert_eq!(warn_rx.recv_timeout(DRAIN_TIMEOUT).unwrap(), SAVE_RECOVERED);
     }
 
@@ -3066,10 +3073,10 @@ mod tests {
         let (_tmp, dir) = state_dir();
         let (warn_tx, _warn_rx) = flume::unbounded();
         let mut writer = bare_writer(&dir, warn_tx);
-        let mut stale = AppSession::new(MODEL, CWD);
+        let mut stale = StoredSession::new(MODEL, CWD);
         let id = stale.id;
         writer.write(&stale).unwrap();
-        let mut external = AppSession::load(id, &dir).unwrap();
+        let mut external = StoredSession::load(id, &dir).unwrap();
         external.set_title("external".into());
         external.save(&dir).unwrap();
         stale.set_title("stale".into());
@@ -3086,7 +3093,7 @@ mod tests {
     #[test]
     fn queued_resumed_snapshot_adopts_the_writers_own_commit() {
         let (_tmp, dir) = state_dir();
-        let mut stored = AppSession::new(MODEL, CWD);
+        let mut stored = StoredSession::new(MODEL, CWD);
         stored.save(&dir).unwrap();
         let first = stored.clone();
         let mut queued = stored.clone();
@@ -3097,17 +3104,20 @@ mod tests {
         writer.write(&first).unwrap();
         writer.write(&queued).unwrap();
 
-        assert_eq!(AppSession::load(stored.id, &dir).unwrap().title, "queued");
+        assert_eq!(
+            StoredSession::load(stored.id, &dir).unwrap().title,
+            "queued"
+        );
         assert!(warn_rx.is_empty());
     }
 
     #[test]
     fn queued_snapshot_never_adopts_an_unrelated_lineage() {
         let (_tmp, dir) = state_dir();
-        let mut stored = AppSession::new(MODEL, CWD);
+        let mut stored = StoredSession::new(MODEL, CWD);
         stored.save(&dir).unwrap();
-        let first = AppSession::load(stored.id, &dir).unwrap();
-        let mut unrelated = AppSession::load(stored.id, &dir).unwrap();
+        let first = StoredSession::load(stored.id, &dir).unwrap();
+        let mut unrelated = StoredSession::load(stored.id, &dir).unwrap();
         unrelated.set_title("unrelated stale".into());
         let (warn_tx, _warn_rx) = flume::unbounded();
         let mut writer = bare_writer(&dir, warn_tx);
@@ -3118,7 +3128,7 @@ mod tests {
             Err(SessionError::ConcurrentSessionWriter { .. })
         ));
         assert_ne!(
-            AppSession::load(stored.id, &dir).unwrap().title,
+            StoredSession::load(stored.id, &dir).unwrap().title,
             unrelated.title
         );
     }
@@ -3126,9 +3136,9 @@ mod tests {
     /// Writes a session, then advances its stored version from outside this
     /// writer, as another Caudra does once this one has released the session.
     fn released_and_advanced_elsewhere(writer: &mut Writer, dir: &StateDir) -> CaudraId {
-        let released = AppSession::new(MODEL, CWD);
+        let released = StoredSession::new(MODEL, CWD);
         writer.write(&released).unwrap();
-        let mut elsewhere = AppSession::load(released.id, dir).unwrap();
+        let mut elsewhere = StoredSession::load(released.id, dir).unwrap();
         elsewhere.set_title(ELSEWHERE_TITLE.into());
         elsewhere.save(dir).unwrap();
         released.id
@@ -3144,7 +3154,7 @@ mod tests {
         let (warn_tx, _warn_rx) = flume::unbounded();
         let mut writer = bare_writer(&dir, warn_tx);
         let id = released_and_advanced_elsewhere(&mut writer, &dir);
-        let (mut reopened, cursor) = crate::open_app_session_with_cursor(id, &dir).unwrap();
+        let (mut reopened, cursor) = crate::open_stored_session_with_cursor(id, &dir).unwrap();
         let loaded_version = cursor.write_version();
         if seeded {
             writer.seeded_cursors.lock().unwrap().insert(id, cursor);
@@ -3153,7 +3163,7 @@ mod tests {
 
         writer.write(&reopened).unwrap();
 
-        assert_eq!(AppSession::load(id, &dir).unwrap().title, REOPENED_TITLE);
+        assert_eq!(StoredSession::load(id, &dir).unwrap().title, REOPENED_TITLE);
         assert_eq!(writer.cursors[&id].write_version(), loaded_version + 1);
         assert!(writer.cursors[&id].shares_lineage(&reopened));
         assert!(writer.seeded_cursors.lock().unwrap().is_empty());
@@ -3170,7 +3180,7 @@ mod tests {
 
         result.unwrap();
         assert!(recreation.is_some());
-        assert!(AppSession::load(id, &dir).is_err());
+        assert!(StoredSession::load(id, &dir).is_err());
     }
 
     /// `journal_size_limit` leaves the file at the retention limit, so a latch
@@ -3240,9 +3250,9 @@ mod tests {
     fn session_recreated_after_delete_is_written_in_full() {
         let (_tmp, dir) = state_dir();
         let (writer, warn_rx) = writer(&dir);
-        let mut session = AppSession::new(MODEL, CWD);
+        let mut session = StoredSession::new(MODEL, CWD);
         let id = session.id;
-        crate::push_history_message(&mut session, user_message(0));
+        push_history_message(&mut session, user_message(0));
         writer.send(Arc::new(session.clone()));
 
         let (done_tx, done_rx) = flume::bounded(1);
@@ -3250,16 +3260,16 @@ mod tests {
             let _ = done_tx.send(res);
         });
         done_rx.recv_timeout(DRAIN_TIMEOUT).unwrap().unwrap();
-        assert!(AppSession::load(id, &dir).is_err());
+        assert!(StoredSession::load(id, &dir).is_err());
 
-        crate::push_history_message(
+        push_history_message(
             &mut session,
             caudra_providers::Message::user(RESUMED_MSG.into()),
         );
         writer.send(Arc::new(session));
         writer.shutdown(DRAIN_TIMEOUT);
 
-        let loaded = AppSession::load(id, &dir).unwrap();
+        let loaded = StoredSession::load(id, &dir).unwrap();
         assert_eq!(
             message_texts(&loaded),
             [msg_text(0), RESUMED_MSG.to_string()]

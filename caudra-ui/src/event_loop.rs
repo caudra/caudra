@@ -34,6 +34,7 @@ use linked::{TabLink, TabRequest};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
+use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
@@ -157,7 +158,6 @@ use crate::{
 use crate::{load_app_session, open_app_session_with_cursor_reporting};
 
 use crate::pane_signals::PaneSignals;
-use crate::storage_writer::StorageWriter;
 use crate::terminal;
 use caudra_terminal_host::orca::HostRequest;
 use caudra_terminal_host::reporter::ReporterHandle;
@@ -1368,7 +1368,7 @@ struct SpawnCtx {
     mcp_config_errors: McpConfigErrors,
     model_slot: Arc<ArcSwap<ModelSlot>>,
     available_models: Arc<ArcSwapOption<Vec<String>>>,
-    storage_writer: Arc<StorageWriter>,
+    storage_writer: Arc<SessionWriter>,
     model_policy: Arc<ModelPolicy>,
     prompt_profiles: Arc<PromptProfileCatalog>,
     default_prompt_profile: Option<Arc<SystemPromptProfile>>,
@@ -2185,7 +2185,7 @@ impl<'t> EventLoop<'t> {
             home: None,
         }));
         let bg = spawn_model_fetch(&model_slot, timeouts, Arc::clone(&model_policy));
-        let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
+        let storage_writer = Arc::new(SessionWriter::new(storage.clone(), bg.warn_tx.clone()));
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
 
@@ -6027,7 +6027,7 @@ mod tests {
                 home: None,
             })),
             available_models: Arc::new(ArcSwapOption::empty()),
-            storage_writer: Arc::new(StorageWriter::new(
+            storage_writer: Arc::new(SessionWriter::new(
                 source.storage.clone(),
                 flume::unbounded().0,
             )),
@@ -6071,7 +6071,7 @@ mod tests {
         if reservation {
             ctx.storage = StateDir::from_path(blocked);
         } else if admission {
-            ctx.storage_writer = Arc::new(StorageWriter::new(
+            ctx.storage_writer = Arc::new(SessionWriter::new(
                 StateDir::from_path(blocked),
                 flume::unbounded().0,
             ));
@@ -6259,7 +6259,7 @@ mod tests {
     const NOTICE_TEXT: &str = "still working";
     const NOTICE_FIRE_ID: &str = "notice-firing";
 
-    fn relocation_app(storage: StateDir, cwd: &Path, writer: Arc<StorageWriter>) -> App {
+    fn relocation_app(storage: StateDir, cwd: &Path, writer: Arc<SessionWriter>) -> App {
         let session = AppSession::new(RELOCATION_MODEL, cwd.to_str().unwrap());
         *App::new(
             &test_model(),
@@ -6308,7 +6308,7 @@ mod tests {
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let source = TempDir::new().unwrap();
         let destination = TempDir::new().unwrap();
-        let writer = Arc::new(StorageWriter::new(storage.clone(), flume::unbounded().0));
+        let writer = Arc::new(SessionWriter::new(storage.clone(), flume::unbounded().0));
         let mut app = relocation_app(storage.clone(), source.path(), Arc::clone(&writer));
         let command = format!("/sessions move {}", destination.path().display());
         app.update(Msg::Paste(command.clone()));
@@ -6393,7 +6393,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let source = TempDir::new().unwrap();
-        let writer = Arc::new(StorageWriter::new(storage.clone(), flume::unbounded().0));
+        let writer = Arc::new(SessionWriter::new(storage.clone(), flume::unbounded().0));
         let mut app = relocation_app(storage.clone(), source.path(), Arc::clone(&writer));
         if deleted {
             app.update(Msg::Paste(RELOCATION_DRAFT.into()));
@@ -7206,7 +7206,7 @@ mod tests {
     }
 
     /// [`idle_runtime`] and the storage writer that saves it.
-    pub(super) fn idle_runtime_with_writer() -> (SessionRuntime, Arc<StorageWriter>) {
+    pub(super) fn idle_runtime_with_writer() -> (SessionRuntime, Arc<SessionWriter>) {
         let (runtime, ctx) = idle_runtime_with_context();
         (runtime, Arc::clone(&ctx.storage_writer))
     }

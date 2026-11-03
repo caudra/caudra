@@ -6,6 +6,7 @@ use async_lock::{Mutex, MutexGuard};
 use caudra_agent::Nudge;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::WorkflowControl;
+use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session::scheduler::{DeliveryRetry, ScheduledRetry};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::{Message, WorkflowEventOrigin};
@@ -20,7 +21,6 @@ use super::tasks::{
 };
 use super::workflow::{WorkflowDelivery, WorkflowDeliveryResult};
 use crate::components::{DisplayMessage, DisplayRole};
-use crate::storage_writer::SaveAcknowledgment;
 
 pub(crate) const STOP_FAILED_ERR: &str =
     "Session work did not stop cleanly; retry Stop before submitting more work";

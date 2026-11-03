@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::iter;
 
 use caudra_agent::autopilot::DecisionKind;
+use caudra_agent::session::persist::AutopilotWrite;
 use caudra_config::ClockFormat;
 use caudra_storage::autopilot::{
     DecisionOutcome, StoredAutopilotDecision, StoredAutopilotEngagement,
@@ -26,7 +27,6 @@ use crate::components::audit_log::{
 };
 use crate::components::docs_link::DocsTopic;
 use crate::components::escape_terminal_controls;
-use crate::storage_writer::AutopilotWrite;
 use crate::theme::Theme;
 
 pub(crate) const NOT_RECORDED: &str = "not recorded";

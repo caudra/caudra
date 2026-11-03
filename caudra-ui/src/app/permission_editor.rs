@@ -16,6 +16,7 @@ use caudra_agent::permissions::{
     PermissionResourceAccess, PermissionResourceKind, PermissionRuleRecord,
     VerifiedLocalSourceLocator,
 };
+use caudra_agent::session::persist::{PermissionMutationWriter, SessionWriter};
 use caudra_agent::tools::ToolFilter;
 use caudra_config::PermissionReviewCandidate;
 use caudra_providers::Model;
@@ -37,7 +38,6 @@ use crate::components::permission_scope::editor::{EditorEvent, EditorLaunch, Sco
 use crate::components::permission_scope::model::ScopeModel;
 use crate::components::permissions_picker::PermissionsPicker;
 use crate::repaint::Dirty;
-use crate::storage_writer::{PermissionMutationWriter, StorageWriter};
 use crate::{AppSession, PermissionAuthorityBinding, PermissionAuthoritySession};
 
 use super::App;
@@ -148,7 +148,7 @@ impl ConversationPermissions {
 
 pub(crate) fn attach_session_permissions(
     storage: &StateDir,
-    writer: &Arc<StorageWriter>,
+    writer: &Arc<SessionWriter>,
     session: &mut AppSession,
     manager: &Arc<PermissionManager>,
 ) -> Result<Arc<ArcSwap<PermissionSnapshot>>, String> {

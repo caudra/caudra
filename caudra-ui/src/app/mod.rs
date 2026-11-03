@@ -55,6 +55,7 @@ use caudra_agent::session::choice;
 #[cfg(test)]
 pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORTED_MSG;
 pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
+use caudra_agent::session::persist::{SessionWriter, WarmingWrite};
 use caudra_agent::session::scheduler;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -243,7 +244,6 @@ use flume::{Receiver, TryRecvError};
 use serde_json::Value;
 use smol::Task;
 
-use crate::storage_writer::{StorageWriter, WarmingWrite};
 use crate::update::{self, Available, UpdateFlow, UpdateNotice};
 use ratatui::layout::{Position, Rect};
 
@@ -678,7 +678,7 @@ pub struct App {
     /// The banner's text as last drawn, which opens the update prompt.
     pub(super) update_text: Option<Rect>,
     /// The picker's other half comes from a disk query, which no publisher
-    /// covers; see [`StorageWriter::generation`].
+    /// covers; see [`SessionWriter::generation`].
     stored_session_generation: u64,
     question_subagent: Option<String>,
     pub(super) stash_picker: StashPicker,
@@ -838,7 +838,7 @@ pub struct App {
     exhausted_task: Option<String>,
     pub(crate) execution_mode: Option<SharedMode>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
-    storage_writer: Arc<StorageWriter>,
+    storage_writer: Arc<SessionWriter>,
     last_sent: Option<Sent>,
     merged_history: Option<MergedHistory>,
     pub(crate) shell: shell::ShellState,
@@ -903,7 +903,7 @@ impl App {
         lua_command_reader: LuaCommandReader,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
-        storage_writer: Arc<StorageWriter>,
+        storage_writer: Arc<SessionWriter>,
         ui_config: UiConfig,
         input_history_size: usize,
         max_log_files: u32,

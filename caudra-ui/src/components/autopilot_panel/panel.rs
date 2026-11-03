@@ -98,7 +98,7 @@ mod tests {
     };
     use crate::components::{Overlay, buffer_text, key};
     use crate::repaint::Cadence;
-    use crate::storage_writer::AutopilotWrite;
+    use caudra_agent::session::persist::AutopilotWrite;
 
     const WIDE: u16 = 160;
     const NARROW: u16 = 60;
