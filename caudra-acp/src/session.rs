@@ -422,28 +422,30 @@ impl SessionState {
     /// `cancelled` once it drains. As a stop in the TUI does, it ends
     /// autopilot and holds the session's automations until the next prompt.
     pub(crate) fn cancel(&self) {
-        self.stop_turn(|handle| {
+        self.stop_turn(true, |handle| {
             let _ = handle.cancel_tx.try_send(());
         });
     }
 
-    /// What [`Self::cancel`] does, with `stop` reaching the agent.
-    fn stop_turn(&self, stop: impl FnOnce(&InteractiveHandle)) {
+    /// What [`Self::cancel`] does, with `stop` reaching the agent. Without
+    /// `drops_queue`, the prompts waiting in the queue stay owed and wait on.
+    fn stop_turn(&self, drops_queue: bool, stop: impl FnOnce(&InteractiveHandle)) {
         let handle = match &self.owner {
             Owner::Spawned { handle, .. } => handle,
             Owner::Adopted { .. } => return,
         };
         withdraw_asks(self);
-        {
+        if drops_queue {
             let mut pending = locked(&self.pending);
             if pending.turns.cancel(&self.outbound) {
                 pending.cancel_signal.raise();
             }
+            drop(pending);
+            if handle.cancels.current().is_some() {
+                handle.queue.call_off();
+            }
+            handle.queue.withdraw_prompts();
         }
-        if handle.cancels.current().is_some() {
-            handle.queue.call_off();
-        }
-        handle.queue.withdraw_prompts();
         stop(handle);
         handle.end_autopilot(AutopilotStopper::Interrupt);
         handle.automation_signal(SessionSignal::Pause {
@@ -479,16 +481,18 @@ impl SessionState {
     /// The agent decides whether `run_id` is still to stop, so a cancel meant
     /// for a run that ended never reaches the next one, and one naming a run
     /// not started yet waits for it. Stopping the announced run ends its
-    /// prompt and the queue as [`Self::cancel`] does.
+    /// prompt and the queue as [`Self::cancel`] does; a run the session
+    /// started on its own goes alone, and the prompts queued behind it wait on.
     fn cancel_run(
         &self,
         handle: &InteractiveHandle,
         run_id: u64,
         announced: Option<u64>,
     ) -> CancelOutcome {
+        let prompted = !handle.cancels.automatic(run_id);
         let outcome = handle.cancel_run(CancelTarget::Run(run_id));
         if announced == Some(run_id) && outcome == (CancelOutcome::Cancelled { run_id }) {
-            self.stop_turn(|_| {});
+            self.stop_turn(prompted, |_| {});
         }
         outcome
     }

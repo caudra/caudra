@@ -21,6 +21,8 @@ pub struct RunCancels {
 #[derive(Default)]
 struct RunState {
     current: Option<u64>,
+    /// The running run started with no prompt behind it.
+    automatic: bool,
     /// Runs below it never start: they ended, or were dropped with a
     /// cancelled run.
     min_run_id: u64,
@@ -53,10 +55,16 @@ impl RunCancels {
     /// cancel that named it before it started leaves the returned token
     /// already cancelled.
     pub fn arm(self: &Arc<Self>, run_id: u64) -> ArmedRun {
+        self.arm_as(run_id, false)
+    }
+
+    /// [`Self::arm`] for a run that is `automatic` when nobody prompted it.
+    pub fn arm_as(self: &Arc<Self>, run_id: u64, automatic: bool) -> ArmedRun {
         let (trigger, token) = CancelToken::new();
         let mut state = self.lock();
         self.runs.insert(run_id, trigger);
         state.current = Some(run_id);
+        state.automatic = automatic;
         state.issued = state.issued.max(run_id + 1);
         drop(state);
         ArmedRun {
@@ -124,6 +132,12 @@ impl RunCancels {
 
     pub fn current(&self) -> Option<u64> {
         self.lock().current
+    }
+
+    /// Whether `run_id` runs now, started with no prompt behind it.
+    pub fn automatic(&self, run_id: u64) -> bool {
+        let state = self.lock();
+        state.current == Some(run_id) && state.automatic
     }
 
     /// The first run id that can still start.
@@ -364,6 +378,18 @@ mod tests {
         assert!(running.token().is_cancelled());
         drop(running);
         assert!(!cancels.arm(RUN + 1).token().is_cancelled());
+    }
+
+    #[test_case(true ; "automatic")]
+    #[test_case(false ; "prompted")]
+    fn only_the_running_run_is_reported_automatic(automatic: bool) {
+        let cancels = cancels();
+        let running = cancels.arm_as(RUN, automatic);
+
+        assert_eq!(cancels.automatic(RUN), automatic);
+        assert!(!cancels.automatic(RUN + 1));
+        drop(running);
+        assert!(!cancels.automatic(RUN));
     }
 
     #[test]

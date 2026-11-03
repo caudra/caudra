@@ -1833,6 +1833,10 @@ pub fn run(params: SdkParams) -> Result<()> {
             .then(|| std::env::current_dir().ok())
             .flatten(),
         local_documents,
+        peer_host: remote_environment
+            .is_none()
+            .then(|| headless::messaging_host(config.features, &config.messaging))
+            .flatten(),
     }))
     .map_err(|error| eyre!(error))?;
     let permission_mode =

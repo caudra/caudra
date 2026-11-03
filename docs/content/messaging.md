@@ -3,7 +3,7 @@ title: "Cross-session messaging"
 description: "Let live sessions and scripts on one machine message each other (experimental)."
 ---
 
-The experimental messaging MVP lets live main sessions on the same Unix host exchange text, including sessions in separate terminals or TUI tabs. It supports the TUI and an active one-shot `--print` run, and scripts can send with [`caudra message`](#messages-from-scripts). Subagents, the SDK, ACP, remote Workcell sessions, and managed sandbox sessions are outside this scope.
+The experimental messaging MVP lets live main sessions on the same Unix host exchange text, including sessions in separate terminals or TUI tabs. It supports the TUI, an active one-shot `--print` run, and local [SDK and ACP sessions](/docs/headless/#cross-session-messaging), and scripts can send with [`caudra message`](#messages-from-scripts). Subagents, remote Workcell sessions, and managed sandbox sessions are outside this scope.
 
 An [automation](/docs/automations/#messaging) can take part too. Its `message_received` trigger reacts to the messages its session receives, and with `consume` it takes them from the model. It sends with `reply`, `send`, `publish`, and `broadcast`.
 

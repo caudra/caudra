@@ -7,6 +7,8 @@ use caudra_acp::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntime
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use caudra_agent::headless;
+use caudra_agent::peers::PeerHost;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
@@ -120,6 +122,7 @@ fn runtime_resolver(
     runs_lua: bool,
     no_jit: bool,
     no_snapshots: bool,
+    peer_host: Option<Arc<PeerHost>>,
 ) -> AcpRuntimeResolver {
     Arc::new(
         move |cwd: PathBuf, stored: Option<StoredWorkspaceBinding>| {
@@ -191,6 +194,7 @@ fn runtime_resolver(
                     automations: config.automations,
                     autopilot: config.autopilot,
                     automation_http: automation_http_client(),
+                    peer_host: peer_host.clone().filter(|_| !runtime.is_remote()),
                     remote_environment: runtime.is_remote().then(|| {
                         caudra_agent::headless::RemoteEnvironment {
                             cwd: runtime.display().cwd.clone(),
@@ -338,6 +342,7 @@ pub(super) fn prepare(
                 cli.runs_lua(),
                 cli.no_jit,
                 cli.no_snapshots,
+                headless::messaging_host(config.agent.features, &config.agent.messaging),
             ),
         },
         storage,

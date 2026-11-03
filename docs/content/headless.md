@@ -68,9 +68,11 @@ A local one-shot `--print` run on Unix can participate in [experimental cross-se
 
 Messages enter only at safe boundaries during the active run. Print does not stay alive waiting for peers or start another run after its final result. Held messages have no interactive approval path, and queued or held messages still in memory disappear when the receiving run closes. A `queued` receipt is not a promise that the model will process the message before exit. Use the TUI's `/messages` review when you need interactive approval. A print run never joins a [consumer group](/docs/messaging/#consumer-groups) or takes its work.
 
+A persistent [SDK stream session](#sdk-stream-mode) on Unix takes part under the same opt-in, and so does a local session that [`caudra acp`](/docs/acp/) starts. Its model gets the peer tools, and it answers to a messaging name that `--resume <ID>` keeps, along with its inbound policy. Messages that arrive during a run join it at a safe boundary. A message to an idle session starts an automatic run that reads it, with its own `turn_start` and `result`. A `user` message that is already waiting runs first. Held messages have no approval path here either, and the session never joins a consumer group or takes its work.
+
 To tell running agents about an event from a script or CI job without starting an agent, use [`caudra message`](/docs/cli/#caudra-message).
 
-The same [inbound policy, same-user trust assumption, and provider exposure](/docs/permissions/#cross-session-messages) apply as in the TUI. Persistent SDK stream sessions and ACP do not participate in this MVP. Neither do remote Workcell or managed sandbox sessions. Selecting `--output-format stream-json` alone does not select the SDK path, but `--input-format stream-json` does.
+The same [inbound policy, same-user trust assumption, and provider exposure](/docs/permissions/#cross-session-messages) apply as in the TUI. Remote Workcell and managed sandbox sessions do not participate. Selecting `--output-format stream-json` alone does not select the SDK path, but `--input-format stream-json` does.
 
 ## SDK / Stream Mode
 
@@ -145,6 +147,8 @@ If an outcome exceeds the status limit, `result` is omitted, `result_truncated` 
 `reports_truncated` marks shortened or omitted report text. Task lists omit result and report details to stay lightweight. Request `task_status` for details and the retained output reference.
 
 A parent `result` ends that run, not the session's background work. Keep stdin open to receive automatic continuation after reports and outcomes arrive. Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, `workflow_events`, and [`automation_events`](#automation-runs) also appear under `run` in the matching `result`. The result's `background_active` counts active managed tasks. Permission requests can still arrive from children after the parent result.
+
+A `user` message that is waiting always starts before an automatic run. Caudra starts an automatic run only while no prompt waits, so a report or message that arrives together with a prompt joins the prompt's run.
 
 The `interrupt` control stops the parent and all session tasks, shell jobs, and workflows and suppresses late automatic continuations. A new user prompt re-enables them. It also [pauses the session's automations](#pause-and-resume) until the next prompt or `automation_resume`, even on an idle session. `automation_pause` pauses them and lets the run go on. Closing stdin cancels and drains owned work. It does not leave a daemon running. The suppression is saved with the session, so after `--resume <ID>` automatic continuations stay off until the next prompt.
 
@@ -291,7 +295,7 @@ When `experimental.automations` is off or the runtime failed to start, `automati
 
 Project scripts live in `.caudra/automations/<name>.ts` and user scripts in `~/.config/caudra/automations/`. A session on a remote workspace or a sandbox loads only user scripts. A project script arms only after its content digest has been trusted: take `digest` from its `automation_list` entry and pass it to `automation_trust`. Arming an untrusted script answers with `trust_required`, whose `detail` carries the `name`, `digest`, and `path` to trust. A script that changes on disk gets a new digest and must be trusted again.
 
-An SDK session reports only the `working` and `idle` statuses, so a `needs_input` trigger has nothing to fire on. SDK sessions also take no part in [cross-session messaging](#cross-session-messaging). A script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging` capabilities, is therefore invalid here. `automation_list` lists it with an `availability` of kind `invalid` and a reason such as `meta.triggers[0]: needs_input is unavailable in SDK sessions`. `automation_validate` returns the same reason as its `report`, with `ok` set to `false`, and `automation_arm` answers with the `invalid` error. A saved binding of such a script stays with the session, and the TUI arms it again when it resumes the session.
+An SDK session reports only the `working` and `idle` statuses, so a `needs_input` trigger has nothing to fire on. An SDK session's automations take no [peer messages](#cross-session-messaging) or group work. A script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging` capabilities, is therefore invalid here. `automation_list` lists it with an `availability` of kind `invalid` and a reason such as `meta.triggers[0]: needs_input is unavailable in SDK sessions`. `automation_validate` returns the same reason as its `report`, with `ok` set to `false`, and `automation_arm` answers with the `invalid` error. A saved binding of such a script stays with the session, and the TUI arms it again when it resumes the session.
 
 #### Automation controls
 

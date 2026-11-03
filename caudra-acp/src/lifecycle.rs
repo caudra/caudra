@@ -1231,6 +1231,7 @@ fn interactive_params(
             fast,
         }),
         workflow_mode: Some(mode),
+        peer_host: runtime.peer_host.clone(),
     }
 }
 

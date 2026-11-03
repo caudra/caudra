@@ -47,7 +47,7 @@ const NEEDS_FEATURE: &str = "needs";
 pub const UNAVAILABLE_IN_SDK: &str = "is unavailable in SDK sessions";
 const MESSAGING_FIELD: &str = "messaging";
 /// The triggers an SDK session cannot serve: it shows no prompt for `needs_input` to wait on,
-/// and opens no peer session for messages or group work.
+/// and its automations take no peer messages or group work.
 const SDK_REFUSED_TRIGGERS: [(TriggerKind, &str); 3] = [
     (TriggerKind::NeedsInput, "needs_input"),
     (TriggerKind::MessageReceived, "message_received"),

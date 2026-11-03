@@ -23,8 +23,8 @@ use caudra_config::ToolKey;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, ModelPolicy, ResumeInterrupted,
-    SnapshotsConfig,
+    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, MessagingConfig, ModelPolicy,
+    ResumeInterrupted, SnapshotsConfig,
 };
 use caudra_providers::Timeouts;
 use caudra_providers::model::{Billing, Model};
@@ -49,8 +49,8 @@ use caudra_storage::permission_state::mutation::{
 };
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionCursor, SessionDatabase,
-    SessionError, SessionLease, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSubagent,
-    StoredSubagentOutcome, add_cost,
+    SessionError, SessionLease, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget,
+    StoredSubagent, StoredSubagentOutcome, add_cost,
 };
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -102,7 +102,7 @@ use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::memory::compactor::Ledger;
 use crate::mentions;
-use crate::peers::{PeerDescriptor, PeerHost};
+use crate::peers::{PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
@@ -1989,6 +1989,9 @@ pub struct InteractiveParams {
     pub automations: Option<AutomationParams>,
     /// `Some` gives the session an autopilot.
     pub autopilot: Option<AutopilotParams>,
+    /// The process's cross-session messaging, which a local session registers with for the
+    /// peer tools and peer wakes while `experimental.cross_session_messaging` is on.
+    pub peer_host: Option<Arc<PeerHost>>,
 }
 
 /// What a session's autopilot needs from its host.
@@ -4094,14 +4097,18 @@ impl InteractiveHandle {
 
     /// Cancels the run `target` names, or one not started yet; either stops
     /// the session's deferred work once it ends. Idle, it stops that work now.
-    /// A run that already ended is left alone. What was queued behind the
-    /// running run is dropped with it, as the TUI drops it.
+    /// A run that already ended is left alone. What was queued behind a
+    /// prompted run is dropped with it, as the TUI drops it; a run the
+    /// session started on its own goes alone, and the prompts wait on.
     pub fn cancel_run(&self, target: CancelTarget) -> CancelOutcome {
         // Called off before the cancel lands, so the loop never claims what
         // waited behind the run in the moment between the two.
-        if self.cancels.current().is_some_and(|running| match target {
-            CancelTarget::Current => true,
-            CancelTarget::Run(run_id) => run_id == running,
+        if self.cancels.current().is_some_and(|running| {
+            !self.cancels.automatic(running)
+                && match target {
+                    CancelTarget::Current => true,
+                    CancelTarget::Run(run_id) => run_id == running,
+                }
         }) {
             self.queue.call_off();
         }
@@ -4396,6 +4403,34 @@ impl PreparedInteractive {
     }
 }
 
+/// The process's cross-session messaging for the sessions it runs here: `None` while the
+/// experiment is off, or where messaging cannot start, which the log says.
+pub fn messaging_host(
+    features: FeatureFlags,
+    messaging: &MessagingConfig,
+) -> Option<Arc<PeerHost>> {
+    PeerHost::start(features, messaging)
+        .inspect_err(|error| warn!(%error, "cross-session messaging unavailable"))
+        .ok()
+        .flatten()
+        .map(Arc::new)
+}
+
+/// Whether the session takes part in cross-session messaging: the experiment is on, the
+/// process messages, and the session works here, as only a local main run reaches its peers.
+fn messaging_eligible(params: &InteractiveParams) -> bool {
+    params
+        .config
+        .features
+        .enabled(Feature::CrossSessionMessaging)
+        && params
+            .peer_host
+            .as_ref()
+            .is_some_and(|host| host.messaging())
+        && params.workspace_session.is_none()
+        && params.host_cwd.is_none()
+}
+
 pub async fn prepare_interactive(
     mut params: InteractiveParams,
 ) -> Result<PreparedInteractive, InteractiveStartError> {
@@ -4409,9 +4444,12 @@ pub async fn prepare_interactive(
             .validate_bindings(params.registry.iter().iter().map(|entry| entry.name()))
             .map_err(InteractiveStartError)?;
     }
-    params
-        .excluded_tools
-        .extend_from_slice(crate::tools::native::peers::TOOL_NAMES);
+    if !messaging_eligible(&params) {
+        params.peer_host = None;
+        params
+            .excluded_tools
+            .extend_from_slice(crate::tools::native::peers::TOOL_NAMES);
+    }
     if params.remote_environment.is_some() != params.workspace_session.is_some() {
         return Err(InteractiveStartError(
             "remote workspace and environment must be supplied together".into(),
@@ -4535,12 +4573,16 @@ enum NextInput {
     Rewind(RewindRequest),
     Workspace(Box<Result<WorkspaceChangeRequest, flume::RecvError>>),
     Stop,
+    /// A controller lifted its pause, so what waits on it is weighed again.
+    PauseLifted,
     /// A save that failed after a delivery is due another try.
     RetrySave,
     Background,
     Workflow,
     /// A notification asked the session to wake.
     Mailbox,
+    /// A peer message or consumer-group work waits for a turn.
+    Peer,
     /// The turn a restart cut off, picked back up.
     Resume,
     GoalCheckin,
@@ -4556,6 +4598,7 @@ impl NextInput {
             Self::Background
                 | Self::Workflow
                 | Self::Mailbox
+                | Self::Peer
                 | Self::Resume
                 | Self::GoalCheckin
                 | Self::Implement
@@ -4573,7 +4616,12 @@ impl NextInput {
     fn starts_run(&self) -> bool {
         !matches!(
             self,
-            Self::Stop | Self::Closed | Self::Rewind(_) | Self::Workspace(_) | Self::RetrySave
+            Self::Stop
+                | Self::Closed
+                | Self::Rewind(_)
+                | Self::Workspace(_)
+                | Self::RetrySave
+                | Self::PauseLifted
         )
     }
 
@@ -4668,13 +4716,15 @@ impl Drop for QueuedRun<'_> {
     }
 }
 
-/// Waits for what the queue lets the session start next, or for every host
-/// to let go of the session while nothing it can claim waits.
+/// Waits for what the queue lets the session start next, for a controller to lift its pause,
+/// or for every host to let go of the session while nothing it can claim waits.
 async fn next_claim(
     queue: &QueueReceiver,
     generations: &QueueGenerations,
     closed: &flume::Receiver<()>,
+    paused: impl Fn() -> bool,
 ) -> NextInput {
+    let paused_before = paused();
     loop {
         let claimed = queue.claim_idle(generations.current());
         if !claimed.is_empty() {
@@ -4682,6 +4732,9 @@ async fn next_claim(
         }
         if closed.is_disconnected() {
             return NextInput::Closed;
+        }
+        if paused_before && !paused() {
+            return NextInput::PauseLifted;
         }
         futures_lite::future::or(
             async {
@@ -5083,6 +5136,29 @@ async fn spawn_prepared_session(
         }
         None => (None, None, flume::bounded(0).1),
     };
+    let peer_host = params.peer_host.take();
+    let peer = match (&peer_host, store.lock().await.as_ref()) {
+        (Some(host), Some(stored)) => register_peer(
+            host,
+            PeerDescriptor {
+                session_id,
+                name: peer_name(&stored.session.title),
+                cwd: params.initial_wd.clone(),
+                mode: AgentMode::Build,
+                permission_mode: permissions.mode(),
+                inbound: params.config.messaging.inbound.clone(),
+                blocked: held_wakes.suppressed(),
+                busy: false,
+            },
+            &params.config.messaging,
+            stored.session.meta.peer_controls.clone(),
+        ),
+        _ => None,
+    };
+    if let (Some(peer), Some(automations)) = (&peer, &automations) {
+        automations.handle.attach_messaging(Some(peer.clone()));
+        peer.set_observer(Some(automations.handle.message_observer()));
+    }
     let (automation_wake_tx, automation_wake_rx) = flume::bounded::<()>(1);
     if background_enabled
         && workflow
@@ -5379,6 +5455,8 @@ async fn spawn_prepared_session(
                     held_resume.as_ref().is_some_and(|held| held.resume)
                         && admitted(AutomaticInput::Resume)
                 };
+                let peer_pending = || peer.as_ref().is_some_and(PeerSession::has_pending);
+                let peer_due = || peer_pending() && admitted(AutomaticInput::Peer);
                 // What keeps the session from settling, as its automations see it. Completions
                 // keep the session busy and wait ahead of them only once a continuation lets a
                 // wake deliver them; until then the next run carries them, whoever starts it.
@@ -5402,6 +5480,7 @@ async fn spawn_prepared_session(
                             || (work.settling && (wakes_deliver || !completions)),
                         [
                             (!queue_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
+                            peer_pending().then_some(SettleBlocker::PeerMessages),
                             ((wakes_deliver && completions)
                                 || mailbox.as_ref().is_some_and(SessionMailbox::wake_pending))
                             .then_some(SettleBlocker::MailboxWake),
@@ -5480,6 +5559,28 @@ async fn spawn_prepared_session(
                         }
                     }
                 };
+                let peer_wake = async {
+                    let Some(host) = peer.as_ref().and(peer_host.as_ref()) else {
+                        return futures_lite::future::pending().await;
+                    };
+                    loop {
+                        let changed = host.notified();
+                        if peer_due() {
+                            break NextInput::Peer;
+                        }
+                        futures_lite::future::or(
+                            changed,
+                            until_due(
+                                peer_due,
+                                &goal_deferral,
+                                &goal,
+                                background.as_ref(),
+                                &subagent_cancels,
+                            ),
+                        )
+                        .await;
+                    }
+                };
                 let resume = async {
                     if !held_resume.as_ref().is_some_and(|held| held.resume) {
                         return futures_lite::future::pending().await;
@@ -5539,7 +5640,10 @@ async fn spawn_prepared_session(
                     futures_lite::future::or(
                         futures_lite::future::or(
                             background_wake,
-                            futures_lite::future::or(workflow_wake, mailbox_wake),
+                            futures_lite::future::or(
+                                workflow_wake,
+                                futures_lite::future::or(mailbox_wake, peer_wake),
+                            ),
                         ),
                         futures_lite::future::or(
                             resume,
@@ -5567,7 +5671,9 @@ async fn spawn_prepared_session(
                             .await;
                         }
                         futures_lite::future::or(
-                            next_claim(&queue_rx, &generations, &closed),
+                            next_claim(&queue_rx, &generations, &closed, || {
+                                queue_tx.controller_paused()
+                            }),
                             futures_lite::future::or(
                                 async {
                                     match rewind_rx.recv_async().await {
@@ -5592,7 +5698,9 @@ async fn spawn_prepared_session(
                 // Armed before anything awaits: a cancel naming the run that
                 // just ended stays stale, and one for the current run reaches
                 // this one even before it is announced.
-                let armed = next.starts_run().then(|| cancels.arm(run_id));
+                let armed = next
+                    .starts_run()
+                    .then(|| cancels.arm_as(run_id, next.is_automatic()));
                 let queued_run = next
                     .starts_run()
                     .then(|| QueuedRun::start(&queue_rx, &generations));
@@ -5611,13 +5719,17 @@ async fn spawn_prepared_session(
                     _ if autopilots_run => Some(StartedBy::Autopilot),
                     NextInput::GoalCheckin => Some(StartedBy::Goal),
                     NextInput::Resume => Some(StartedBy::Resume),
+                    NextInput::Peer => Some(StartedBy::Mailbox),
                     _ => None,
                 };
                 let woken = matches!(next, NextInput::Mailbox);
                 let resumes = matches!(next, NextInput::Resume);
+                // The run claims the peer messages itself, so it starts with nothing in hand.
+                let peer_woken = matches!(next, NextInput::Peer);
                 let delivering = matches!(next, NextInput::Automation);
                 let run_kind = match &next {
                     NextInput::Prompt(prompts) if prompts.interrupting => RunKind::Initial,
+                    NextInput::Peer => RunKind::PeerWake,
                     _ => RunKind::Queued,
                 };
                 let mut batched = Vec::new();
@@ -5640,6 +5752,7 @@ async fn spawn_prepared_session(
                         input
                     }
                     NextInput::Closed => break,
+                    NextInput::PauseLifted => continue,
                     NextInput::Stop => {
                         cancels.bump_epoch();
                         goal.end_wait();
@@ -5655,6 +5768,9 @@ async fn spawn_prepared_session(
                             }
                         }
                         stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                        if let Some(peer) = &peer {
+                            rest_peer(peer, &session_title(&store).await, true);
+                        }
                         continue;
                     }
                     NextInput::RetrySave => {
@@ -5678,6 +5794,7 @@ async fn spawn_prepared_session(
                                 settle_saved_delivery(
                                     background.as_ref(),
                                     workflow.as_ref(),
+                                    peer.as_ref(),
                                     &history,
                                     &owed_workflow,
                                     &mut retry,
@@ -5840,6 +5957,13 @@ async fn spawn_prepared_session(
                             .map(SessionMailbox::claim_wake)
                             .unwrap_or_default();
                         automatic_input(&continuation, woken)
+                    }
+                    NextInput::Peer => {
+                        let continuation = match &continuation {
+                            Some(continuation) => continuation.clone(),
+                            None => resting_continuation(&store, &selected).await,
+                        };
+                        automatic_input(&continuation, Vec::new())
                     }
                     NextInput::GoalCheckin => {
                         let deferred = run_id
@@ -6101,6 +6225,7 @@ async fn spawn_prepared_session(
                 }
                 if automatic
                     && !resumes
+                    && !peer_woken
                     && input.preamble.is_empty()
                     && workflow_delivery.is_empty()
                     && delivery
@@ -6235,7 +6360,7 @@ async fn spawn_prepared_session(
                     autopilot: autopilot.clone(),
                     retry_now: Some(cancels.control().retry_now.clone()),
                     live: Some(cancels.control().live.clone()),
-                    peer_checkpoint: false,
+                    peer_checkpoint: peer.is_some(),
                 };
 
                 sidecars.before_turn(&assembler, &turn).await;
@@ -6313,6 +6438,7 @@ async fn spawn_prepared_session(
                         settle_saved_delivery(
                             background.as_ref(),
                             workflow.as_ref(),
+                            peer.as_ref(),
                             &history,
                             &claimed,
                             &mut retry,
@@ -6355,6 +6481,9 @@ async fn spawn_prepared_session(
                 {
                     let _ = workflow_wake_tx.try_send(());
                 }
+                if let Some(peer) = &peer {
+                    rest_peer(peer, &session_title(&store).await, held_wakes.suppressed());
+                }
                 run_id += 1;
             }
 
@@ -6392,6 +6521,9 @@ async fn spawn_prepared_session(
                     held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
                     held_wakes.save(&mut store.session.meta);
                 }
+                if let Some(peer) = &peer {
+                    store.session.meta.peer_controls = Some(peer.controls());
+                }
                 if let Err(error) = store.save() {
                     let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                         message: format!("{PERSIST_FAILED}: {error}"),
@@ -6399,6 +6531,10 @@ async fn spawn_prepared_session(
                 }
             }
 
+            if let Some(peer) = peer {
+                peer.set_observer(None);
+                peer.close();
+            }
             if let Some(handle) = params.mcp_handle {
                 handle.shutdown().await;
             }
@@ -6447,6 +6583,46 @@ async fn spawn_prepared_session(
         remote_workspace,
         task,
     })
+}
+
+/// Registers the session with the process's messaging under its saved controls, so its peers
+/// reach it. A failure leaves the session without peers, which the log says.
+fn register_peer(
+    host: &PeerHost,
+    descriptor: PeerDescriptor,
+    messaging: &MessagingConfig,
+    controls: Option<StoredPeerControls>,
+) -> Option<PeerSession> {
+    let session_id = descriptor.session_id;
+    match host.register_with_controls(descriptor, messaging, controls) {
+        Ok(session) => {
+            if let Err(error) = session.claim_handle() {
+                warn!(%error, session = %session_id, "cross-session messaging name unavailable");
+            }
+            Some(session)
+        }
+        Err(error) => {
+            warn!(%error, session = %session_id, "cross-session messaging registration unavailable");
+            None
+        }
+    }
+}
+
+fn peer_name(title: &str) -> String {
+    let mut name = title.to_owned();
+    bound_label(&mut name);
+    name
+}
+
+/// Tells the session's peers it rests under `title`, its wakes held while `blocked`.
+fn rest_peer(peer: &PeerSession, title: &str, blocked: bool) {
+    let mut descriptor = peer.descriptor();
+    descriptor.name = peer_name(title);
+    descriptor.busy = false;
+    descriptor.blocked = blocked;
+    if let Err(error) = peer.update(descriptor) {
+        warn!(%error, session = %peer.session_id(), "peer session update failed");
+    }
 }
 
 async fn session_title(store: &Mutex<Option<SessionStore>>) -> String {
@@ -6557,11 +6733,13 @@ async fn finalize_background_history(
 }
 
 /// Settles what runs delivered once a save holding them went through: the background
-/// reports `history` carries are accepted, the workflow completions `claimed` names are
-/// acknowledged, and a retrying delivery recovers. Work whose state cannot be settled stops.
+/// reports and peer messages `history` carries are accepted, the workflow completions
+/// `claimed` names are acknowledged, and a retrying delivery recovers. Work whose state
+/// cannot be settled stops.
 async fn settle_saved_delivery(
     background: Option<&BackgroundTasks>,
     workflow: Option<&WorkflowHandle>,
+    peer: Option<&PeerSession>,
     history: &History,
     claimed: &[Message],
     retry: &mut DeliveryRetry,
@@ -6572,6 +6750,9 @@ async fn settle_saved_delivery(
             attempts = recovered.attempts,
             "session save recovered; deliveries resume"
         );
+    }
+    if let Some(peer) = peer {
+        peer.checkpoint(history.active_items());
     }
     if let Some(tasks) = background
         && let Err(message) = finalize_background_history(tasks, history.as_slice()).await
@@ -9195,6 +9376,8 @@ return { report: first.output };
         history: Vec<Message>,
         model: Model,
         resume_interrupted: ResumeInterrupted,
+        messaging: MessagingConfig,
+        peer_host: Option<Arc<PeerHost>>,
     }
 
     impl WorkflowSession {
@@ -9235,6 +9418,8 @@ return { report: first.output };
                 history: Vec::new(),
                 model: Model::from_spec(MODEL_SPEC).unwrap(),
                 resume_interrupted: ResumeInterrupted::Auto,
+                messaging: MessagingConfig::default(),
+                peer_host: None,
                 _temp: temp,
             }
         }
@@ -9246,6 +9431,7 @@ return { report: first.output };
                 compaction_requirements: false,
                 features: self.features,
                 resume_interrupted: self.resume_interrupted,
+                messaging: self.messaging.clone(),
                 ..AgentConfig::default()
             }
         }
@@ -9356,6 +9542,7 @@ return { report: first.output };
                 local_documents: self.local_documents.clone(),
                 automations,
                 autopilot,
+                peer_host: self.peer_host.clone(),
             };
             spawn_prepared_session(
                 PreparedInteractive {
@@ -10250,6 +10437,158 @@ return { report: first.output };
         });
     }
 
+    #[cfg(unix)]
+    const PEERED: &str = "the schema migration landed";
+    #[cfg(unix)]
+    const PEER_REQUEST: &str = "peer-wake";
+    #[cfg(unix)]
+    const PEER_DIRECTORY_MODE: u32 = 0o700;
+    #[cfg(unix)]
+    const PEER_QUEUED: &str = "queued";
+    #[cfg(unix)]
+    const PEER_WOKEN_ONCE: &str = "a peer message must wake an idle session once";
+    const CANCELLED_ALONE: &str =
+        "cancelling an automatic run must leave a prompt another controller queued";
+    const PAUSE_HOLDS: &str =
+        "a controller's pause must hold every automatic start until it is lifted";
+
+    /// A peer message to an idle session starts one run, which reaches the model once, and
+    /// the next prompt's run carries it as history alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_message_wakes_an_idle_session_once() {
+        smol::block_on(async {
+            let directory = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
+                .tempdir()
+                .unwrap();
+            let cwd = directory.path().canonicalize().unwrap();
+            let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
+            let session = WorkflowSession {
+                peer_host: Some(Arc::clone(&host)),
+                messaging: MessagingConfig {
+                    inbound: caudra_config::InboundPolicy::Accept,
+                    ..MessagingConfig::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let sender = host
+                .register(PeerDescriptor {
+                    session_id: CaudraId::generate(),
+                    name: PEER_REQUEST.into(),
+                    cwd,
+                    mode: AgentMode::Build,
+                    permission_mode: PermissionMode::Ask,
+                    inbound: caudra_config::InboundPolicy::Auto,
+                    blocked: false,
+                    busy: false,
+                })
+                .unwrap();
+            let target = sender
+                .list_named()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|peer| peer.cwd == session.project)
+                .expect(PEER_WOKEN_ONCE)
+                .target;
+            let receipt = sender
+                .send_named(&target, PEERED, None, PEER_REQUEST)
+                .await
+                .unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(receipt.status, PEER_QUEUED, "{PEER_WOKEN_ONCE}");
+            assert_eq!(runs, [true, false], "{PEER_WOKEN_ONCE}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| mentions(request, PEERED))
+                    .collect::<Vec<_>>(),
+                [1, 1],
+                "{PEER_WOKEN_ONCE}"
+            );
+        });
+    }
+
+    /// One controller cancels the run a mailbox wake started while another's prompt waits
+    /// behind it: the wake's run ends, and the prompt runs next.
+    #[test]
+    fn a_cancel_during_an_automatic_run_drops_only_that_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn_session(false, None, true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            session.started.recv_async().await.unwrap();
+            let woken = handle.run_rx.recv_async().await.unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+
+            let outcome = handle.cancel_run(CancelTarget::Run(woken.run_id));
+            wait_for_turn(&handle.event_rx).await;
+            responses.send(text_answer()).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert!(woken.automatic, "{CANCELLED_ALONE}");
+            assert_eq!(
+                outcome,
+                CancelOutcome::Cancelled {
+                    run_id: woken.run_id
+                },
+                "{CANCELLED_ALONE}"
+            );
+            assert_eq!(runs, [false], "{CANCELLED_ALONE}");
+            assert_eq!(
+                session.provider.user_prompts().last().map(String::as_str),
+                Some(PROMPT),
+                "{CANCELLED_ALONE}"
+            );
+        });
+    }
+
+    /// While one controller holds the queue paused, a wake starts nothing for anyone; two
+    /// rewinds the loop answers in turn show it weighed the wake meanwhile. Lifting the pause
+    /// starts it.
+    #[test]
+    fn a_pause_from_one_controller_holds_every_automatic_start_until_lifted() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let control: &dyn SessionControl = &handle;
+            let pause = |paused| {
+                let (reply, response) = ControlReply::channel();
+                control
+                    .request(SessionCommand::Queue(QueueRequest::Pause { paused, reply }).into())
+                    .unwrap();
+                assert!(matches!(response.try_recv(), Ok(Ok(()))), "{PAUSE_HOLDS}");
+            };
+            pause(true);
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            for _ in 0..2 {
+                let _ = handle.rewind(None).await;
+            }
+            let held: Vec<_> = handle.run_rx.try_iter().collect();
+            pause(false);
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert!(held.is_empty(), "{PAUSE_HOLDS}");
+            assert_eq!(runs, [true], "{PAUSE_HOLDS}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(mentions(&requests[0], MAILED), 1, "{PAUSE_HOLDS}");
+        });
+    }
+
     const GOAL: &str = "the findings are summarized";
     const OTHER_GOAL: &str = "the findings are filed";
     const GOAL_REASON: &str = "the summary is in the transcript";
@@ -11088,6 +11427,7 @@ return { report: first.output };
     #[test_case(NextInput::Background, true, true ; "background_work_keeps_the_route")]
     #[test_case(NextInput::Workflow, true, true ; "a_workflow_keeps_the_route")]
     #[test_case(NextInput::Mailbox, true, true ; "a_mailbox_wake_keeps_the_route")]
+    #[test_case(NextInput::Peer, true, true ; "a_peer_wake_keeps_the_route")]
     #[test_case(NextInput::Resume, true, true ; "a_resume_keeps_the_route")]
     #[test_case(NextInput::RetrySave, false, false ; "a_save_retry_is_not_a_continuation")]
     #[test_case(NextInput::GoalCheckin, true, true ; "a_goal_checkin_keeps_the_route")]
@@ -11098,6 +11438,7 @@ return { report: first.output };
     #[test_case(NextInput::Rewind(rewind_request()), false, false ; "a_rewind_is_not_a_continuation")]
     #[test_case(NextInput::Workspace(Box::new(Err(flume::RecvError::Disconnected))), false, false ; "a_workspace_change_is_not_a_continuation")]
     #[test_case(NextInput::Stop, false, false ; "a_stop_is_not_a_continuation")]
+    #[test_case(NextInput::PauseLifted, false, false ; "a_lifted_pause_is_not_a_continuation")]
     fn only_automatic_continuations_keep_the_route_in_force(
         next: NextInput,
         automatic: bool,
