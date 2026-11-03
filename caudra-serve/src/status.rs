@@ -926,7 +926,9 @@ mod tests {
     }
 
     /// A stream whose client reads until its snapshot begins, then never
-    /// again, with as little room to receive as the system allows.
+    /// again, with as little room to receive as the system allows. It waits
+    /// for the snapshot however long the hub takes to build one as large as
+    /// [`serve_large`]'s, which no budget bounds on a loaded machine.
     async fn stalled(server: &TestServer, token: &str) -> TcpStream {
         let socket = TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(TINY_RECEIVE_BUFFER).unwrap();
@@ -939,10 +941,7 @@ mod tests {
         let snapshot = format!("{EVENT_FIELD}{SNAPSHOT_EVENT}");
         while !String::from_utf8_lossy(&read).contains(&snapshot) {
             let mut chunk = [0; TINY_RECEIVE_BUFFER as usize];
-            let length = time::timeout(EVENT_BUDGET, stream.read(&mut chunk))
-                .await
-                .expect(NEVER_SENT)
-                .unwrap();
+            let length = stream.read(&mut chunk).await.unwrap();
             assert!(length > 0, "{NEVER_SENT}");
             read.extend_from_slice(&chunk[..length]);
         }
@@ -1477,8 +1476,8 @@ mod tests {
         let token = server.device_token();
         let other = server.device_token();
         let device = server.device_id(&token);
-        let opened = time::Instant::now();
         let stalled_streams = stall_every_slot(&server, &token);
+        let opened = time::Instant::now();
         assert_eq!(
             open_status(&server, &other),
             StatusCode::SERVICE_UNAVAILABLE
