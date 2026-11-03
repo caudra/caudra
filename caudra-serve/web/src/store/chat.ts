@@ -570,7 +570,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           deliver(sessionId, { type: "notice", text: answeredText(by, "permission") }),
         boundary: ({ sessionId, runId }) => {
           get().patchControls(sessionId, { runId: runId ?? null })
-          const own = link(node)
+          const own = link(target)
           if (own.channel && get().sessions[sessionId]) void load(own.channel, own.number, sessionId, false)
         },
       }
@@ -1236,7 +1236,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }
         get().cancelRun(id).then(
           (text) => {
-            if (text !== null) deliver(id, { type: "notice", text })
+            if (text !== null) deliverSession(id, { type: "notice", text })
           },
           (error) => {
             if (live(through)) set({ chatError: shown(error) })
