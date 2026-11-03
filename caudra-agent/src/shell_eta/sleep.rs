@@ -1,13 +1,15 @@
-use std::{
-    ops::ControlFlow,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, ops::ControlFlow};
 
 use tree_sitter::{Node, ParseOptions, ParseState, Parser};
 
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_ANALYSIS_DEPTH: usize = 32;
-const PARSE_BUDGET: Duration = Duration::from_millis(10);
+/// Tree-sitter reports progress once per 100 parser operations.
+const MAX_PARSE_PROGRESS_REPORTS: u32 = 64;
+/// Error recovery can relex the rest of the command per operation, so the
+/// input is served in small chunks and every byte handed out counts.
+const MAX_LEXED_BYTES: usize = 16 * MAX_COMMAND_BYTES;
+const INPUT_CHUNK_BYTES: usize = 64;
 const MILLIS_PER_SECOND: u64 = 1_000;
 const MILLIS_PER_MINUTE: u64 = 60 * MILLIS_PER_SECOND;
 const MILLIS_PER_HOUR: u64 = 60 * MILLIS_PER_MINUTE;
@@ -33,20 +35,34 @@ pub(super) fn analyze(command: &str) -> Option<Analysis<'_>> {
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .ok()?;
-    let started = Instant::now();
-    let mut progress = |_: &ParseState| {
-        if started.elapsed() >= PARSE_BUDGET {
+    let lexed = Cell::new(0);
+    let over_budget = || lexed.get() > MAX_LEXED_BYTES;
+    let mut reports = 0;
+    let mut progress = |state: &ParseState| {
+        reports += 1;
+        if reports > MAX_PARSE_PROGRESS_REPORTS || state.has_error() || over_budget() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
     };
-    let mut input = |offset: usize, _| command.as_bytes().get(offset..).unwrap_or_default();
+    let mut input = |offset: usize, _| {
+        if over_budget() {
+            return Default::default();
+        }
+        let rest = command.as_bytes().get(offset..).unwrap_or_default();
+        let chunk = &rest[..rest.len().min(INPUT_CHUNK_BYTES)];
+        lexed.set(lexed.get() + chunk.len());
+        chunk
+    };
     let tree = parser.parse_with_options(
         &mut input,
         None,
         Some(ParseOptions::new().progress_callback(&mut progress)),
     )?;
+    if over_budget() {
+        return None;
+    }
     let root = tree.root_node();
     if root.has_error() || root.kind() != "program" {
         return None;
@@ -241,6 +257,8 @@ mod tests {
 
     use super::{Analysis, MAX_ANALYSIS_DEPTH, MAX_COMMAND_BYTES, Timing, analyze};
 
+    const SLEEP_ONE: &str = "sleep 1";
+    const SEQUENCE: &str = "; ";
     const POLLING_LOOP: &str = r#"for i in $(seq 1 11); do L=$(cut -d' ' -f1 /proc/loadavg); P=$(ps -eo args | grep -E 'stdio_perf|chain2?\.sh|fanout|perf-lane|p3r7' | grep -v grep | wc -l); echo "$(date +%T) load=$L p3=$P"; awk -v l=$L 'BEGIN{exit !(l<12)}' && [ $P -eq 0 ] && break; sleep 10; done; ps -eo pcpu,args --sort=-pcpu | head -5 | cut -c1-150"#;
 
     #[test_case("sleep 30", 30_000; "seconds")]
@@ -414,6 +432,14 @@ mod tests {
     #[test_case(MAX_COMMAND_BYTES * 2; "larger_input")]
     fn bounded_input(length: usize) {
         assert_eq!(analyze(&format!("sleep 1 #{}", "x".repeat(length))), None);
+    }
+
+    #[test_case(200, Some(Timing::Exact(200_000)); "within_parse_work")]
+    #[test_case(MAX_COMMAND_BYTES / (SLEEP_ONE.len() + SEQUENCE.len()), None; "beyond_parse_work")]
+    fn bounded_parse_work(sleeps: usize, timing: Option<Timing>) {
+        let command = vec![SLEEP_ONE; sleeps].join(SEQUENCE);
+        assert!(command.len() <= MAX_COMMAND_BYTES);
+        assert_eq!(analyze(&command).map(|analysis| analysis.timing), timing);
     }
 
     #[test_case(MAX_ANALYSIS_DEPTH + 1; "depth_limit")]
