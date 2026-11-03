@@ -199,7 +199,7 @@ fn experiment_scope(feature: Feature) -> &'static str {
         }
         Feature::Serve => {
             "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
-             A TUI shows its sessions to the server, follows them there, and hands them over \
+             A TUI shares live controls and session status with linked hubs, and hands sessions over \
              only while this is on."
         }
     }
