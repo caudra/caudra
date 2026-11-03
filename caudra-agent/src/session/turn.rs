@@ -439,6 +439,19 @@ impl TurnAssembler {
         self.mode.load_full()
     }
 
+    pub fn shared_mode(&self) -> Arc<ArcSwap<AgentMode>> {
+        Arc::clone(&self.mode)
+    }
+
+    pub fn plan(&self) -> Option<&PlanTarget> {
+        self.plan.as_ref()
+    }
+
+    /// The prompt slots the session's source holds now.
+    pub async fn prompt_slots(&self) -> ResolvedSlots {
+        self.slots.collect(&self.base.config).await
+    }
+
     pub fn has_session_plan(&self) -> bool {
         self.mode.load().has_session_plan(self.plan.as_ref())
     }
@@ -503,17 +516,15 @@ impl TurnAssembler {
     /// media its restored transcript names. A following remote session
     /// reloads its project context first.
     pub async fn initialize(&mut self, history: &mut History) -> Result<(), AgentError> {
+        if self.cwd == SessionCwd::Follow {
+            self.base.task_environment = template::env_vars();
+        }
         let instructions = match self.base.workspace_session.clone() {
             Some(workspace) if self.cwd == SessionCwd::Follow => {
                 let context = self.reload_remote_context(&workspace).await?;
                 agent::load_remote_instructions(&context, self.base.host_cwd.as_deref())
             }
-            _ => {
-                if self.cwd == SessionCwd::Follow {
-                    self.base.task_environment = template::env_vars();
-                }
-                self.read_instructions().await
-            }
+            _ => self.read_instructions().await,
         };
         self.instructions = InstructionBaseline::adopt(instructions, history.epoch());
         self.memory = self.open_memory(history).await;
@@ -1083,7 +1094,12 @@ impl ContextRefresh for TurnAssembler {
     ) -> Pin<Box<dyn Future<Output = Result<RefreshedContext, AgentError>> + Send + 'a>> {
         Box::pin(async move {
             let workspace = self.base.workspace_session.clone();
-            let mut vars = refreshed_environment(self.vars(), self.cwd, workspace.is_some());
+            let mut vars = refreshed_environment(
+                self.vars(),
+                template::env_vars(),
+                self.cwd,
+                workspace.is_some(),
+            );
             let remote = match &workspace {
                 Some(workspace) => {
                     let cwd = vars.apply(CWD_VAR).into_owned();
@@ -1108,14 +1124,12 @@ impl ContextRefresh for TurnAssembler {
                     smol::unblock(move || agent::load_instructions(&cwd)).await
                 }
             };
-            let mut instructions = self.instructions.clone();
-            let instructions_notice = instructions.rebase(current, history.epoch()).or_else(|| {
-                restored_notice(
-                    history,
-                    crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
-                    crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
-                )
-            });
+            let instructions = InstructionBaseline::adopt(current, history.epoch());
+            let instructions_notice = restored_notice(
+                history,
+                crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
+                crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
+            );
             let relocated = vars.apply(CWD_VAR) != self.vars().apply(CWD_VAR);
             let mut memory = if relocated {
                 MemoryBaseline::open(
@@ -1227,6 +1241,10 @@ impl ContextRefresh for TurnAssembler {
             self.memory = memory;
             self.tools = tools;
             self.hosted = definitions.hosted;
+            self.mcp = self
+                .mcp
+                .take()
+                .map(|mcp| mcp.with_profile_policy(Arc::new(policy), ToolFilter::All));
             self.bound_profile.clone_from(&self.profile);
             self.context_system.clone_from(&system);
             self.context_options = active.options.clone();
@@ -1266,6 +1284,25 @@ pub async fn run_inputs(
         RunKind::Initial => agent.run_initial_batch(first, inputs).await,
         RunKind::Queued | RunKind::PeerWake => agent.run_batch(first, inputs).await,
     }
+}
+
+/// An input the user did not write: it carries no message, attachment, MCP
+/// prompt or resume.
+pub fn is_automatic_input(input: &AgentInput) -> bool {
+    input.message.is_empty()
+        && input.images.is_empty()
+        && input.mentions.is_empty()
+        && input.commits.is_empty()
+        && input.prompt.is_none()
+        && !input.resume
+}
+
+/// Inputs that only wake the conversation for its peers' messages.
+pub fn is_peer_wake(inputs: &[AgentInput]) -> bool {
+    !inputs.is_empty()
+        && inputs
+            .iter()
+            .all(|input| is_automatic_input(input) && input.preamble.is_empty())
 }
 
 /// Authenticates, in the background, every MCP server that asked for it.
@@ -1338,7 +1375,7 @@ pub fn tool_names(tools: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn model_purpose(mode: &AgentMode) -> ModelPurpose {
+pub fn model_purpose(mode: &AgentMode) -> ModelPurpose {
     if mode.is_planning() {
         ModelPurpose::Plan
     } else {
@@ -1346,11 +1383,15 @@ fn model_purpose(mode: &AgentMode) -> ModelPurpose {
     }
 }
 
-/// The environment a refresh describes: the process's where the session
-/// follows it, and otherwise `previous` with today's date and, on this
-/// machine, the checkout as it stands.
-pub(crate) fn refreshed_environment(previous: &Vars, cwd: SessionCwd, remote: bool) -> Vars {
-    let current = template::env_vars();
+/// The environment a refresh describes: `current`, the process's, where the
+/// session follows it, and otherwise `previous` with today's date and, on
+/// this machine, the checkout as it stands.
+pub fn refreshed_environment(
+    previous: &Vars,
+    current: Vars,
+    cwd: SessionCwd,
+    remote: bool,
+) -> Vars {
     if cwd == SessionCwd::Follow && !remote {
         return current;
     }
@@ -1401,7 +1442,7 @@ mod tests {
         SessionCwd, framed_system, model_purpose, refreshed_environment, restored_notice,
         tool_names,
     };
-    use crate::template::Vars;
+    use crate::template::{self, Vars};
     use crate::{AgentMode, History, Message};
 
     const BUILT_PROMPT: &str = "built";
@@ -1435,7 +1476,7 @@ mod tests {
             .set("{cwd}", REMOTE_CWD)
             .set("{platform}", REMOTE_PLATFORM)
             .set("{scratch}", SCRATCH);
-        let refreshed = refreshed_environment(&vars, cwd, true);
+        let refreshed = refreshed_environment(&vars, template::env_vars(), cwd, true);
         assert_ne!(refreshed.apply("{date}"), STALE_DATE);
         assert_eq!(vars.apply("{date}"), STALE_DATE);
         assert_eq!(refreshed.apply("{cwd}"), REMOTE_CWD);

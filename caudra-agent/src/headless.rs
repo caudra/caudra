@@ -6513,13 +6513,14 @@ mod tests {
             ],
         );
         let vars = template::Vars::new().set("{cwd}", worktree.to_string_lossy().into_owned());
-        let vars = refreshed_environment(&vars, SessionCwd::Pinned, false);
+        let vars = refreshed_environment(&vars, template::env_vars(), SessionCwd::Pinned, false);
         assert!(
             vars.apply(crate::prompt::CHECKOUT_SLOT)
                 .contains(FIRST_BRANCH)
         );
         git(&worktree, &["checkout", "--quiet", "-b", SECOND_BRANCH]);
-        let refreshed = refreshed_environment(&vars, SessionCwd::Pinned, false);
+        let refreshed =
+            refreshed_environment(&vars, template::env_vars(), SessionCwd::Pinned, false);
         assert!(
             refreshed
                 .apply(crate::prompt::CHECKOUT_SLOT)

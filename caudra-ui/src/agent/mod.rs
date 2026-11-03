@@ -2,7 +2,6 @@ mod agent_loop;
 mod automation;
 mod cancel_map;
 mod command_router;
-mod settings;
 pub(crate) mod shared_queue;
 mod workflow;
 
@@ -21,7 +20,6 @@ use caudra_agent::context::{ContextKey, ContextStore, RequestPrefix};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
-use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::restart::{self, DanglingCall, RestoredWork};
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
@@ -29,10 +27,11 @@ use caudra_agent::session::control::{
     RunControl, RunController, SessionControl, SessionController, SessionRequest, TaskControl,
     TaskFuture, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
 };
+use caudra_agent::session::turn::RemoteRefresh;
 use caudra_agent::session::{SessionReadResources, SessionResourceSlot};
-use caudra_agent::tools::{PathLocks, ToolContext};
+use caudra_agent::tools::{PathLocks, ToolContext, ToolRegistry};
 use caudra_agent::types::TodoItem;
-use caudra_agent::workflow::{WorkflowHandle, WorkspaceRebind, prepare_workspace_transition};
+use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentConfig, AgentMode, CancelMap, CancelToken, ConversationControl, EventSender,
     HistorySnapshot, McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox,
@@ -43,7 +42,7 @@ use caudra_automation::request::{
     AutomationError, AutomationRequest, ProfileArming, SessionSignal,
 };
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_config::{AutomationsConfig, FeatureFlags, ModelPolicy};
+use caudra_config::{AutomationsConfig, ModelPolicy};
 use caudra_lua::EventHandle;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -59,9 +58,7 @@ use jiff::Timestamp;
 use self::cancel_map::new_run_cancel_map;
 use caudra_agent::session::{EnvelopeSender, NativeSubscription, SessionEvents, SessionSnapshot};
 use caudra_providers::provider::Provider;
-use caudra_providers::{
-    AgentError, CacheKey, HistoryItem, Message, Model, RequestOptions, project_messages,
-};
+use caudra_providers::{CacheKey, HistoryItem, Message, Model, RequestOptions, project_messages};
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -77,11 +74,12 @@ pub(crate) use self::agent_loop::ToolsPreviewSource;
 pub(crate) use self::agent_loop::tests::tools_preview_source;
 use self::automation::{AutomationSession, AutomationSpawn};
 use self::command_router::spawn_command_router;
-use self::settings::LiveSettings;
-pub(crate) use self::settings::Settings;
 pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
 pub(crate) use self::workflow::SharedMode;
 use self::workflow::{WorkflowSession, WorkflowSpawn, answer_channel};
+use caudra_agent::session::LiveSettings;
+pub(crate) use caudra_agent::session::control::SessionSettings as Settings;
+pub(crate) use caudra_agent::session::turn::ModelSlot;
 
 const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const BACKGROUND_TRANSITION_BUSY: &str =
@@ -110,14 +108,17 @@ pub(crate) async fn task_context(
 ) -> Result<ToolContext, String> {
     let mut host = host.clone();
     if let Some(workspace) = &host.workspace_session {
-        let (context, cwd) = refresh_remote_context(
+        let (context, cwd) = RemoteRefresh {
             workspace,
-            host.remote_project_context.as_deref(),
-            &host.permissions,
+            previous: host.remote_project_context.as_deref(),
+            cwd: None,
+            permissions: &host.permissions,
+            background: None,
             workflow,
-            &host.subagent_cancels,
-            host.config.features,
-        )
+            subagents: &host.subagent_cancels,
+            features: host.config.features,
+        }
+        .load()
         .await
         .map_err(|error| error.user_message())?;
         host.loaded_instructions =
@@ -127,77 +128,6 @@ pub(crate) async fn task_context(
         host.task_environment = host.task_environment.set("{cwd}", cwd);
     }
     host.tool_context(cancel, events, call_id).await
-}
-
-async fn refresh_remote_context(
-    workspace: &WorkspaceSession,
-    previous: Option<&RemoteProjectContext>,
-    permissions: &PermissionManager,
-    workflow: Option<&WorkflowHandle>,
-    subagent_cancels: &CancelMap<String>,
-    features: FeatureFlags,
-) -> Result<(Arc<RemoteProjectContext>, String), AgentError> {
-    let result = async {
-        let context = load_remote_project_context(workspace, features)
-            .await
-            .map_err(|error| AgentError::Tool {
-                tool: "remote_project_context".into(),
-                message: format!("Remote project context unavailable: {error}"),
-            })?;
-        let cwd = caudra_agent::workspace_logical_cwd(workspace)
-            .await
-            .map_err(|message| AgentError::Tool {
-                tool: "remote_project_context".into(),
-                message,
-            })?;
-        let changed =
-            previous.is_none_or(|old| old.manifest_revision() != context.manifest_revision());
-        let transition = if changed {
-            prepare_workspace_transition(
-                workflow,
-                subagent_cancels.active_count(),
-                WorkspaceRebind {
-                    workspace: workspace.clone(),
-                    context: Arc::clone(&context),
-                    cwd: cwd.clone(),
-                },
-            )
-            .await
-            .map_err(|message| AgentError::Tool {
-                tool: "remote_project_context".into(),
-                message,
-            })?
-        } else {
-            None
-        };
-        permissions
-            .replace_remote_permission_asset(context.permissions())
-            .map_err(|error| AgentError::Tool {
-                tool: "remote_permissions".into(),
-                message: format!("Remote permission policy unavailable: {error}"),
-            })?;
-        if let Some(transition) = transition {
-            transition
-                .commit()
-                .await
-                .map_err(|error| AgentError::Tool {
-                    tool: "workflow".into(),
-                    message: error.to_string(),
-                })?;
-        }
-        Ok((context, cwd))
-    }
-    .await;
-    result.inspect_err(|_| permissions.invalidate_remote_permission_asset())
-}
-
-pub(crate) struct ModelSlot {
-    pub(crate) model: Model,
-    pub(crate) provider: Arc<dyn Provider>,
-    /// The model the user chose, while their subscriptions ran out and the
-    /// conversation moved to `model` on another provider. A pick replaces the
-    /// slot, which drops it.
-    pub(crate) home: Option<Model>,
 }
 
 /// The prefix of the last live request and the route that sent it, captured
@@ -1050,6 +980,7 @@ fn spawn_agent_internal(
     };
     let settings = LiveSettings::default();
     let agent_loop = AgentLoop::new(
+        Arc::clone(ToolRegistry::global_arc()),
         Arc::clone(model_slot),
         Arc::clone(&effective_model_slot),
         config,
