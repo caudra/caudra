@@ -28,6 +28,7 @@ use tokio_util::io::ReaderStream;
 use crate::auth::{
     Auth, PLAYBACK_TICKET_LIFETIME, Principal, require_admitted_origin, require_principal,
 };
+use crate::link::spawn_blocking;
 use crate::node::NodeState;
 
 #[cfg(test)]
@@ -435,7 +436,7 @@ async fn open(
     hash: MediaHash,
     delivery: Delivery,
 ) -> Result<MediaFile, Refusal> {
-    tokio::task::spawn_blocking(move || -> Result<MediaFile, Refusal> {
+    spawn_blocking(move || -> Result<MediaFile, Refusal> {
         let database =
             SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
         let visible = state

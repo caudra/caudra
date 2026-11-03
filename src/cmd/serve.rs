@@ -68,7 +68,7 @@ impl SharedHost {
     pub(super) fn for_hubs(host: AcpHost, policy: LiveNodePolicy) -> Self {
         Self {
             policy: Some(Arc::new(move || {
-                let current = policy.snapshot();
+                let current = policy.in_effect();
                 RemotePolicy {
                     paused: current.paused,
                     enabled: current.enabled,

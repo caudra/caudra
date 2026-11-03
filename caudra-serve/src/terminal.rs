@@ -61,7 +61,7 @@ use crate::acp_socket::{
     unless_stopped,
 };
 use crate::auth::Principal;
-use crate::link::{ChannelPolicy, PolicyAdmission};
+use crate::link::{ChannelPolicy, PolicyAdmission, spawn_blocking};
 use crate::node::NodeState;
 use crate::removals::{Working, judged};
 use crate::roots::Roots;
@@ -2087,7 +2087,7 @@ pub(crate) async fn open(
     Json(request): Json<OpenRequest>,
 ) -> Result<(StatusCode, Json<TerminalInfo>), TerminalRefusal> {
     let terminals = Arc::clone(&state.terminals);
-    let info = task::spawn_blocking(move || terminals.start(request)).await??;
+    let info = spawn_blocking(move || terminals.start(request)).await??;
     Ok((StatusCode::CREATED, Json(info)))
 }
 

@@ -28,6 +28,7 @@ use tokio::time::{self, Instant};
 
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
 use crate::lifetime::Lifetime;
+use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::{ProjectError, SessionDirectories};
 use crate::removals::Unsettled;
@@ -582,7 +583,7 @@ pub(crate) async fn take_over(
         .id();
     let host = Arc::clone(&state.host);
     let storage = state.state_dir.clone();
-    if !task::spawn_blocking(move || {
+    if !spawn_blocking(move || {
         Ok::<_, TakeOverRefusal>(
             host.session_visibility()
                 .excluding(probed(private_sessions_within(

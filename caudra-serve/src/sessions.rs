@@ -27,9 +27,10 @@ use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::task::{self, JoinError};
+use tokio::task::JoinError;
 use url::form_urlencoded;
 
+use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::removals::HostClaim;
 
@@ -477,7 +478,7 @@ pub(crate) async fn search(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<SessionMatch>>, SessionsRefusal> {
     let request = SearchRequest::parse(query.as_deref().unwrap_or_default())?;
-    let matches = task::spawn_blocking(move || {
+    let matches = spawn_blocking(move || {
         let visible = state.host.session_visibility().snapshot(&state.state_dir)?;
         request.run(&state.state_dir, &visible)
     })
@@ -494,7 +495,7 @@ pub(crate) async fn arrange(
     Json(change): Json<SessionChange>,
 ) -> Result<Json<SessionPlacement>, SessionsRefusal> {
     let rearrangement = Rearrangement::try_from(change)?;
-    let placement = task::spawn_blocking(move || {
+    let placement = spawn_blocking(move || {
         let session = id
             .parse::<SessionRef>()
             .map_err(|_| SessionsRefusal::UnknownSession(id.clone()))?;
@@ -518,7 +519,7 @@ pub(crate) async fn arrange(
 pub(crate) async fn projects(
     State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<String>>, SessionsRefusal> {
-    let projects = task::spawn_blocking(move || {
+    let projects = spawn_blocking(move || {
         let visible = state.host.session_visibility().snapshot(&state.state_dir)?;
         listed_projects(&state.state_dir, &visible)
     })
@@ -533,7 +534,7 @@ pub(crate) async fn held(
 ) -> Result<Json<Vec<HeldSession>>, SessionsRefusal> {
     let state_dir = state.state_dir.clone();
     let host = Arc::clone(&state.host);
-    let held = task::spawn_blocking(move || {
+    let held = spawn_blocking(move || {
         let visible = host.session_visibility().snapshot(&state_dir)?;
         Ok::<_, SessionError>(held_elsewhere(
             || session_holders(&state_dir),

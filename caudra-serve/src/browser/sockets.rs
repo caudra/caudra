@@ -31,7 +31,7 @@ use super::{ApiError, NOT_RUNNING, devtools_scope, viewer_scope};
 use crate::acp_socket::{
     CONNECTION_UPGRADE, Handshake, TOO_MANY_SOCKETS, WEBSOCKET, accept, handshake_key, send,
 };
-use crate::link::{ChannelPolicy, PolicyAdmission};
+use crate::link::{ChannelPolicy, PolicyAdmission, spawn_blocking};
 use crate::node::NodeState;
 use crate::roots::Roots;
 
@@ -91,14 +91,13 @@ pub(super) async fn viewer(
         };
         let listing = Arc::clone(&state);
         let id = project.clone();
-        let directory =
-            match tokio::task::spawn_blocking(move || listing.projects.project(&id)).await {
-                Ok(Ok(project)) => project.root,
-                Ok(Err(error)) => return error.into_response(),
-                Err(error) => {
-                    return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
-                }
-            };
+        let directory = match spawn_blocking(move || listing.projects.project(&id)).await {
+            Ok(Ok(project)) => project.root,
+            Ok(Err(error)) => return error.into_response(),
+            Err(error) => {
+                return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+            }
+        };
         Some(policy.channel(LinkService::Browser, &directory, admitted))
     } else {
         None

@@ -38,7 +38,7 @@ impl Roots {
         match &self.0 {
             RootSource::Fixed(roots) => Cow::Borrowed(roots),
             RootSource::Live(policy) => {
-                Cow::Owned(policy.snapshot().policy.roots.paths().into_owned())
+                Cow::Owned(policy.in_effect().policy.roots.paths().into_owned())
             }
         }
     }

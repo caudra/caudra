@@ -188,18 +188,12 @@ impl Node for LocalNode {
 fn services(state: Arc<NodeState>) -> Router {
     let serving = |service: LinkService, routes: Router<Arc<NodeState>>| {
         let policy = state.policy.clone();
-        routes.route_layer(middleware::from_fn(
-            move |mut request: Request, next: Next| {
-                let served = policy.as_ref().is_none_or(|policy| {
-                    let snapshot = policy.snapshot();
-                    request
-                        .extensions_mut()
-                        .insert(PolicyAdmission(snapshot.revision));
-                    snapshot.policy.services.contains(&service)
-                });
-                served_only(served, service, request, next)
-            },
-        ))
+        routes.route_layer(middleware::from_fn(move |request: Request, next: Next| {
+            let served = policy
+                .as_ref()
+                .is_none_or(|policy| policy.in_effect().policy.services.contains(&service));
+            served_only(served, service, request, next)
+        }))
     };
     let command_line = browser::command_line_routes().route_layer(middleware::from_fn(require_cli));
     let terminals = Router::new()
@@ -248,16 +242,20 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(serving(LinkService::Browser, browser::frame_routes()))
         .merge(media::routes())
         .merge(same_origin)
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
-            let policy = policy.as_ref().map(LiveNodePolicy::snapshot);
+        .layer(middleware::from_fn(move |mut request: Request, next: Next| {
+            let admitted = policy.as_ref().map(LiveNodePolicy::admit);
             async move {
-                if policy.as_ref().is_some_and(|policy| !policy.enabled) {
+                let Some(admitted) = admitted else {
+                    return next.run(request).await;
+                };
+                let policy = Arc::clone(admitted.snapshot());
+                if !policy.enabled {
                     return (
                         StatusCode::FORBIDDEN,
                         Json(json!({ ERROR_FIELD: CloseCode::LinkDisabled.websocket_reason(), KIND_FIELD: LINK_DISABLED_KIND })),
                     ).into_response();
                 }
-                if policy.as_ref().is_some_and(|policy| policy.paused)
+                if policy.paused
                     && (!request.method().is_safe()
                         || request.headers().contains_key(http::header::UPGRADE))
                 {
@@ -267,7 +265,10 @@ fn services(state: Arc<NodeState>) -> Router {
                     )
                         .into_response();
                 }
-                next.run(request).await
+                request
+                    .extensions_mut()
+                    .insert(PolicyAdmission(policy.revision));
+                admitted.scope(next.run(request)).await
             }
         }))
         .with_state(state)

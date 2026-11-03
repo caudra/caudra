@@ -39,6 +39,7 @@ use tokio::task;
 
 use crate::acp_socket::TicketReply;
 use crate::auth::Principal;
+use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::project_id;
 
@@ -160,7 +161,7 @@ fn devtools_scope(project: &str, tab: &str) -> String {
 async fn known(state: &Arc<NodeState>, project: &str) -> Result<(), ApiError> {
     let listing = Arc::clone(state);
     let id = project.to_owned();
-    task::spawn_blocking(move || listing.projects.project(&id))
+    spawn_blocking(move || listing.projects.project(&id))
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
         .map(drop)

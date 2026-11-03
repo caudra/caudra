@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use caudra_config::LinkService;
 use caudra_link::CloseCode;
 use caudra_link::control::{Counter, Policy};
 use tokio::sync::watch;
+use tokio::task::{self, JoinHandle};
 
 use super::headless::NodePolicy;
 use crate::roots::Roots;
@@ -90,6 +92,42 @@ pub(crate) struct ChannelPolicy(Arc<watch::Sender<Option<String>>>);
 #[derive(Clone)]
 pub(crate) struct PolicyAdmission(pub Counter);
 
+tokio::task_local! {
+    static ADMITTED: Admitted;
+}
+
+/// The policy one HTTP request was admitted under. Every check the request
+/// makes reads it, so a change while the request runs never splits it
+/// between two policies; channels it upgrades to follow the live policy.
+#[derive(Clone)]
+pub(crate) struct Admitted {
+    source: Weak<LivePolicy>,
+    snapshot: Arc<PolicySnapshot>,
+}
+
+impl Admitted {
+    pub(crate) fn snapshot(&self) -> &Arc<PolicySnapshot> {
+        &self.snapshot
+    }
+
+    /// Runs `request` with this snapshot in effect.
+    pub(crate) async fn scope<F: Future>(self, request: F) -> F::Output {
+        ADMITTED.scope(self, request).await
+    }
+}
+
+/// [`task::spawn_blocking`] that keeps the calling request's admitted policy
+/// in effect for `work`.
+pub(crate) fn spawn_blocking<R: Send + 'static>(
+    work: impl FnOnce() -> R + Send + 'static,
+) -> JoinHandle<R> {
+    let admitted = ADMITTED.try_with(Admitted::clone).ok();
+    task::spawn_blocking(move || match admitted {
+        Some(admitted) => ADMITTED.sync_scope(admitted, work),
+        None => work(),
+    })
+}
+
 impl ChannelPolicy {
     pub(crate) async fn revoked(&self) -> String {
         let mut changes = self.0.subscribe();
@@ -124,8 +162,29 @@ impl LiveNodePolicy {
         }))
     }
 
+    /// The latest policy.
     pub fn snapshot(&self) -> Arc<PolicySnapshot> {
         Arc::clone(&self.0.snapshot.borrow())
+    }
+
+    /// The policy the running HTTP request was admitted under, else the
+    /// latest.
+    pub fn in_effect(&self) -> Arc<PolicySnapshot> {
+        ADMITTED
+            .try_with(|admitted| {
+                ptr::eq(admitted.source.as_ptr(), Arc::as_ptr(&self.0))
+                    .then(|| Arc::clone(&admitted.snapshot))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.snapshot())
+    }
+
+    pub(crate) fn admit(&self) -> Admitted {
+        Admitted {
+            source: Arc::downgrade(&self.0),
+            snapshot: self.snapshot(),
+        }
     }
 
     pub fn update(

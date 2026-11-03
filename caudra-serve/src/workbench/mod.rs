@@ -17,9 +17,9 @@ use caudra_files::fs::read::SaveError;
 use caudra_files::scm::repo::ScmError;
 use http::StatusCode;
 use serde::Serialize;
-use tokio::task;
 use url::form_urlencoded;
 
+use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::{Change, ProjectError, Projects};
 use crate::removals::{Access, Using};
@@ -130,14 +130,14 @@ async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admi
         .start()
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STOPPING))?;
     let removals = state.projects.removals();
-    let (_, worktree) = task::spawn_blocking(move || state.projects.worktree(&id))
+    let (_, worktree) = spawn_blocking(move || state.projects.worktree(&id))
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
     let claim = removals
         .use_worktree(&worktree.root, access)
         .await
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, BUSY))?;
-    task::spawn_blocking(move || {
+    spawn_blocking(move || {
         Ok(Admission {
             root: Root::new(&worktree.root)?,
             _claim: claim,
@@ -155,7 +155,7 @@ async fn run<T: Send + 'static>(
     work: impl FnOnce(&Root, &Projects) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let admission = admit(Arc::clone(&state), id, access).await?;
-    task::spawn_blocking(move || {
+    spawn_blocking(move || {
         let result = work(&admission.root, &state.projects);
         drop(admission);
         result

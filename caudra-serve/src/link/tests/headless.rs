@@ -10,11 +10,12 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+use caudra_agent::worktree::Backend;
 use caudra_config::LinkService;
 use caudra_link::HubTrust;
 use caudra_storage::StateDir;
@@ -46,10 +47,12 @@ use crate::link::headless::{
     NodePolicy, host_label, hub_lines, hub_status, pair_hub, remove_hub,
 };
 use crate::link::registry::node_id;
-use crate::link::{LINK_PATH, NodeLabel, POLICY_CHANGED, RoutingRefusal};
+use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
 use crate::node::{NODES_PREFIX, NOT_SERVED};
-use crate::projects::{PROJECTS_PATH, ProjectError};
+use crate::projects::{PROJECTS_PATH, ProjectError, Projects};
+use crate::removals::HostClaim;
 use crate::roots::Roots;
+use crate::sessions::HostSessions;
 use crate::terminal::{
     OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
 };
@@ -169,6 +172,79 @@ fn a_live_policy_reaches_http_nodes_and_status_without_reconnecting() {
     let mut socket = rig.open_acp_selected(&id, &[(INSTANCE_FIELD, instance)]);
     let initialized = rig.exchange(&mut socket, json!({"jsonrpc": "2.0", "id": 1, "method": INITIALIZE, "params": { "protocolVersion": PROTOCOL_VERSION }}));
     assert!(!initialized[0][RESULT_FIELD].is_null());
+    process.disconnect().unwrap();
+}
+
+/// Narrows the node's policy the first time a request asks which sessions
+/// are open, which a project listing does between its admission and its
+/// roots check.
+#[derive(Default)]
+struct NarrowsMidRequest(Mutex<Option<(LiveNodePolicy, NodePolicy)>>);
+
+impl HostSessions for NarrowsMidRequest {
+    fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+        if let Some((live, narrowed)) = self.0.lock().unwrap().take() {
+            live.update(narrowed, None, false).unwrap();
+        }
+        Some(Vec::new())
+    }
+
+    fn claim(&self, _: &Path) -> Option<HostClaim> {
+        None
+    }
+}
+
+#[test]
+fn a_request_runs_under_the_policy_it_was_admitted_with() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let root = tree(state.path());
+    let storage = state_dir(&state);
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    let id = node_id(store.identity().public());
+    let host = Arc::new(NarrowsMidRequest::default());
+    let projects = Projects::new(
+        storage.clone(),
+        Backend::git(None),
+        Arc::clone(&host) as Arc<dyn HostSessions>,
+    );
+    let inside = projects.add(&root.join(PROJECT_DIRECTORY)).unwrap();
+    let outside = projects.add(&state.path().join(ELSEWHERE)).unwrap();
+    let process = LinkedProcess::tui(
+        store,
+        NodeParts {
+            projects,
+            ..parts(&storage, &root, LinkService::ALL.into(), false)
+        },
+    )
+    .unwrap();
+    rig.until_online(&id, true);
+    let path = format!("{NODES_PREFIX}{id}{PROJECTS_PATH}");
+    let listed = || {
+        let response = rig.send(Method::GET, &path, None);
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        serde_json::from_str::<Value>(&response.body).unwrap()
+    };
+    let admitted = process.policy().snapshot().revision;
+    *host.0.lock().unwrap() = Some((
+        process.policy(),
+        NodePolicy {
+            roots: Arc::new(Roots::new(&[state.path().join(ELSEWHERE)]).unwrap()),
+            allow_new_sessions: true,
+            max_permission_mode: PermissionMode::Auto,
+            services: LinkService::ALL.into(),
+        },
+    ));
+
+    let during = listed();
+
+    assert!(process.policy().snapshot().revision.0 > admitted.0);
+    assert_eq!(during.as_array().unwrap().len(), 1);
+    assert_eq!(during[0][ID_FIELD], json!(inside.id));
+    let after = listed();
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    assert_eq!(after[0][ID_FIELD], json!(outside.id));
     process.disconnect().unwrap();
 }
 

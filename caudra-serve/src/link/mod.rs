@@ -70,7 +70,7 @@ use linked::{HubLink, LinkedNode};
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;
-pub(crate) use policy::{ChannelPolicy, PolicyAdmission};
+pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 use registry::{DEFAULT_SCOPES, NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};

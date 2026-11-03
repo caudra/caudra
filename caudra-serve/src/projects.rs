@@ -35,10 +35,11 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::task::{self, JoinError};
+use tokio::task::JoinError;
 
 use crate::browser::Browsers;
 use crate::lifetime::Lifetime;
+use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::plain_text::plain;
 #[cfg(all(test, unix))]
@@ -408,7 +409,7 @@ pub(crate) async fn run<T: Send + 'static>(
     state: Arc<NodeState>,
     work: impl FnOnce(&Projects) -> Result<T, ProjectError> + Send + 'static,
 ) -> Result<T, ProjectError> {
-    task::spawn_blocking(move || work(&state.projects)).await?
+    spawn_blocking(move || work(&state.projects)).await?
 }
 
 /// Runs a worktree change as [`run`] does, counted from before it is
@@ -598,7 +599,7 @@ impl SessionDirectories {
             let storage = self.storage.clone();
             let host = Arc::clone(&self.host);
             async move {
-                task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     if !host
                         .session_visibility()
                         .snapshot(&storage)?
