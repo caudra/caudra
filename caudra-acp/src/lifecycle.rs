@@ -1157,7 +1157,7 @@ fn interactive_params(
         decisions_config: runtime.decisions_config.clone(),
         snapshots: runtime.snapshots,
         timeouts: params.timeouts,
-        prompt_slots: Arc::clone(&runtime.prompt_slots),
+        prompt_slots: runtime.prompt_slots.clone(),
         thinking: start.thinking,
         system_prompt_profile,
         system_prompt_profile_name: Some(system_prompt_profile_name),

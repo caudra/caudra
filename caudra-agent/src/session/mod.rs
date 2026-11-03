@@ -2,7 +2,9 @@ pub mod control;
 pub mod events;
 mod resources;
 mod sender;
+mod settings;
 pub mod snapshot;
+pub mod turn;
 
 pub use events::{
     EventEncoder, NativeSubscription, RemoteEnvelope, RemoteEvent, RemoteSubscription,
@@ -10,4 +12,9 @@ pub use events::{
 };
 pub use resources::{SessionReadResources, SessionResourceSlot};
 pub use sender::{EnvelopeSender, WeakEnvelopeSender};
+pub use settings::LiveSettings;
 pub use snapshot::SessionSnapshot;
+pub use turn::{
+    BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RemoteRefresh, RunKind, SessionCwd,
+    ToolSurface, TurnAssembler, TurnRoute, TurnSession, TurnWiring,
+};

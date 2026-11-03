@@ -1,5 +1,7 @@
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -19,6 +21,7 @@ use crate::error::PluginError;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions_with_trust};
 use crate::runtime::{self, ClickFallback, LuaThread, Request, RestoreItem};
 use caudra_agent::prompt::ResolvedSlots;
+use caudra_agent::session::turn::PromptSlotSource;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a blocked caller looks up to check the runtime still exists.
@@ -616,6 +619,15 @@ impl EventHandle {
         self.prio_tx
             .try_send(Request::RunKeybindCallback { id })
             .is_ok()
+    }
+}
+
+impl PromptSlotSource for EventHandle {
+    fn collect<'a>(
+        &'a self,
+        config: &'a AgentConfig,
+    ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>> {
+        Box::pin(self.collect_prompt_slots_async(config))
     }
 }
 

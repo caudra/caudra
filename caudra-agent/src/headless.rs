@@ -3,7 +3,6 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -27,7 +26,7 @@ use caudra_config::{
     SnapshotsConfig,
 };
 use caudra_providers::Timeouts;
-use caudra_providers::model::{Billing, Model, ModelPurpose};
+use caudra_providers::model::{Billing, Model};
 use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
@@ -66,7 +65,6 @@ use caudra_workspace::{
 };
 use event_listener::Event;
 use flume::Receiver;
-use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, error, info, warn};
@@ -76,7 +74,7 @@ use crate::agent::change_recording::{ChangeRecorder, ChangeSource, cover_records
 use crate::agent::task_runner::{
     HostExtras, ModeResolver, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
 };
-use crate::agent::{self, ActiveContext, ContextRefresh, History, RefreshedContext, StandingState};
+use crate::agent::{self, ActiveContext, ContextRefresh, History, StandingState};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::automation::frontend::{
@@ -101,8 +99,6 @@ use crate::context::MainPrefix;
 use crate::learning::runner::Spend as LearnerSpend;
 use crate::learning::{Learner, LearnerDeps};
 use crate::mcp::elicitor::ElicitorFactory;
-use crate::mcp::prompt_preamble;
-use crate::memory::baseline::{MemoryBaseline, open_store as open_memory_store};
 use crate::memory::compactor::{Ledger, Pump};
 use crate::mentions;
 use crate::nudge::Nudge;
@@ -111,10 +107,10 @@ use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
-use crate::remote_project_context::RemoteProjectContext;
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
 };
+use crate::session::LiveSettings;
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     ControlCapabilities, ControlError, ControlReply, GoalRequest, RemoteDirectoryChange,
@@ -122,12 +118,15 @@ use crate::session::control::{
     TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
     WorkflowFuture, WorkspaceRebindTarget,
 };
+use crate::session::turn::{
+    ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
+    TurnWiring, run_inputs, spawn_mcp_oauth, tool_names,
+};
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
-    DescriptionContext, FileReadTracker, LocalTools, PathLocks, TASK_TOOL_NAME, ToolAudience,
-    ToolDefinitions, ToolFilter, ToolRegistry,
+    FileReadTracker, LocalTools, PathLocks, TASK_TOOL_NAME, ToolAudience, ToolFilter, ToolRegistry,
 };
 use crate::types::{
     AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, HOST_EVENT_RUN_ID,
@@ -135,7 +134,7 @@ use crate::types::{
 };
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime, WorkspaceRebind};
 use crate::{
-    Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
+    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams,
     BackgroundReminderContext, DoneReason, Envelope, EventSender, ExtractedCommand, GoalHandle,
     HistorySnapshot, ImageSource, InterruptSource, McpHandle, McpSession, PermissionsConfig,
     SessionMailbox, SharedHistory, SteeringQueue, SteeringQueueReceiver, StoredSession,
@@ -1419,403 +1418,81 @@ pub struct HeadlessHandle {
     pub task: smol::Task<()>,
 }
 
-struct AgentSetup {
-    vars: template::Vars,
-    instructions: agent::Instructions,
-    tools: Value,
-    tool_filter: ToolFilter,
-}
-
-struct HeadlessRefresh<'a> {
-    base: &'a AgentParams,
-    remote_context: &'a mut Option<Arc<RemoteProjectContext>>,
-    vars: &'a mut template::Vars,
-    baseline: &'a mut agent::InstructionBaseline,
-    surface: &'a mut agent::SurfaceBaseline,
-    memory: &'a mut MemoryBaseline,
-    profile: Option<&'a SystemPromptProfile>,
-    system_override: Option<&'a str>,
-    append_system: Option<&'a str>,
-    excluded_tools: &'a [&'static str],
-    chat_model: &'a Model,
-    memory_origin: Option<&'a str>,
-    workflows_available: bool,
-}
-
-fn refresh_environment(vars: &template::Vars, remote: bool) -> template::Vars {
-    let refreshed = vars
-        .clone()
-        .set("{date}", Timestamp::now().strftime("%Y-%m-%d").to_string());
-    if remote {
-        refreshed
-    } else {
-        refreshed.set(
-            crate::prompt::CHECKOUT_SLOT,
-            template::checkout_section(Path::new(vars.apply("{cwd}").as_ref())),
-        )
-    }
-}
-
-fn restored_notice(history: &History, marker: &str, restored: &str) -> Option<String> {
-    agent::last_announced(history.as_slice(), &[marker])
-        .is_some_and(|text| text != restored)
-        .then(|| restored.to_owned())
-}
-
-async fn refresh_remote_context(
-    base: &AgentParams,
-    workspace: &WorkspaceSession,
-    previous: Option<&RemoteProjectContext>,
-    cwd: &str,
-) -> Result<Arc<RemoteProjectContext>, AgentError> {
-    let result = async {
-        let context = crate::remote_project_context::load_remote_project_context(
-            workspace,
-            base.config.features,
-        )
-        .await
-        .map_err(|error| AgentError::Config {
-            message: format!("Remote project context unavailable: {error}"),
-        })?;
-        let changed =
-            previous.is_none_or(|old| old.manifest_revision() != context.manifest_revision());
-        let _background_transition = if changed {
-            prepare_background_transition(base.background.as_ref())
-                .await
-                .map_err(|message| AgentError::Config { message })?
-        } else {
-            None
-        };
-        let transition = if changed {
-            crate::workflow::prepare_workspace_transition(
-                base.workflow.as_ref(),
-                base.subagent_cancels.active_count(),
-                WorkspaceRebind {
-                    workspace: workspace.clone(),
-                    context: Arc::clone(&context),
-                    cwd: cwd.to_owned(),
-                },
-            )
-            .await
-            .map_err(|message| AgentError::Config { message })?
-        } else {
-            None
-        };
-        base.permissions
-            .replace_remote_permission_asset(context.permissions())
-            .map_err(|error| AgentError::Config {
-                message: format!("Remote permission policy unavailable: {error}"),
-            })?;
-        if let Some(transition) = transition {
-            transition
-                .commit()
-                .await
-                .map_err(|error| AgentError::Config {
-                    message: error.to_string(),
-                })?;
-        }
-        Ok(context)
-    }
-    .await;
-    if result.is_err() {
-        base.permissions.invalidate_remote_permission_asset();
-        base.subagent_cancels.cancel_all();
-        stop_session_work(base.background.as_ref(), base.workflow.as_ref()).await;
-    }
-    result
-}
-
-fn headless_system(
-    system_override: Option<&str>,
-    append: Option<&str>,
-    build: impl FnOnce() -> String,
-) -> String {
-    let mut system = system_override.map(str::to_owned).unwrap_or_else(build);
-    if let Some(append) = append {
-        system.push('\n');
-        system.push_str(append);
-    }
-    system
-}
-
-impl ContextRefresh for HeadlessRefresh<'_> {
-    fn refresh<'a>(
-        &'a mut self,
-        history: &'a History,
-        active: ActiveContext<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<RefreshedContext, AgentError>> + Send + 'a>> {
-        Box::pin(async move {
-            let vars = refresh_environment(self.vars, self.base.workspace_session.is_some());
-            let context = if let Some(workspace) = &self.base.workspace_session {
-                let context = refresh_remote_context(
-                    self.base,
-                    workspace,
-                    self.remote_context.as_deref(),
-                    vars.apply("{cwd}").as_ref(),
-                )
-                .await?;
-                Some(context)
-            } else {
-                self.remote_context.clone()
-            };
-            let current = match &context {
-                Some(context) => {
-                    agent::load_remote_instructions(context, self.base.host_cwd.as_deref())
-                }
-                None if self.base.workspace_session.is_none() => {
-                    let cwd = vars.apply("{cwd}").into_owned();
-                    smol::unblock(move || agent::load_instructions(&cwd)).await
-                }
-                None => agent::Instructions::default(),
-            };
-            let mut baseline = self.baseline.clone();
-            let mut memory = self.memory.clone();
-            let instructions = baseline.rebase(current, history.epoch()).or_else(|| {
-                restored_notice(
-                    history,
-                    crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
-                    crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
-                )
-            });
-            let memory_notice = memory.refresh(history, self.memory_origin, true).await;
-            let memory_notice = if memory.view().is_none() {
-                restored_notice(
-                    history,
-                    crate::prompt::MEMORY_UPDATED_MARKER,
-                    crate::prompt::MEMORY_UNAVAILABLE_PROMPT,
-                )
-            } else {
-                memory_notice.or_else(|| {
-                    restored_notice(
-                        history,
-                        crate::prompt::MEMORY_UPDATED_MARKER,
-                        crate::prompt::MEMORY_REFRESHED_PROMPT,
-                    )
-                })
-            };
-            let background = self.base.background.is_some();
-            let mut definitions = tool_definitions(
-                &vars,
-                active.model,
-                &self.base.config,
-                self.excluded_tools,
-                &self.base.registry,
-                self.workflows_available,
-                TaskDescriptionContext {
-                    profile: self.profile,
-                    session_plan: active.mode.has_session_plan(active.plan),
-                    prompt_profiles: &self.base.prompt_profiles,
-                    chat_model: self.chat_model,
-                    thinking: &active.options.thinking,
-                    model_policy: &self.base.model_policy,
-                    timeouts: self.base.timeouts,
-                    remote_project_context: context.as_ref(),
-                    host_cwd: self.base.host_cwd.as_deref(),
-                },
-            );
-            crate::tools::execution::configure_declared(
-                &mut definitions.declared,
-                &self.base.config,
-                background,
-                background,
-            );
-            let tool_filter = definitions.available_filter().for_mode(active.mode);
-            let slots = crate::tools::execution::execution_slots(
-                &self.base.prompt_slots,
-                &self.base.config,
-                background,
-                background,
-                &definitions.declared,
-            );
-            let system = headless_system(self.system_override, self.append_system, || {
-                agent::build_system_prompt(
-                    baseline.text(),
-                    &slots,
-                    &tool_filter,
-                    self.profile,
-                    memory.view(),
-                )
-            });
-            let settled = self.surface.settle(
-                agent::Surface::new(system, definitions.declared),
-                true,
-                agent::PrefixKey {
-                    model: active.model.spec(),
-                    chat_model: self.chat_model.spec(),
-                    thinking: active.options.thinking.clone(),
-                    mode: active.mode.clone(),
-                    plan: active.plan.cloned(),
-                    cwd: vars.apply("{cwd}").into_owned(),
-                },
-                history.epoch(),
-                history.as_slice(),
-            );
-            let refreshed = RefreshedContext {
-                system: settled.surface.system.clone(),
-                environment: Some(agent::environment_block(&vars, active.model)),
-                instructions: if self.system_override.is_some() {
-                    restored_notice(
-                        history,
-                        crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
-                        crate::prompt::INSTRUCTIONS_CUSTOM_PROMPT,
-                    )
-                } else {
-                    instructions
-                },
-                memory: if self.system_override.is_some() {
-                    restored_notice(
-                        history,
-                        crate::prompt::MEMORY_UPDATED_MARKER,
-                        crate::prompt::MEMORY_UNAVAILABLE_PROMPT,
-                    )
-                } else {
-                    memory_notice
-                },
-                configuration: settled.notice,
-                tools: settled.surface.tools.clone(),
-                tool_filter,
-                loaded_instructions: baseline.loaded().clone(),
-                remote_project_context: context.clone(),
-                task_environment: vars.clone(),
-                memory_store: memory.store().cloned(),
-            };
-            *self.remote_context = context;
-            *self.vars = vars;
-            *self.baseline = baseline;
-            *self.memory = memory;
-            Ok(refreshed)
-        })
-    }
-}
-
-struct TaskDescriptionContext<'a> {
-    profile: Option<&'a SystemPromptProfile>,
-    session_plan: bool,
-    prompt_profiles: &'a PromptProfileCatalog,
-    chat_model: &'a Model,
-    thinking: &'a crate::ThinkingConfig,
-    model_policy: &'a ModelPolicy,
-    timeouts: Timeouts,
-    remote_project_context: Option<&'a Arc<crate::remote_project_context::RemoteProjectContext>>,
-    host_cwd: Option<&'a Path>,
-}
-
-fn setup(
-    model: &Model,
-    config: &AgentConfig,
-    excluded_tools: &[&'static str],
-    registry: &ToolRegistry,
-    workflows_available: bool,
-    task: TaskDescriptionContext<'_>,
-    (working_dir, remote_environment): (&Path, Option<&RemoteEnvironment>),
-) -> AgentSetup {
-    let vars = if let Some(environment) = remote_environment {
-        template::env_vars()
+fn session_vars(
+    working_dir: &Path,
+    remote_environment: Option<&RemoteEnvironment>,
+) -> template::Vars {
+    match remote_environment {
+        Some(environment) => template::env_vars()
             .set("{cwd}", environment.cwd.clone())
-            .set("{platform}", environment.platform.clone())
-    } else {
-        template::env_vars()
+            .set("{platform}", environment.platform.clone()),
+        None => template::env_vars()
             .set("{cwd}", working_dir.to_string_lossy().into_owned())
             .set(
                 crate::prompt::CHECKOUT_SLOT,
                 template::checkout_section(working_dir),
-            )
-    };
-    let instructions = match task.remote_project_context {
-        Some(context) => agent::load_remote_instructions(context, task.host_cwd),
-        None if remote_environment.is_none() => agent::load_instructions(&vars.apply("{cwd}")),
-        None => agent::Instructions::default(),
-    };
-    let definitions = tool_definitions(
-        &vars,
-        model,
-        config,
-        excluded_tools,
-        registry,
-        workflows_available,
-        task,
-    );
-
-    let tool_filter = definitions.available_filter();
-    AgentSetup {
-        vars,
-        instructions,
-        tools: definitions.declared,
-        tool_filter,
+            ),
     }
 }
 
-fn main_turn_purpose(mode: &AgentMode) -> Option<ModelPurpose> {
-    mode.is_planning().then_some(ModelPurpose::Plan)
-}
-
-async fn resolve_main_turn_model(
-    mode: &AgentMode,
-    chat_provider: &Arc<dyn Provider>,
-    chat_model: &Model,
-    timeouts: Timeouts,
-    model_policy: &ModelPolicy,
-) -> Result<(Arc<dyn Provider>, Model), AgentError> {
-    match main_turn_purpose(mode) {
-        Some(purpose) => {
-            agent::resolve_model_for_purpose(
-                agent::ModelRoute {
-                    provider: chat_provider,
-                    model: chat_model,
-                },
-                agent::ModelRoute {
-                    provider: chat_provider,
-                    model: chat_model,
-                },
-                purpose,
-                None,
-                timeouts,
-                model_policy,
-            )
-            .await
-        }
-        None => Ok((Arc::clone(chat_provider), chat_model.clone())),
+/// Puts the model a host picked in force, reusing the provider already routed
+/// to it.
+async fn select_model(
+    assembler: &TurnAssembler,
+    live_model: &ArcSwap<LiveModel>,
+    mut selected: Model,
+    (policy, timeouts): (&ModelPolicy, Timeouts),
+) -> Result<(), AgentError> {
+    if !policy.allows(&selected.spec())
+        || selected.spec() == assembler.model_slot().load().model.spec()
+    {
+        return Ok(());
     }
+    let routed = live_model.load_full();
+    let provider = if routed.1.spec() == selected.spec() {
+        selected = Model::clone(&routed.1);
+        Arc::clone(&routed.0)
+    } else {
+        let provider: Arc<dyn Provider> =
+            Arc::from(provider::from_model_async(&mut selected, timeouts).await?);
+        live_model.store(Arc::new((
+            Arc::clone(&provider),
+            Arc::new(selected.clone()),
+        )));
+        provider
+    };
+    assembler.select(
+        ModelSlot {
+            model: selected,
+            provider,
+            home: None,
+        },
+        true,
+    );
+    Ok(())
 }
 
-/// Base definitions only, split into declared and `code`-hosted. MCP tools reach the model
-/// through `code`, never as definitions of their own.
-fn tool_definitions(
-    vars: &template::Vars,
-    model: &Model,
-    config: &AgentConfig,
-    excluded_tools: &[&'static str],
-    registry: &ToolRegistry,
-    workflows_available: bool,
-    task: TaskDescriptionContext<'_>,
-) -> ToolDefinitions {
-    let filter = ToolFilter::from_config(config, model, excluded_tools);
-    let bindings = task.prompt_profiles.bind_for_tasks(
-        model,
-        task.chat_model,
-        task.thinking,
-        task.model_policy,
-        task.timeouts,
+/// Keeps the route a run ended on, which a failover may have moved.
+fn adopt_conversation_route(
+    assembler: &TurnAssembler,
+    live_model: &ArcSwap<LiveModel>,
+    route: agent::ConversationRoute,
+) {
+    let moved = route.model.spec() != assembler.model_slot().load().model.spec();
+    if moved {
+        live_model.store(Arc::new((
+            Arc::clone(&route.provider),
+            Arc::new(route.model.clone()),
+        )));
+    }
+    assembler.select(
+        ModelSlot {
+            model: route.model,
+            provider: route.provider,
+            home: route.home,
+        },
+        moved,
     );
-    let vars = vars.clone().set(
-        "{task_system_prompt_profiles}",
-        bindings.task_tool_summary("Caudra's built-in task prompt"),
-    );
-    let ctx = DescriptionContext {
-        filter: &filter,
-        audience: ToolAudience::MAIN,
-        workflows_available,
-    };
-    registry.definitions_split_with_policy(
-        &vars,
-        &ctx,
-        model.supports_tool_examples(),
-        &task
-            .profile
-            .map(|profile| profile.tools().clone())
-            .unwrap_or_default(),
-        task.session_plan,
-    )
 }
 
 pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveStartError> {
@@ -1856,62 +1533,34 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
     }
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let mode = AgentMode::Build;
-    let AgentSetup {
-        mut vars,
-        instructions,
-        mut tools,
-        tool_filter,
-    } = setup(
-        &params.model,
-        &params.config,
-        &params.excluded_tools,
-        registry,
-        false,
-        TaskDescriptionContext {
-            profile: params.system_prompt_profile.as_deref(),
-            session_plan: false,
-            prompt_profiles: &params.prompt_profiles,
-            chat_model: &params.model,
-            thinking: &params.thinking,
-            model_policy: &params.model_policy,
-            timeouts: params.timeouts,
-            remote_project_context: params.remote_project_context.as_ref(),
-            host_cwd: params.host_cwd.as_deref(),
-        },
-        (&params.initial_wd, params.remote_environment.as_ref()),
-    );
-
-    crate::tools::execution::configure_declared(&mut tools, &params.config, false, false);
-    params.prompt_slots = crate::tools::execution::execution_slots(
-        &params.prompt_slots,
-        &params.config,
-        false,
-        false,
-        &tools,
-    );
-    let mut memory = MemoryBaseline::adopt(
-        open_memory_store(
-            params.local_documents.as_ref(),
-            Some(&state_dir),
-            &params.initial_wd,
-        ),
-        None,
-    );
-    let system = agent::build_system_prompt(
-        &instructions.text,
-        &params.prompt_slots,
-        &tool_filter,
-        params.system_prompt_profile.as_deref(),
-        memory.view(),
-    );
-
+    let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
+    let tool_names = {
+        let bindings = params.prompt_profiles.bind_for_tasks(
+            &params.model,
+            &params.model,
+            &params.thinking,
+            &params.model_policy,
+            params.timeouts,
+        );
+        let surface = ToolSurface {
+            registry,
+            config: &params.config,
+            excluded: &params.excluded_tools,
+            profile: &profile_tool_policy,
+            workflows_available: false,
+            background_available: false,
+        };
+        tool_names(
+            &surface
+                .definitions(&params.model, &vars, &mode, false, &bindings)
+                .declared,
+        )
+    };
     let mcp = params.mcp_handle.clone().map(|h| {
         McpSession::new(h)
             .with_disabled_tools(&params.config.disabled_tools)
             .with_actor_policy(Arc::clone(&profile_tool_policy))
     });
-    let tool_names = extract_tool_names(&tools);
-    let memory_store = memory.store().cloned();
 
     let (raw_tx, event_rx) = flume::unbounded::<Envelope>();
 
@@ -2022,13 +1671,11 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                     cwd: vars.apply("{cwd}").into_owned(),
                 },
             );
-            let mut baseline = agent::InstructionBaseline::adopt(instructions, history.epoch());
-            let mut surface = agent::SurfaceBaseline::default();
             let base = AgentParams {
                 provider: Arc::clone(&provider),
                 model: model.clone(),
-                chat_provider: provider,
-                chat_model: model,
+                chat_provider: Arc::clone(&provider),
+                chat_model: model.clone(),
                 config: params.config,
                 tool_output_lines: ToolOutputLines::default(),
                 tool_output_store: crate::tool_output::default_store(),
@@ -2048,7 +1695,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 file_tracker: FileReadTracker::fresh(),
                 path_locks: PathLocks::fresh(),
                 changes,
-                prompt_slots: Arc::new(params.prompt_slots),
+                prompt_slots: Arc::new(params.prompt_slots.clone()),
                 prompt_profiles: Arc::clone(&params.prompt_profiles),
                 default_task_prompt_profile_name: Arc::clone(&active_prompt_profile_name),
                 active_prompt_profile_name: Some(active_prompt_profile_name),
@@ -2056,7 +1703,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 subagent_history: store.subagent_history.clone(),
                 registry: Arc::clone(registry),
                 audience: ToolAudience::MAIN,
-                tool_filter,
+                tool_filter: ToolFilter::All,
                 tool_ceiling,
                 profile_tool_policy,
                 model_policy: Arc::clone(&params.model_policy),
@@ -2065,50 +1712,6 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 jobs: None,
                 task_id: None,
             };
-            let environment = Some(agent::environment_block(&vars, &params.model));
-            let loaded_instructions = baseline.loaded().clone();
-            let mut refresh = HeadlessRefresh {
-                base: &base,
-                remote_context: &mut params.remote_project_context,
-                vars: &mut vars,
-                baseline: &mut baseline,
-                surface: &mut surface,
-                memory: &mut memory,
-                profile: params.system_prompt_profile.as_deref(),
-                system_override: None,
-                append_system: None,
-                excluded_tools: &params.excluded_tools,
-                chat_model: &base.chat_model,
-                memory_origin: Some(session_ref_clone.as_str()),
-                workflows_available: false,
-            };
-            let mut agent = Agent::new(
-                base.clone(),
-                AgentRunParams {
-                    history: &mut history,
-                    system,
-                    environment,
-                    instructions: None,
-                    memory: None,
-                    configuration: None,
-                    mode_notice: None,
-                    event_tx: event_tx.rebind(agent_tx),
-                    tools,
-                    tools_fixed: false,
-                    memory_store,
-                },
-            )
-            .with_loaded_instructions(loaded_instructions)
-            .with_compaction_refresh(&mut refresh)
-            .with_goal(params.goal)
-            .with_background_wait()
-            .with_peer_exit()
-            .with_mcp(mcp)
-            .with_cache_warmer(cache_warmer);
-            if let Some(autopilot) = params.autopilot {
-                agent = agent.with_autopilot(autopilot);
-            }
-
             let mentions = if params.remote_environment.is_some() {
                 mentions::scan_remote(&params.prompt)
                     .into_iter()
@@ -2132,29 +1735,89 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 .collect();
             store.set_mode(&mode);
             store.set_reasoning(&params.thinking, fast);
-            let result = futures_lite::future::or(
-                agent.run(AgentInput {
-                    message: params.prompt,
-                    mode,
-                    plan: None,
-                    images: params.images,
-                    documents: Vec::new(),
-                    mentions,
-                    commits,
-                    preamble: Vec::new(),
-                    thinking: params.thinking,
-                    fast,
-                    prompt: None,
-                    resume: false,
-                    message_id: None,
-                }),
-                async {
-                    while let Ok(envelope) = agent_rx.recv_async().await {
-                        forward_print_event(&mut store, envelope, &error_tx);
-                    }
-                    futures_lite::future::pending().await
-                },
-            )
+            let mut input = AgentInput {
+                message: params.prompt,
+                mode,
+                plan: None,
+                images: params.images,
+                documents: Vec::new(),
+                mentions,
+                commits,
+                preamble: Vec::new(),
+                thinking: params.thinking,
+                fast,
+                prompt: None,
+                resume: false,
+                message_id: None,
+            };
+            let model_slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
+                model,
+                provider,
+                home: None,
+            }));
+            let mut assembler = TurnAssembler::new(TurnSession {
+                base,
+                cwd: SessionCwd::Pinned,
+                profile: params.system_prompt_profile.clone(),
+                mcp,
+                elicitors: None,
+                slots: Arc::new(params.prompt_slots),
+                settings: LiveSettings::default(),
+                effective_model_slot: Arc::new(ArcSwap::new(model_slot.load_full())),
+                model_slot,
+                mode: Arc::new(ArcSwap::from_pointee(input.mode.clone())),
+                excluded_tools: params.excluded_tools,
+                system_override: None,
+                append_system: None,
+                local_tools: LocalTools::default(),
+                main_prefix: None,
+                workflows_available: false,
+                prefix_hook: None,
+            });
+            let prepared = async {
+                assembler.initialize(&mut history).await?;
+                let route = assembler.route(&input.mode, false).await?;
+                assembler
+                    .prepare(&history, std::slice::from_mut(&mut input), route)
+                    .await
+            }
+            .await;
+            let turn = match prepared {
+                Ok(turn) => turn,
+                Err(error) => {
+                    let _ = error_tx.send(AgentEvent::Error {
+                        message: error.user_message(),
+                    });
+                    return;
+                }
+            };
+            let code = CodeSession::new(history.as_slice());
+            let mut agent = assembler
+                .build_agent(
+                    &mut history,
+                    turn,
+                    TurnWiring {
+                        event_tx: event_tx.rebind(agent_tx),
+                        answers: None,
+                        interrupts: None,
+                        cancel: CancelToken::none(),
+                        goal: params.goal,
+                        code,
+                        cache_warmer,
+                        autopilot: params.autopilot,
+                        retry_now: None,
+                        live: None,
+                        peer_checkpoint: false,
+                    },
+                )
+                .with_background_wait()
+                .with_peer_exit();
+            let result = futures_lite::future::or(agent.run(input), async {
+                while let Ok(envelope) = agent_rx.recv_async().await {
+                    forward_print_event(&mut store, envelope, &error_tx);
+                }
+                futures_lite::future::pending().await
+            })
             .await;
             drop(agent);
             for envelope in agent_rx.try_iter() {
@@ -2173,6 +1836,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             if matches!(result, Ok(DoneReason::Cancelled)) {
                 store.kill_unfinished_subagents();
             }
+            let base = assembler.base();
             if let Err(error) = store.record_turn(&history, base.model.spec(), &base.permissions) {
                 let _ = error_tx.send(AgentEvent::Error {
                     message: format!("{PERSIST_FAILED}: {error}"),
@@ -2255,7 +1919,7 @@ pub struct InteractiveParams {
     pub decisions_config: DecisionsConfig,
     pub snapshots: SnapshotsConfig,
     pub timeouts: Timeouts,
-    pub prompt_slots: Arc<ResolvedSlots>,
+    pub prompt_slots: Arc<dyn PromptSlotSource>,
     pub thinking: crate::ThinkingConfig,
     pub system_prompt_profile: Option<Arc<crate::prompt::profile::SystemPromptProfile>>,
     pub system_prompt_profile_name: Option<String>,
@@ -2344,6 +2008,8 @@ pub struct InteractiveHandle {
     /// Compacts the conversation between runs, as the TUI's `/compact` does,
     /// and reports it as one run ending in `Done`.
     pub compact_tx: flume::Sender<()>,
+    /// Settings the next run adopts.
+    settings: LiveSettings,
     pub answers: Arc<AnswerBroker>,
     pub cancel_tx: flume::Sender<()>,
     /// The session's subagents by task id, so a host can stop one without
@@ -3690,6 +3356,10 @@ impl InteractiveHandle {
                         .map_err(|_| ControlError::Closed),
                 );
             }
+            SessionCommand::ReloadSettings { settings, reply } => {
+                self.settings.publish(*settings);
+                reply.send(Ok(()));
+            }
             SessionCommand::Compact { reply } => {
                 reply.send(
                     self.compact_tx
@@ -3728,7 +3398,6 @@ impl InteractiveHandle {
             | SessionCommand::CancelRun { .. }
             | SessionCommand::ResetHistory { .. }
             | SessionCommand::SwitchProfile { .. }
-            | SessionCommand::ReloadSettings { .. }
             | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
         }
     }
@@ -3749,7 +3418,6 @@ impl InteractiveHandle {
             | UnsupportedControl::Fork
             | UnsupportedControl::ResetHistory
             | UnsupportedControl::SwitchProfile
-            | UnsupportedControl::ReloadSettings
             | UnsupportedControl::SelectSettings
             | UnsupportedControl::Mcp => false,
             UnsupportedControl::Autopilot => self.autopilot.is_some(),
@@ -3757,7 +3425,8 @@ impl InteractiveHandle {
             UnsupportedControl::RemoteWorkspace => self.remote_workspace.is_some(),
             UnsupportedControl::Workflow => self.workflow.is_some(),
             UnsupportedControl::Automation => self.automations.is_some(),
-            UnsupportedControl::Input
+            UnsupportedControl::ReloadSettings
+            | UnsupportedControl::Input
             | UnsupportedControl::Compact
             | UnsupportedControl::Title
             | UnsupportedControl::Answer
@@ -3793,6 +3462,7 @@ impl InteractiveHandle {
             pending_inputs: PendingInputs::default(),
             steering: steering_queue().0,
             compact_tx: flume::unbounded().0,
+            settings: LiveSettings::default(),
             answers,
             cancel_tx: flume::unbounded().0,
             subagent_cancels: Arc::default(),
@@ -4156,7 +3826,7 @@ async fn compact_conversation(
     permissions: &Arc<PermissionManager>,
     goal: &GoalHandle,
     session: BackgroundReminderContext<'_>,
-    refresh: &mut HeadlessRefresh<'_>,
+    refresh: &mut dyn ContextRefresh,
     active: ActiveContext<'_>,
     mcp: Option<&McpSession>,
     autopilot: Option<&AutopilotHandle>,
@@ -4353,8 +4023,8 @@ async fn spawn_prepared_session(
     let PreparedInteractive {
         mut params,
         mut items,
-        mut model,
-        mut provider,
+        model,
+        provider,
         mut store,
         changes,
     } = prepared;
@@ -4389,52 +4059,12 @@ async fn spawn_prepared_session(
         store.session.meta.open_run.as_ref(),
         store.session.updated_at,
     );
-    let mut home_model: Option<Model> = None;
     let decisions = initialize_decisions(&params.decisions_config, &store.dir)?;
     if !params.config.features.enabled(Feature::Workflows) {
         params.workflow_mode = None;
     }
     let workflows_available = params.workflow_mode.is_some();
-    let AgentSetup {
-        mut vars,
-        instructions,
-        mut tools,
-        tool_filter,
-    } = setup(
-        &model,
-        &params.config,
-        &params.excluded_tools,
-        &params.registry,
-        workflows_available,
-        TaskDescriptionContext {
-            profile: params.system_prompt_profile.as_deref(),
-            session_plan: false,
-            prompt_profiles: &params.prompt_profiles,
-            chat_model: &model,
-            thinking: &params.thinking,
-            model_policy: &params.model_policy,
-            timeouts: params.timeouts,
-            remote_project_context: params.remote_project_context.as_ref(),
-            host_cwd: params.host_cwd.as_deref(),
-        },
-        (&params.initial_wd, params.remote_environment.as_ref()),
-    );
-
-    crate::tools::execution::configure_declared(
-        &mut tools,
-        &params.config,
-        background_enabled,
-        background_enabled,
-    );
-    let mut baseline = agent::InstructionBaseline::adopt(instructions, history.epoch());
-    let mut surface = agent::SurfaceBaseline::default();
-    let mut memory = MemoryBaseline::open(
-        params.local_documents.clone(),
-        Some(store.dir.clone()),
-        PathBuf::from(vars.apply("{cwd}").as_ref()),
-        &history,
-    )
-    .await;
+    let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
 
     let mut code = CodeSession::new(history.as_slice());
     let mcp = params.mcp_handle.clone().map(|h| {
@@ -4449,9 +4079,7 @@ async fn spawn_prepared_session(
                     .unwrap_or_default(),
             ))
     });
-    let tool_names = extract_tool_names(&tools);
 
-    let memory_origin = session_ref.as_str().to_owned();
     let cache_warmer = CacheWarmer::new(
         params.config.cache_warming,
         WarmerContext {
@@ -4599,22 +4227,6 @@ async fn spawn_prepared_session(
         })
     };
     let store_cwd = store.session.cwd.clone();
-    let memory_pump = memory
-        .store()
-        .filter(|_| params.config.summarize_memory)
-        .map(|memory_store| {
-            Pump::start(
-                Arc::clone(memory_store),
-                live_resolver(),
-                Arc::clone(&params.model_policy),
-                params.timeouts,
-                EventSender::new(agent_tx.clone(), MEMORY_EVENT_RUN_ID),
-                Some(Ledger {
-                    state: state_dir.clone(),
-                    cwd: store.session.cwd.clone(),
-                }),
-            )
-        });
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
 
@@ -4650,7 +4262,7 @@ async fn spawn_prepared_session(
         file_tracker: FileReadTracker::fresh(),
         path_locks: PathLocks::fresh(),
         changes,
-        prompt_slots: Arc::clone(&params.prompt_slots),
+        prompt_slots: Arc::new(params.prompt_slots.collect(&params.config).await),
         prompt_profiles: Arc::clone(&params.prompt_profiles),
         default_task_prompt_profile_name: Arc::clone(&active_prompt_profile_name),
         active_prompt_profile_name: Some(active_prompt_profile_name),
@@ -4658,7 +4270,7 @@ async fn spawn_prepared_session(
         subagent_history,
         registry: Arc::clone(&params.registry),
         audience: ToolAudience::MAIN,
-        tool_filter: tool_filter.clone(),
+        tool_filter: ToolFilter::All,
         tool_ceiling: ToolFilter::ceiling_from_config(&params.config, &params.excluded_tools),
         profile_tool_policy: Arc::new(
             params
@@ -4673,6 +4285,62 @@ async fn spawn_prepared_session(
         jobs: None,
         task_id: None,
     };
+    let settings = LiveSettings::default();
+    let main_prefix = MainPrefix::default();
+    let model_slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
+        model: model.clone(),
+        provider: Arc::clone(&provider),
+        home: None,
+    }));
+    let mut assembler = TurnAssembler::new(TurnSession {
+        base,
+        cwd: SessionCwd::Pinned,
+        profile: params.system_prompt_profile.clone(),
+        mcp: mcp.clone(),
+        elicitors: params.mcp_elicitors.clone(),
+        slots: Arc::clone(&params.prompt_slots),
+        settings: settings.clone(),
+        effective_model_slot: Arc::new(ArcSwap::new(model_slot.load_full())),
+        model_slot,
+        mode: Arc::new(ArcSwap::from_pointee(AgentMode::Build)),
+        excluded_tools: std::mem::take(&mut params.excluded_tools),
+        system_override: params.system_prompt_override.take(),
+        append_system: params.append_system_prompt.take(),
+        local_tools: Arc::clone(&params.local_tools),
+        main_prefix: Some(Arc::clone(&main_prefix)),
+        workflows_available,
+        prefix_hook: None,
+    });
+    assembler
+        .initialize(&mut history)
+        .await
+        .map_err(|error| InteractiveStartError(error.user_message()))?;
+    assembler.prime();
+    assembler.base_mut().tool_filter = assembler.effective_tool_filter();
+    let tool_names = assembler.tool_names();
+    if let Some(mcp) = mcp.clone() {
+        smol::spawn(async move {
+            mcp.ready().await;
+            spawn_mcp_oauth(&mcp);
+        })
+        .detach();
+    }
+    let memory_pump = assembler
+        .memory_store()
+        .filter(|_| params.config.summarize_memory)
+        .map(|memory_store| {
+            Pump::start(
+                Arc::clone(memory_store),
+                live_resolver(),
+                Arc::clone(&params.model_policy),
+                params.timeouts,
+                EventSender::new(agent_tx.clone(), MEMORY_EVENT_RUN_ID),
+                Some(Ledger {
+                    state: state_dir.clone(),
+                    cwd: store_cwd.clone(),
+                }),
+            )
+        });
 
     let mut runtime = match params.workflow_mode.take() {
         Some(mode) => {
@@ -4680,10 +4348,10 @@ async fn spawn_prepared_session(
             let model = live_resolver();
             let subagent_cancels = Arc::new(CancelMap::new());
             let host = WorkflowHostContext::from_agent_params(
-                &base,
+                assembler.base(),
                 HostExtras {
                     mcp: mcp.clone(),
-                    loaded_instructions: baseline.loaded().clone(),
+                    loaded_instructions: assembler.loaded_instructions().clone(),
                     answers: Some(Arc::clone(&answer_rx)),
                 },
                 model,
@@ -4749,10 +4417,7 @@ async fn spawn_prepared_session(
         model: Arc::clone(&live_model),
         timeouts: params.timeouts,
     });
-    let mut base = AgentParams {
-        workflow: workflow.clone(),
-        ..base
-    };
+    assembler.base_mut().workflow = workflow.clone();
     if !code_reports.is_empty() {
         smol::spawn(interrupted_code::redeliver(
             state_dir.clone(),
@@ -4766,15 +4431,15 @@ async fn spawn_prepared_session(
             let restarter = background.as_ref().map(|background| TaskRestarter {
                 background: background.clone(),
                 host: WorkflowHostContext::from_agent_params(
-                    &base,
+                    assembler.base(),
                     HostExtras {
                         mcp: mcp.clone(),
-                        loaded_instructions: baseline.loaded().clone(),
+                        loaded_instructions: assembler.loaded_instructions().clone(),
                         answers: Some(Arc::clone(&answer_rx)),
                     },
                     live_resolver(),
                     routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
-                    Arc::clone(&base.subagent_cancels),
+                    Arc::clone(&assembler.base().subagent_cancels),
                 ),
                 events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
                 state_dir: state_dir.clone(),
@@ -4784,13 +4449,12 @@ async fn spawn_prepared_session(
         }
         None => (None, HeldNotice::default()),
     };
-    let main_prefix = MainPrefix::default();
     let aside = AsideSource::new(
         Arc::new(WorkflowHostContext::from_agent_params(
-            &base,
+            assembler.base(),
             HostExtras {
                 mcp: mcp.clone(),
-                loaded_instructions: baseline.loaded().clone(),
+                loaded_instructions: assembler.loaded_instructions().clone(),
                 answers: None,
             },
             live_resolver(),
@@ -4805,7 +4469,7 @@ async fn spawn_prepared_session(
             cwd: store_cwd.clone(),
         },
     );
-    let subagent_cancels = Arc::clone(&base.subagent_cancels);
+    let subagent_cancels = Arc::clone(&assembler.base().subagent_cancels);
     let learner = (params.config.continual_learning
         && params.workspace_session.is_none()
         && params.remote_project_context.is_none()
@@ -4816,17 +4480,17 @@ async fn spawn_prepared_session(
             cwd: params.initial_wd.clone(),
             config_dir: caudra_storage::paths::config_dir().ok(),
             host: WorkflowHostContext::from_agent_params(
-                &base,
+                assembler.base(),
                 HostExtras {
                     mcp: None,
-                    loaded_instructions: baseline.loaded().clone(),
+                    loaded_instructions: assembler.loaded_instructions().clone(),
                     answers: None,
                 },
                 live_resolver(),
                 Arc::new(|| AgentMode::Build),
                 Arc::new(CancelMap::new()),
             ),
-            memory: memory.store().cloned(),
+            memory: assembler.memory_store().cloned(),
             targets: params.config.learning_targets.clone(),
             spend: LearnerSpend {
                 events: EventSender::new(agent_tx.clone(), LEARNING_EVENT_RUN_ID),
@@ -4854,6 +4518,7 @@ async fn spawn_prepared_session(
     }
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
+        let subagent_cancels = Arc::clone(&subagent_cancels);
         let events = events.clone();
         let permissions = Arc::clone(&permissions);
         let saved_run = saved_run.clone();
@@ -4998,7 +4663,7 @@ async fn spawn_prepared_session(
                         && !SessionWork::capture(
                             background.as_ref(),
                             workflow.as_ref(),
-                            base.subagent_cancels.active_count(),
+                            subagent_cancels.active_count(),
                         )
                         .pending()
                 };
@@ -5025,7 +4690,7 @@ async fn spawn_prepared_session(
                     let work = SessionWork::capture(
                         background.as_ref(),
                         workflow.as_ref(),
-                        base.subagent_cancels.active_count(),
+                        subagent_cancels.active_count(),
                     );
                     let completions = background
                         .as_ref()
@@ -5070,7 +4735,7 @@ async fn spawn_prepared_session(
                                 &goal_deferral,
                                 &goal,
                                 background.as_ref(),
-                                &base.subagent_cancels,
+                                &subagent_cancels,
                             )
                             .await;
                         }
@@ -5131,7 +4796,7 @@ async fn spawn_prepared_session(
                                                         &goal_deferral,
                                                         &goal,
                                                         background.as_ref(),
-                                                        &base.subagent_cancels,
+                                                        &subagent_cancels,
                                                     )
                                                     .await;
                                                     if implement_due() {
@@ -5167,7 +4832,7 @@ async fn spawn_prepared_session(
                                                         &goal_deferral,
                                                         &goal,
                                                         background.as_ref(),
-                                                        &base.subagent_cancels,
+                                                        &subagent_cancels,
                                                     ),
                                                 )
                                                 .await;
@@ -5193,6 +4858,8 @@ async fn spawn_prepared_session(
                         | NextInput::Implement
                         | NextInput::Automation
                 );
+                // Implementing a plan leaves the planning route behind.
+                let keeps_route = automatic && !matches!(next, NextInput::Implement);
                 let autopilots_run = match next {
                     NextInput::GoalCheckin => resumed_checkin,
                     NextInput::Implement => true,
@@ -5228,37 +4895,20 @@ async fn spawn_prepared_session(
                         let compaction_run = run_id;
                         let event_tx = EventSender::new(agent_tx.clone(), run_id);
                         run_id += 1;
-                        if let Some(mut selected) = model_rx
-                            .try_iter()
-                            .last()
-                            .filter(|candidate| params.model_policy.allows(&candidate.spec()))
-                            && selected.spec() != model.spec()
+                        assembler.adopt_settings();
+                        if let Some(selected) = model_rx.try_iter().last()
+                            && let Err(error) = select_model(
+                                &assembler,
+                                &live_model,
+                                selected,
+                                (&params.model_policy, params.timeouts),
+                            )
+                            .await
                         {
-                            let routed = live_model.load_full();
-                            if routed.1.spec() == selected.spec() {
-                                provider = Arc::clone(&routed.0);
-                                model = Model::clone(&routed.1);
-                            } else {
-                                match provider::from_model_async(&mut selected, params.timeouts)
-                                    .await
-                                {
-                                    Ok(resolved) => {
-                                        provider = Arc::from(resolved);
-                                        model = selected;
-                                        live_model.store(Arc::new((
-                                            Arc::clone(&provider),
-                                            Arc::new(model.clone()),
-                                        )));
-                                    }
-                                    Err(error) => {
-                                        let _ = event_tx.send(AgentEvent::Error {
-                                            message: error.user_message(),
-                                        });
-                                        continue;
-                                    }
-                                }
-                            }
-                            home_model = None;
+                            let _ = event_tx.send(AgentEvent::Error {
+                                message: error.user_message(),
+                            });
+                            continue;
                         }
                         let (stored_mode, stored_plan) = {
                             let store = store.lock().await;
@@ -5303,16 +4953,8 @@ async fn spawn_prepared_session(
                             ..Default::default()
                         };
                         let plan = mode.plan_target().or(stored_plan);
-                        let (turn_provider, turn_model) = match resolve_main_turn_model(
-                            &mode,
-                            &provider,
-                            &model,
-                            params.timeouts,
-                            &params.model_policy,
-                        )
-                        .await
-                        {
-                            Ok(resolved) => resolved,
+                        let route = match assembler.route(&mode, false).await {
+                            Ok(route) => route,
                             Err(error) => {
                                 let _ = event_tx.send(AgentEvent::Error {
                                     message: error.user_message(),
@@ -5320,26 +4962,15 @@ async fn spawn_prepared_session(
                                 continue;
                             }
                         };
-                        let mut refresh = HeadlessRefresh {
-                            base: &base,
-                            remote_context: &mut params.remote_project_context,
-                            vars: &mut vars,
-                            baseline: &mut baseline,
-                            surface: &mut surface,
-                            memory: &mut memory,
-                            profile: params.system_prompt_profile.as_deref(),
-                            system_override: params.system_prompt_override.as_deref(),
-                            append_system: params.append_system_prompt.as_deref(),
-                            excluded_tools: &params.excluded_tools,
-                            chat_model: &model,
-                            memory_origin: Some(&memory_origin),
-                            workflows_available,
-                        };
+                        let tools = assembler.tools().clone();
+                        let tool_filter = assembler.effective_tool_filter();
+                        let config = assembler.base().config.clone();
+                        let compaction_mcp = assembler.mcp().cloned();
                         let compacted = compact_conversation(
-                            (&turn_provider, &turn_model),
+                            (&route.effective.provider, &route.effective.model),
                             &mut history,
                             &event_tx,
-                            &params.config,
+                            &config,
                             (params.timeouts, &params.model_policy),
                             &permissions,
                             &goal,
@@ -5351,24 +4982,21 @@ async fn spawn_prepared_session(
                                     .as_ref()
                                     .map(|automations| &automations.handle),
                             },
-                            &mut refresh,
+                            assembler.refresher(route.selected.model.clone()),
                             ActiveContext {
-                                provider: &turn_provider,
-                                model: &turn_model,
+                                provider: &route.effective.provider,
+                                model: &route.effective.model,
                                 system: "",
                                 tools: &tools,
-                                tool_filter: &base.tool_filter,
+                                tool_filter: &tool_filter,
                                 mode: &mode,
                                 plan: plan.as_ref(),
                                 options: &options,
                             },
-                            mcp.as_ref(),
+                            compaction_mcp.as_ref(),
                             autopilot.as_ref(),
                         )
                         .await;
-                        base.remote_project_context
-                            .clone_from(&params.remote_project_context);
-                        base.task_environment = vars.clone();
                         let usage = match compacted {
                             Ok(usage) => usage,
                             Err(error) => {
@@ -5382,7 +5010,11 @@ async fn spawn_prepared_session(
                         };
                         if let Some(store) = &mut *store.lock().await
                             && let Err(error) = saved_run.record(compaction_run, || {
-                                store.record_turn(&history, model.spec(), &permissions)
+                                store.record_turn(
+                                    &history,
+                                    assembler.model_slot().load().model.spec(),
+                                    &permissions,
+                                )
                             })
                         {
                             let _ = event_tx.send(AgentEvent::Error {
@@ -5485,7 +5117,8 @@ async fn spawn_prepared_session(
                             || background.as_ref().is_some_and(|tasks| {
                                 tasks.active_count() > 0 || tasks.has_pending()
                             })
-                            || params
+                            || assembler
+                                .base()
                                 .workspace_session
                                 .as_ref()
                                 .is_none_or(|workspace| workspace.cursor() != &change.previous)
@@ -5505,7 +5138,7 @@ async fn spawn_prepared_session(
                             };
                         let transition = match crate::workflow::prepare_workspace_transition(
                             workflow.as_ref(),
-                            base.subagent_cancels.active_count(),
+                            subagent_cancels.active_count(),
                             WorkspaceRebind {
                                 workspace: change.session.clone(),
                                 context: Arc::clone(&change.context),
@@ -5545,12 +5178,11 @@ async fn spawn_prepared_session(
                                 Err("cd: session persistence is unavailable".to_owned())
                             };
                             if persisted.is_ok() {
-                                vars = vars.clone().set("{cwd}", change.cwd.clone());
-                                base.workspace_session = Some(change.session.clone());
-                                base.remote_project_context = Some(Arc::clone(&change.context));
-                                base.task_environment = vars.clone();
-                                params.workspace_session = Some(change.session.clone());
-                                params.remote_project_context = Some(change.context);
+                                assembler.rebind_remote(
+                                    change.session.clone(),
+                                    change.context,
+                                    change.cwd.clone(),
+                                );
                                 if let Some(environment) = &mut params.remote_environment {
                                     environment.cwd = change.cwd.clone();
                                 }
@@ -5755,158 +5387,33 @@ async fn spawn_prepared_session(
                 });
                 drop(admission);
 
-                // MCP connects in the background, so a prompt that beats it waits
-                // here instead of shipping a turn without the MCP tools. The wait
-                // is racing cancel: a slow server must not pin the whole session.
-                if let Some(mcp) = &mcp {
-                    let _ = cancel.race(mcp.ready()).await;
-                }
+                assembler.mcp_ready(&cancel).await;
 
                 let event_tx = EventSender::new(agent_tx.clone(), run_id);
                 let error_tx = event_tx.clone();
-
-                if let Some(workspace) = &params.workspace_session {
-                    match crate::remote_project_context::load_remote_project_context(
-                        workspace,
-                        params.config.features,
-                    )
-                    .await
-                    {
-                        Ok(context) => {
-                            let changed =
-                                params.remote_project_context.as_ref().is_none_or(|old| {
-                                    old.manifest_revision() != context.manifest_revision()
-                                });
-                            let _background_transition = if changed {
-                                match prepare_background_transition(background.as_ref()).await {
-                                    Ok(transition) => transition,
-                                    Err(message) => {
-                                        let _ = error_tx.send(AgentEvent::Error { message });
-                                        cancel_task.cancel().await;
-                                        stop_session_work(background.as_ref(), workflow.as_ref())
-                                            .await;
-                                        run_id += 1;
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let transition = if changed {
-                                match crate::workflow::prepare_workspace_transition(
-                                    workflow.as_ref(),
-                                    base.subagent_cancels.active_count(),
-                                    WorkspaceRebind {
-                                        workspace: workspace.clone(),
-                                        context: Arc::clone(&context),
-                                        cwd: vars.apply("{cwd}").into_owned(),
-                                    },
-                                )
-                                .await
-                                {
-                                    Ok(transition) => transition,
-                                    Err(message) => {
-                                        permissions.invalidate_remote_permission_asset();
-                                        let _ = error_tx.send(AgentEvent::Error { message });
-                                        cancel_task.cancel().await;
-                                        stop_session_work(background.as_ref(), workflow.as_ref())
-                                            .await;
-                                        run_id += 1;
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            if let Err(error) =
-                                permissions.replace_remote_permission_asset(context.permissions())
-                            {
-                                let _ = error_tx.send(AgentEvent::Error {
-                                    message: format!(
-                                        "Remote permission policy unavailable: {error}"
-                                    ),
-                                });
-                                cancel_task.cancel().await;
-                                stop_session_work(background.as_ref(), workflow.as_ref()).await;
-                                run_id += 1;
-                                continue;
-                            }
-                            base.remote_project_context = Some(Arc::clone(&context));
-                            params.remote_project_context = Some(context);
-                            if let Some(transition) = transition
-                                && let Err(error) = transition.commit().await
-                            {
-                                let _ = error_tx.send(AgentEvent::Error {
-                                    message: error.to_string(),
-                                });
-                                cancel_task.cancel().await;
-                                stop_session_work(background.as_ref(), workflow.as_ref()).await;
-                                run_id += 1;
-                                continue;
-                            }
-                        }
-                        Err(error) => {
-                            permissions.invalidate_remote_permission_asset();
-                            let _ = error_tx.send(AgentEvent::Error {
-                                message: format!("Remote project context unavailable: {error}"),
-                            });
-                            cancel_task.cancel().await;
-                            stop_session_work(background.as_ref(), workflow.as_ref()).await;
-                            run_id += 1;
-                            continue;
-                        }
+                assembler.adopt_settings();
+                let prepared = async {
+                    if let Some(selected) = model_rx.try_iter().last() {
+                        select_model(
+                            &assembler,
+                            &live_model,
+                            selected,
+                            (&params.model_policy, params.timeouts),
+                        )
+                        .await?;
                     }
+                    let route = assembler.route(&input.mode, keeps_route).await?;
+                    assembler
+                        .prepare(&history, std::slice::from_mut(&mut input), route)
+                        .await
                 }
-
-                if let Some(mut new_model) = model_rx
-                    .try_iter()
-                    .last()
-                    .filter(|candidate| params.model_policy.allows(&candidate.spec()))
-                    && new_model.spec() != model.spec()
-                {
-                    home_model = None;
-                    let routed = live_model.load_full();
-                    if routed.1.spec() == new_model.spec() {
-                        provider = Arc::clone(&routed.0);
-                        model = Model::clone(&routed.1);
-                    } else {
-                        match provider::from_model_async(&mut new_model, params.timeouts).await {
-                            Ok(p) => {
-                                provider = Arc::from(p);
-                                model = new_model;
-                                live_model.store(Arc::new((
-                                    Arc::clone(&provider),
-                                    Arc::new(model.clone()),
-                                )));
-                            }
-                            Err(e) => {
-                                error!(error = %e, "provider error");
-                                let _ = error_tx.send(AgentEvent::Error {
-                                    message: e.user_message(),
-                                });
-                                cancel_task.cancel().await;
-                                stop_session_work(background.as_ref(), workflow.as_ref()).await;
-                                run_id += 1;
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                let (turn_provider, turn_model) = match resolve_main_turn_model(
-                    &input.mode,
-                    &provider,
-                    &model,
-                    params.timeouts,
-                    &params.model_policy,
-                )
-                .await
-                {
-                    Ok(resolved) => resolved,
-                    Err(e) => {
-                        error!(error = %e, "failed to resolve turn model");
+                .await;
+                let turn = match prepared {
+                    Ok(turn) => turn,
+                    Err(error) => {
+                        error!(%error, "failed to prepare turn");
                         let _ = error_tx.send(AgentEvent::Error {
-                            message: e.user_message(),
+                            message: error.user_message(),
                         });
                         cancel_task.cancel().await;
                         stop_session_work(background.as_ref(), workflow.as_ref()).await;
@@ -5914,202 +5421,32 @@ async fn spawn_prepared_session(
                         continue;
                     }
                 };
-                if let Some(prompt) = &input.prompt {
-                    match prompt_preamble(mcp.as_deref(), prompt, turn_model.supports_vision())
-                        .await
-                    {
-                        Ok(messages) => input.preamble.extend(messages),
-                        Err(e) => {
-                            error!(error = %e, "failed to expand MCP prompt");
-                            let _ = error_tx.send(AgentEvent::Error {
-                                message: e.user_message(),
-                            });
-                            cancel_task.cancel().await;
-                            stop_session_work(background.as_ref(), workflow.as_ref()).await;
-                            run_id += 1;
-                            continue;
-                        }
-                    }
-                }
-                let mut definitions = tool_definitions(
-                    &vars,
-                    &turn_model,
-                    &params.config,
-                    &params.excluded_tools,
-                    &params.registry,
-                    workflows_available,
-                    TaskDescriptionContext {
-                        profile: params.system_prompt_profile.as_deref(),
-                        session_plan: input.has_session_plan(),
-                        prompt_profiles: &params.prompt_profiles,
-                        chat_model: &model,
-                        thinking: &input.thinking,
-                        model_policy: &params.model_policy,
-                        timeouts: params.timeouts,
-                        remote_project_context: params.remote_project_context.as_ref(),
-                        host_cwd: params.host_cwd.as_deref(),
-                    },
-                );
-
-                crate::tools::execution::configure_declared(
-                    &mut definitions.declared,
-                    &params.config,
-                    background.is_some(),
-                    background.is_some(),
-                );
-                let live_tool_filter = definitions.available_filter().for_mode(&input.mode);
-                let execution_slots = crate::tools::execution::execution_slots(
-                    &params.prompt_slots,
-                    &params.config,
-                    background.is_some(),
-                    background.is_some(),
-                    &definitions.declared,
-                );
-                let prefix_key = agent::PrefixKey {
-                    model: turn_model.spec(),
-                    chat_model: model.spec(),
-                    thinking: input.thinking.clone(),
-                    mode: input.mode.clone(),
-                    plan: input.plan.clone(),
-                    cwd: vars.apply("{cwd}").into_owned(),
+                let wiring = TurnWiring {
+                    event_tx,
+                    answers: Some(Arc::clone(&answer_rx)),
+                    interrupts: Some(Arc::new(QueuedPrompts {
+                        prompts: input_rx.clone(),
+                        steering: Arc::clone(&steering_rx),
+                    })),
+                    cancel: cancel.clone(),
+                    goal: goal.clone(),
+                    code: code.clone(),
+                    cache_warmer: cache_warmer.clone(),
+                    autopilot: autopilot.clone(),
+                    retry_now: None,
+                    live: None,
+                    peer_checkpoint: false,
                 };
-                let epoch = history.epoch();
-                let rebuild = surface.stale(
-                    &prefix_key,
-                    epoch,
-                    turn_provider.prompt_cache_ttl(&turn_model),
-                    Instant::now(),
-                );
-                let instructions = {
-                    let current = match &params.remote_project_context {
-                        Some(context) => {
-                            agent::load_remote_instructions(context, params.host_cwd.as_deref())
-                        }
-                        None => {
-                            let cwd = vars.apply("{cwd}").into_owned();
-                            smol::unblock(move || agent::load_instructions(&cwd)).await
-                        }
-                    };
-                    if rebuild {
-                        baseline.rebase(current, epoch)
-                    } else {
-                        baseline.drift(current, epoch)
-                    }
-                };
-                let memory_notice = memory
-                    .refresh(&history, Some(&memory_origin), rebuild)
-                    .await;
-
-                let system = headless_system(
-                    params.system_prompt_override.as_deref(),
-                    params.append_system_prompt.as_deref(),
-                    || {
-                        agent::build_system_prompt(
-                            baseline.text(),
-                            &execution_slots,
-                            &live_tool_filter,
-                            params.system_prompt_profile.as_deref(),
-                            memory.view(),
-                        )
-                    },
-                );
-                let settled = surface.settle(
-                    agent::Surface::new(system, definitions.declared),
-                    rebuild,
-                    prefix_key,
-                    epoch,
-                    history.as_slice(),
-                );
-                let definitions = ToolDefinitions {
-                    declared: settled.surface.tools.clone(),
-                    hosted: definitions.hosted,
-                };
-                let system = settled.surface.system.clone();
-                let turn_mcp = mcp.clone();
-                let retired: Vec<&str> = settled.retired.iter().map(String::as_str).collect();
-                let turn_tool_filter = definitions
-                    .available_filter()
-                    .excluding(&retired)
-                    .for_mode(&input.mode);
-                let configuration = settled.notice;
-                let environment = Some(agent::environment_block(&vars, &turn_model));
-                let loaded_instructions = baseline.loaded().clone();
-                let memory_store = memory.store().cloned();
-                let mut refresh = HeadlessRefresh {
-                    base: &base,
-                    remote_context: &mut params.remote_project_context,
-                    vars: &mut vars,
-                    baseline: &mut baseline,
-                    surface: &mut surface,
-                    memory: &mut memory,
-                    profile: params.system_prompt_profile.as_deref(),
-                    system_override: params.system_prompt_override.as_deref(),
-                    append_system: params.append_system_prompt.as_deref(),
-                    excluded_tools: &params.excluded_tools,
-                    chat_model: &model,
-                    memory_origin: Some(&memory_origin),
-                    workflows_available,
-                };
-
-                let mut agent = Agent::new(
-                    AgentParams {
-                        provider: turn_provider,
-                        model: turn_model.clone(),
-                        chat_provider: Arc::clone(&provider),
-                        chat_model: model.clone(),
-                        tool_filter: turn_tool_filter,
-                        ..base.clone()
-                    },
-                    AgentRunParams {
-                        history: &mut history,
-                        system,
-                        environment,
-                        instructions: instructions
-                            .filter(|_| params.system_prompt_override.is_none()),
-                        memory: memory_notice.filter(|_| params.system_prompt_override.is_none()),
-                        configuration,
-                        mode_notice: None,
-                        event_tx,
-                        tools: definitions.declared,
-                        tools_fixed: true,
-                        memory_store,
-                    },
-                )
-                .with_loaded_instructions(loaded_instructions)
-                .with_compaction_refresh(&mut refresh)
-                .with_answers(Arc::clone(&answer_rx))
-                .with_cancel(cancel.clone())
-                .with_local_tools(Arc::clone(&params.local_tools))
-                .with_goal(goal.clone())
-                .with_interrupt_source(Arc::new(QueuedPrompts {
-                    prompts: input_rx.clone(),
-                    steering: Arc::clone(&steering_rx),
-                }))
-                .with_mcp(turn_mcp)
-                .with_code(code.clone())
-                .with_home_model(home_model.clone())
-                .with_cache_warmer(cache_warmer.clone())
-                .with_main_prefix(Arc::clone(&main_prefix));
-                if let Some(autopilot) = &autopilot {
-                    agent = agent.with_autopilot(autopilot.clone());
-                }
 
                 if let Some(learner) = &learner {
                     learner.hold();
                 }
-                let result = agent.run(input).await;
+                let mut agent = assembler.build_agent(&mut history, turn, wiring);
+                let result = run_inputs(&mut agent, vec![input], RunKind::Queued).await;
                 let route = agent.conversation_route();
                 drop(agent);
-                base.remote_project_context
-                    .clone_from(&params.remote_project_context);
-                base.task_environment = vars.clone();
-                if route.model.spec() != model.spec() {
-                    provider = route.provider;
-                    model = route.model;
-                    live_model.store(Arc::new((Arc::clone(&provider), Arc::new(model.clone()))));
-                }
-                home_model = route.home;
-                surface.touch(Instant::now());
+                adopt_conversation_route(&assembler, &live_model, route);
+                assembler.finish_turn();
                 cancel_task.cancel().await;
                 if let Some(pump) = &memory_pump {
                     pump.nudge();
@@ -6146,7 +5483,11 @@ async fn spawn_prepared_session(
                             .is_some_and(BackgroundTasks::interrupting),
                     );
                     if let Err(error) = saved_run.record(run_id, || {
-                        store.record_turn(&history, model.spec(), &permissions)
+                        store.record_turn(
+                            &history,
+                            assembler.model_slot().load().model.spec(),
+                            &permissions,
+                        )
                     }) {
                         let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                             message: format!("{PERSIST_FAILED}: {error}"),
@@ -6197,7 +5538,7 @@ async fn spawn_prepared_session(
             }
             // Active runs are interrupted and their agents drained before the
             // session is saved, so nothing writes to it afterwards.
-            base.subagent_cancels.cancel_all();
+            subagent_cancels.cancel_all();
             if let Some(background) = &background
                 && let Err(message) = background.shutdown().await
             {
@@ -6207,7 +5548,7 @@ async fn spawn_prepared_session(
             if let Some(runtime) = runtime {
                 runtime.shutdown().await;
             }
-            drop(base);
+            drop(assembler);
             drop(memory_pump);
             drop(learner);
             // Holds a sender for its last episode, which it emits on drop.
@@ -6240,6 +5581,7 @@ async fn spawn_prepared_session(
         pending_inputs,
         steering,
         compact_tx,
+        settings,
         answers,
         cancel_tx,
         subagent_cancels,
@@ -6277,7 +5619,7 @@ async fn session_title(store: &Mutex<Option<SessionStore>>) -> String {
         .unwrap_or_default()
 }
 
-async fn stop_session_work(
+pub(crate) async fn stop_session_work(
     background: Option<&BackgroundTasks>,
     workflow: Option<&WorkflowHandle>,
 ) {
@@ -6316,7 +5658,7 @@ async fn drain_session_work(
     Ok(())
 }
 
-async fn prepare_background_transition(
+pub(crate) async fn prepare_background_transition(
     background: Option<&BackgroundTasks>,
 ) -> Result<Option<BackgroundTransition>, String> {
     let Some(background) = background else {
@@ -6442,17 +5784,6 @@ fn bounded(text: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{}{TRUNCATED_SUFFIX}", &text[..end]))
 }
 
-fn extract_tool_names(tools: &Value) -> Vec<String> {
-    tools
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| t["name"].as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -6503,8 +5834,9 @@ mod tests {
     use crate::remote_project_context::tests::AssetService;
     use crate::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LiveCommand,
-        QueueRequest, QueuedMessage, RestoreMode, SessionSettings, TaskGuideState,
+        QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
     };
+    use crate::session::turn::refreshed_environment;
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
     use crate::tools::test_support::stub_ctx_with;
@@ -6873,7 +6205,6 @@ mod tests {
     #[test_case(|reply| SessionCommand::ResetHistory { history: Vec::new(), reply }, UnsupportedControl::ResetHistory; "reset_history")]
     #[test_case(|reply| SessionCommand::SwitchProfile { name: CONTROL_LABEL.into(), reply }, UnsupportedControl::SwitchProfile; "switch_profile")]
     #[test_case(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }, UnsupportedControl::Mcp; "mcp")]
-    #[test_case(|reply| SessionCommand::ReloadSettings { settings: Box::new(SessionSettings { config: AgentConfig::default(), prompt_profiles: Arc::default(), mcp: None }), reply }, UnsupportedControl::ReloadSettings; "reload_settings")]
     #[test_case(|reply| SessionCommand::SetFast { fast: true, reply }, UnsupportedControl::SelectSettings; "host_managed_settings")]
     #[test_case(|reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::Switch(Box::new(SettingsChange::thinking(ThinkingConfig::Off))), reply }, UnsupportedControl::LiveSwitch; "live_switch")]
     #[test_case(|reply| SessionCommand::Conversation { task_id: Some(CONTROL_TASK_ID.into()), command: LiveCommand::RetryNow, reply }, UnsupportedControl::RetryNow; "retry_task")]
@@ -7118,22 +6449,6 @@ mod tests {
         assert!(cancel.is_empty());
     }
 
-    #[test_case(None, None, "built"; "built_prompt")]
-    #[test_case(Some("override"), None, "override"; "override_is_exact")]
-    #[test_case(Some("override\n"), Some("append"), "override\n\nappend"; "append_preserves_newlines")]
-    #[test_case(None, Some(""), "built\n"; "empty_append_still_adds_newline")]
-    fn refreshed_system_preserves_override_and_append(
-        system_override: Option<&str>,
-        append: Option<&str>,
-        expected: &str,
-    ) {
-        let system = headless_system(system_override, append, || {
-            assert!(system_override.is_none());
-            "built".to_owned()
-        });
-        assert_eq!(system, expected);
-    }
-
     #[test]
     fn print_session_is_saved_before_it_can_hold_outputs() {
         let temp = TempDir::new().unwrap();
@@ -7180,25 +6495,6 @@ mod tests {
     }
 
     #[test]
-    fn refreshed_environment_keeps_remote_identity_and_scratch() {
-        const STALE_DATE: &str = "stale date";
-        const REMOTE_CWD: &str = "remote/project";
-        const REMOTE_PLATFORM: &str = "remote-os";
-        const SCRATCH: &str = "session-specific scratch";
-        let vars = template::Vars::new()
-            .set("{date}", STALE_DATE)
-            .set("{cwd}", REMOTE_CWD)
-            .set("{platform}", REMOTE_PLATFORM)
-            .set("{scratch}", SCRATCH);
-        let refreshed = refresh_environment(&vars, true);
-        assert_ne!(refreshed.apply("{date}"), STALE_DATE);
-        assert_eq!(vars.apply("{date}"), STALE_DATE);
-        assert_eq!(refreshed.apply("{cwd}"), REMOTE_CWD);
-        assert_eq!(refreshed.apply("{platform}"), REMOTE_PLATFORM);
-        assert_eq!(refreshed.apply("{scratch}"), SCRATCH);
-    }
-
-    #[test]
     fn refreshed_checkout_follows_the_session_directory_and_current_branch() {
         const WORKTREE: &str = "headless-checkout";
         const FIRST_BRANCH: &str = "before-refresh";
@@ -7217,13 +6513,13 @@ mod tests {
             ],
         );
         let vars = template::Vars::new().set("{cwd}", worktree.to_string_lossy().into_owned());
-        let vars = refresh_environment(&vars, false);
+        let vars = refreshed_environment(&vars, SessionCwd::Pinned, false);
         assert!(
             vars.apply(crate::prompt::CHECKOUT_SLOT)
                 .contains(FIRST_BRANCH)
         );
         git(&worktree, &["checkout", "--quiet", "-b", SECOND_BRANCH]);
-        let refreshed = refresh_environment(&vars, false);
+        let refreshed = refreshed_environment(&vars, SessionCwd::Pinned, false);
         assert!(
             refreshed
                 .apply(crate::prompt::CHECKOUT_SLOT)
@@ -7235,18 +6531,6 @@ mod tests {
                 .contains(FIRST_BRANCH)
         );
         assert_eq!(refreshed.apply("{cwd}"), worktree.to_string_lossy());
-    }
-
-    #[test_case(crate::prompt::INSTRUCTIONS_CHANGED_MARKER, crate::prompt::INSTRUCTIONS_RESTORED_PROMPT; "restored_instruction_drift")]
-    #[test_case(crate::prompt::MEMORY_UPDATED_MARKER, crate::prompt::MEMORY_UNAVAILABLE_PROMPT; "missing_memory_withdraws_without_claiming_a_refreshed_view")]
-    fn refresh_withdraws_resumed_notices_once(marker: &str, restored: &str) {
-        let mut history = History::new(vec![Message::observation(marker.to_owned())]);
-        assert_eq!(
-            restored_notice(&history, marker, restored).as_deref(),
-            Some(restored)
-        );
-        history.push(Message::observation(restored.to_owned()));
-        assert!(restored_notice(&history, marker, restored).is_none());
     }
 
     #[test_case(true ; "a_remote_run_records_on_its_host")]
@@ -7374,20 +6658,6 @@ mod tests {
         assert!(result.contains("streamed"));
         assert!(result.contains("exit code 7"));
         assert!(!result.contains("duplicate"));
-    }
-
-    #[test_case(AgentMode::Build, None ; "build_uses_chat")]
-    #[test_case(AgentMode::ReadOnly, None ; "read_only_uses_chat")]
-    #[test_case(
-        AgentMode::Plan(PathBuf::from("plan.md")),
-        Some(ModelPurpose::Plan);
-        "plan_uses_plan"
-    )]
-    fn main_turn_model_purpose_depends_only_on_plan_mode(
-        mode: AgentMode,
-        expected: Option<ModelPurpose>,
-    ) {
-        assert_eq!(main_turn_purpose(&mode), expected);
     }
 
     fn session_id() -> CaudraId {
@@ -8540,12 +7810,6 @@ mod tests {
             load(&tmp).meta.system_prompt_profile.as_deref(),
             Some(PROFILE)
         );
-    }
-
-    #[test]
-    fn extract_tool_names_filters_valid_entries() {
-        let tools = serde_json::json!([{"name": "read"}, {"type": "function"}, {"name": "bash"}]);
-        assert_eq!(extract_tool_names(&tools), vec!["read", "bash"]);
     }
 
     const WORKFLOW_NAME: &str = "echo";
