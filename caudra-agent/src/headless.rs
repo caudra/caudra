@@ -68,6 +68,7 @@ use event_listener::Event;
 use flume::{Receiver, TrySendError};
 use serde::Deserialize;
 use serde_json::Value;
+use smol::Timer;
 use tracing::{debug, error, info, warn};
 
 use crate::agent::aside::AsideSource;
@@ -123,6 +124,10 @@ use crate::session::control::{
     QueueRemoval, QueueRequest, QueuedMessage,
 };
 use crate::session::queue::{QueueReceiver, queue};
+use crate::session::scheduler::{
+    AutomaticInput, DeliveryRetry, SessionFacts, Verdict, WAKES_SUPPRESSED_RUN_ERROR,
+    WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression, suppression_after_done,
+};
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
@@ -2586,6 +2591,49 @@ async fn until_due(
     }
 }
 
+/// The mode and plan the session was last saved in.
+async fn stored_selection(
+    store: &Mutex<Option<SessionStore>>,
+) -> (Option<AgentMode>, Option<PlanTarget>) {
+    let store = store.lock().await;
+    let meta = store.as_ref().map(|store| &store.session.meta);
+    let plan = meta.and_then(|meta| match &meta.plan_target {
+        Some(StoredPlanTarget::LocalPath { path }) => Some(PlanTarget::Local(path.into())),
+        Some(StoredPlanTarget::PlanRef { reference }) => {
+            Some(PlanTarget::Remote(reference.clone()))
+        }
+        None => meta
+            .plan_path
+            .as_ref()
+            .map(|path| PlanTarget::Local(path.into())),
+    });
+    let mode = meta.and_then(|meta| match (&meta.mode, &plan) {
+        (Some(StoredMode::Plan), Some(PlanTarget::Local(path))) => {
+            Some(AgentMode::Plan(path.clone()))
+        }
+        (Some(StoredMode::Plan), Some(PlanTarget::Remote(reference))) => {
+            Some(AgentMode::RemotePlan(reference.clone()))
+        }
+        _ => None,
+    });
+    (mode, plan)
+}
+
+/// What a run nobody typed starts under before a prompt set the session's
+/// continuation: the mode the session was saved in, and the reasoning chosen for it.
+async fn resting_continuation(
+    store: &Mutex<Option<SessionStore>>,
+    selected: &StdMutex<Selected>,
+) -> (AgentMode, ThinkingConfig, bool) {
+    let mode = stored_selection(store).await.0.unwrap_or(AgentMode::Build);
+    let selected = lock_selected(selected);
+    (
+        mode,
+        selected.reasoning.thinking.clone(),
+        selected.reasoning.fast,
+    )
+}
+
 /// A run nobody typed, under the mode, thinking and speed of the last prompt
 /// that was typed.
 fn automatic_input(
@@ -2738,18 +2786,19 @@ impl TaskRestarter {
 }
 
 /// What a session reopened with interrupted work does as it starts. Under
-/// `auto` the tasks the main chat started restart at once, and its next run
-/// resumes the cut-off turn; otherwise that run only reads what was cut off.
+/// `auto` the tasks the main chat started restart at once, and the cut-off
+/// turn resumes on its own; otherwise the next run only reads what was cut off.
 fn start_interrupted(
     interruption: &Interruption,
     config: &AgentConfig,
     restarter: Option<TaskRestarter>,
+    wakes_suppressed: bool,
 ) -> (Option<HeldResume>, InterruptedNotice) {
     let choice = interruption.choice(
         config.resume_interrupted,
         config.resume_max_age_hours,
         now_epoch(),
-        false,
+        wakes_suppressed,
     );
     let auto = choice == ResumeInterrupted::Auto;
     if let Some(restarter) = &restarter {
@@ -4486,8 +4535,14 @@ enum NextInput {
     Rewind(RewindRequest),
     Workspace(Box<Result<WorkspaceChangeRequest, flume::RecvError>>),
     Stop,
+    /// A save that failed after a delivery is due another try.
+    RetrySave,
     Background,
     Workflow,
+    /// A notification asked the session to wake.
+    Mailbox,
+    /// The turn a restart cut off, picked back up.
+    Resume,
     GoalCheckin,
     Implement,
     Automation,
@@ -4500,6 +4555,8 @@ impl NextInput {
             self,
             Self::Background
                 | Self::Workflow
+                | Self::Mailbox
+                | Self::Resume
                 | Self::GoalCheckin
                 | Self::Implement
                 | Self::Automation
@@ -4516,7 +4573,7 @@ impl NextInput {
     fn starts_run(&self) -> bool {
         !matches!(
             self,
-            Self::Stop | Self::Closed | Self::Rewind(_) | Self::Workspace(_)
+            Self::Stop | Self::Closed | Self::Rewind(_) | Self::Workspace(_) | Self::RetrySave
         )
     }
 
@@ -4708,6 +4765,7 @@ async fn spawn_prepared_session(
     let subagent_history = store.subagent_history.clone();
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
+    let mut held_wakes = WakeSuppression::restored(&store.session.meta);
 
     let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
         session_id: Some(store.session.id),
@@ -5064,7 +5122,12 @@ async fn spawn_prepared_session(
                 events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
                 state_dir: state_dir.clone(),
             });
-            let (held, notice) = start_interrupted(&interruption, &params.config, restarter);
+            let (held, notice) = start_interrupted(
+                &interruption,
+                &params.config,
+                restarter,
+                held_wakes.suppressed(),
+            );
             (held, HeldNotice::new(notice))
         }
         None => (None, HeldNotice::default()),
@@ -5126,6 +5189,8 @@ async fn spawn_prepared_session(
     }
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
+        let queue_tx = session_queue.sender().clone();
+        let mailbox = assembler.base().mailbox.clone();
         let selected = Arc::clone(&choices.selected);
         let cancels = Arc::clone(&cancels);
         let task_conversations = Arc::clone(&task_conversations);
@@ -5236,6 +5301,10 @@ async fn spawn_prepared_session(
             // interrupt or a mode change since then calls its check-in off,
             // as stopping work does in the TUI.
             let mut run_epoch = 0;
+            let mut retry = DeliveryRetry::default();
+            // The run whose save failed after it took deliveries, and the workflow
+            // completions it took, acknowledged once a save goes through.
+            let mut owed_save: Option<(u64, Vec<Message>)> = None;
 
             loop {
                 cancels.retire_below(run_id);
@@ -5247,11 +5316,31 @@ async fn spawn_prepared_session(
                 if background_enabled && closed.is_disconnected() {
                     break;
                 }
+                // What the scheduler weighs between runs: none is running, and
+                // none waits on a person.
+                let admitted = |input: AutomaticInput| {
+                    let work = SessionWork::capture(
+                        background.as_ref(),
+                        workflow.as_ref(),
+                        subagent_cancels.active_count(),
+                    );
+                    let facts = SessionFacts {
+                        prompt_waiting: !queue_rx.is_empty(),
+                        quiescent: !work.pending(),
+                        paused: queue_tx.controller_paused(),
+                        suppressed: held_wakes.suppressed(),
+                        retry_pending: owed_save.is_some(),
+                        tasks_running: background
+                            .as_ref()
+                            .is_some_and(|tasks| tasks.active_count() > 0),
+                        ..SessionFacts::default()
+                    };
+                    input.admits(&facts) == Verdict::Start
+                };
                 // The TUI's check-in rule: the last run deferred its goal
                 // evaluation, a resumed engagement owes one, or the goal's
                 // wait on an outside change is over, the goal is still active,
-                // nothing stopped the session since, no prompt waits, and the
-                // work it deferred behind has settled.
+                // nothing stopped the session since, and the scheduler admits it.
                 let checkin_due = || {
                     (resumed_checkin
                         || goal.wait_over()
@@ -5262,14 +5351,8 @@ async fn spawn_prepared_session(
                         && (continuation.is_some()
                             || resumed_checkin
                             || (goal.wait_over() && wait_fallback.is_some()))
-                        && queue_rx.is_empty()
                         && goal.snapshot().is_some()
-                        && !SessionWork::capture(
-                            background.as_ref(),
-                            workflow.as_ref(),
-                            subagent_cancels.active_count(),
-                        )
-                        .pending()
+                        && admitted(AutomaticInput::GoalCheckin)
                 };
                 let goal_waits = || {
                     goal.wait_left().is_some_and(|left| !left.is_zero())
@@ -5277,7 +5360,7 @@ async fn spawn_prepared_session(
                 };
                 // The plan the last run's review chose to implement, while
                 // autopilot is still engaged, nothing stopped the session
-                // since, and no prompt waits to go first.
+                // since, and the scheduler admits it.
                 let implement_due = || {
                     autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged)
                         && run_id
@@ -5285,7 +5368,16 @@ async fn spawn_prepared_session(
                             .is_some_and(|last| plan_handoff.chosen_by(last))
                         && cancels.epoch() == run_epoch
                         && continuation.is_some()
-                        && queue_rx.is_empty()
+                        && admitted(AutomaticInput::Implement)
+                };
+                let wake_due = || admitted(AutomaticInput::Wake);
+                let mailbox_due = || {
+                    mailbox.as_ref().is_some_and(SessionMailbox::wake_pending)
+                        && admitted(AutomaticInput::Wake)
+                };
+                let resume_due = || {
+                    held_resume.as_ref().is_some_and(|held| held.resume)
+                        && admitted(AutomaticInput::Resume)
                 };
                 // What keeps the session from settling, as its automations see it. Completions
                 // keep the session busy and wait ahead of them only once a continuation lets a
@@ -5302,14 +5394,17 @@ async fn spawn_prepared_session(
                         || workflow
                             .as_ref()
                             .is_some_and(|workflow| workflow.pending_completions() > 0);
-                    let wakes_deliver = background_enabled && continuation.is_some();
+                    let wakes_deliver =
+                        background_enabled && continuation.is_some() && !held_wakes.suppressed();
                     automations.blockers(
                         work.running
                             || work.unavailable
                             || (work.settling && (wakes_deliver || !completions)),
                         [
                             (!queue_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
-                            (wakes_deliver && completions).then_some(SettleBlocker::MailboxWake),
+                            ((wakes_deliver && completions)
+                                || mailbox.as_ref().is_some_and(SessionMailbox::wake_pending))
+                            .then_some(SettleBlocker::MailboxWake),
                             ((background_enabled || resumed_checkin) && checkin_due())
                                 .then_some(SettleBlocker::GoalCheckin),
                             (background_enabled && goal_waits())
@@ -5324,6 +5419,134 @@ async fn spawn_prepared_session(
                     let title = session_title(&store).await;
                     automations.observe(&title, &goal, settle_blockers(automations));
                 }
+                // Each resolves once the scheduler admits its input, earlier ones first.
+                let retry_save = async {
+                    match retry.retry_at().filter(|_| owed_save.is_some()) {
+                        Some(at) => {
+                            Timer::at(at).await;
+                            NextInput::RetrySave
+                        }
+                        None => futures_lite::future::pending().await,
+                    }
+                };
+                let background_wake = async {
+                    // A wake runs as the last run's continuation, so without one a
+                    // report waits for a prompt.
+                    match &background {
+                        Some(tasks) if continuation.is_some() => {
+                            until_due(
+                                || tasks.has_pending() && wake_due(),
+                                &goal_deferral,
+                                &goal,
+                                Some(tasks),
+                                &subagent_cancels,
+                            )
+                            .await;
+                            NextInput::Background
+                        }
+                        _ => futures_lite::future::pending().await,
+                    }
+                };
+                let workflow_wake = async {
+                    if !background_enabled || workflow_wake_rx.recv_async().await.is_err() {
+                        futures_lite::future::pending::<()>().await;
+                    }
+                    until_due(
+                        wake_due,
+                        &goal_deferral,
+                        &goal,
+                        background.as_ref(),
+                        &subagent_cancels,
+                    )
+                    .await;
+                    NextInput::Workflow
+                };
+                let mailbox_wake = async {
+                    let Some(mailbox) = &mailbox else {
+                        return futures_lite::future::pending().await;
+                    };
+                    loop {
+                        mailbox.woken().await;
+                        until_due(
+                            || mailbox_due() || !mailbox.wake_pending(),
+                            &goal_deferral,
+                            &goal,
+                            background.as_ref(),
+                            &subagent_cancels,
+                        )
+                        .await;
+                        if mailbox_due() {
+                            break NextInput::Mailbox;
+                        }
+                    }
+                };
+                let resume = async {
+                    if !held_resume.as_ref().is_some_and(|held| held.resume) {
+                        return futures_lite::future::pending().await;
+                    }
+                    until_due(
+                        resume_due,
+                        &goal_deferral,
+                        &goal,
+                        background.as_ref(),
+                        &subagent_cancels,
+                    )
+                    .await;
+                    NextInput::Resume
+                };
+                let goal_turn = async {
+                    until_due(
+                        || {
+                            implement_due()
+                                || ((background_enabled || resumed_checkin) && checkin_due())
+                        },
+                        &goal_deferral,
+                        &goal,
+                        background.as_ref(),
+                        &subagent_cancels,
+                    )
+                    .await;
+                    if implement_due() {
+                        NextInput::Implement
+                    } else {
+                        NextInput::GoalCheckin
+                    }
+                };
+                let automation = async {
+                    let Some(automations) = &automations else {
+                        return futures_lite::future::pending().await;
+                    };
+                    // Runtime news, or blockers the runtime has not heard.
+                    futures_lite::future::or(
+                        async {
+                            if automation_wake_rx.recv_async().await.is_err() {
+                                futures_lite::future::pending::<()>().await;
+                            }
+                        },
+                        until_due(
+                            || automations.changes(&settle_blockers(automations)),
+                            &goal_deferral,
+                            &goal,
+                            background.as_ref(),
+                            &subagent_cancels,
+                        ),
+                    )
+                    .await;
+                    NextInput::Automation
+                };
+                let automatic_inputs = futures_lite::future::or(
+                    retry_save,
+                    futures_lite::future::or(
+                        futures_lite::future::or(
+                            background_wake,
+                            futures_lite::future::or(workflow_wake, mailbox_wake),
+                        ),
+                        futures_lite::future::or(
+                            resume,
+                            futures_lite::future::or(goal_turn, automation),
+                        ),
+                    ),
+                );
                 let next = futures_lite::future::or(
                     async {
                         if cancel_rx.recv_async().await.is_err() {
@@ -5358,85 +5581,7 @@ async fn spawn_prepared_session(
                                             workspace_change_rx.recv_async().await,
                                         ))
                                     },
-                                    futures_lite::future::or(
-                                        async {
-                                            // A wake runs as the last run's continuation,
-                                            // so without one a report waits for a prompt.
-                                            match &background {
-                                                Some(background) if continuation.is_some() => {
-                                                    background.notified().await;
-                                                }
-                                                _ => futures_lite::future::pending::<()>().await,
-                                            }
-                                            NextInput::Background
-                                        },
-                                        futures_lite::future::or(
-                                            async {
-                                                if !background_enabled {
-                                                    futures_lite::future::pending::<()>().await;
-                                                }
-                                                if workflow_wake_rx.recv_async().await.is_err() {
-                                                    futures_lite::future::pending::<()>().await;
-                                                }
-                                                NextInput::Workflow
-                                            },
-                                            futures_lite::future::or(
-                                                async {
-                                                    until_due(
-                                                        || {
-                                                            implement_due()
-                                                                || ((background_enabled
-                                                                    || resumed_checkin)
-                                                                    && checkin_due())
-                                                        },
-                                                        &goal_deferral,
-                                                        &goal,
-                                                        background.as_ref(),
-                                                        &subagent_cancels,
-                                                    )
-                                                    .await;
-                                                    if implement_due() {
-                                                        NextInput::Implement
-                                                    } else {
-                                                        NextInput::GoalCheckin
-                                                    }
-                                                },
-                                                async {
-                                                    let Some(automations) = &automations else {
-                                                        return futures_lite::future::pending()
-                                                            .await;
-                                                    };
-                                                    // Runtime news, or blockers the runtime has not
-                                                    // heard.
-                                                    futures_lite::future::or(
-                                                    async {
-                                                        if automation_wake_rx
-                                                            .recv_async()
-                                                            .await
-                                                            .is_err()
-                                                        {
-                                                            futures_lite::future::pending::<()>()
-                                                                .await;
-                                                        }
-                                                    },
-                                                    until_due(
-                                                        || {
-                                                            automations.changes(&settle_blockers(
-                                                                automations,
-                                                            ))
-                                                        },
-                                                        &goal_deferral,
-                                                        &goal,
-                                                        background.as_ref(),
-                                                        &subagent_cancels,
-                                                    ),
-                                                )
-                                                .await;
-                                                    NextInput::Automation
-                                                },
-                                            ),
-                                        ),
-                                    ),
+                                    automatic_inputs,
                                 ),
                             ),
                         )
@@ -5465,8 +5610,11 @@ async fn spawn_prepared_session(
                     NextInput::Prompt(_) => Some(StartedBy::User),
                     _ if autopilots_run => Some(StartedBy::Autopilot),
                     NextInput::GoalCheckin => Some(StartedBy::Goal),
+                    NextInput::Resume => Some(StartedBy::Resume),
                     _ => None,
                 };
+                let woken = matches!(next, NextInput::Mailbox);
+                let resumes = matches!(next, NextInput::Resume);
                 let delivering = matches!(next, NextInput::Automation);
                 let run_kind = match &next {
                     NextInput::Prompt(prompts) if prompts.interrupting => RunKind::Initial,
@@ -5488,13 +5636,60 @@ async fn spawn_prepared_session(
                         if let Some(background) = &background {
                             background.rearm();
                         }
+                        held_wakes.clear();
                         input
                     }
                     NextInput::Closed => break,
                     NextInput::Stop => {
                         cancels.bump_epoch();
                         goal.end_wait();
+                        held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+                        if let Some(store) = &mut *store.lock().await {
+                            held_wakes.save(&mut store.session.meta);
+                            if let Err(error) = store.save() {
+                                let _ = EventSender::new(raw_tx.clone(), run_id).send(
+                                    AgentEvent::Error {
+                                        message: format!("{PERSIST_FAILED}: {error}"),
+                                    },
+                                );
+                            }
+                        }
                         stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                        continue;
+                    }
+                    NextInput::RetrySave => {
+                        let Some((owed_run, owed_workflow)) = owed_save.take() else {
+                            continue;
+                        };
+                        let saved = match &mut *store.lock().await {
+                            Some(store) => saved_run
+                                .record(owed_run, || {
+                                    store.record_turn(
+                                        &history,
+                                        assembler.model_slot().load().model.spec(),
+                                        &permissions,
+                                    )
+                                })
+                                .map_err(|error| error.to_string()),
+                            None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
+                        };
+                        match saved {
+                            Ok(()) => {
+                                settle_saved_delivery(
+                                    background.as_ref(),
+                                    workflow.as_ref(),
+                                    &history,
+                                    &owed_workflow,
+                                    &mut retry,
+                                    &EventSender::new(raw_tx.clone(), owed_run),
+                                )
+                                .await;
+                            }
+                            Err(error) => {
+                                owe_save(&mut retry, &error);
+                                owed_save = Some((owed_run, owed_workflow));
+                            }
+                        }
                         continue;
                     }
                     NextInput::Compact { id, message_id } => {
@@ -5516,32 +5711,7 @@ async fn spawn_prepared_session(
                             });
                             continue;
                         }
-                        let (stored_mode, stored_plan) = {
-                            let store = store.lock().await;
-                            let meta = store.as_ref().map(|store| &store.session.meta);
-                            let plan = meta.and_then(|meta| match &meta.plan_target {
-                                Some(StoredPlanTarget::LocalPath { path }) => {
-                                    Some(PlanTarget::Local(path.into()))
-                                }
-                                Some(StoredPlanTarget::PlanRef { reference }) => {
-                                    Some(PlanTarget::Remote(reference.clone()))
-                                }
-                                None => meta
-                                    .plan_path
-                                    .as_ref()
-                                    .map(|path| PlanTarget::Local(path.into())),
-                            });
-                            let mode = meta.and_then(|meta| match (&meta.mode, &plan) {
-                                (Some(StoredMode::Plan), Some(PlanTarget::Local(path))) => {
-                                    Some(AgentMode::Plan(path.clone()))
-                                }
-                                (Some(StoredMode::Plan), Some(PlanTarget::Remote(reference))) => {
-                                    Some(AgentMode::RemotePlan(reference.clone()))
-                                }
-                                _ => None,
-                            });
-                            (mode, plan)
-                        };
+                        let (stored_mode, stored_plan) = stored_selection(&store).await;
                         let mode = mode_route
                             .mode
                             .load_full()
@@ -5659,6 +5829,17 @@ async fn spawn_prepared_session(
                             Err(_) => continue,
                         }
                         automatic_input(continuation, Vec::new())
+                    }
+                    NextInput::Mailbox | NextInput::Resume => {
+                        let continuation = match &continuation {
+                            Some(continuation) => continuation.clone(),
+                            None => resting_continuation(&store, &selected).await,
+                        };
+                        let woken = mailbox
+                            .as_ref()
+                            .map(SessionMailbox::claim_wake)
+                            .unwrap_or_default();
+                        automatic_input(&continuation, woken)
                     }
                     NextInput::GoalCheckin => {
                         let deferred = run_id
@@ -5885,7 +6066,7 @@ async fn spawn_prepared_session(
                     },
                     None => Vec::new(),
                 };
-                let delivery = match &background {
+                let mut delivery = match &background {
                     Some(tasks) => match tasks.claim_messages() {
                         Ok(messages) => Some(BackgroundDelivery {
                             tasks: tasks.clone(),
@@ -5919,6 +6100,7 @@ async fn spawn_prepared_session(
                     input.preamble.push(claim_message(claim));
                 }
                 if automatic
+                    && !resumes
                     && input.preamble.is_empty()
                     && workflow_delivery.is_empty()
                     && delivery
@@ -5991,7 +6173,7 @@ async fn spawn_prepared_session(
                             fire_id,
                         },
                         None => origin.unwrap_or_else(|| {
-                            wake_origin(false, workflow_delivery.len(), background_messages)
+                            wake_origin(woken, workflow_delivery.len(), background_messages)
                         }),
                     };
                     let title = session_title(&store).await;
@@ -6063,8 +6245,9 @@ async fn spawn_prepared_session(
                 drop(agent);
                 adopt_conversation_route(&assembler, &live_model, route);
                 assembler.finish_turn();
-                stop.cancel().await;
-                let cancelled = cancel.is_cancelled();
+                // A stop that lands as the run ends is still a stop.
+                let stopped = stop.cancel().await.unwrap_or_default();
+                let cancelled = stopped || cancel.is_cancelled();
                 run.finish();
                 sidecars.after_turn(&assembler);
 
@@ -6081,7 +6264,17 @@ async fn spawn_prepared_session(
                     });
                 }
 
-                let mut persisted = false;
+                let ended_badly = match &result {
+                    _ if cancelled => Some(WAKES_SUPPRESSED_STOP_REQUESTED),
+                    Ok(reason) => suppression_after_done(*reason),
+                    Err(_) => Some(WAKES_SUPPRESSED_RUN_ERROR),
+                };
+                if let Some(reason) = ended_badly {
+                    held_wakes.suppress(reason);
+                }
+
+                // `None` without a store to save to, else whether the save went through.
+                let mut saved = None;
                 if let Some(store) = &mut *store.lock().await {
                     store.set_mode(&input_mode);
                     store.set_reasoning(&input_reasoning.0, input_reasoning.1);
@@ -6096,40 +6289,64 @@ async fn spawn_prepared_session(
                             .as_ref()
                             .is_some_and(BackgroundTasks::interrupting),
                     );
-                    if let Err(error) = saved_run.record(run_id, || {
+                    held_wakes.save(&mut store.session.meta);
+                    let recorded = saved_run.record(run_id, || {
                         store.record_turn(
                             &history,
                             assembler.model_slot().load().model.spec(),
                             &permissions,
                         )
-                    }) {
+                    });
+                    if let Err(error) = &recorded {
                         let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                             message: format!("{PERSIST_FAILED}: {error}"),
                         });
-                    } else {
-                        persisted = true;
+                        owe_save(&mut retry, &error.to_string());
                     }
+                    saved = Some(recorded.is_ok());
                 }
-                if let Some(tasks) = &background {
-                    let accepted = if persisted {
-                        finalize_background_history(tasks, history.as_slice()).await
-                    } else {
-                        if let Err(error) = tasks.finalize_messages(&[]).await {
-                            warn!(%error, "background claim reconciliation after failed save failed");
+                match saved {
+                    Some(true) => {
+                        let mut claimed =
+                            owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
+                        claimed.extend(workflow_delivery);
+                        settle_saved_delivery(
+                            background.as_ref(),
+                            workflow.as_ref(),
+                            &history,
+                            &claimed,
+                            &mut retry,
+                            &error_tx,
+                        )
+                        .await;
+                    }
+                    // What the run took stays claimed for the save's retry.
+                    Some(false) => {
+                        if let Some(delivery) = &mut delivery {
+                            delivery.messages.clear();
                         }
-                        Err(SESSION_DATABASE_UNAVAILABLE.to_owned())
-                    };
-                    if let Err(message) = accepted {
-                        let _ = error_tx.send(AgentEvent::Error { message });
-                        stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                        let mut owed = owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
+                        owed.extend(workflow_delivery);
+                        owed_save = Some((run_id, owed));
                     }
-                }
-                if let Some(workflow) = &workflow
-                    && let Err(message) =
-                        acknowledge_workflow_messages(workflow, &workflow_delivery).await
-                {
-                    let _ = error_tx.send(AgentEvent::Error { message });
-                    stop_session_work(background.as_ref(), Some(workflow)).await;
+                    None => {
+                        if let Some(tasks) = &background {
+                            if let Err(error) = tasks.finalize_messages(&[]).await {
+                                warn!(%error, "background claim reconciliation after failed save failed");
+                            }
+                            let _ = error_tx.send(AgentEvent::Error {
+                                message: SESSION_DATABASE_UNAVAILABLE.to_owned(),
+                            });
+                            stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                        }
+                        if let Some(workflow) = &workflow
+                            && let Err(message) =
+                                acknowledge_workflow_messages(workflow, &workflow_delivery).await
+                        {
+                            let _ = error_tx.send(AgentEvent::Error { message });
+                            stop_session_work(background.as_ref(), Some(workflow)).await;
+                        }
+                    }
                 }
                 if background_enabled
                     && workflow
@@ -6170,6 +6387,11 @@ async fn spawn_prepared_session(
             event_forwarder.await;
             if let Some(store) = &mut *store.lock().await {
                 store.sync_permissions(&permissions);
+                // A stop sent as the session closed still holds wakes on the next load.
+                if cancel_rx.drain().count() > 0 {
+                    held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+                    held_wakes.save(&mut store.session.meta);
+                }
                 if let Err(error) = store.save() {
                     let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                         message: format!("{PERSIST_FAILED}: {error}"),
@@ -6259,14 +6481,16 @@ fn cancel_on_stop(
     cancels: &Arc<RunCancels>,
     run: &ArmedRun,
     stops: &flume::Receiver<()>,
-) -> smol::Task<()> {
+) -> smol::Task<bool> {
     let cancels = Arc::clone(cancels);
     let stops = stops.clone();
     let run_id = run.run_id();
     smol::spawn(async move {
-        if stops.recv_async().await.is_ok() {
+        let stopped = stops.recv_async().await.is_ok();
+        if stopped {
             cancels.cancel(CancelTarget::Run(run_id));
         }
+        stopped
     })
 }
 
@@ -6330,6 +6554,49 @@ async fn finalize_background_history(
     background.finalize_messages(messages).await?;
     background.settle_launches(messages).await?;
     Ok(())
+}
+
+/// Settles what runs delivered once a save holding them went through: the background
+/// reports `history` carries are accepted, the workflow completions `claimed` names are
+/// acknowledged, and a retrying delivery recovers. Work whose state cannot be settled stops.
+async fn settle_saved_delivery(
+    background: Option<&BackgroundTasks>,
+    workflow: Option<&WorkflowHandle>,
+    history: &History,
+    claimed: &[Message],
+    retry: &mut DeliveryRetry,
+    events: &EventSender,
+) {
+    if let Some(recovered) = retry.recover() {
+        info!(
+            attempts = recovered.attempts,
+            "session save recovered; deliveries resume"
+        );
+    }
+    if let Some(tasks) = background
+        && let Err(message) = finalize_background_history(tasks, history.as_slice()).await
+    {
+        let _ = events.send(AgentEvent::Error { message });
+        stop_session_work(background, workflow).await;
+    }
+    if let Some(runs) = workflow
+        && let Err(message) = acknowledge_workflow_messages(runs, claimed).await
+    {
+        let _ = events.send(AgentEvent::Error { message });
+        stop_session_work(background, workflow).await;
+    }
+}
+
+/// Backs delivery off after a failed save, leaving running work alone: what the save
+/// held stays claimed until a later one goes through.
+fn owe_save(retry: &mut DeliveryRetry, error: &str) {
+    let scheduled = retry.fail(Instant::now());
+    warn!(
+        attempt = scheduled.attempt,
+        retry_in_ms = scheduled.delay.as_millis(),
+        %error,
+        "session save failed; delivery retrying"
+    );
 }
 
 pub async fn spawn_interactive(
@@ -8927,6 +9194,7 @@ return { report: first.output };
         /// The conversation the session resumes.
         history: Vec<Message>,
         model: Model,
+        resume_interrupted: ResumeInterrupted,
     }
 
     impl WorkflowSession {
@@ -8966,6 +9234,7 @@ return { report: first.output };
                 append_system: None,
                 history: Vec::new(),
                 model: Model::from_spec(MODEL_SPEC).unwrap(),
+                resume_interrupted: ResumeInterrupted::Auto,
                 _temp: temp,
             }
         }
@@ -8976,6 +9245,7 @@ return { report: first.output };
                 summarize_memory: false,
                 compaction_requirements: false,
                 features: self.features,
+                resume_interrupted: self.resume_interrupted,
                 ..AgentConfig::default()
             }
         }
@@ -9684,6 +9954,299 @@ return { report: first.output };
             assert_eq!(session.provider.user_prompts(), vec![PROMPT, SECOND_PROMPT]);
             assert!(handle.run_rx.try_iter().all(|run| !run.automatic));
             shutdown_interactive(handle).await;
+        });
+    }
+
+    const MAILED: &str = "the nightly build failed";
+    const MAILED_AGAIN: &str = "the deploy is waiting on review";
+    const WOKEN_ONCE: &str = "a mailbox wake must start one run and reach the model once";
+    const PROMPT_BEFORE_WAKE: &str = "a queued prompt must start before a wake that has not";
+    const HELD_UNTIL_PROMPT: &str = "a suppressed session must hold wakes until a prompt";
+    const RESUMED_ONCE: &str = "a cut-off turn must resume on its own, once";
+    const LEFT_FOR_A_PROMPT: &str =
+        "without automatic resuming, what was cut off waits for a client's prompt";
+    const STOP_HOLDS_WAKES: &str = "a stop must hold wakes and save why, at rest or mid-run";
+
+    fn mentions(messages: &[Message], text: &str) -> usize {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(
+                |block| matches!(block, ContentBlock::Text { text: said } if said.contains(text)),
+            )
+            .count()
+    }
+
+    fn stored_mentions(items: &[HistoryItem], text: &str) -> usize {
+        items
+            .iter()
+            .filter(|item| matches!(&item.kind, HistoryItemKind::User { text: said, .. } if said.contains(text)))
+            .count()
+    }
+
+    #[test]
+    fn a_mailbox_wake_starts_one_run_and_is_never_delivered_twice() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [true, false], "{WOKEN_ONCE}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| mentions(request, MAILED))
+                    .collect::<Vec<_>>(),
+                [1, 1],
+                "{WOKEN_ONCE}"
+            );
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(
+                stored_mentions(stored.messages(), MAILED),
+                1,
+                "{WOKEN_ONCE}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_wake_that_arrives_with_a_queued_prompt_rides_with_the_prompt() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            responses.send(text_answer()).unwrap();
+            session.started.recv_async().await.unwrap();
+            responses.send(text_answer()).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            wait_for_turn(&handle.event_rx).await;
+            responses.send(text_answer()).unwrap();
+            handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [false, false, false], "{PROMPT_BEFORE_WAKE}");
+            assert_eq!(
+                session.provider.user_prompts(),
+                [PROMPT, SECOND_PROMPT, RETRIED_PROMPT],
+                "{PROMPT_BEFORE_WAKE}"
+            );
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(mentions(&requests[1], MAILED), 1, "{PROMPT_BEFORE_WAKE}");
+        });
+    }
+
+    #[test]
+    fn a_background_completion_during_a_run_never_starts_ahead_of_a_queued_prompt() {
+        const CHILD: &str = "queued-behind-child";
+        const REPORTED: &str = "the flaky test is fixed";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            let (child, _, _) = background_child(tasks, CHILD).await;
+            child
+                .send(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: REPORTED.into(),
+                        }],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                })
+                .unwrap();
+            tasks.notified().await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            responses.send(text_answer()).unwrap();
+            session.started.recv_async().await.unwrap();
+            responses.send(text_answer()).unwrap();
+            responses.send(text_answer()).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [false, false], "{PROMPT_BEFORE_WAKE}");
+            assert_eq!(
+                session.provider.user_prompts(),
+                [PROMPT, PROMPT, SECOND_PROMPT],
+                "{PROMPT_BEFORE_WAKE}"
+            );
+            let requests = session.provider.requests.lock().unwrap();
+            let reported: Vec<_> = requests
+                .iter()
+                .map(|request| mentions(request, REPORTED))
+                .collect();
+            assert_eq!(reported, [0, 1, 1], "{PROMPT_BEFORE_WAKE}");
+        });
+    }
+
+    #[test]
+    fn a_suppressed_session_holds_wakes_until_a_prompt_clears_it() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let mut stored = SessionStore::open_in(
+                session.state_dir.clone(),
+                session_id(),
+                &session.project.to_string_lossy(),
+                MODEL_SPEC,
+            )
+            .unwrap();
+            let mut held = WakeSuppression::default();
+            held.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+            held.save(&mut stored.session.meta);
+            stored.save().unwrap();
+            drop(stored);
+            let handle = session.spawn_session(false, None, true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            SessionMailbox::notify(session_id(), MAILED_AGAIN.into(), true).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [false, true], "{HELD_UNTIL_PROMPT}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(mentions(&requests[0], MAILED), 1, "{HELD_UNTIL_PROMPT}");
+            assert_eq!(
+                mentions(&requests[1], MAILED_AGAIN),
+                1,
+                "{HELD_UNTIL_PROMPT}"
+            );
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            assert!(!meta.automatic_wakes_suppressed, "{HELD_UNTIL_PROMPT}");
+        });
+    }
+
+    #[test]
+    fn a_stop_suppresses_wakes_and_saves_the_suppression() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.cancel_tx.send(()).unwrap();
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.cancel_tx.send(()).unwrap();
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [false, false], "{STOP_HOLDS_WAKES}");
+            assert_eq!(session.provider.user_prompts(), [PROMPT, SECOND_PROMPT]);
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(mentions(&requests[1], MAILED), 1, "{STOP_HOLDS_WAKES}");
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            assert!(meta.automatic_wakes_suppressed, "{STOP_HOLDS_WAKES}");
+            assert_eq!(
+                meta.wakes_suppressed_reason.as_deref(),
+                Some(WAKES_SUPPRESSED_STOP_REQUESTED),
+                "{STOP_HOLDS_WAKES}"
+            );
+        });
+    }
+
+    /// A session reopened on a turn a stop cut off, as the store keeps it.
+    fn store_interrupted(session: &WorkflowSession) {
+        let mut stored = SessionStore::open_in(
+            session.state_dir.clone(),
+            session_id(),
+            &session.project.to_string_lossy(),
+            MODEL_SPEC,
+        )
+        .unwrap();
+        stored.session.meta.open_run = Some(StoredOpenRun {
+            started_at: 0,
+            resume_attempts: 0,
+            shut_down_at: Some(0),
+        });
+        stored.save().unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_turn_resumes_on_load_once() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                history: vec![Message::user(PROMPT.into())],
+                ..WorkflowSession::new(false)
+            };
+            store_interrupted(&session);
+            let handle = session.spawn_session(false, None, true).await;
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let (open, _) = handle.interrupted.read(false);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [true, false], "{RESUMED_ONCE}");
+            assert!(!open, "{RESUMED_ONCE}");
+            assert_eq!(
+                session.provider.requests.lock().unwrap().len(),
+                2,
+                "{RESUMED_ONCE}"
+            );
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            assert_eq!(meta.open_run, None, "{RESUMED_ONCE}");
+        });
+    }
+
+    /// With no person to ask, `ask` and `off` leave what was cut off open
+    /// until a client's prompt starts a run.
+    #[test_case(ResumeInterrupted::Ask ; "ask")]
+    #[test_case(ResumeInterrupted::Off ; "off")]
+    fn an_interrupted_turn_waits_for_a_prompt_unless_resuming_is_automatic(
+        resume_interrupted: ResumeInterrupted,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                history: vec![Message::user(PROMPT.into())],
+                resume_interrupted,
+                ..WorkflowSession::new(false)
+            };
+            store_interrupted(&session);
+            let handle = session.spawn_session(false, None, true).await;
+            let (open_before, _) = handle.interrupted.read(false);
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let (open_after, _) = handle.interrupted.read(false);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [false], "{LEFT_FOR_A_PROMPT}");
+            assert_eq!(
+                session.provider.user_prompts(),
+                [SECOND_PROMPT],
+                "{LEFT_FOR_A_PROMPT}"
+            );
+            assert!(open_before && !open_after, "{LEFT_FOR_A_PROMPT}");
         });
     }
 
@@ -10524,6 +11087,9 @@ return { report: first.output };
 
     #[test_case(NextInput::Background, true, true ; "background_work_keeps_the_route")]
     #[test_case(NextInput::Workflow, true, true ; "a_workflow_keeps_the_route")]
+    #[test_case(NextInput::Mailbox, true, true ; "a_mailbox_wake_keeps_the_route")]
+    #[test_case(NextInput::Resume, true, true ; "a_resume_keeps_the_route")]
+    #[test_case(NextInput::RetrySave, false, false ; "a_save_retry_is_not_a_continuation")]
     #[test_case(NextInput::GoalCheckin, true, true ; "a_goal_checkin_keeps_the_route")]
     #[test_case(NextInput::Automation, true, true ; "an_automation_keeps_the_route")]
     #[test_case(NextInput::Implement, true, false ; "implementing_a_plan_picks_a_fresh_route")]

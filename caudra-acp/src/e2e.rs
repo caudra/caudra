@@ -27,7 +27,7 @@ use caudra_agent::tools::{
     ToolRegistry, VIEW_IMAGE_TOOL_NAME,
 };
 use caudra_agent::{AgentConfig, ToolOutput};
-use caudra_config::ModelPolicy;
+use caudra_config::{ModelPolicy, ResumeInterrupted};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -492,6 +492,17 @@ fn titling(mut params: AcpParams) -> AcpParams {
     params.runtime_resolver = Arc::new(move |cwd, stored| {
         let mut runtime = resolve(cwd, stored)?;
         runtime.config.generate_titles = true;
+        Ok(runtime)
+    });
+    params
+}
+
+/// `params` whose sessions resume what a stop cut off as `setting` says.
+fn resuming_interrupted(setting: ResumeInterrupted, mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let mut runtime = resolve(cwd, stored)?;
+        runtime.config.resume_interrupted = setting;
         Ok(runtime)
     });
     params
@@ -1071,7 +1082,9 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::StoredSession;
     use caudra_agent::agent::mention_preamble::test_support::pdf_bytes;
+    use caudra_agent::restart::NUDGE_OPEN;
     use caudra_agent::tools::ToolRegistry;
+    use caudra_config::ResumeInterrupted;
     use caudra_providers::model::Model;
     use caudra_providers::pdf::PDF_PAGES_OVER_BUDGET;
     use caudra_providers::{
@@ -1091,8 +1104,8 @@ mod tests {
         OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
         SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, delegating, is_response,
         isolated, isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params,
-        parse, prompt_params, reading_files, script_for, stopping_slowly, titling, update_kind,
-        updates, viewing_images, writing_files,
+        parse, prompt_params, reading_files, resuming_interrupted, script_for, stopping_slowly,
+        titling, update_kind, updates, viewing_images, writing_files,
     };
     use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
     use crate::changes::{SESSION_CHANGES, SESSION_CHANGES_DIFF, UNKNOWN_TURN};
@@ -1138,6 +1151,10 @@ mod tests {
     const RESOLVED_WHEN_ASKED: &str =
         "a claim must resolve its path once awaited, never while its caller holds the host";
     const PROMPT: &str = "rename foo to bar";
+    const AFTER_THE_CRASH: &str = "where were we?";
+    const RESUMED_ONCE: &str = "a crashed session must resume on its own, once";
+    const AUTOMATIC_RESUME_LEFT: &str =
+        "a resume that leaves the notice must hold the automatic resume for a client's run";
     const REPLY: &str = "Renamed.";
     /// What a browser connection takes in one line here: far below a real
     /// browser's, which splits alike, so a prompt over a few of them replays
@@ -3586,6 +3603,43 @@ mod tests {
         });
     }
 
+    fn asking_host() -> Host {
+        Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            resuming_interrupted(ResumeInterrupted::Ask, params(SELECTED_SPEC, models))
+        })
+    }
+
+    fn texts(messages: &[Message]) -> impl Iterator<Item = &str> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    /// How many times each request the model got carries the resume reminder.
+    fn resumes_in(sent: &[Vec<Message>]) -> Vec<usize> {
+        sent.iter()
+            .map(|messages| {
+                texts(messages)
+                    .filter(|text| text.contains(NUDGE_OPEN))
+                    .count()
+            })
+            .collect()
+    }
+
+    /// Whether `messages` carry the client's prompt once, after the resume reminder.
+    fn ends_with_prompt(messages: &[Message]) -> bool {
+        let said: Vec<_> = texts(messages).collect();
+        let prompts: Vec<_> = (0..said.len())
+            .filter(|&at| said[at] == AFTER_THE_CRASH)
+            .collect();
+        let resumed = said.iter().rposition(|text| text.contains(NUDGE_OPEN));
+        matches!((prompts.as_slice(), resumed), ([prompt], Some(resume)) if *prompt > resume)
+    }
+
     /// Whether `response` was told a main turn was cut off, and whether it
     /// says the interruption is still open.
     fn interruption(response: &Value) -> (Option<bool>, bool) {
@@ -3622,7 +3676,7 @@ mod tests {
         client.response(id)
     }
 
-    /// A resume that opens a session a crash cut off mid-turn, asking to
+    /// Under `ask`, a resume that opens a session a crash cut off mid-turn, asking to
     /// leave what was cut off, answers without it, and the next load is
     /// told; one that does not ask is told itself. Both say it is open.
     #[test_case(true, [(None, true), (Some(true), true)] ; "leaves_it_for_the_next_load")]
@@ -3632,7 +3686,7 @@ mod tests {
         told: [(Option<bool>, bool); 2],
     ) {
         isolated(|| {
-            let host = Host::start();
+            let host = asking_host();
             let (cwd, _script, sid) = crashed(&host);
 
             let resumed = resume_leaving(&mut host.connect(), &sid, &cwd, leaves);
@@ -3647,13 +3701,13 @@ mod tests {
         });
     }
 
-    /// A run that starts after a resume left what was cut off picks it back
+    /// Under `ask`, a run that starts after a resume left what was cut off picks it back
     /// up, so a load after it is told nothing was cut off, nor that anything
     /// still is.
     #[test]
     fn a_run_after_a_resume_that_left_the_interrupted_notice_ends_it() {
         isolated(|| {
-            let host = Host::start();
+            let host = asking_host();
             let (cwd, script, sid) = crashed(&host);
             let mut opener = host.connect();
             resume_leaving(&mut opener, &sid, &cwd, true);
@@ -3668,7 +3722,7 @@ mod tests {
         });
     }
 
-    /// What a crash cut off stays open for every client that loads the
+    /// Under `ask`, what a crash cut off stays open for every client that loads the
     /// session, though only the first is told what it was, until a run
     /// starts: every client attached then is told it ended, and a load while
     /// the run still waits on its model, having stored no reply, finds it
@@ -3676,7 +3730,7 @@ mod tests {
     #[test]
     fn the_interruption_stays_open_for_every_load_until_a_run_starts() {
         isolated(|| {
-            let host = Host::start();
+            let host = asking_host();
             let (cwd, script, sid) = crashed(&host);
             let mut first = host.connect();
             let told = first.load(&sid, &cwd).pop().unwrap();
@@ -3702,6 +3756,120 @@ mod tests {
                 [&told, &attached, &during].map(interruption),
                 [(Some(true), true), (None, true), (None, false)],
             );
+            host.shutdown();
+        });
+    }
+
+    /// Under `auto`, a resume that asks to leave what was cut off holds the
+    /// automatic resume, so the next load is still told, and the cut-off
+    /// turn resumes once, in the first run a client starts.
+    #[test]
+    fn a_resume_that_leaves_the_notice_holds_the_automatic_resume() {
+        isolated(|| {
+            let host = Host::start();
+            let (cwd, script, sid) = crashed(&host);
+            let resumed = resume_leaving(&mut host.connect(), &sid, &cwd, true);
+            let mut loader = host.connect();
+            let loaded = loader.load(&sid, &cwd).pop().unwrap();
+
+            script.reply(Reply::Text(REPLY));
+            let id = loader.prompt(&sid, AFTER_THE_CRASH);
+            loader.until_response(id);
+            let sent: Vec<_> = script.sent.try_iter().collect();
+
+            assert_eq!(
+                [interruption(&resumed), interruption(&loaded)],
+                [(None, true), (Some(true), true)],
+                "{AUTOMATIC_RESUME_LEFT}"
+            );
+            assert_eq!(resumes_in(&sent), [1], "{AUTOMATIC_RESUME_LEFT}");
+            assert!(ends_with_prompt(&sent[0]), "{AUTOMATIC_RESUME_LEFT}");
+            host.shutdown();
+        });
+    }
+
+    /// Under `auto`, loading a session a crash cut off mid-turn resumes it on
+    /// its own, once: the client's next prompt runs after it and resumes
+    /// nothing again, and a later load finds nothing open.
+    #[test]
+    fn a_crashed_session_resumes_once_on_load() {
+        isolated(|| {
+            let host = Host::start();
+            let (cwd, script, sid) = crashed(&host);
+            let mut loader = host.connect();
+
+            script.reply(Reply::Text(REPLY));
+            loader.load(&sid, &cwd);
+            script.requested();
+            script.reply(Reply::Text(OTHER_REPLY));
+            let id = loader.prompt(&sid, AFTER_THE_CRASH);
+            loader.until_response(id);
+            let sent: Vec<_> = script.sent.try_iter().collect();
+            let later = host.connect().load(&sid, &cwd).pop().unwrap();
+
+            assert_eq!(resumes_in(&sent), [1, 1], "{RESUMED_ONCE}");
+            assert!(ends_with_prompt(&sent[1]), "{RESUMED_ONCE}");
+            assert_eq!(interruption(&later), (None, false), "{RESUMED_ONCE}");
+            host.shutdown();
+        });
+    }
+
+    /// Two clients loading a crashed session at once start one session, and
+    /// it resumes once.
+    #[test]
+    fn two_clients_loading_a_crashed_session_at_once_resume_it_once() {
+        isolated(|| {
+            let host = Host::start();
+            let (cwd, script, sid) = crashed(&host);
+            let mut first = host.connect();
+            let mut second = host.connect();
+            let load = json!({"sessionId": sid, "cwd": cwd, "mcpServers": []});
+
+            script.reply(Reply::Text(REPLY));
+            let first_load = first.request(methods::SESSION_LOAD, load.clone());
+            let second_load = second.request(methods::SESSION_LOAD, load);
+            first.until_response(first_load);
+            second.until_response(second_load);
+            script.requested();
+            script.reply(Reply::Text(OTHER_REPLY));
+            let id = first.prompt(&sid, AFTER_THE_CRASH);
+            first.until_response(id);
+            let sent: Vec<_> = script.sent.try_iter().collect();
+
+            assert_eq!(resumes_in(&sent), [1, 1], "{RESUMED_ONCE}");
+            assert!(ends_with_prompt(&sent[1]), "{RESUMED_ONCE}");
+            host.shutdown();
+        });
+    }
+
+    /// A prompt sent with the load of a crashed session goes first if it
+    /// reaches the queue before the automatic resume starts, and then carries
+    /// the resume in its own run; otherwise it waits for the resume's run.
+    /// Either way the cut-off turn resumes once and the prompt is answered
+    /// last.
+    #[test]
+    fn a_prompt_sent_with_the_load_of_a_crashed_session_resumes_it_once() {
+        isolated(|| {
+            let host = Host::start();
+            let (cwd, script, sid) = crashed(&host);
+            let mut loader = host.connect();
+
+            script.reply(Reply::Text(REPLY));
+            script.replies.send(Reply::Text(OTHER_REPLY)).unwrap();
+            let load = loader.request(
+                methods::SESSION_LOAD,
+                json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+            );
+            let id = loader.prompt(&sid, AFTER_THE_CRASH);
+            let answered = loader.responses(&[load, id]).pop().unwrap();
+            let sent: Vec<_> = script.sent.try_iter().collect();
+
+            assert_eq!(answered["result"]["stopReason"], END_TURN, "{answered:#?}");
+            assert!(
+                matches!(resumes_in(&sent).as_slice(), [1] | [1, 1]),
+                "{RESUMED_ONCE}"
+            );
+            assert!(ends_with_prompt(sent.last().unwrap()), "{RESUMED_ONCE}");
             host.shutdown();
         });
     }

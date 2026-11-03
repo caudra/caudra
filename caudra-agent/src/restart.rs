@@ -15,7 +15,7 @@ use caudra_storage::shell_history::ShellExecutionRecord;
 use serde::Serialize;
 use serde_json::Value;
 
-const NUDGE_OPEN: &str = "<system-reminder>\n# Resumed after interruption";
+pub const NUDGE_OPEN: &str = "<system-reminder>\n# Resumed after interruption";
 const HEADING_DETAIL_SEPARATOR: &str = ": ";
 const NUDGE_CLOSE: &str = "</system-reminder>";
 const RECONCILE: &str = "Before you continue, reconcile: check what the interrupted work changed (files, git status, processes that may still run detached), and rerun only what is safe to repeat. Then carry on with the task.";

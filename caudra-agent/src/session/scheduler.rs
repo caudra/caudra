@@ -131,13 +131,18 @@ pub fn checkin_owed(goal: &GoalHandle, deferred: bool, resumed: bool) -> bool {
 /// Why a main run's ending holds automatic wakes, `None` when it ended cleanly.
 pub fn suppression_after(event: &AgentEvent) -> Option<&'static str> {
     match event {
-        AgentEvent::Done { reason, .. } => match reason {
-            DoneReason::MaxTurns => Some(WAKES_SUPPRESSED_RUN_MAX_TURNS),
-            DoneReason::MaxTokens => Some(WAKES_SUPPRESSED_RUN_MAX_TOKENS),
-            DoneReason::Cancelled => Some(WAKES_SUPPRESSED_RUN_CANCELLED),
-            _ => None,
-        },
+        AgentEvent::Done { reason, .. } => suppression_after_done(*reason),
         AgentEvent::Error { .. } => Some(WAKES_SUPPRESSED_RUN_ERROR),
+        _ => None,
+    }
+}
+
+/// Why a main run that ended for `reason` holds automatic wakes.
+pub fn suppression_after_done(reason: DoneReason) -> Option<&'static str> {
+    match reason {
+        DoneReason::MaxTurns => Some(WAKES_SUPPRESSED_RUN_MAX_TURNS),
+        DoneReason::MaxTokens => Some(WAKES_SUPPRESSED_RUN_MAX_TOKENS),
+        DoneReason::Cancelled => Some(WAKES_SUPPRESSED_RUN_CANCELLED),
         _ => None,
     }
 }
@@ -152,6 +157,44 @@ pub fn restored_wake_suppression(meta: &SessionMeta) -> (bool, Option<String>) {
         kept,
         kept.then(|| meta.wakes_suppressed_reason.clone()).flatten(),
     )
+}
+
+/// Automatic wakes a stop or a run that ended badly holds until a person sends a prompt,
+/// saved with the session.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WakeSuppression {
+    suppressed: bool,
+    reason: Option<String>,
+}
+
+impl WakeSuppression {
+    pub fn restored(meta: &SessionMeta) -> Self {
+        let (suppressed, reason) = restored_wake_suppression(meta);
+        Self { suppressed, reason }
+    }
+
+    pub fn suppressed(&self) -> bool {
+        self.suppressed
+    }
+
+    /// Holds wakes for `reason`. The first reason stays, unless it was a runtime failure,
+    /// which a later reason replaces.
+    pub fn suppress(&mut self, reason: &str) {
+        if !self.suppressed || self.reason.as_deref() == Some(WAKES_SUPPRESSED_RUNTIME_FAILED) {
+            self.reason = Some(reason.to_owned());
+        }
+        self.suppressed = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.suppressed = false;
+        self.reason = None;
+    }
+
+    pub fn save(&self, meta: &mut SessionMeta) {
+        meta.automatic_wakes_suppressed = self.suppressed;
+        meta.wakes_suppressed_reason = self.reason.clone().filter(|_| self.suppressed);
+    }
 }
 
 /// The backoff of a delivery whose save failed: nothing delivers until it passes, and each
@@ -380,6 +423,34 @@ mod tests {
             restored_wake_suppression(&meta),
             (kept, reason.filter(|_| kept).map(str::to_owned))
         );
+    }
+
+    #[test_case(None, WAKES_SUPPRESSED_STOP_REQUESTED ; "first_reason")]
+    #[test_case(Some(WAKES_SUPPRESSED_RUN_ERROR), WAKES_SUPPRESSED_RUN_ERROR ; "earlier_reason_stays")]
+    #[test_case(Some(WAKES_SUPPRESSED_RUNTIME_FAILED), WAKES_SUPPRESSED_STOP_REQUESTED ; "runtime_failure_is_replaced")]
+    fn a_suppression_keeps_the_reason_a_person_can_act_on(earlier: Option<&str>, kept: &str) {
+        let mut wakes = WakeSuppression::default();
+        if let Some(earlier) = earlier {
+            wakes.suppress(earlier);
+        }
+        wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+        let mut meta = SessionMeta::default();
+        wakes.save(&mut meta);
+        assert!(meta.automatic_wakes_suppressed);
+        assert_eq!(meta.wakes_suppressed_reason.as_deref(), Some(kept));
+    }
+
+    #[test]
+    fn a_cleared_suppression_saves_and_restores_as_none() {
+        let mut wakes = WakeSuppression::default();
+        wakes.suppress(WAKES_SUPPRESSED_RUN_CANCELLED);
+        let mut meta = SessionMeta::default();
+        wakes.save(&mut meta);
+        assert_eq!(WakeSuppression::restored(&meta), wakes);
+        wakes.clear();
+        wakes.save(&mut meta);
+        assert_eq!(meta.wakes_suppressed_reason, None);
+        assert!(!WakeSuppression::restored(&meta).suppressed());
     }
 
     #[test]

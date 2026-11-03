@@ -3,6 +3,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
+use event_listener::Event;
 use thiserror::Error;
 
 const MAILBOX_CAPACITY: usize = 100;
@@ -14,6 +15,7 @@ static MAILBOXES: LazyLock<Mutex<HashMap<CaudraId, Weak<Mutex<State>>>>> =
 struct State {
     pending: VecDeque<Message>,
     wake: bool,
+    woken: Event,
 }
 
 #[derive(Debug, Error)]
@@ -57,6 +59,9 @@ impl SessionMailbox {
         }
         state.pending.push_back(Message::observation(text));
         state.wake |= wake;
+        if wake {
+            state.woken.notify(usize::MAX);
+        }
         Ok(())
     }
 
@@ -78,6 +83,20 @@ impl SessionMailbox {
     /// Whether a wake waits, left for [`Self::claim_wake`]: a session with one is not settled.
     pub fn wake_pending(&self) -> bool {
         lock(&self.state).wake
+    }
+
+    /// Resolves once a wake waits, at once when one already does.
+    pub async fn woken(&self) {
+        loop {
+            let listener = {
+                let state = lock(&self.state);
+                if state.wake {
+                    return;
+                }
+                state.woken.listen()
+            };
+            listener.await;
+        }
     }
 }
 
@@ -160,6 +179,19 @@ mod tests {
         assert_eq!(mailbox.wake_pending(), wake);
         assert_eq!(mailbox.claim_wake().len(), usize::from(wake));
         assert!(!mailbox.wake_pending());
+    }
+
+    #[test]
+    fn only_a_waking_notification_ends_the_wait_for_a_wake() {
+        let id = CaudraId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let mut woken = Box::pin(mailbox.woken());
+        assert!(smol::block_on(futures_lite::future::poll_once(&mut woken)).is_none());
+        SessionMailbox::notify(id, "quiet".into(), false).unwrap();
+        assert!(smol::block_on(futures_lite::future::poll_once(&mut woken)).is_none());
+        SessionMailbox::notify(id, "wake".into(), true).unwrap();
+        smol::block_on(woken);
+        assert_eq!(mailbox.claim_wake().len(), 2);
     }
 
     #[test]

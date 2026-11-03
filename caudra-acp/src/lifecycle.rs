@@ -23,7 +23,7 @@ use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
 };
 use caudra_agent::{History, StoredSession, open_stored_session};
-use caudra_config::Feature;
+use caudra_config::{Feature, ResumeInterrupted};
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
@@ -907,10 +907,20 @@ impl Starter<'_> {
             model,
             mut restored,
             history,
-            runtime,
+            mut runtime,
             cwd,
             mcp_servers,
         } = restore;
+        // What a resume leaves for the next client stays open for that client to resume.
+        if matches!(
+            restoring,
+            Restoring::Resume {
+                leaves_notice: true
+            }
+        ) && runtime.config.resume_interrupted == ResumeInterrupted::Auto
+        {
+            runtime.config.resume_interrupted = ResumeInterrupted::Ask;
+        }
         let (replayed, start, response): (_, _, fn(&mut SessionState, &[String]) -> AgentResponse) =
             match restoring {
                 Restoring::Load(mut replayed) => {
