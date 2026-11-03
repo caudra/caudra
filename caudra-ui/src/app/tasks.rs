@@ -14,6 +14,12 @@ use caudra_agent::session::control::{
     ControlError, QueuedMessage, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
     TaskOperation, TaskTarget,
 };
+#[cfg(test)]
+pub(crate) use caudra_agent::session::scheduler::WAKES_SUPPRESSED_RUN_CANCELLED;
+pub(crate) use caudra_agent::session::scheduler::{
+    WAKES_SUPPRESSED_RUNTIME_FAILED, WAKES_SUPPRESSED_STOP_FAILED, WAKES_SUPPRESSED_STOP_REQUESTED,
+    restored_wake_suppression,
+};
 use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
 use caudra_agent::{
     AgentEvent, CancelToken, Envelope, PromptAdmission, SubagentInfo, TaskCard, TaskProvenance,
@@ -24,7 +30,6 @@ use std::sync::Arc;
 use caudra_providers::{RequestOptions, project_messages};
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::SessionMeta;
 use caudra_terminal_host::status::PaneSubagent;
 use caudra_workflow::{AgentRosterEntry, RosterState, RunSnapshot, RunStatus};
 use serde::Serialize;
@@ -42,26 +47,6 @@ use crate::input_document::InputDraft;
 use crate::repaint::Dirty;
 
 pub(crate) const MAIN_TASK_ID: &str = "main";
-/// Where [`App::suppress_background_wakes`] was called from, for its log line.
-pub(crate) const WAKES_SUPPRESSED_RUN_CANCELLED: &str = "run_cancelled";
-pub(crate) const WAKES_SUPPRESSED_RUN_MAX_TURNS: &str = "run_max_turns";
-pub(crate) const WAKES_SUPPRESSED_RUN_MAX_TOKENS: &str = "run_max_tokens";
-pub(crate) const WAKES_SUPPRESSED_RUN_ERROR: &str = "run_error";
-pub(crate) const WAKES_SUPPRESSED_STOP_REQUESTED: &str = "stop_requested";
-pub(crate) const WAKES_SUPPRESSED_STOP_FAILED: &str = "stop_failed";
-pub(crate) const WAKES_SUPPRESSED_RUNTIME_FAILED: &str = "runtime_failed";
-
-/// Whether `meta`'s wake suppression outlives a load, and why. A runtime
-/// failure ended with the runtime that had it, so a fresh one starts with
-/// wakes on; a user's stop and a reason older builds never kept stay.
-pub(crate) fn restored_wake_suppression(meta: &SessionMeta) -> (bool, Option<String>) {
-    let kept = meta.automatic_wakes_suppressed
-        && meta.wakes_suppressed_reason.as_deref() != Some(WAKES_SUPPRESSED_RUNTIME_FAILED);
-    (
-        kept,
-        kept.then(|| meta.wakes_suppressed_reason.clone()).flatten(),
-    )
-}
 const MILLIS_PER_SECOND: u64 = 1_000;
 const UNKNOWN_TASK_ERR: &str = "unknown task: ";
 const TASK_NOUN: &str = "task";

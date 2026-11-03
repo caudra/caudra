@@ -58,6 +58,7 @@ use caudra_agent::session::control::{
     AsidePrompt, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
     SessionCommand as ControlRequest, SessionRequest as RuntimeRequest, WorkspaceRebindTarget,
 };
+use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::workflow::WorkflowTransition;
@@ -866,6 +867,26 @@ impl SessionRuntime {
         self.delivery_idle() && !self.app.holds_recovery_text()
     }
 
+    /// The session as the automatic-input scheduler reads it.
+    fn scheduler_facts(&self) -> SessionFacts {
+        SessionFacts {
+            prompt_waiting: !self.delivery_idle(),
+            quiescent: self.quiescent(),
+            running: self.app.status != Status::Idle,
+            awaiting_input: self.app.awaiting_input(),
+            holds_recovery: self.app.holds_recovery_text(),
+            admission_blocked: self.app.sandbox_network_dispatch_blocker().is_some(),
+            paused: self.handles.queue.controller_paused(),
+            suppressed: self.app.automatic_wakes_suppressed,
+            retry_pending: self.app.background_delivery.retry_pending(Instant::now()),
+            tasks_running: self.handles.active_background_tasks() > 0,
+        }
+    }
+
+    fn admits(&self, input: AutomaticInput) -> bool {
+        input.admits(&self.scheduler_facts()) == Verdict::Start
+    }
+
     /// What keeps the session from settling, as its automations see it; empty once it has.
     fn settle_blockers(&self) -> Vec<SettleBlocker> {
         let status = SessionStatus::of(&self.app);
@@ -905,7 +926,7 @@ impl SessionRuntime {
         let held_messages = self.holds_peer_messages();
         let name = self.messaging_name();
         self.app.observe_automations(held_messages, name, blockers);
-        if !self.parent_ready()
+        if !self.admits(AutomaticInput::Automation)
             || crate::sandbox::transfer::active()
             || !self.app.automation_delivery_due()
         {
@@ -3489,12 +3510,7 @@ impl<'t> EventLoop<'t> {
             .iter_mut()
             .enumerate()
             .filter_map(|(index, runtime)| {
-                if !runtime.parent_ready()
-                    || runtime.app.status != Status::Idle
-                    || runtime.app.awaiting_input()
-                    || runtime.app.automatic_wakes_suppressed
-                    || runtime.app.sandbox_network_dispatch_blocker().is_some()
-                {
+                if !runtime.admits(AutomaticInput::Wake) {
                     return None;
                 }
                 if !runtime.app.persist_or_retry_background_delivery(
@@ -3607,11 +3623,8 @@ impl<'t> EventLoop<'t> {
             .iter()
             .enumerate()
             .filter_map(|(index, runtime)| {
-                (runtime.quiescent()
-                    && runtime.handles.queue.is_empty()
-                    && runtime.app.sandbox_network_dispatch_blocker().is_none()
-                    && runtime.app.interrupted_resume_due())
-                .then_some(index)
+                (runtime.admits(AutomaticInput::Resume) && runtime.app.interrupted_resume_due())
+                    .then_some(index)
             })
             .collect();
         for index in ready {
@@ -3626,19 +3639,12 @@ impl<'t> EventLoop<'t> {
         if crate::sandbox::transfer::active() {
             return Dirty::NO;
         }
-        let now = Instant::now();
         let ready: Vec<_> = self
             .sessions
             .iter()
             .enumerate()
             .filter_map(|(index, runtime)| {
-                (runtime.quiescent()
-                    && runtime.handles.queue.is_empty()
-                    && !runtime.app.automatic_wakes_suppressed
-                    && !runtime.app.background_delivery.retry_pending(now)
-                    && runtime.app.sandbox_network_dispatch_blocker().is_none()
-                    && runtime.app.goal_checkin_due()
-                    && runtime.handles.active_background_tasks() == 0)
+                (runtime.admits(AutomaticInput::GoalCheckin) && runtime.app.goal_checkin_due())
                     .then_some(index)
             })
             .collect();

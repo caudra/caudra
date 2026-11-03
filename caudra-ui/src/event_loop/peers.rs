@@ -14,6 +14,7 @@ use caudra_agent::peers::{
     ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, bound_label,
     handle_address, literal,
 };
+use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_automation::event::StartedBy;
 use caudra_config::{Feature, InboundPolicy};
 use caudra_storage::StateDir;
@@ -647,7 +648,7 @@ impl SessionRuntime {
 
     /// Whether a peer message or consumer-group work may start a turn here.
     fn peer_idle(&self) -> bool {
-        !self.peer_blocked() && !self.app.has_modal_overlay() && self.quiescent()
+        !self.peer_blocked() && !self.app.has_modal_overlay() && self.admits(AutomaticInput::Peer)
     }
 
     /// Records that the item a cancelled turn worked on pauses, before the

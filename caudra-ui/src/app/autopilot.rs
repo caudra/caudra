@@ -13,6 +13,7 @@ use caudra_agent::autopilot::{
     running_engagement,
 };
 use caudra_agent::permissions::AutopilotNote;
+use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::types::AutopilotEvent;
 use caudra_automation::event::StartedBy;
 use caudra_config::AutopilotConfig;
@@ -867,14 +868,20 @@ impl App {
     /// first, and the plan stays for the user. A stop or a plan the user
     /// already took leaves nothing to do.
     pub(super) fn implement_for_autopilot(&mut self, seq: u32) -> Vec<Action> {
-        if self.status != Status::Idle
+        let verdict = AutomaticInput::Implement.admits(&SessionFacts {
+            prompt_waiting: !self.queue.is_empty(),
+            running: self.status != Status::Idle,
+            paused: self.queue.controller_paused(),
+            ..SessionFacts::default()
+        });
+        if verdict == Verdict::NotNow
             || !self.state.autopilot.is_engaged()
             || !self.state.plan.is_ready()
             || self.plan_unsaved()
         {
             return Vec::new();
         }
-        if !self.queue.is_empty() {
+        if verdict == Verdict::PromptFirst {
             self.flash(PLAN_LEFT_TO_YOU.into());
             return Vec::new();
         }

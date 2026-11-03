@@ -55,6 +55,7 @@ use caudra_agent::session::choice;
 #[cfg(test)]
 pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORTED_MSG;
 pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
+use caudra_agent::session::scheduler;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
@@ -5765,28 +5766,11 @@ impl App {
             }
         }
 
-        if envelope.subagent.is_none() {
-            let site = match &envelope.event {
-                AgentEvent::Done {
-                    reason: caudra_agent::DoneReason::MaxTurns,
-                    ..
-                } => Some(tasks::WAKES_SUPPRESSED_RUN_MAX_TURNS),
-                AgentEvent::Done {
-                    reason: caudra_agent::DoneReason::MaxTokens,
-                    ..
-                } => Some(tasks::WAKES_SUPPRESSED_RUN_MAX_TOKENS),
-                AgentEvent::Done {
-                    reason: caudra_agent::DoneReason::Cancelled,
-                    ..
-                } => Some(tasks::WAKES_SUPPRESSED_RUN_CANCELLED),
-                AgentEvent::Error { .. } => Some(tasks::WAKES_SUPPRESSED_RUN_ERROR),
-                _ => None,
-            };
-            if let Some(site) = site
-                && !self.shutting_down()
-            {
-                self.suppress_background_wakes(site);
-            }
+        if envelope.subagent.is_none()
+            && let Some(site) = scheduler::suppression_after(&envelope.event)
+            && !self.shutting_down()
+        {
+            self.suppress_background_wakes(site);
         }
 
         match &envelope.event {
@@ -7547,11 +7531,11 @@ impl App {
     }
 
     pub(crate) fn goal_checkin_due(&self) -> bool {
-        (self.goal_deferred
-            || self.autopilot_checkin_due
-            || self.state.goal.wait_over()
-            || self.state.goal.kickoff_pending())
-            && self.state.goal.snapshot().is_some()
+        scheduler::checkin_owed(
+            &self.state.goal,
+            self.goal_deferred,
+            self.autopilot_checkin_due,
+        )
     }
 
     /// The goal waits on an outside change, and its check-in is still to come.

@@ -5,6 +5,7 @@ pub mod control;
 pub mod events;
 pub mod queue;
 mod resources;
+pub mod scheduler;
 mod sender;
 pub mod session_queue;
 mod settings;

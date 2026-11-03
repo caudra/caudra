@@ -152,6 +152,13 @@ pub(crate) struct MessageQueue {
 }
 
 impl MessageQueue {
+    /// Whether a controller paused the shared queue.
+    pub(super) fn controller_paused(&self) -> bool {
+        self.shared
+            .as_ref()
+            .is_some_and(QueueSender::controller_paused)
+    }
+
     fn held_changed(&self) {
         if let Some(shared) = &self.shared {
             shared.revision().advance();
@@ -1435,12 +1442,7 @@ impl App {
     }
 
     fn submission_error(&self, submission: &PromptSubmission) -> Option<&'static str> {
-        if self
-            .queue
-            .shared
-            .as_ref()
-            .is_some_and(QueueSender::controller_paused)
-        {
+        if self.queue.controller_paused() {
             return Some(HELD_QUEUE_ERR);
         }
         if self.pending_plan_submission.is_some() {
