@@ -16,27 +16,24 @@ use flume::{Receiver, Sender, TryRecvError};
 
 use super::{EventLoop, SessionRuntime, SpawnCtx, install_fork_draft};
 use crate::SessionTab;
+use crate::components::link_modal::{LINK_UNAVAILABLE, LinkStatus, PRIVATE_TAB};
 use crate::components::{DisplayMessage, DisplayRole};
 use crate::loading_screen::LoadProgress;
 
 const STOPPED: &str = "The TUI stopped before opening the requested tab";
 const ADOPTION_FAILED: &str = "The tab could not be shared with linked hubs";
 const OWNER_CONTEXT: &str = "A TUI session uses this process's workspace and MCP servers";
-const LINK_UNAVAILABLE: &str = "Linking is unavailable in this TUI; check its startup warnings";
 const LINK_USAGE: &str = "Usage: /link [status|on|off|private|public|pause|resume|<invitation>]";
-const PRIVATE_TAB: &str = "This tab is private. /link public shares it again.";
 const PUBLIC_TAB: &str = "This tab is shared with this TUI's linked hubs.";
 const LINK_ON: &str = "Linking enabled for this TUI.";
 const LINK_OFF: &str = "Linking turned off for this TUI. /link on enables it again.";
 const LINK_PAUSED: &str = "Remote control paused. /link resume allows remote changes again.";
 const LINK_RESUMED: &str = "Remote control resumed.";
-const PRIVATE_LABEL: &str = "ADE · private";
 const PRIVACY_PENDING: &str = "This tab's privacy update is still running.";
 const PRIVACY_CHANGED_TAB: &str =
     "The tab changed before its privacy update finished. Run /link private or /link public again.";
 
 pub enum LinkCommand {
-    Status,
     List,
     Enabled(bool),
     Private(bool),
@@ -45,20 +42,21 @@ pub enum LinkCommand {
 }
 
 impl LinkCommand {
-    pub(crate) fn parse(args: &str) -> Result<Self, &'static str> {
+    /// `None` asks for the status, which the tab already holds.
+    pub(crate) fn parse(args: &str) -> Result<Option<Self>, &'static str> {
         match args.trim() {
-            "" | "status" => Ok(Self::Status),
-            "list" => Ok(Self::List),
-            "on" => Ok(Self::Enabled(true)),
-            "off" => Ok(Self::Enabled(false)),
-            "private" => Ok(Self::Private(true)),
-            "public" => Ok(Self::Private(false)),
-            "pause" => Ok(Self::Paused(true)),
-            "resume" => Ok(Self::Paused(false)),
+            "" | "status" => Ok(None),
+            "list" => Ok(Some(Self::List)),
+            "on" => Ok(Some(Self::Enabled(true))),
+            "off" => Ok(Some(Self::Enabled(false))),
+            "private" => Ok(Some(Self::Private(true))),
+            "public" => Ok(Some(Self::Private(false))),
+            "pause" => Ok(Some(Self::Paused(true))),
+            "resume" => Ok(Some(Self::Paused(false))),
             invitation
                 if invitation.contains('#') && !invitation.chars().any(char::is_whitespace) =>
             {
-                Ok(Self::Pair(invitation.to_owned()))
+                Ok(Some(Self::Pair(invitation.to_owned())))
             }
             _ => Err(LINK_USAGE),
         }
@@ -68,12 +66,6 @@ impl LinkCommand {
         let mut words = line.split_whitespace();
         words.next() == Some("/link") && words.any(|word| word.contains('#'))
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkStatus {
-    pub label: String,
-    pub detail: String,
 }
 
 pub trait LinkControl: Send + Sync {
@@ -392,14 +384,6 @@ impl EventLoop<'_> {
             return;
         };
         let result = match command {
-            LinkCommand::Status => {
-                let mut detail = control.status().detail;
-                if self.sessions[index].lease.is_private() {
-                    detail.push('\n');
-                    detail.push_str(PRIVATE_TAB);
-                }
-                Ok(detail)
-            }
             LinkCommand::Enabled(enabled) => control
                 .set_enabled(enabled)
                 .map(|()| if enabled { LINK_ON } else { LINK_OFF }.to_owned()),
@@ -448,15 +432,12 @@ impl EventLoop<'_> {
             .and_then(|linked| linked.control.as_ref())
             .map(|control| control.status());
         for runtime in &mut self.sessions {
-            let mut status = status.clone();
-            if runtime.lease.is_private()
-                && let Some(status) = &mut status
-            {
-                status.label = PRIVATE_LABEL.into();
-                status.detail.push('\n');
-                status.detail.push_str(PRIVATE_TAB);
-            }
-            runtime.app.set_link_status(status);
+            let private = runtime.lease.is_private();
+            runtime.app.set_link_status(
+                status
+                    .clone()
+                    .map(|status| LinkStatus { private, ..status }),
+            );
         }
     }
 

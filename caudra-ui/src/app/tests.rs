@@ -7613,6 +7613,66 @@ fn linking_commands_are_native_actions_behind_serve(command: &str, enabled: bool
     assert!(app.state.session.messages().is_empty());
 }
 
+const LINKED_HUB_ROW: &str = "connected · 1 client";
+const LINK_WIDTH: u16 = 120;
+
+fn linked_app() -> App {
+    use crate::components::link_modal::tests::status;
+
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    app.set_link_status(Some(status()));
+    app
+}
+
+#[test_case(Some("/link"); "bare_command")]
+#[test_case(Some("/link status"); "status_command")]
+#[test_case(None; "chip_click")]
+fn link_status_opens_a_modal_and_leaves_the_chat_alone(command: Option<&str>) {
+    let mut app = linked_app();
+    let actions = match command {
+        Some(command) => type_and_submit(&mut app, command),
+        None => click_status(&mut app, StatusBarHitTarget::Link),
+    };
+    assert!(actions.is_empty());
+    assert!(app.link_modal.is_open());
+    assert_eq!(app.main_chat().message_count(), 0);
+    assert!(app.state.session.messages().is_empty());
+    assert!(rendered_wide(&mut app, LINK_WIDTH).contains(LINKED_HUB_ROW));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert!(!app.link_modal.is_open());
+}
+
+#[test]
+fn an_open_link_modal_follows_the_status_and_closes_with_linking() {
+    use crate::components::link_modal::{LinkCondition, LinkStatus, PRIVATE_TAB};
+
+    let mut app = linked_app();
+    app.open_link_modal();
+    let mut status = app.status_bar.link().unwrap().clone();
+    status.condition = LinkCondition::Off;
+    app.set_link_status(Some(LinkStatus {
+        private: true,
+        ..status
+    }));
+    let screen = rendered_wide(&mut app, LINK_WIDTH);
+    assert!(screen.contains("ADE · off"), "{screen}");
+    assert!(screen.contains(PRIVATE_TAB), "{screen}");
+    app.set_link_status(None);
+    assert!(!app.link_modal.is_open());
+}
+
+#[test]
+fn link_status_without_linking_flashes_instead_of_opening() {
+    use crate::components::link_modal::LINK_UNAVAILABLE;
+
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    assert!(type_and_submit(&mut app, "/link").is_empty());
+    assert!(!app.link_modal.is_open());
+    assert_eq!(app.status_bar.flash_text(), Some(LINK_UNAVAILABLE));
+}
+
 #[test_case("https://example.invalid/#code=one-time-secret"; "code_fragment")]
 #[test_case("https://example.invalid/#v=1&id=id&secret=one-time-secret&hub=key"; "wire_invitation_fragment")]
 fn pairing_commands_keep_the_invitation_out_of_history_and_chat(invitation: &str) {
@@ -33481,7 +33541,6 @@ mod theme_colours {
         open_system_prompt_modal, open_tools_modal, open_usage_modal, press_chord, queued_msg,
         test_app,
     };
-    use crate::components::accounts_modal;
     use crate::components::docs_link::BADGE;
     use crate::components::learn_inspector::LearnAction;
     use crate::components::messages::ASSISTANT_LABEL;
@@ -33489,6 +33548,7 @@ mod theme_colours {
     use crate::components::sandbox_manager::SandboxView;
     use crate::components::worktree_picker::{WorktreeOverview, WorktreeView};
     use crate::components::{Overlay, key};
+    use crate::components::{accounts_modal, link_modal};
     use crate::theme::{self, Theme};
 
     const WIDTH: u16 = 160;
@@ -33673,6 +33733,14 @@ mod theme_colours {
             name: "skills_modal",
             open: |app, _| open_skills_modal(app),
             shown: |app| app.skills_modal.is_open(),
+        },
+        Surface {
+            name: "link_modal",
+            open: |app, _| {
+                app.set_link_status(Some(link_modal::tests::status()));
+                app.open_link_modal();
+            },
+            shown: |app| app.link_modal.is_open(),
         },
         Surface {
             name: "storage_modal",

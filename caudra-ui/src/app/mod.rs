@@ -113,6 +113,7 @@ use crate::components::input::{
 use crate::components::keybindings::{self, KeybindContext, key, leader};
 use crate::components::learn_inspector::LearnInspector;
 use crate::components::learn_transcript::LearnTranscripts;
+use crate::components::link_modal::{LINK_UNAVAILABLE, LinkModal};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::logs_modal::{LogsAction, LogsModal};
 use crate::components::lua_float::FloatManager;
@@ -588,6 +589,7 @@ pub struct App {
     pub(super) tools_modal: ToolsModal,
     pub(super) decisions_modal: DecisionsModal,
     pub(super) skills_modal: SkillsModal,
+    pub(super) link_modal: LinkModal,
     pub(super) storage_modal: StorageModal,
     pub(super) system_prompt_modal: SystemPromptModal,
     pub(super) projection_modal: ProjectionModal,
@@ -1004,6 +1006,7 @@ impl App {
             tools_modal: ToolsModal::new(),
             decisions_modal: DecisionsModal::new(),
             skills_modal: SkillsModal::new(),
+            link_modal: LinkModal::new(),
             storage_modal: StorageModal::new(),
             system_prompt_modal: SystemPromptModal::default(),
             projection_modal: ProjectionModal::default(),
@@ -1908,7 +1911,18 @@ impl App {
     }
 
     pub(crate) fn set_link_status(&mut self, status: Option<LinkStatus>) {
+        if status.is_none() {
+            self.link_modal.close();
+        }
         self.status_bar.set_link(status);
+    }
+
+    pub(crate) fn open_link_modal(&mut self) {
+        if self.status_bar.link().is_some() {
+            self.link_modal.open();
+        } else {
+            self.flash(LINK_UNAVAILABLE.into());
+        }
     }
 
     pub(crate) fn controller_notice(&mut self, action: &str, label: &str) {
@@ -2265,6 +2279,7 @@ impl App {
         self.tools_modal.close();
         self.decisions_modal.close();
         self.skills_modal.close();
+        self.link_modal.close();
         self.storage_modal.close();
         self.learn_inspector.close();
         self.learn_transcripts.close();
@@ -2348,6 +2363,10 @@ impl App {
         }
         if self.skills_modal.is_open() {
             self.skills_modal.scroll(delta);
+            return None;
+        }
+        if self.link_modal.is_open() {
+            self.link_modal.scroll(delta);
             return None;
         }
         if self.storage_modal.is_open() {
@@ -2797,6 +2816,12 @@ impl App {
         if self.skills_modal.is_open() {
             guard_repeat!(false);
             self.skills_modal.handle_key(key);
+            return Some(vec![]);
+        }
+
+        if self.link_modal.is_open() {
+            guard_repeat!(false);
+            self.link_modal.handle_key(key);
             return Some(vec![]);
         }
 
@@ -6594,7 +6619,11 @@ impl App {
         }
         match cmd.name.as_str() {
             "/link" => match LinkCommand::parse(&cmd.args) {
-                Ok(command) => vec![Action::Link(command)],
+                Ok(Some(command)) => vec![Action::Link(command)],
+                Ok(None) => {
+                    self.open_link_modal();
+                    Vec::new()
+                }
                 Err(usage) => self.flash_usage(usage),
             },
             "/links" => vec![Action::Link(LinkCommand::List)],
@@ -7209,7 +7238,7 @@ impl App {
         inline_image::set_local_root(local.then(|| Path::new(&self.state.session.cwd)));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 55] {
+    fn overlays(&self) -> [&dyn Overlay; 56] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7221,6 +7250,7 @@ impl App {
             &self.tools_modal,
             &self.decisions_modal,
             &self.skills_modal,
+            &self.link_modal,
             &self.storage_modal,
             &self.learn_inspector,
             &self.learn_transcripts,
@@ -7269,7 +7299,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 55] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 56] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7281,6 +7311,7 @@ impl App {
             &mut self.tools_modal,
             &mut self.decisions_modal,
             &mut self.skills_modal,
+            &mut self.link_modal,
             &mut self.storage_modal,
             &mut self.learn_inspector,
             &mut self.learn_transcripts,

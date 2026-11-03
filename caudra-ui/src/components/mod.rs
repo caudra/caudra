@@ -33,6 +33,7 @@ pub(crate) mod key_freshness;
 pub mod keybindings;
 pub(crate) mod learn_inspector;
 pub(crate) mod learn_transcript;
+pub(crate) mod link_modal;
 pub(crate) mod list_picker;
 pub(crate) mod literal;
 pub(crate) mod login_picker;

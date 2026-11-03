@@ -759,6 +759,11 @@ impl App {
                 self.skills_modal
             );
         }
+        if self.link_modal.is_open()
+            && let Some(status) = self.status_bar.link()
+        {
+            claim!(self.link_modal.view(frame, full, status), self.link_modal);
+        }
         if self.storage_modal.is_open() {
             claim!(self.storage_modal.view(frame, full), self.storage_modal);
         }

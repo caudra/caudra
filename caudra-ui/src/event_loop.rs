@@ -29,7 +29,7 @@ mod peers;
 use config_reload::ConfigReload;
 pub use config_reload::SettingsReloader;
 use fork_tab::ForkLaunch;
-pub use linked::{LinkCommand, LinkControl, LinkStatus, LinkedTabs, TabHandoff};
+pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{TabLink, TabRequest};
 
 use arc_swap::{ArcSwap, ArcSwapOption};

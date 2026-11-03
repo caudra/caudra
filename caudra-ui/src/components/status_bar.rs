@@ -1197,6 +1197,10 @@ impl StatusBar {
         self.link = status;
     }
 
+    pub fn link(&self) -> Option<&LinkStatus> {
+        self.link.as_ref()
+    }
+
     pub fn flash(&mut self, msg: String) {
         self.flash_for(msg, self.flash_duration);
     }
@@ -1476,7 +1480,7 @@ impl StatusBar {
     /// one.
     fn chip_tip(&self, target: StatusBarHitTarget, ctx: &StatusBarContext<'_>) -> Option<String> {
         let body = match target {
-            StatusBarHitTarget::Link => self.link.as_ref()?.detail.clone(),
+            StatusBarHitTarget::Link => self.link.as_ref()?.summary(),
             StatusBarHitTarget::Message(MessageKind::Error) => match ctx.status {
                 Status::Error { message, .. } => message.clone(),
                 _ => return None,
@@ -1793,7 +1797,7 @@ fn push_link(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, status: Option<&
             ctx,
             StatusBarHitTarget::Link,
             [Span::styled(
-                format!("[{}]", status.label),
+                format!("[{}]", status.label()),
                 control_style(ctx, StatusBarHitTarget::Link),
             )],
         );
@@ -2939,6 +2943,7 @@ mod tests {
 
     use super::*;
     use crate::repaint::expect::QUIET;
+    use crate::{HubPhase, LinkCondition, LinkedHub};
     use caudra_storage::thinking::EFFORT_LEVELS;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2947,6 +2952,9 @@ mod tests {
     const FLASH_MSG: &str = "Copied";
     const LINK_LABEL: &str = "ADE · 2 clients";
     const LINK_DETAIL: &str = "work: connected, 2 clients";
+    const LINK_HUB: &str = "work";
+    const LINK_CLIENTS: usize = 2;
+    const LINK_CAP: &str = "ask";
     const DEFAULT_FLASH_TTL: Duration = Duration::from_millis(DEFAULT_FLASH_DURATION_MS);
     const SHORT_FLASH_TTL: Duration = Duration::from_secs(3);
     const BEFORE_SHORT_FLASH: Duration = Duration::from_secs(2);
@@ -3396,8 +3404,17 @@ mod tests {
         let ctx = fixture.into_ctx();
         let mut bar = StatusBar::new(FLASH_TTL, ".", false);
         bar.set_link(Some(LinkStatus {
-            label: LINK_LABEL.into(),
-            detail: LINK_DETAIL.into(),
+            condition: LinkCondition::Connected,
+            hubs: vec![LinkedHub {
+                label: LINK_HUB.into(),
+                phase: HubPhase::Connected,
+                clients: LINK_CLIENTS,
+            }],
+            roots: Vec::new(),
+            services: Vec::new(),
+            permission_cap: LINK_CAP.into(),
+            allow_new_sessions: false,
+            private: false,
         }));
         let drawn = draw_bar(&mut bar, &ctx, width, rows);
         assert!(drawn.rows.iter().any(|row| row.contains(LINK_LABEL)));

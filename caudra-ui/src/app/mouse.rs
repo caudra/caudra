@@ -1,4 +1,3 @@
-use crate::LinkCommand;
 use std::time::{Duration, Instant};
 
 use crate::components::audit_log::PanelTab;
@@ -294,6 +293,11 @@ impl App {
         if self.skills_modal.is_open() && !self.permission_prompt_holds_input() {
             self.clear_control_hovers();
             self.skills_modal.handle_mouse(event);
+            return Vec::new();
+        }
+        if self.link_modal.is_open() && !self.permission_prompt_holds_input() {
+            self.clear_control_hovers();
+            self.link_modal.handle_mouse(event);
             return Vec::new();
         }
         if self.storage_modal.is_open() && !self.permission_prompt_holds_input() {
@@ -1456,7 +1460,8 @@ impl App {
             }
             StatusBarHitTarget::Link => {
                 self.clear_control_hovers();
-                vec![Action::Link(LinkCommand::Status)]
+                self.open_link_modal();
+                Vec::new()
             }
             StatusBarHitTarget::Sandbox => {
                 self.clear_control_hovers();
@@ -1616,6 +1621,7 @@ impl App {
         dismiss!(self.tools_modal);
         dismiss!(self.decisions_modal);
         dismiss!(self.skills_modal);
+        dismiss!(self.link_modal);
         dismiss!(self.storage_modal);
         dismiss!(self.learn_transcripts);
         dismiss!(self.learn_inspector);

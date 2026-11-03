@@ -12,7 +12,9 @@ use caudra_serve::{
     NodeParts, NodePolicy, Projects, Roots, StatusFeed,
 };
 use caudra_storage::{StateDir, paths};
-use caudra_ui::{LinkControl, LinkStatus, LinkedTabs, TabHandoff};
+use caudra_ui::{
+    HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub, LinkedTabs, TabHandoff,
+};
 use color_eyre::Result;
 
 use crate::cmd::acp;
@@ -21,8 +23,6 @@ use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const POLICY_FAILED: &str = "Remote control paused because the new directory could not be shared";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
-const NO_LINKS: &str = "No hubs selected. /link <invitation> pairs this machine with a hub.";
-const NO_ROOTS: &str = "none";
 
 pub(super) struct LinkState {
     enabled: bool,
@@ -168,78 +168,52 @@ struct Controls(LinkedControl);
 impl LinkControl for Controls {
     fn status(&self) -> LinkStatus {
         let status = self.0.status();
-        let policy = self.0.policy();
-        let clients: usize = status.hubs.iter().map(|hub| hub.clients).sum();
-        let label = if !status.enabled {
-            "ADE · off".to_owned()
+        let snapshot = self.0.policy();
+        let policy = &snapshot.policy;
+        let condition = if !status.enabled {
+            LinkCondition::Off
         } else if status.paused {
-            "ADE · paused".to_owned()
+            LinkCondition::Paused
         } else if status
             .hubs
             .iter()
             .any(|hub| hub.phase == LinkPhase::Connected)
         {
-            format!("ADE · {}", client_count(clients))
+            LinkCondition::Connected
         } else {
-            "ADE · offline".to_owned()
+            LinkCondition::Offline
         };
-        let mut lines = vec![label.clone()];
-        if status.hubs.is_empty() {
-            lines.push(NO_LINKS.into());
-        }
-        for hub in status.hubs {
-            let phase = match hub.phase {
-                LinkPhase::Connecting => "connecting".to_owned(),
-                LinkPhase::Connected => "connected".to_owned(),
-                LinkPhase::Disabled => "off".to_owned(),
-                LinkPhase::Revoked => "revoked".to_owned(),
-                LinkPhase::Removed => "removed".to_owned(),
-                LinkPhase::Failed(error) => error,
-            };
-            lines.push(format!(
-                "{}: {phase}, {}",
-                hub.label,
-                client_count(hub.clients)
-            ));
-        }
-        let roots = policy
-            .policy
-            .roots
-            .paths()
-            .iter()
-            .map(|root| root.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let services = policy
-            .policy
-            .services
-            .iter()
-            .map(|service| service.name())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mode = serde_json::to_value(&policy.policy.max_permission_mode)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        lines.push(format!(
-            "Roots: {}",
-            if roots.is_empty() { NO_ROOTS } else { &roots }
-        ));
-        lines.push(format!(
-            "Services: {}",
-            if services.is_empty() {
-                NO_ROOTS
-            } else {
-                &services
-            }
-        ));
-        lines.push(format!(
-            "Permission cap: {mode}; new sessions: {}",
-            policy.policy.allow_new_sessions
-        ));
+        let hubs = status
+            .hubs
+            .into_iter()
+            .map(|hub| LinkedHub {
+                label: hub.label,
+                phase: match hub.phase {
+                    LinkPhase::Connecting => HubPhase::Connecting,
+                    LinkPhase::Connected => HubPhase::Connected,
+                    LinkPhase::Disabled => HubPhase::Off,
+                    LinkPhase::Revoked => HubPhase::Revoked,
+                    LinkPhase::Removed => HubPhase::Removed,
+                    LinkPhase::Failed(error) => HubPhase::Failed(error),
+                },
+                clients: hub.clients,
+            })
+            .collect();
         LinkStatus {
-            label,
-            detail: lines.join("\n"),
+            condition,
+            hubs,
+            roots: policy.roots.paths().into_owned(),
+            services: policy
+                .services
+                .iter()
+                .map(|service| service.name().to_owned())
+                .collect(),
+            permission_cap: serde_json::to_value(&policy.max_permission_mode)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            allow_new_sessions: policy.allow_new_sessions,
+            private: false,
         }
     }
 
@@ -306,13 +280,6 @@ fn update_directory_policy(
     })
 }
 
-fn client_count(clients: usize) -> String {
-    match clients {
-        1 => "1 client".to_owned(),
-        count => format!("{count} clients"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -335,7 +302,7 @@ mod tests {
 
     #[cfg(unix)]
     use super::{LINKING_UNAVAILABLE, start};
-    use super::{POLICY_FAILED, client_count, update_directory_policy};
+    use super::{POLICY_FAILED, update_directory_policy};
     #[cfg(unix)]
     use crate::cmd::tui::login_placeholder_model;
 
@@ -346,13 +313,6 @@ mod tests {
     const GROUP_WRITABLE_MODE: u32 = 0o770;
     #[cfg(unix)]
     const MODE_MASK: u32 = 0o777;
-
-    #[test_case(0, "0 clients"; "none")]
-    #[test_case(1, "1 client"; "one")]
-    #[test_case(2, "2 clients"; "several")]
-    fn client_counts_agree_in_number(clients: usize, expected: &str) {
-        assert_eq!(client_count(clients), expected);
-    }
 
     #[cfg(unix)]
     #[test_case(true; "one_warning_when_enabled")]

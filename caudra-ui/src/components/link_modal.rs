@@ -1,0 +1,562 @@
+use std::path::PathBuf;
+
+use caudra_grab::grab_scope;
+use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
+
+use crate::components::docs_link::DocsTopic;
+use crate::components::modal::{CHROME_LINES, Modal};
+use crate::components::scrollbar::{Scrollbar, ScrollbarMouse};
+use crate::components::{ModalScroll, Overlay, escape_terminal_controls};
+use crate::theme::{self, Theme};
+
+pub(crate) const TITLE: &str = " Link ";
+const WIDTH_PERCENT: u16 = 60;
+const MAX_HEIGHT_PERCENT: u16 = 82;
+const H_PAD: u16 = 2;
+const H_PAD_STEP_WIDTH: u16 = 16;
+const LABEL_PREFIX: &str = "ADE · ";
+const PRIVATE: &str = "private";
+const OFF: &str = "off";
+const PAUSED: &str = "paused";
+const OFFLINE: &str = "offline";
+const HUB_SEPARATOR: &str = " · ";
+const COLUMN_GAP: &str = "  ";
+const HUBS_SECTION: &str = "Hubs";
+const ROOTS: &str = "Roots";
+const SERVICES: &str = "Services";
+const PERMISSION_CAP: &str = "Permission cap";
+const NEW_SESSIONS: &str = "New sessions";
+const POLICY_LABELS: [&str; 4] = [ROOTS, SERVICES, PERMISSION_CAP, NEW_SESSIONS];
+const NONE: &str = "none";
+const ALLOWED: &str = "allowed";
+const NOT_ALLOWED: &str = "not allowed";
+const LIST_SEPARATOR: &str = ", ";
+pub(crate) const NO_HUBS: &str =
+    "No hubs selected. /link <invitation> pairs this machine with a hub.";
+pub(crate) const LINK_UNAVAILABLE: &str =
+    "Linking is unavailable in this TUI; check its startup warnings";
+pub(crate) const PRIVATE_TAB: &str = "This tab is private. /link public shares it again.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkCondition {
+    Off,
+    Paused,
+    Offline,
+    Connected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubPhase {
+    Connecting,
+    Connected,
+    Off,
+    Revoked,
+    Removed,
+    Failed(String),
+}
+
+impl HubPhase {
+    fn label(&self) -> &str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Off => OFF,
+            Self::Revoked => "revoked",
+            Self::Removed => "removed",
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedHub {
+    pub label: String,
+    pub phase: HubPhase,
+    pub clients: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub condition: LinkCondition,
+    pub hubs: Vec<LinkedHub>,
+    pub roots: Vec<PathBuf>,
+    pub services: Vec<String>,
+    pub permission_cap: String,
+    pub allow_new_sessions: bool,
+    /// Set per tab: the process's links do not know which tab is looking.
+    pub private: bool,
+}
+
+impl LinkStatus {
+    /// The status bar chip. A private tab says so whatever the links are
+    /// doing, because nothing reaches it either way.
+    pub fn label(&self) -> String {
+        if self.private {
+            format!("{LABEL_PREFIX}{PRIVATE}")
+        } else {
+            self.condition_label()
+        }
+    }
+
+    fn condition_label(&self) -> String {
+        let condition = match self.condition {
+            LinkCondition::Off => OFF.to_owned(),
+            LinkCondition::Paused => PAUSED.to_owned(),
+            LinkCondition::Offline => OFFLINE.to_owned(),
+            LinkCondition::Connected => client_count(self.hubs.iter().map(|hub| hub.clients).sum()),
+        };
+        format!("{LABEL_PREFIX}{condition}")
+    }
+
+    /// What the chip's tooltip shows: each hub's connection. The policy waits
+    /// for the modal a click opens.
+    pub(crate) fn summary(&self) -> String {
+        let mut lines: Vec<String> = if self.hubs.is_empty() {
+            vec![NO_HUBS.to_owned()]
+        } else {
+            self.hubs
+                .iter()
+                .map(|hub| {
+                    format!(
+                        "{}: {}, {}",
+                        escape_terminal_controls(&hub.label),
+                        escape_terminal_controls(hub.phase.label()),
+                        client_count(hub.clients)
+                    )
+                })
+                .collect()
+        };
+        if self.private {
+            lines.push(PRIVATE_TAB.to_owned());
+        }
+        lines.join("\n")
+    }
+}
+
+fn client_count(clients: usize) -> String {
+    match clients {
+        1 => "1 client".to_owned(),
+        count => format!("{count} clients"),
+    }
+}
+
+/// Reads the tab's current [`LinkStatus`] on every frame rather than keeping a
+/// copy, so a change in the links shows while it is open.
+pub struct LinkModal {
+    open: bool,
+    scroll: ModalScroll,
+    scrollbar: Scrollbar,
+    popup: Rect,
+}
+
+impl LinkModal {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            scroll: ModalScroll::new_top(),
+            scrollbar: Scrollbar::default(),
+            popup: Rect::default(),
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+        self.scroll.reset();
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.scroll.reset();
+        self.scrollbar = Scrollbar::default();
+        self.popup = Rect::default();
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn contains(&self, pos: Position) -> bool {
+        self.popup.contains(pos)
+    }
+
+    pub fn handle_key(&mut self, key_event: KeyEvent) {
+        if !self.scroll.handle_key(key_event) {
+            self.close();
+        }
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        self.scroll.scroll(delta);
+    }
+
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        match self.scrollbar.handle(&event) {
+            ScrollbarMouse::Ignored => {}
+            ScrollbarMouse::Consumed => return,
+            ScrollbarMouse::ScrollTo(top) => {
+                self.scroll.scroll_to(top as u16);
+                return;
+            }
+        }
+        match event.kind {
+            MouseEventKind::ScrollUp => self.scroll(-1),
+            MouseEventKind::ScrollDown => self.scroll(1),
+            _ => {}
+        }
+    }
+
+    pub fn view(&mut self, frame: &mut Frame, area: Rect, status: &LinkStatus) -> Rect {
+        if !self.open {
+            return Rect::default();
+        }
+        grab_scope!("link_modal", area);
+
+        let theme = theme::current();
+        let lines = build_lines(status, &theme);
+        let content_width = content_width(area);
+        let paragraph = Paragraph::new(lines.clone()).wrap(Wrap { trim: false });
+        let total = u16::try_from(paragraph.line_count(content_width.max(1)))
+            .unwrap_or(u16::MAX)
+            .min(u16::MAX.saturating_sub(CHROME_LINES));
+        let modal = Modal {
+            title: TITLE,
+            width_percent: WIDTH_PERCENT,
+            max_height_percent: MAX_HEIGHT_PERCENT,
+        };
+        let (popup, inner) = modal.render(frame, area, total);
+        let horizontal_padding = horizontal_padding(inner.width);
+        let padded = Rect {
+            x: inner.x.saturating_add(horizontal_padding),
+            width: inner
+                .width
+                .saturating_sub(horizontal_padding.saturating_mul(2)),
+            ..inner
+        };
+        self.scroll.update_dimensions(total, padded.height);
+        let offset = self.scroll.offset();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(Style::new().fg(theme.foreground))
+                .wrap(Wrap { trim: false })
+                .scroll((offset, 0)),
+            padded,
+        );
+        self.scrollbar.draw(frame, inner, total, offset);
+
+        self.popup = popup;
+        popup
+    }
+}
+
+impl Default for LinkModal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Overlay for LinkModal {
+    fn docs_topic(&self) -> Option<DocsTopic> {
+        Some(DocsTopic::Link)
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn close(&mut self) {
+        self.close();
+    }
+}
+
+fn build_lines(status: &LinkStatus, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(Span::styled(status.condition_label(), theme.accent)),
+        Line::default(),
+    ];
+    lines.extend(hub_lines(&status.hubs, theme));
+    lines.push(Line::default());
+    lines.extend(policy_lines(status, theme));
+    if status.private {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(PRIVATE_TAB, theme.status_dim)));
+    }
+    lines
+}
+
+fn hub_lines(hubs: &[LinkedHub], theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(Span::styled(HUBS_SECTION, theme.keybind_key))];
+    if hubs.is_empty() {
+        lines.push(Line::from(Span::styled(NO_HUBS, theme.status_dim)));
+        return lines;
+    }
+    let labels: Vec<String> = hubs
+        .iter()
+        .map(|hub| escape_terminal_controls(&hub.label))
+        .collect();
+    let width = labels.iter().map(|label| label.width()).max().unwrap_or(0);
+    for (hub, label) in hubs.iter().zip(labels) {
+        let phase_style = match hub.phase {
+            HubPhase::Connected => theme.tool_success,
+            HubPhase::Failed(_) => theme.error,
+            _ => theme.status_dim,
+        };
+        lines.push(Line::from(vec![
+            Span::raw(format!("{COLUMN_GAP}{}", padded(&label, width))),
+            Span::styled(escape_terminal_controls(hub.phase.label()), phase_style),
+            Span::styled(
+                format!("{HUB_SEPARATOR}{}", client_count(hub.clients)),
+                theme.status_dim,
+            ),
+        ]));
+    }
+    lines
+}
+
+fn policy_lines(status: &LinkStatus, theme: &Theme) -> Vec<Line<'static>> {
+    let width = POLICY_LABELS
+        .iter()
+        .map(|label| label.width())
+        .max()
+        .unwrap_or(0);
+    let roots: Vec<String> = status
+        .roots
+        .iter()
+        .map(|root| escape_terminal_controls(&root.display().to_string()))
+        .collect();
+    let mut lines = Vec::new();
+    match roots.split_first() {
+        None => lines.push(policy_line(ROOTS, NONE.to_owned(), width, theme)),
+        Some((first, rest)) => {
+            lines.push(policy_line(ROOTS, first.clone(), width, theme));
+            lines.extend(
+                rest.iter()
+                    .map(|root| policy_line("", root.clone(), width, theme)),
+            );
+        }
+    }
+    let services = if status.services.is_empty() {
+        NONE.to_owned()
+    } else {
+        escape_terminal_controls(&status.services.join(LIST_SEPARATOR))
+    };
+    lines.push(policy_line(SERVICES, services, width, theme));
+    lines.push(policy_line(
+        PERMISSION_CAP,
+        escape_terminal_controls(&status.permission_cap),
+        width,
+        theme,
+    ));
+    lines.push(policy_line(
+        NEW_SESSIONS,
+        if status.allow_new_sessions {
+            ALLOWED
+        } else {
+            NOT_ALLOWED
+        }
+        .to_owned(),
+        width,
+        theme,
+    ));
+    lines
+}
+
+fn policy_line(label: &str, value: String, width: usize, theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(padded(label, width), theme.keybind_desc),
+        Span::raw(value),
+    ])
+}
+
+fn padded(text: &str, width: usize) -> String {
+    let fill = width.saturating_sub(text.width());
+    format!("{text}{}{COLUMN_GAP}", " ".repeat(fill))
+}
+
+fn content_width(area: Rect) -> u16 {
+    let inner = Modal::inner_width(area.width, WIDTH_PERCENT);
+    inner.saturating_sub(horizontal_padding(inner).saturating_mul(2))
+}
+
+fn horizontal_padding(width: u16) -> u16 {
+    if width >= H_PAD_STEP_WIDTH { H_PAD } else { 0 }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::PathBuf;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use test_case::test_case;
+
+    use super::{
+        ALLOWED, HubPhase, LinkCondition, LinkModal, LinkStatus, LinkedHub, NEW_SESSIONS, NO_HUBS,
+        NONE, NOT_ALLOWED, PERMISSION_CAP, PRIVATE_TAB, ROOTS, SERVICES, client_count,
+    };
+
+    const WIDTH: u16 = 140;
+    const HEIGHT: u16 = 24;
+    const BORDER: char = '│';
+    const HUB: &str = "local server";
+    const OTHER_HUB: &str = "office";
+    const ROOT: &str = "/home/u/project";
+    const OTHER_ROOT: &str = "/srv/shared";
+    const FAILED: &str = "certificate expired";
+    const CONNECTED: &str = "connected";
+    const SERVICE_LIST: &str = "workbench, terminal";
+    const CAP: &str = "auto";
+
+    pub(crate) fn status() -> LinkStatus {
+        LinkStatus {
+            condition: LinkCondition::Connected,
+            hubs: vec![
+                LinkedHub {
+                    label: HUB.to_owned(),
+                    phase: HubPhase::Connected,
+                    clients: 1,
+                },
+                LinkedHub {
+                    label: OTHER_HUB.to_owned(),
+                    phase: HubPhase::Failed(FAILED.to_owned()),
+                    clients: 0,
+                },
+            ],
+            roots: vec![PathBuf::from(ROOT), PathBuf::from(OTHER_ROOT)],
+            services: SERVICE_LIST.split(", ").map(str::to_owned).collect(),
+            permission_cap: CAP.to_owned(),
+            allow_new_sessions: false,
+            private: false,
+        }
+    }
+
+    fn rows(status: &LinkStatus) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        let mut modal = LinkModal::new();
+        modal.open();
+        terminal
+            .draw(|frame| {
+                modal.view(frame, frame.area(), status);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .trim_end_matches(BORDER)
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn row_with<'a>(rows: &'a [String], text: &str) -> &'a str {
+        rows.iter()
+            .find(|row| row.contains(text))
+            .unwrap_or_else(|| panic!("no row shows {text}:\n{}", rows.join("\n")))
+    }
+
+    #[test_case(0, "0 clients"; "none")]
+    #[test_case(1, "1 client"; "one")]
+    #[test_case(2, "2 clients"; "several")]
+    fn client_counts_agree_in_number(clients: usize, expected: &str) {
+        assert_eq!(client_count(clients), expected);
+    }
+
+    #[test_case(LinkCondition::Off, false, "ADE · off"; "off")]
+    #[test_case(LinkCondition::Paused, false, "ADE · paused"; "paused")]
+    #[test_case(LinkCondition::Offline, false, "ADE · offline"; "offline")]
+    #[test_case(LinkCondition::Connected, false, "ADE · 1 client"; "connected")]
+    #[test_case(LinkCondition::Off, true, "ADE · private"; "private_over_off")]
+    fn the_chip_names_the_state_a_private_tab_overrides(
+        condition: LinkCondition,
+        private: bool,
+        expected: &str,
+    ) {
+        let status = LinkStatus {
+            condition,
+            private,
+            ..status()
+        };
+        assert_eq!(status.label(), expected);
+    }
+
+    #[test]
+    fn the_modal_aligns_hubs_and_policy_in_columns() {
+        let rows = rows(&status());
+        let hub = row_with(&rows, HUB);
+        let failed = row_with(&rows, OTHER_HUB);
+        assert!(hub.ends_with(&format!("{CONNECTED} · 1 client")), "{hub}");
+        assert!(
+            failed.ends_with(&format!("{FAILED} · 0 clients")),
+            "{failed}"
+        );
+        assert_eq!(hub.find(CONNECTED), failed.find(FAILED));
+        let values = [
+            row_with(&rows, ROOTS).find(ROOT),
+            row_with(&rows, OTHER_ROOT).find(OTHER_ROOT),
+            row_with(&rows, SERVICES).find(SERVICE_LIST),
+            row_with(&rows, PERMISSION_CAP).find(CAP),
+            row_with(&rows, NEW_SESSIONS).find(NOT_ALLOWED),
+        ];
+        assert!(
+            values.iter().all(|column| *column == values[0]),
+            "{rows:#?}"
+        );
+        row_with(&rows, "ADE · 1 client");
+        assert!(!rows.iter().any(|row| row.contains(PRIVATE_TAB)));
+    }
+
+    /// The heading keeps the links' own state, so a private tab still learns
+    /// that linking is off, and the line under it says why nothing reaches it.
+    #[test]
+    fn a_private_tab_shows_the_link_state_and_its_privacy() {
+        let rows = rows(&LinkStatus {
+            condition: LinkCondition::Off,
+            private: true,
+            ..status()
+        });
+        row_with(&rows, "ADE · off");
+        row_with(&rows, PRIVATE_TAB);
+    }
+
+    #[test]
+    fn no_hubs_and_no_roots_say_so() {
+        let rows = rows(&LinkStatus {
+            hubs: Vec::new(),
+            roots: Vec::new(),
+            services: Vec::new(),
+            allow_new_sessions: true,
+            ..status()
+        });
+        row_with(&rows, NO_HUBS);
+        assert!(row_with(&rows, ROOTS).ends_with(NONE));
+        assert!(row_with(&rows, SERVICES).ends_with(NONE));
+        let new_sessions = row_with(&rows, NEW_SESSIONS);
+        assert!(new_sessions.ends_with(ALLOWED), "{new_sessions}");
+        assert!(!new_sessions.contains(NOT_ALLOWED), "{new_sessions}");
+    }
+
+    #[test]
+    fn the_tooltip_summarises_hubs_without_the_policy() {
+        let summary = LinkStatus {
+            private: true,
+            ..status()
+        }
+        .summary();
+        assert_eq!(
+            summary,
+            format!(
+                "{HUB}: {CONNECTED}, 1 client\n{OTHER_HUB}: {FAILED}, 0 clients\n{PRIVATE_TAB}"
+            )
+        );
+    }
+}

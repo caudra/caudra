@@ -512,7 +512,7 @@ The hub reaches only the tabs this TUI has open and shares. A fork opens a nativ
 
 | Command | Effect |
 |---|---|
-| `/link` or `/link status` | Show this TUI's hubs, connection states, client counts, and policy |
+| `/link` or `/link status` | Open a modal with this TUI's hubs, connection states, client counts, and policy |
 | `/links` or `/link list` | List the paired hubs in this state directory |
 | `/link <invitation>` | Pair with the hub using its one-time invitation, without saving the invitation in input history. Start linking if the hub matches this TUI's selection and linking is on |
 | `/link off` | Refuse remote requests locally, close this instance's links and chat, terminal, and browser sockets, and stop dialing. Other TUIs keep their links |
@@ -522,7 +522,7 @@ The hub reaches only the tabs this TUI has open and shares. A fork opens a nativ
 | `/link pause` | Refuse remote changes while keeping reads and native controls available |
 | `/link resume` | Allow remote changes again within the policy |
 
-The status bar shows how many chat clients are linked, such as `ADE · 1 client`, or **off**, **paused**, **offline**, or **private**. Each ACP chat connection to this TUI counts as a client, and each client can control the session. Opening the tab in the browser adds one. The hub connection alone does not. Click the indicator for details. Notices for remote prompts and answers name the controller, without copying the answer into the notice.
+The status bar shows how many chat clients are linked, such as `ADE · 1 client`, or **off**, **paused**, **offline**, or **private**. Each ACP chat connection to this TUI counts as a client, and each client can control the session. Opening the tab in the browser adds one. The hub connection alone does not. Clicking the indicator opens the same modal as `/link`. The modal updates while it is open. Notices for remote prompts and answers name the controller, without copying the answer into the notice.
 
 Off, pause, and tab privacy survive `/reload` in memory, but are not saved across a process restart. Use `[link]` for persistent policy. Making a tab private also survives an agent respawn. An existing remote view loses that tab and gets no later events. Turning linking off closes its sockets with code `1008` and reason `linking turned off in the TUI`. It leaves native sessions running. A revoked hub is not retried by `/link on`.
 

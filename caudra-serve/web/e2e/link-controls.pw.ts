@@ -155,6 +155,7 @@ allow_new_sessions = false
     await expect(page.getByTestId("held-banner")).toHaveCount(0)
     command("/link status")
     await expect.poll(() => screen).toContain("ADE · 1 client")
+    tui.stdin!.write("\x1b")
     await page.getByTestId("prompt").fill(NODE_PROMPT)
     await page.getByTestId("send").click()
     const approval = page.getByTestId("permission-card")
