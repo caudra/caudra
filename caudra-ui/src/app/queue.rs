@@ -18,7 +18,7 @@ use caudra_storage::sessions::{StoredMode, StoredPromptAdmission, StoredQueuedPr
 
 use super::{Action, App, Status};
 
-use crate::agent::shared_queue::{PendingPrompt, QueueItem, QueueSender};
+use crate::agent::shared_queue::{PendingPrompt, QueueItem, QueuePanel, QueueSender};
 use crate::chat::format_with_images;
 use crate::components::input::{InputAction, InputState, Submission};
 use crate::components::mode_submission::{ModeSubmissionAction, ModeSubmissionChoice};

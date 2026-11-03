@@ -3,6 +3,7 @@ pub mod choice;
 mod compaction;
 pub mod control;
 pub mod events;
+pub mod queue;
 mod resources;
 mod sender;
 mod settings;
