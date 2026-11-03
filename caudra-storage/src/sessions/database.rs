@@ -19,6 +19,8 @@
 
 use std::array;
 use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, c_int};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -6662,6 +6664,13 @@ fn backfill_workspace_bindings(transaction: &Transaction<'_>) -> Result<(), Sess
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once a creator lets go of the database it created, where a
+    /// reader that opens it then lands.
+    static CREATOR_LET_GO: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
 fn initialize(
     connection: &mut Connection,
     state_dir: &StateDir,
@@ -6745,6 +6754,12 @@ fn initialize(
         transaction.commit()?;
     }
     connection.pragma_update(None, "locking_mode", "NORMAL")?;
+    // The first access in normal mode lets the exclusive lock go. Entering WAL
+    // with it leaves nothing for which the creator must lock the file again,
+    // so a reader that opens the moment it is released cannot fail creation.
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    #[cfg(test)]
+    CREATOR_LET_GO.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
     configure_current_schema(connection)
 }
 
@@ -8003,6 +8018,7 @@ mod tests {
     #[cfg(unix)]
     use std::process;
     use std::ptr::null_mut;
+    use std::rc::Rc;
     use std::sync::{Barrier, mpsc};
 
     use super::*;
@@ -8071,6 +8087,7 @@ mod tests {
     const REMEDY_MISSING: &str = "the refusal must name a way out of it";
     const FOREIGN_APPLICATION_ID: i64 = 1;
     const INITIALIZER_COUNT: usize = 2;
+    const CREATOR_NEVER_LET_GO: &str = "the creator never let go of the database it created";
     const PERMISSION_PREVIOUS_SCHEMA: i64 = 7;
     const SMALL_OUTPUT_ID: &str = "small";
     const TOMBSTONES_TABLE: &str = "session_tombstones";
@@ -9356,6 +9373,39 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(writer.borrow().is_none());
         assert_eq!(retry.retries.get(), 1);
         verify_current_schema(&connection).unwrap();
+    }
+
+    /// A reader that opens the database the moment its creator lets go of it,
+    /// and stays, leaves the creator nothing to wait for or fail on.
+    #[test_case(Duration::ZERO ; "runtime_creator")]
+    #[test_case(BUSY_TIMEOUT ; "ordinary_creator")]
+    fn a_reader_arriving_as_the_creator_lets_go_cannot_fail_creation(busy: Duration) {
+        let (_temp, state) = state_dir();
+        let path = state.path().join(SESSIONS_DB_FILE);
+        let mut creator = Connection::open(&path).unwrap();
+        creator.busy_timeout(busy).unwrap();
+        let reader = Rc::new(RefCell::new(None));
+        CREATOR_LET_GO.set(Some(Box::new({
+            let reader = Rc::clone(&reader);
+            move || {
+                let opened = Connection::open(&path).unwrap();
+                opened.execute_batch("BEGIN").unwrap();
+                opened
+                    .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap();
+                *reader.borrow_mut() = Some(opened);
+            }
+        })));
+        let retry = RuntimeRetry::new(None, &|| false);
+
+        let created = initialize(&mut creator, &state, busy.is_zero().then_some(&retry));
+
+        assert!(reader.borrow().is_some(), "{CREATOR_NEVER_LET_GO}");
+        created.unwrap();
+        verify_current_schema(&creator).unwrap();
+        CREATOR_LET_GO.take();
     }
 
     #[test]
