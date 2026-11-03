@@ -5166,6 +5166,31 @@ mod tests {
         });
     }
 
+    /// A retry's sender is shown the rerun prompt as every other connection
+    /// is, so it is told the turn started and how it ended too.
+    #[test]
+    fn the_sender_of_a_retry_is_told_its_turn_started_and_ended() {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let (sid, _, _, script) = two_turns(&mut opener);
+            script.reply(Reply::Text(RETRIED_REPLY));
+
+            let id = opener.request(
+                methods::SESSION_RETRY,
+                json!({"sessionId": sid, "_meta": {"promptId": CLIENT_PROMPT_ID}}),
+            );
+            let mut seen = opener.until_response(id);
+            seen.extend(opener.until(|frame| frame["method"] == TURN_ENDED_METHOD));
+
+            assert_eq!(
+                turn_notices(&seen),
+                started_then_ended(&sid, END_TURN).each_ref()
+            );
+            host.shutdown();
+        });
+    }
+
     #[test_case(Reply::Text(REPLY), false, END_TURN ; "when_it_ends")]
     #[test_case(Reply::Hang, true, CANCELLED ; "when_cancelled")]
     fn stdio_sends_no_turn_notices(reply: Reply, cancels: bool, stop: &str) {

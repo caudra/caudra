@@ -149,7 +149,8 @@ impl SessionState {
     /// and runs that prompt again, or `edited` in its place, with no prompt
     /// let in between. `caller` is owed the turn's answer from the start, so
     /// another prompt meanwhile steers, queues or is refused as one sent
-    /// during a turn is.
+    /// during a turn is. Every connection is told the turn started, `caller`
+    /// too, since each is shown the rerun prompt.
     fn retry(
         &self,
         caller: Caller,
@@ -176,7 +177,7 @@ impl SessionState {
             return Err(invalid_request(RETRY_BUSY));
         }
         self.outbound
-            .turn_started(&self.id(), Some(caller.connection), &directive.identity.id);
+            .turn_started(&self.id(), None, &directive.identity.id);
         let controller = pending.turns.controller(caller.connection, &self.outbound);
         pending.turns.wait_for_rewind(Prompt::new(
             rerun.message_id(),
@@ -362,7 +363,7 @@ mod tests {
     use crate::commands::COMPACT_COMMAND;
     use crate::dispatch::SESSION_CANCEL_FENCED;
     use crate::errors::SESSION_ENDED;
-    use crate::outbound::{BOUNDARY_METHOD, ConnectionId};
+    use crate::outbound::{BOUNDARY_METHOD, ConnectionId, TURN_STARTED_METHOD};
     use crate::server::{Hosting, Incoming};
     use crate::test_support::{
         AgentQueue, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PDF_DATA, PDF_URI,
@@ -422,6 +423,7 @@ mod tests {
         let before = before_prompt();
         let previous_message = before.message;
         reply.send(Ok(RestoreOutcome::Rewound(Box::new(before))));
+        assert_started(&test);
         let rewound = test.awaited_message();
         assert_eq!(rewound["method"], SESSION_REWOUND);
         assert_eq!(rewound["params"]["messageId"], json!(previous_message));
@@ -499,6 +501,7 @@ mod tests {
             );
         } else {
             test.server.handle_message(json!({"id": CANCEL_ID, "method": SESSION_CANCEL_FENCED, "params": {"sessionId": test.sid}}));
+            assert_started(&test);
             assert_eq!(test.awaited_message()["result"]["stopReason"], CANCELLED);
         }
         reply.send(Ok(RestoreOutcome::Rewound(Box::new(before_prompt()))));
@@ -528,6 +531,7 @@ mod tests {
         test.server
             .handle_message(request(SESSION_RETRY, json!({"sessionId": test.sid})));
         control_request(&requests).reject(ControlError::Rewind(RewindError::NoPrompt));
+        assert_started(&test);
         let response = test.awaited_message();
         assert_eq!(
             response["error"]["message"],
@@ -535,6 +539,11 @@ mod tests {
         );
         assert!(!test.session().busy());
         assert!(requests.is_empty());
+    }
+
+    /// Reads the start of the turn a retry's sender is told of.
+    fn assert_started(test: &TestServer) {
+        assert_eq!(test.awaited_message()["method"], TURN_STARTED_METHOD);
     }
 
     fn request(method: &str, params: Value) -> Value {
@@ -615,6 +624,7 @@ mod tests {
 
         test.server
             .handle_message(request(SESSION_RETRY, json!({"sessionId": test.sid})));
+        assert_started(&test);
         let refused = test.awaited_message();
 
         assert_eq!(refused["id"], PROMPT_ID);
