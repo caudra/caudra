@@ -4,6 +4,7 @@ pub mod events;
 mod resources;
 mod sender;
 mod settings;
+pub mod sidecars;
 pub mod snapshot;
 pub mod turn;
 
@@ -15,6 +16,9 @@ pub use events::{
 pub use resources::{SessionReadResources, SessionResourceSlot};
 pub use sender::{EnvelopeSender, WeakEnvelopeSender};
 pub use settings::LiveSettings;
+pub use sidecars::{
+    BtwPrompt, PrefixPublisher, SessionSidecars, SharedBtwPrompt, SidecarDeps, ToolsPreviewSource,
+};
 pub use snapshot::SessionSnapshot;
 pub use turn::{
     BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RemoteRefresh, RunKind, SessionCwd,

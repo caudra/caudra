@@ -1081,9 +1081,7 @@ mod tests {
         parse, prompt_params, reading_files, script_for, stopping_slowly, titling, update_kind,
         updates, viewing_images, writing_files,
     };
-    use crate::btw::{
-        BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, SEND_A_PROMPT_FIRST, STILL_ANSWERING,
-    };
+    use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, STILL_ANSWERING};
     use crate::changes::{SESSION_CHANGES, SESSION_CHANGES_DIFF, UNKNOWN_TURN};
     use crate::child_work::{
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
@@ -2393,19 +2391,27 @@ mod tests {
         frames
     }
 
-    /// A side question waits for the session's first request here, since
-    /// it reuses the prefix that request bound.
+    /// A session publishes its prefix as it opens, so a side question asked
+    /// before any prompt answers from it.
     #[test]
-    fn a_side_question_before_any_prompt_asks_for_one_first() {
+    fn a_side_question_before_any_prompt_answers_from_the_opened_prefix() {
         isolated(|| {
             let host = Host::start();
             let mut client = host.connect();
-            let (cwd, _script) = client.project(PROJECT);
+            let (cwd, script) = client.project(PROJECT);
             let (sid, _) = client.open(&cwd);
-            let (refused, _) = ask_btw(&mut client, &sid, BTW_QUESTION);
+            script.reply(Reply::Text(BTW_ANSWER));
+            let (asked, early) = ask_btw(&mut client, &sid, BTW_QUESTION);
+            let streamed = btw_ended(&client, early);
             host.shutdown();
 
-            assert_eq!(refused["error"]["message"], json!(SEND_A_PROMPT_FIRST));
+            assert!(asked["result"]["asideId"].is_string(), "{asked}");
+            let texts: Vec<&Value> = streamed
+                .iter()
+                .filter(|frame| frame["method"] == BTW_UPDATE)
+                .map(|frame| &frame["params"]["text"])
+                .collect();
+            assert_eq!(texts, [BTW_ANSWER]);
         });
     }
 

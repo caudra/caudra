@@ -4,49 +4,42 @@ use std::sync::Arc;
 use crate::app::background_delivery::DeliveryFence;
 use crate::app::file_revert::RecorderSlot;
 use arc_swap::{ArcSwap, ArcSwapOption};
-use caudra_agent::agent;
-use caudra_agent::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
-use caudra_agent::agent::task_runner::{HostExtras, ModelResolver, WorkflowHostContext};
+use caudra_agent::agent::cache_warming::WarmerRef;
+use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::CodeSession;
 use caudra_agent::code::render::RenderHost;
-use caudra_agent::context::{
-    BuiltinToolsInput, ContextCapture, ContextInventory, ContextMcpInventory, ContextPublisher,
-    ContextReadiness, ContextSnapshot,
-};
-use caudra_agent::learning::runner::Spend;
-use caudra_agent::learning::{Learner, LearnerDeps, LearnerHandle};
+use caudra_agent::context::{ContextKey, ContextStore};
+use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mcp::elicitor::QuestionForms;
 use caudra_agent::mcp::{McpHandle, McpSession};
-use caudra_agent::memory::compactor::Pump;
 use caudra_agent::permissions::PermissionManager;
-use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{
-    BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile, TaskProfileBindings,
+    BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
 use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::secrets::SecretVaults;
+use caudra_agent::session::sidecars::{slot_resolver, task_host};
 use caudra_agent::session::turn::{
-    BoundPrefix, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession, TurnWiring,
-    is_automatic_input, is_peer_wake, run_inputs, spawn_mcp_oauth,
+    RunKind, SessionCwd, TurnAssembler, TurnSession, TurnWiring, is_automatic_input, is_peer_wake,
+    run_inputs, spawn_mcp_oauth,
 };
 use caudra_agent::session::{
-    Compaction, EnvelopeSender, LiveSettings, Selection, compact_between_runs,
+    Compaction, EnvelopeSender, LiveSettings, PrefixPublisher, Selection, SessionSidecars,
+    SidecarDeps, compact_between_runs,
 };
-use caudra_agent::template::{self, Vars};
-use caudra_agent::tools::{
-    FileReadTracker, PathLocks, ToolAudience, ToolDefinitions, ToolFilter, ToolRegistry,
-};
-use caudra_agent::types::{CompactOutcome, LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, TodoItem};
+use caudra_agent::template;
+use caudra_agent::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter, ToolRegistry};
+use caudra_agent::types::{CompactOutcome, TodoItem};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker, CancelMap,
-    CancelToken, CancelTrigger, ConversationControl, DoneReason, EventSender, GoalHandle, History,
+    AgentConfig, AgentEvent, AgentInput, AgentParams, AnswerBroker, CancelMap, CancelToken,
+    CancelTrigger, ConversationControl, DoneReason, EventSender, GoalHandle, History,
     InterruptSource, SessionMailbox, SharedHistory, SubagentHistoryStore, ToolOutputLines,
 };
-use caudra_config::{ModelPolicy, ProfileToolPolicy};
+use caudra_config::ModelPolicy;
 use caudra_lua::EventHandle;
-use caudra_providers::{AgentError, CacheKey, HistoryItem, Model, RequestOptions, ThinkingConfig};
+use caudra_providers::{AgentError, CacheKey, HistoryItem};
 use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -56,121 +49,16 @@ use tracing::{error, warn};
 use super::cancel_map::RunCancelMap;
 use super::shared_queue::{QueueItem, QueueReceiver};
 use super::workflow::SharedMode;
-use super::{BtwPrompt, ModelSlot, SharedBtwPrompt};
-
-const TASK_CONTEXT_UNAVAILABLE: &str = "Remote project context unavailable for task continuation";
-
-pub(crate) struct ToolsPreviewSource {
-    pub(crate) registry: Arc<ToolRegistry>,
-    config: AgentConfig,
-    profile_name: Arc<str>,
-    profile: Arc<ProfileToolPolicy>,
-    profiles: Arc<PromptProfileCatalog>,
-    model_policy: Arc<ModelPolicy>,
-    workflows_available: bool,
-    background_available: bool,
-    pub(crate) mcp: Option<McpSession>,
-}
-
-impl ToolsPreviewSource {
-    pub(crate) fn profile_name(&self) -> &str {
-        &self.profile_name
-    }
-
-    fn definitions(
-        &self,
-        model: &Model,
-        vars: &Vars,
-        mode: &AgentMode,
-        session_plan: bool,
-        bindings: &TaskProfileBindings,
-    ) -> ToolDefinitions {
-        ToolSurface {
-            registry: &self.registry,
-            config: &self.config,
-            excluded: &[],
-            profile: &self.profile,
-            workflows_available: self.workflows_available,
-            background_available: self.background_available,
-        }
-        .definitions(model, vars, mode, session_plan, bindings)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn snapshot(
-        &self,
-        model: &Model,
-        chat_model: &Model,
-        thinking: &ThinkingConfig,
-        mode: &AgentMode,
-        session_plan: bool,
-        cwd: &str,
-    ) -> ContextSnapshot {
-        let bindings = self.profiles.bind_for_tasks_for_inspection(
-            model,
-            chat_model,
-            thinking,
-            &self.model_policy,
-        );
-        let definitions = self.definitions(
-            model,
-            &template::env_vars().set("{cwd}", cwd),
-            mode,
-            session_plan,
-            &bindings,
-        );
-        let mcp = self.mcp.clone().map(|mcp| {
-            mcp.with_profile_policy(
-                Arc::clone(&self.profile),
-                ToolFilter::All.for_mcp_mode(mode),
-            )
-        });
-        let inventory = ContextInventory {
-            builtins: BuiltinToolsInput {
-                registry: &self.registry,
-                filter: &ToolFilter::from_config(&self.config, model, &[]).for_mode(mode),
-                config: &self.config,
-                model,
-                session_plan,
-                audience: ToolAudience::MAIN,
-            }
-            .inventory(&self.profile),
-            mcp: mcp
-                .as_ref()
-                .map(|mcp| ContextMcpInventory::from_statuses(mcp.tool_inventory()))
-                .unwrap_or_default(),
-            ..ContextInventory::default()
-        };
-        ContextSnapshot::capture(ContextCapture {
-            readiness: ContextReadiness::PreparedNextRequest,
-            mode,
-            audience: ToolAudience::MAIN,
-            model,
-            auto_compact: false,
-            compaction_buffer: None,
-            system: "",
-            tools: &definitions.declared,
-            projected_messages: &[],
-            measured: None,
-            inventory,
-        })
-    }
-}
+use super::{ModelSlot, SharedBtwPrompt, ToolsPreviewSource};
 
 pub(super) struct AgentLoop {
     assembler: TurnAssembler,
-    /// Summarizes the session memory's store while the loop lives. `None`
-    /// when summaries are off or there is no memory.
-    memory_pump: Option<Pump>,
-    /// Continual learning for the session's project. `None` when learning is
-    /// off, the session is not stored, or it works in a remote workspace.
-    learner: Option<Learner>,
-    /// What `/learn` asks for a run through, swapped with the learner.
-    learner_handle: Arc<ArcSwapOption<LearnerHandle>>,
+    /// Dropped with the loop, which a revert, a clear or a session switch
+    /// replaces, ending its warming episode.
+    sidecars: SessionSidecars,
     code: CodeSession,
     history: History,
     history_restore_error: Option<String>,
-    btw_prompt: SharedBtwPrompt,
     cancel_map: Arc<RunCancelMap>,
     control: ConversationControl,
     init_cancel: CancelToken,
@@ -183,10 +71,6 @@ pub(super) struct AgentLoop {
     /// Read when each run starts, so a run records for the session and
     /// workspace bound at that moment.
     change_recorder: RecorderSlot,
-    /// Shared by every run, so idle warming outlives the run that armed it.
-    /// Dropped with the loop, which a revert, a clear or a session switch
-    /// replaces, ending its episode.
-    cache_warmer: CacheWarmer,
 }
 
 impl AgentLoop {
@@ -203,8 +87,8 @@ impl AgentLoop {
         archived_history: Vec<HistoryItem>,
         todos: Option<Vec<TodoItem>>,
         shared_history: SharedHistory,
-        btw_prompt: SharedBtwPrompt,
-        context_publisher: ContextPublisher,
+        prefix: PrefixPublisher,
+        context: ContextStore,
         mcp_handle: Option<McpHandle>,
         permissions: Arc<PermissionManager>,
         agent_tx: impl Into<EnvelopeSender>,
@@ -257,17 +141,9 @@ impl AgentLoop {
             ),
             Err(error) => (History::default(), Some(error.to_string())),
         };
-        let cache_warmer = CacheWarmer::new(
-            config.cache_warming,
-            WarmerContext {
-                session_id: session_id
-                    .as_ref()
-                    .map(|id| id.id().to_string())
-                    .unwrap_or_default(),
-                subagent: None,
-                cwd: template::env_vars().apply("{cwd}").into_owned(),
-            },
-        );
+        let agent_tx: EnvelopeSender = agent_tx.into();
+        let chat = slot_resolver(&model_slot);
+        let tasks = slot_resolver(&effective_model_slot);
         let secrets = session_id
             .as_ref()
             .zip(tool_output_store.as_ref())
@@ -304,7 +180,7 @@ impl AgentLoop {
             task_environment: template::env_vars(),
             root_tool_use_id: None,
             mailbox,
-            context_publisher: Some(context_publisher),
+            context_publisher: Some(context.publisher(ContextKey::Main)),
             timeouts,
             file_tracker: FileReadTracker::fresh(),
             path_locks,
@@ -324,7 +200,6 @@ impl AgentLoop {
             jobs: None,
             task_id: None,
         };
-        let prefix_btw = Arc::clone(&btw_prompt);
         let assembler = TurnAssembler::new(TurnSession {
             base,
             cwd: SessionCwd::Follow,
@@ -342,37 +217,34 @@ impl AgentLoop {
             local_tools: Arc::default(),
             main_prefix: None,
             workflows_available: workflow.is_some(),
-            prefix_hook: Some(Arc::new(move |prefix: BoundPrefix| {
-                prefix_btw.store(Arc::new(BtwPrompt {
-                    provider: prefix.provider,
-                    model: prefix.model,
-                    system: prefix.system,
-                    tools: prefix.tools,
-                    opts: prefix.opts,
-                    profile: prefix.profile,
-                }));
-            })),
+            prefix_hook: Some(prefix.hook()),
         });
+        let sidecars = SessionSidecars::new(
+            SidecarDeps {
+                events: agent_tx.clone(),
+                chat,
+                tasks,
+                prefix,
+                context,
+            },
+            &assembler,
+        );
         Self {
             assembler,
-            memory_pump: None,
-            learner: None,
-            learner_handle: Arc::default(),
+            sidecars,
             code,
             history,
             history_restore_error,
-            btw_prompt,
             cancel_map,
             control,
             init_cancel,
             min_run_id: 0,
-            agent_tx: agent_tx.into(),
+            agent_tx,
             answer_rx,
             queue,
             goal,
             delivery_fence,
             change_recorder,
-            cache_warmer,
         }
     }
 
@@ -540,8 +412,7 @@ impl AgentLoop {
             self.emit_error(self.min_run_id, error);
             return false;
         }
-        self.restart_memory_pump();
-        self.restart_learner();
+        self.sidecars.on_relocated(&self.assembler).await;
         if self.init_cancel.is_cancelled() {
             return false;
         }
@@ -556,13 +427,11 @@ impl AgentLoop {
         // Built once MCP has settled, so a `/btw` fired before the first prompt
         // carries the same tools the live request will.
         self.assembler.prime();
-        let slot = self.assembler.effective_model_slot().load_full();
-        self.publish_btw_prompt(
-            &slot,
-            self.assembler.context_system(),
-            RequestOptions::default(),
+        self.sidecars.publish(
+            &self.assembler,
+            &self.history,
+            &self.assembler.effective_model_slot().load_full(),
         );
-        self.publish_prepared_context(&slot);
         !self.init_cancel.is_cancelled()
     }
 
@@ -572,6 +441,7 @@ impl AgentLoop {
         cancel: &CancelToken,
     ) -> Result<(), AgentError> {
         let selection = Selection::settled(&self.assembler);
+        let cache_warmer = self.sidecars.cache_warmer();
         let usage = compact_between_runs(
             &mut self.assembler,
             &mut self.history,
@@ -579,20 +449,14 @@ impl AgentLoop {
                 event_tx,
                 goal: &self.goal,
                 retry_now: &self.control.retry_now,
-                cache_warmer: &self.cache_warmer,
+                cache_warmer: &cache_warmer,
                 selection,
             },
             cancel,
         )
         .await?;
-        self.restart_memory_pump();
-        let effective_slot = self.assembler.effective_model_slot().load_full();
-        self.publish_btw_prompt(
-            &effective_slot,
-            self.assembler.context_system(),
-            self.assembler.context_options().clone(),
-        );
-        self.publish_prepared_context(&effective_slot);
+        self.sidecars
+            .after_compaction(&self.assembler, &self.history);
         event_tx.send(AgentEvent::Done {
             usage,
             num_turns: 1,
@@ -657,22 +521,9 @@ impl AgentLoop {
             .assembler
             .prepare(&self.history, &mut inputs, route)
             .await?;
-        if turn.relocated {
-            self.restart_memory_pump();
-            self.restart_learner();
-        }
-        self.publish_btw_prompt(&turn.route.effective, &turn.system, turn.options.clone());
+        self.sidecars.before_turn(&self.assembler, &turn).await;
         let (trigger, cancel) = CancelToken::new();
         self.set_cancel_trigger(run_id, trigger);
-        let model_slot = Arc::clone(self.assembler.model_slot());
-        let selected_spec = turn.route.selected.model.spec();
-        self.cache_warmer.set_guard(Arc::new(move || {
-            model_slot.load().model.spec() == selected_spec
-        }));
-
-        if let Some(learner) = &self.learner {
-            learner.hold();
-        }
         self.assembler.base_mut().changes = self.change_recorder.load_full().as_deref().cloned();
         // A pick made after the last run settled is already in the slots this
         // run starts from, and must not override one made since.
@@ -684,7 +535,7 @@ impl AgentLoop {
             cancel,
             goal: self.goal.clone(),
             code: self.code.clone(),
-            cache_warmer: self.cache_warmer.clone(),
+            cache_warmer: self.sidecars.cache_warmer(),
             autopilot: self.assembler.base().permissions.autopilot(),
             retry_now: Some(self.control.retry_now.clone()),
             live: Some(self.control.live.clone()),
@@ -694,13 +545,7 @@ impl AgentLoop {
         let result = run_inputs(&mut agent, inputs, kind).await;
         drop(agent);
         self.assembler.finish_turn();
-        self.restart_memory_pump();
-        if let Some(pump) = &self.memory_pump {
-            pump.nudge();
-        }
-        if let Some(learner) = &self.learner {
-            learner.nudge();
-        }
+        self.sidecars.after_turn(&self.assembler);
 
         self.clear_cancel_trigger(run_id);
 
@@ -718,12 +563,7 @@ impl AgentLoop {
             return Ok(());
         }
         let slot = self.assembler.adopt_selection(&input).await?;
-        self.publish_btw_prompt(
-            &slot,
-            self.assembler.context_system(),
-            self.assembler.context_options().clone(),
-        );
-        self.publish_prepared_context(&slot);
+        self.sidecars.publish(&self.assembler, &self.history, &slot);
         self.queue.set_execution_mode(input.mode);
         Ok(())
     }
@@ -745,168 +585,27 @@ impl AgentLoop {
     }
 
     pub(super) fn task_host(&self) -> Result<WorkflowHostContext, String> {
-        let base = self.assembler.base();
-        let mut params = self.assembler.agent_params(
-            &self.assembler.effective_model_slot().load(),
-            &self.assembler.model_slot().load(),
-            smol::block_on(self.assembler.prompt_slots()),
-            ToolFilter::ceiling_from_config(&base.config, self.assembler.excluded_tools()),
-        );
-        if let Some(workspace) = &base.workspace_session {
-            let cwd = smol::block_on(caudra_agent::workspace_logical_cwd(workspace))?;
-            params.task_environment = params.task_environment.set("{cwd}", cwd);
-        }
-        let loaded_instructions = match &base.remote_project_context {
-            Some(context) => {
-                agent::load_remote_instructions(context, base.host_cwd.as_deref()).loaded
-            }
-            None if base.workspace_session.is_some() => {
-                return Err(TASK_CONTEXT_UNAVAILABLE.into());
-            }
-            None => agent::load_instructions(&params.task_environment.apply("{cwd}")).loaded,
-        };
-        Ok(WorkflowHostContext::from_agent_params(
-            &params,
-            HostExtras {
-                mcp: self.assembler.mcp().cloned(),
-                loaded_instructions,
-                answers: Some(Arc::clone(&self.answer_rx)),
-            },
-            Arc::new({
-                let model_slot = Arc::clone(self.assembler.effective_model_slot());
-                move || {
-                    let slot = model_slot.load();
-                    (Arc::clone(&slot.provider), Arc::new(slot.model.clone()))
-                }
-            }),
-            Arc::new({
-                let mode = self.assembler.shared_mode();
-                move || AgentMode::clone(&mode.load())
-            }),
-            Arc::clone(&base.subagent_cancels),
+        smol::block_on(task_host(
+            &self.assembler,
+            Some(Arc::clone(&self.answer_rx)),
+            slot_resolver(self.assembler.effective_model_slot()),
         ))
     }
 
     pub(super) fn learner_handle(&self) -> Arc<ArcSwapOption<LearnerHandle>> {
-        Arc::clone(&self.learner_handle)
+        self.sidecars.learner_handle()
     }
 
     pub(super) fn cache_warmer(&self) -> WarmerRef {
-        self.cache_warmer.downgrade()
+        self.sidecars.warmer_ref()
     }
 
-    pub(super) fn tools_preview_source(&self) -> ToolsPreviewSource {
-        let base = self.assembler.base();
-        ToolsPreviewSource {
-            registry: Arc::clone(&base.registry),
-            config: base.config.clone(),
-            profile_name: Arc::from(self.assembler.profile_name()),
-            profile: Arc::new(self.assembler.profile_tool_policy()),
-            profiles: Arc::clone(&base.prompt_profiles),
-            model_policy: Arc::clone(&base.model_policy),
-            workflows_available: self.assembler.workflows_available(),
-            background_available: base.background.is_some(),
-            mcp: self.assembler.mcp().cloned(),
-        }
+    pub(super) fn btw_prompt(&self) -> SharedBtwPrompt {
+        self.sidecars.prompt()
     }
 
-    /// One pump per memory: a change of directory that kept the memory keeps
-    /// its pump, and one that changed it replaces the pump.
-    fn restart_memory_pump(&mut self) {
-        let base = self.assembler.base();
-        let store = self
-            .assembler
-            .memory_store()
-            .filter(|_| base.config.summarize_memory);
-        if let (Some(pump), Some(store)) = (&self.memory_pump, store)
-            && Arc::ptr_eq(pump.store(), store)
-        {
-            return;
-        }
-        let chat: ModelResolver = Arc::new({
-            let model_slot = Arc::clone(self.assembler.model_slot());
-            move || {
-                let slot = model_slot.load();
-                (Arc::clone(&slot.provider), Arc::new(slot.model.clone()))
-            }
-        });
-        self.memory_pump = store.map(|store| {
-            Pump::start(
-                Arc::clone(store),
-                chat,
-                Arc::clone(&base.model_policy),
-                base.timeouts,
-                EventSender::new(self.agent_tx.clone(), MEMORY_EVENT_RUN_ID),
-                None,
-            )
-        });
-    }
-
-    /// One learner per project directory: a change of directory replaces it,
-    /// and drops a run in flight, which then advances nothing.
-    fn restart_learner(&mut self) {
-        self.learner = None;
-        self.learner_handle.store(None);
-        let base = self.assembler.base();
-        let local = base.workspace_session.is_none() && base.remote_project_context.is_none();
-        let Some(state) = base
-            .tool_output_store
-            .as_deref()
-            .map(ToolOutputStore::state_dir)
-            .filter(|state| !state.is_ephemeral())
-            .cloned()
-        else {
-            return;
-        };
-        if !base.config.continual_learning || base.session_id.is_none() || !local {
-            return;
-        }
-        let host = match self.task_host() {
-            Ok(host) => host,
-            Err(error) => {
-                warn!(%error, "continual learning unavailable without a task host");
-                return;
-            }
-        };
-        let learner = Learner::start(LearnerDeps {
-            state,
-            cwd: PathBuf::from(self.assembler.cwd()),
-            config_dir: caudra_storage::paths::config_dir().ok(),
-            host,
-            memory: self.assembler.memory_store().cloned(),
-            targets: base.config.learning_targets.clone(),
-            spend: Spend {
-                events: EventSender::new(self.agent_tx.clone(), LEARNING_EVENT_RUN_ID),
-                ledger: None,
-            },
-        });
-        self.learner_handle.store(Some(Arc::new(learner.handle())));
-        self.learner = Some(learner);
-    }
-
-    /// Captures the prefix of the live request as it was built, never a
-    /// rebuild of it: the route, system text, and tool array are the ones the
-    /// run bound, so a `/btw` continues the same cached prefix and agrees with
-    /// the environment reminder the transcript already carries for that model.
-    /// The tools are the ones the run sends, after it drops what it cannot
-    /// use, not the array it was handed.
-    fn publish_btw_prompt(&self, slot: &ModelSlot, system: &str, opts: RequestOptions) {
-        let mut tools = self.assembler.tools().clone();
-        self.assembler
-            .agent_params(slot, slot, ResolvedSlots::default(), ToolFilter::All)
-            .request_tools(&mut tools);
-        self.btw_prompt.store(Arc::new(BtwPrompt {
-            provider: Arc::clone(&slot.provider),
-            model: slot.model.clone(),
-            system: system.to_owned(),
-            tools,
-            opts,
-            profile: self.assembler.bound_profile().cloned(),
-        }));
-    }
-
-    fn publish_prepared_context(&self, slot: &ModelSlot) {
-        self.assembler.publish_prepared_context(&self.history, slot);
+    pub(super) fn tools_preview_source(&self) -> Arc<ToolsPreviewSource> {
+        self.sidecars.tools_preview()
     }
 
     fn set_cancel_trigger(&self, run_id: u64, trigger: CancelTrigger) {
@@ -933,9 +632,9 @@ pub(super) mod tests {
     use std::path::PathBuf;
     use std::slice::from_ref;
 
-    use caudra_agent::McpPromptRef;
     use caudra_agent::context::{ContextBuiltinState, ContextMcpStatus};
     use caudra_agent::mcp::stub_session;
+    use caudra_agent::template::Vars;
     use caudra_agent::tools::native::{self, plan};
     use caudra_agent::tools::profile_policy::{
         MODE_DISABLED, PLAN_REQUIRED, PROFILE_DISABLED, PROFILE_LOADING,
@@ -943,9 +642,12 @@ pub(super) mod tests {
     use caudra_agent::tools::report::REASON_CONFIG;
     use caudra_agent::tools::{AUTOMATION_TOOL_NAME, CODE_TOOL_NAME};
     use caudra_agent::tools::{ToolEffect, ToolSource};
+    use caudra_agent::{AgentMode, McpPromptRef};
     use caudra_config::ProfileToolExposure;
+    use caudra_config::ProfileToolPolicy;
     use caudra_config::{Feature, FeatureFlags};
     use caudra_providers::Message;
+    use caudra_providers::{Model, ThinkingConfig};
     use caudra_workspace::PlanRef;
     use serde_json::json;
     use test_case::test_case;
@@ -1010,17 +712,7 @@ pub(super) mod tests {
                 ToolEffect::Mutating,
             )
             .unwrap();
-        ToolsPreviewSource {
-            registry,
-            config,
-            profile_name: BUILTIN_PROFILE_NAME.into(),
-            profile: Arc::new(policy),
-            profiles: Arc::new(PromptProfileCatalog::default()),
-            model_policy: Arc::new(ModelPolicy::default()),
-            workflows_available: false,
-            background_available: false,
-            mcp: None,
-        }
+        ToolsPreviewSource::detached(registry, config, policy)
     }
 
     #[test_case(ProfileToolExposure::Eager, ContextBuiltinState::Declared; "eager")]

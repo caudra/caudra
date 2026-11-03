@@ -95,11 +95,10 @@ use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::code::CodeSession;
 use crate::code::resume::{self as interrupted_code, CodeResume};
 use crate::commits;
-use crate::context::MainPrefix;
-use crate::learning::runner::Spend as LearnerSpend;
-use crate::learning::{Learner, LearnerDeps};
+use crate::context::{ContextKey, ContextStore};
+use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
-use crate::memory::compactor::{Ledger, Pump};
+use crate::memory::compactor::Ledger;
 use crate::mentions;
 use crate::nudge::Nudge;
 use crate::peers::{PeerDescriptor, PeerHost};
@@ -112,16 +111,19 @@ use crate::restart::{
 };
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    ControlCapabilities, ControlError, ControlReply, GoalRequest, RemoteDirectoryChange,
-    RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl,
-    TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
-    WorkflowFuture, WorkspaceRebindTarget,
+    ControlCapabilities, ControlError, ControlReply, GoalRequest, LearnerControl,
+    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
+    SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
+    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
     TurnWiring, run_inputs, spawn_mcp_oauth, tool_names,
 };
-use crate::session::{Compaction, LiveSettings, Selection, compact_between_runs};
+use crate::session::{
+    Compaction, LiveSettings, PrefixPublisher, Selection, SessionSidecars, SidecarDeps,
+    ToolsPreviewSource, compact_between_runs,
+};
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
@@ -129,8 +131,7 @@ use crate::tools::{
     FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolFilter, ToolRegistry,
 };
 use crate::types::{
-    AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, HOST_EVENT_RUN_ID,
-    LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, TodoItem,
+    AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, HOST_EVENT_RUN_ID, TodoItem,
 };
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime, WorkspaceRebind};
 use crate::{
@@ -2018,6 +2019,11 @@ pub struct InteractiveHandle {
     pub model_route: Option<InteractiveModelRoute>,
     /// Stopped by a model change, which leaves the warmed prefix behind.
     cache_warmer: WarmerRef,
+    /// What `RunLearner` asks for a run through, while a learner runs.
+    learner: Arc<ArcSwapOption<LearnerHandle>>,
+    /// The context gauge's snapshots of the session and its tasks.
+    context: ContextStore,
+    tools_preview: Arc<ToolsPreviewSource>,
     pub session_id: SessionRef,
     pub session_lease: Arc<SessionLease>,
     /// Where the session's database lives, for the host's own reads of it.
@@ -3382,8 +3388,15 @@ impl InteractiveHandle {
                 );
             }
             SessionCommand::ReloadSettings { settings, reply } => {
+                self.cache_warmer.set_mode(settings.config.cache_warming);
                 self.settings.publish(*settings);
                 reply.send(Ok(()));
+            }
+            SessionCommand::RunLearner { reply } => {
+                reply.send(Ok(self
+                    .learner
+                    .load_full()
+                    .is_some_and(|learner| learner.run_now())));
             }
             SessionCommand::Compact { reply } => {
                 reply.send(
@@ -3417,7 +3430,6 @@ impl InteractiveHandle {
             | SessionCommand::Fork { .. }
             | SessionCommand::Aside(_)
             | SessionCommand::Queue(_)
-            | SessionCommand::RunLearner { .. }
             | SessionCommand::Conversation { .. }
             | SessionCommand::SwitchConversation { .. }
             | SessionCommand::CancelRun { .. }
@@ -3432,7 +3444,6 @@ impl InteractiveHandle {
             UnsupportedControl::CancelRun
             | UnsupportedControl::RetryNow
             | UnsupportedControl::LiveSwitch
-            | UnsupportedControl::Learner
             | UnsupportedControl::Queue
             | UnsupportedControl::TaskAttachments
             | UnsupportedControl::GoalAdmission
@@ -3459,6 +3470,7 @@ impl InteractiveHandle {
             | UnsupportedControl::CancelAll
             | UnsupportedControl::CancelSubagent
             | UnsupportedControl::CacheWarming
+            | UnsupportedControl::Learner
             | UnsupportedControl::TaskGuidance
             | UnsupportedControl::GoalState => true,
         };
@@ -3494,6 +3506,13 @@ impl InteractiveHandle {
             model_tx: flume::unbounded().0,
             model_route: None,
             cache_warmer: WarmerRef::default(),
+            learner: Arc::default(),
+            context: ContextStore::new(),
+            tools_preview: Arc::new(ToolsPreviewSource::detached(
+                Arc::default(),
+                AgentConfig::default(),
+                Default::default(),
+            )),
             session_id: SessionRef::from(session_lease.id()),
             session_lease,
             state_dir,
@@ -3515,6 +3534,22 @@ impl InteractiveHandle {
             task: smol::spawn(async {}),
         }
     }
+
+    /// The session's learner, while one runs.
+    pub fn learner(&self) -> Option<Arc<LearnerHandle>> {
+        self.learner.load_full()
+    }
+
+    /// Where the session's context snapshots are published, its own under
+    /// [`ContextKey::Main`].
+    pub fn context_store(&self) -> &ContextStore {
+        &self.context
+    }
+
+    pub fn tools_preview(&self) -> &Arc<ToolsPreviewSource> {
+        &self.tools_preview
+    }
+
     pub fn remote_cwd(&self) -> Option<String> {
         self.remote_workspace
             .as_ref()
@@ -4064,15 +4099,6 @@ async fn spawn_prepared_session(
             ))
     });
 
-    let cache_warmer = CacheWarmer::new(
-        params.config.cache_warming,
-        WarmerContext {
-            session_id: session_id.to_string(),
-            subagent: None,
-            cwd: vars.apply("{cwd}").into_owned(),
-        },
-    );
-    let warmer_ref = cache_warmer.downgrade();
     let session_lease = Arc::clone(&params.session_lease);
     let subagent_history = store.subagent_history.clone();
     let goal = store.goal.clone();
@@ -4213,6 +4239,7 @@ async fn spawn_prepared_session(
     let store_cwd = store.session.cwd.clone();
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
+    let context = ContextStore::new();
 
     let active_prompt_profile_name: Arc<str> = Arc::from(
         params
@@ -4241,7 +4268,7 @@ async fn spawn_prepared_session(
         task_environment: vars.clone(),
         root_tool_use_id: None,
         mailbox: Some(SessionMailbox::register(session_id)),
-        context_publisher: None,
+        context_publisher: Some(context.publisher(ContextKey::Main)),
         timeouts: params.timeouts,
         file_tracker: FileReadTracker::fresh(),
         path_locks: PathLocks::fresh(),
@@ -4270,12 +4297,13 @@ async fn spawn_prepared_session(
         task_id: None,
     };
     let settings = LiveSettings::default();
-    let main_prefix = MainPrefix::default();
     let model_slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
         model: model.clone(),
         provider: Arc::clone(&provider),
         home: None,
     }));
+    let prefix = PrefixPublisher::new(&model_slot.load(), base.cache_key.clone());
+    let main_prefix = prefix.main();
     let mut assembler = TurnAssembler::new(TurnSession {
         base,
         cwd: SessionCwd::Pinned,
@@ -4293,7 +4321,7 @@ async fn spawn_prepared_session(
         local_tools: Arc::clone(&params.local_tools),
         main_prefix: Some(Arc::clone(&main_prefix)),
         workflows_available,
-        prefix_hook: None,
+        prefix_hook: Some(prefix.hook()),
     });
     assembler
         .initialize(&mut history)
@@ -4309,22 +4337,6 @@ async fn spawn_prepared_session(
         })
         .detach();
     }
-    let memory_pump = assembler
-        .memory_store()
-        .filter(|_| params.config.summarize_memory)
-        .map(|memory_store| {
-            Pump::start(
-                Arc::clone(memory_store),
-                live_resolver(),
-                Arc::clone(&params.model_policy),
-                params.timeouts,
-                EventSender::new(agent_tx.clone(), MEMORY_EVENT_RUN_ID),
-                Some(Ledger {
-                    state: state_dir.clone(),
-                    cwd: store_cwd.clone(),
-                }),
-            )
-        });
 
     let mut runtime = match params.workflow_mode.take() {
         Some(mode) => {
@@ -4450,41 +4462,29 @@ async fn spawn_prepared_session(
         host_events.clone(),
         Ledger {
             state: state_dir.clone(),
-            cwd: store_cwd.clone(),
+            cwd: store_cwd,
         },
     );
     let subagent_cancels = Arc::clone(&assembler.base().subagent_cancels);
-    let learner = (params.config.continual_learning
-        && params.workspace_session.is_none()
-        && params.remote_project_context.is_none()
-        && !state_dir.is_ephemeral())
-    .then(|| {
-        Learner::start(LearnerDeps {
-            state: state_dir.clone(),
-            cwd: params.initial_wd.clone(),
-            config_dir: caudra_storage::paths::config_dir().ok(),
-            host: WorkflowHostContext::from_agent_params(
-                assembler.base(),
-                HostExtras {
-                    mcp: None,
-                    loaded_instructions: assembler.loaded_instructions().clone(),
-                    answers: None,
-                },
-                live_resolver(),
-                Arc::new(|| AgentMode::Build),
-                Arc::new(CancelMap::new()),
-            ),
-            memory: assembler.memory_store().cloned(),
-            targets: params.config.learning_targets.clone(),
-            spend: LearnerSpend {
-                events: EventSender::new(agent_tx.clone(), LEARNING_EVENT_RUN_ID),
-                ledger: Some(Ledger {
-                    state: state_dir.clone(),
-                    cwd: store_cwd,
-                }),
-            },
-        })
-    });
+    let mut sidecars = SessionSidecars::new(
+        SidecarDeps {
+            events: agent_tx.clone().into(),
+            chat: live_resolver(),
+            tasks: live_resolver(),
+            prefix,
+            context: context.clone(),
+        },
+        &assembler,
+    );
+    sidecars.on_relocated(&assembler).await;
+    sidecars.publish(
+        &assembler,
+        &history,
+        &assembler.effective_model_slot().load_full(),
+    );
+    let warmer_ref = sidecars.warmer_ref();
+    let learner = sidecars.learner_handle();
+    let tools_preview = sidecars.tools_preview();
 
     let saved_run = SavedRun::default();
     let autopilot_check = autopilot.clone().map(|autopilot| AutopilotCheck {
@@ -4928,6 +4928,7 @@ async fn spawn_prepared_session(
                         };
                         let (cancel, _active_run, cancel_task) =
                             arm_run_cancel(&mode_route, &cancel_rx);
+                        let cache_warmer = sidecars.cache_warmer();
                         let compacted = compact_between_runs(
                             &mut assembler,
                             &mut history,
@@ -4966,6 +4967,7 @@ async fn spawn_prepared_session(
                                 continue;
                             }
                         };
+                        sidecars.after_compaction(&assembler, &history);
                         if let Some(store) = &mut *store.lock().await
                             && let Err(error) = saved_run.record(compaction_run, || {
                                 store.record_turn(
@@ -5374,16 +5376,14 @@ async fn spawn_prepared_session(
                     cancel: cancel.clone(),
                     goal: goal.clone(),
                     code: code.clone(),
-                    cache_warmer: cache_warmer.clone(),
+                    cache_warmer: sidecars.cache_warmer(),
                     autopilot: autopilot.clone(),
                     retry_now: None,
                     live: None,
                     peer_checkpoint: false,
                 };
 
-                if let Some(learner) = &learner {
-                    learner.hold();
-                }
+                sidecars.before_turn(&assembler, &turn).await;
                 let mut agent = assembler.build_agent(&mut history, turn, wiring);
                 let result = run_inputs(&mut agent, vec![input], RunKind::Queued).await;
                 let route = agent.conversation_route();
@@ -5391,12 +5391,7 @@ async fn spawn_prepared_session(
                 adopt_conversation_route(&assembler, &live_model, route);
                 assembler.finish_turn();
                 cancel_task.cancel().await;
-                if let Some(pump) = &memory_pump {
-                    pump.nudge();
-                }
-                if let Some(learner) = &learner {
-                    learner.nudge();
-                }
+                sidecars.after_turn(&assembler);
 
                 if cancel.is_cancelled() || !matches!(result, Ok(DoneReason::EndTurn)) {
                     mode_route.control_epoch.fetch_add(1, Ordering::AcqRel);
@@ -5492,10 +5487,9 @@ async fn spawn_prepared_session(
                 runtime.shutdown().await;
             }
             drop(assembler);
-            drop(memory_pump);
-            drop(learner);
-            // Holds a sender for its last episode, which it emits on drop.
-            drop(cache_warmer);
+            // Its warmer holds a sender for its last episode, which it emits
+            // on drop.
+            drop(sidecars);
             drop(agent_tx);
             event_forwarder.await;
             if let Some(store) = &mut *store.lock().await {
@@ -5531,6 +5525,9 @@ async fn spawn_prepared_session(
         model_tx,
         model_route,
         cache_warmer: warmer_ref,
+        learner,
+        context,
+        tools_preview,
         session_id: session_ref,
         session_lease,
         state_dir,
@@ -5744,6 +5741,7 @@ mod tests {
     use caudra_automation::snapshot::{ArmOrigin, FiringStatus, FiringSummary, WaitReason};
     #[cfg(unix)]
     use caudra_config::CODE_TOOL_NAME;
+    use caudra_config::CacheWarmingMode;
     use caudra_config::decisions::FeatureMode;
     use caudra_providers::{
         AgentError, HistoryItemKind, ModelPricing, ProviderEvent, RequestOptions,
@@ -5783,13 +5781,14 @@ mod tests {
         RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptReply, ScriptRun,
         ScriptRunner, install,
     };
+    use crate::context::ContextReadiness;
     use crate::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
+    use crate::learning::LearnerStep;
     use crate::permissions::{
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::remote_project_context::tests::AssetService;
-    #[cfg(unix)]
     use crate::session::control::SessionSettings;
     use crate::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LiveCommand,
@@ -6275,18 +6274,60 @@ mod tests {
         assert!(cancel.is_empty());
     }
 
-    #[test]
-    fn session_control_reports_the_unexposed_learner_handle() {
+    #[test_case(false; "learning_off")]
+    #[test_case(true; "learner_running")]
+    fn session_control_asks_the_learner_for_a_run(running: bool) {
         let (_temp, handle, _cancel) = control_handle();
+        let (learner, probe) = LearnerHandle::detached(CONTROL_LABEL);
+        if running {
+            handle.learner.store(Some(Arc::new(learner)));
+        }
         let (reply, response) = ControlReply::channel();
         let control: &dyn SessionControl = &handle;
+        assert!(
+            control
+                .capabilities()
+                .supports(&UnsupportedControl::Learner)
+        );
         control
             .request(SessionCommand::RunLearner { reply }.into())
             .unwrap();
-        assert!(matches!(
-            response.try_recv(),
-            Ok(Err(ControlError::Unsupported(UnsupportedControl::Learner)))
-        ));
+        assert!(matches!(response.try_recv(), Ok(Ok(ran)) if ran == running));
+        assert_eq!(probe.asked_to_run_now(), running);
+    }
+
+    #[test_case(false; "mode_command")]
+    #[test_case(true; "reloaded_settings")]
+    fn cache_warming_mode_changes_reach_the_session_warmer(reload: bool) {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let warmer = CacheWarmer::new(CacheWarmingMode::Off, WarmerContext::default());
+        handle.cache_warmer = warmer.downgrade();
+        if reload {
+            let (reply, response) = ControlReply::channel();
+            let settings = SessionSettings {
+                config: AgentConfig {
+                    cache_warming: CacheWarmingMode::Idle,
+                    ..AgentConfig::default()
+                },
+                prompt_profiles: Arc::default(),
+                mcp: None,
+            };
+            handle
+                .request(
+                    SessionCommand::ReloadSettings {
+                        settings: Box::new(settings),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            await_control(response).unwrap();
+        } else {
+            handle
+                .run_command(AgentCommand::CacheWarming(CacheWarmingMode::Idle))
+                .unwrap();
+        }
+        assert!(warmer.sends());
     }
 
     #[test]
@@ -7802,6 +7843,9 @@ return { report: first.output };
     const TITLE_NEVER_ARRIVED: &str = "the title never arrived";
     const SESSION_NEVER_STOPPED: &str = "the session never stopped";
     const USER_TITLE: &str = "Renaming foo across the tree";
+    const LEARNER_MISSING: &str = "a stored local session runs a learner";
+    const LEARNER_NEVER_FINISHED: &str = "the learner run never finished";
+    const CONTEXT_UNPUBLISHED: &str = "the session published no context snapshot";
 
     /// Answers every request with `ANSWER`, or parks forever once built to
     /// hang. Each request's messages are kept, and `started` fires per
@@ -8229,6 +8273,72 @@ return { report: first.output };
                     assert!(Arc::ptr_eq(&observed.envelope, &event.envelope));
                     if matches!(event.envelope.event, AgentEvent::Done { .. }) {
                         break;
+                    }
+                }
+            })
+            .await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn interactive_session_publishes_its_context_at_init_and_after_a_turn() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let latest = || {
+                handle
+                    .context_store()
+                    .latest(&ContextKey::Main)
+                    .expect(CONTEXT_UNPUBLISHED)
+            };
+            let initial = latest();
+            assert_eq!(initial.readiness, ContextReadiness::PreparedNextRequest);
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            assert!(latest().usage.messages > initial.usage.messages);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn interactive_session_previews_its_own_tools() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let preview = handle.tools_preview();
+            assert!(Arc::ptr_eq(&preview.registry, &session.registry));
+            assert_eq!(
+                preview.profile_name(),
+                crate::prompt::profile::BUILTIN_PROFILE_NAME
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn run_learner_reaches_a_learner_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            assert!(handle.learner().is_some(), "{LEARNER_MISSING}");
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(SessionCommand::RunLearner { reply }.into())
+                .unwrap();
+            assert!(
+                within(NO_CONTROL_REPLY, response.recv_async())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+            within(LEARNER_NEVER_FINISHED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::LearnerActivity(activity) = &envelope.event
+                        && matches!(activity.step, LearnerStep::Finished { .. })
+                    {
+                        return;
                     }
                 }
             })
@@ -9456,6 +9566,36 @@ return { report: first.output };
             ] {
                 assert!(texts.iter().any(|text| text == notice), "{NOTICE_MISSING}");
             }
+        });
+    }
+
+    #[test]
+    fn a_compaction_republishes_the_aside_prefix_and_the_context_snapshot() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let aside = handle.aside.as_ref().unwrap();
+            let context = || {
+                handle
+                    .context_store()
+                    .latest(&ContextKey::Main)
+                    .expect(CONTEXT_UNPUBLISHED)
+            };
+            let (prefix_before, context_before) = (aside.prefix().unwrap(), context());
+
+            handle.compact_tx.send(()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let (prefix_after, context_after) = (aside.prefix().unwrap(), context());
+            shutdown_interactive(handle).await;
+
+            assert!(!Arc::ptr_eq(&prefix_before, &prefix_after));
+            assert!(!Arc::ptr_eq(&context_before, &context_after));
+            assert_eq!(
+                context_after.readiness,
+                ContextReadiness::PreparedNextRequest
+            );
         });
     }
 

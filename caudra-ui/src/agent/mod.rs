@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::automation::workflows::Workflows;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
-use caudra_agent::context::{ContextKey, ContextStore, RequestPrefix};
+use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
@@ -57,9 +57,7 @@ use jiff::Timestamp;
 
 use self::cancel_map::new_run_cancel_map;
 use caudra_agent::session::{EnvelopeSender, NativeSubscription, SessionEvents, SessionSnapshot};
-use caudra_providers::provider::Provider;
-use caudra_providers::{CacheKey, HistoryItem, Message, Model, RequestOptions, project_messages};
-use serde_json::Value;
+use caudra_providers::{CacheKey, HistoryItem, Message, project_messages};
 use tracing::{info, warn};
 
 use crate::app::App;
@@ -69,7 +67,6 @@ use crate::app::file_revert::RecorderSlot;
 use crate::off_loop::LetGoOffLoop;
 
 use self::agent_loop::AgentLoop;
-pub(crate) use self::agent_loop::ToolsPreviewSource;
 #[cfg(test)]
 pub(crate) use self::agent_loop::tests::tools_preview_source;
 use self::automation::{AutomationSession, AutomationSpawn};
@@ -77,9 +74,10 @@ use self::command_router::spawn_command_router;
 pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
 pub(crate) use self::workflow::SharedMode;
 use self::workflow::{WorkflowSession, WorkflowSpawn, answer_channel};
-use caudra_agent::session::LiveSettings;
 pub(crate) use caudra_agent::session::control::SessionSettings as Settings;
 pub(crate) use caudra_agent::session::turn::ModelSlot;
+pub(crate) use caudra_agent::session::{BtwPrompt, SharedBtwPrompt, ToolsPreviewSource};
+use caudra_agent::session::{LiveSettings, PrefixPublisher};
 
 const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const BACKGROUND_TRANSITION_BUSY: &str =
@@ -129,59 +127,6 @@ pub(crate) async fn task_context(
     }
     host.tool_context(cancel, events, call_id).await
 }
-
-/// The prefix of the last live request and the route that sent it, captured
-/// where the run builds it and published as one unit so a model switch cannot
-/// pair a new provider with stale tools or system text.
-pub(crate) struct BtwPrompt {
-    pub(crate) provider: Arc<dyn Provider>,
-    pub(crate) model: Model,
-    pub(crate) system: String,
-    pub(crate) tools: Value,
-    pub(crate) opts: RequestOptions,
-    /// The profile `system` was built from. An edit on disk moves past it, and
-    /// `system` keeps it until the prompt is rebuilt.
-    pub(crate) profile: Option<Arc<SystemPromptProfile>>,
-}
-
-impl BtwPrompt {
-    /// Whether `current`, the profile as the session holds it now, builds
-    /// another prompt than the one `system` was built from.
-    pub(crate) fn outdated_by(&self, current: Option<&SystemPromptProfile>) -> bool {
-        match (self.profile.as_deref(), current) {
-            (Some(bound), Some(current)) => !bound.same_prompt(current),
-            (bound, current) => bound.is_some() != current.is_some(),
-        }
-    }
-
-    /// The prefix an aside over the main conversation continues, read from
-    /// `cache_key`'s cache.
-    pub(crate) fn prefix(&self, cache_key: CacheKey) -> RequestPrefix {
-        RequestPrefix {
-            provider: Arc::clone(&self.provider),
-            model: self.model.clone(),
-            system: self.system.clone(),
-            tools: self.tools.clone(),
-            opts: self.opts.clone(),
-            cache_key: Some(cache_key),
-        }
-    }
-}
-
-impl From<&RequestPrefix> for BtwPrompt {
-    fn from(prefix: &RequestPrefix) -> Self {
-        Self {
-            provider: Arc::clone(&prefix.provider),
-            model: prefix.model.clone(),
-            system: prefix.system.clone(),
-            tools: prefix.tools.clone(),
-            opts: prefix.opts.clone(),
-            profile: None,
-        }
-    }
-}
-
-pub(crate) type SharedBtwPrompt = Arc<ArcSwap<BtwPrompt>>;
 
 /// Input channels (`run_control`, `queue`) are per-agent, so an old
 /// loop can never steal new input. The output channel (`agent_tx`/`agent_rx`)
@@ -922,17 +867,11 @@ fn spawn_agent_internal(
         rewrite_generation,
         ..HistorySnapshot::new(initial_history.clone())
     }));
-    let initial_model = effective_model_slot.load();
-    let btw_prompt: SharedBtwPrompt = Arc::new(ArcSwap::from_pointee(BtwPrompt {
-        provider: Arc::clone(&initial_model.provider),
-        model: initial_model.model.clone(),
-        system: String::new(),
-        tools: Value::Null,
-        opts: RequestOptions::default(),
-        profile: None,
-    }));
+    let prefix = PrefixPublisher::new(
+        &effective_model_slot.load(),
+        session_id.as_ref().map(CacheKey::session),
+    );
     let context_store = ContextStore::new();
-    let context_publisher = context_store.publisher(ContextKey::Main);
     let (init_trigger, init_cancel) = CancelToken::new();
     let cancel_map = Arc::new(new_run_cancel_map(0, init_trigger));
     let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
@@ -970,7 +909,7 @@ fn spawn_agent_internal(
                         subagent_history: &subagent_history,
                         prompt_profiles: &prompt_profiles,
                         task_prompt_profile_name: Arc::clone(&task_prompt_profile_name),
-                        context_publisher: context_publisher.clone(),
+                        context_publisher: context_store.publisher(ContextKey::Main),
                         answer: Arc::clone(&answers),
                         events: agent_tx.clone(),
                         path_locks: Arc::clone(&path_locks),
@@ -996,8 +935,8 @@ fn spawn_agent_internal(
         archived_history,
         todos,
         Arc::clone(&shared_history),
-        Arc::clone(&btw_prompt),
-        context_publisher,
+        prefix,
+        context_store.clone(),
         mcp_handle.clone(),
         Arc::clone(permissions),
         agent_tx.clone(),
@@ -1035,7 +974,8 @@ fn spawn_agent_internal(
         control.retry_now.clone(),
         agent_loop.cache_warmer(),
     );
-    let tools_preview_source = Arc::new(agent_loop.tools_preview_source());
+    let btw_prompt = agent_loop.btw_prompt();
+    let tools_preview_source = agent_loop.tools_preview_source();
     let learner = agent_loop.learner_handle();
     let task_host = agent_loop
         .task_host()
@@ -1291,7 +1231,8 @@ mod tests {
     use caudra_automation::request::{AutomationRequest, AutomationResponse};
     use caudra_automation::snapshot::{ActionRow, ActionStatus, AutomationState};
     use caudra_config::{Feature, FeatureFlags, PermissionsConfig};
-    use caudra_providers::provider::BoxFuture;
+    use caudra_providers::Model;
+    use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, ModelInfo, ProviderEvent, RequestOptions, Role,
         StopReason, StreamResponse,
@@ -1300,6 +1241,7 @@ mod tests {
     use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
     use caudra_workspace::PlanRef;
     use futures_lite::future;
+    use serde_json::Value;
     use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1907,6 +1849,23 @@ mod tests {
                 .conversation
                 .contains(CONFIGURATION_RESTORED_PROMPT.trim())
         );
+        smol::block_on(handles.into_task().cancel());
+    }
+
+    #[test]
+    fn the_shared_sidecars_publish_the_prefix_a_turn_sends() {
+        let (requests, received) = flume::unbounded();
+        let (handles, _model_slot, _permissions) = spawn_with_provider(
+            Arc::new(PrefixRecorder(requests)),
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        let sent = ask(&handles, &received, FIRST_RUN);
+        let published = handles.btw_prompt.load_full();
+        assert_eq!(published.system, sent.system);
+        assert_eq!(published.tools.to_string(), sent.tools);
         smol::block_on(handles.into_task().cancel());
     }
 

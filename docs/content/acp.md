@@ -128,7 +128,7 @@ A side question asks about a session's conversation without adding to it, as `/b
 
 Every connection attached to the session gets `_caudra/btw/update` with `sessionId`, `asideId`, and one step of the answer: `{"type": "text", "text"}`, `{"type": "thinking", "text"}`, or `{"type": "tool", "toolCallId", "tool", "status", "summary"}`, where `status` is `running`, `completed`, or `failed`. The answer ends with `_caudra/btw/ended`, which carries `outcome` (`answered`, `cancelled`, or `failed`), the `answer` text when answered, and the `error` when failed. A tool call that needs approval asks through `session/request_permission`, as a turn's calls do. The session's usage counts the side question's requests.
 
-One side question runs at a time per session, and a second fails with `invalid_request`. A side question reuses the request settings of the session's last request, so one asked before the session has sent a request in this process fails with `invalid_request` and asks you to send a prompt first. An empty question, or one over 64 KiB, fails with `invalid_params`.
+One side question runs at a time per session, and a second fails with `invalid_request`. A side question reuses the request settings the session bound last. The session binds them when it opens, so a side question works before the first prompt. An empty question, or one over 64 KiB, fails with `invalid_params`.
 
 ### Changed files (experimental)
 

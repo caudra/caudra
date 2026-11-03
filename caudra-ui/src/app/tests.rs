@@ -15870,8 +15870,14 @@ fn repair_accounting_persists_once_without_changing_context(subagent: bool, stal
     assert_eq!(rows[0].cost, GOAL_COST);
 }
 
-#[test]
-fn decision_spend_counts_for_the_session_without_a_second_ledger_row() {
+/// Decisions, memory summaries and the learner write their own ledger rows,
+/// so the event they also send counts for the session and nothing more.
+#[test_case(LedgerPurpose::Decision; "decision")]
+#[test_case(LedgerPurpose::Memory; "memory")]
+#[test_case(LedgerPurpose::Learning; "learning")]
+fn spend_ledgered_at_source_counts_for_the_session_without_a_second_ledger_row(
+    purpose: LedgerPurpose,
+) {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     let usage = TokenUsage {
         input: GOAL_INPUT,
@@ -15883,7 +15889,7 @@ fn decision_spend_counts_for_the_session_without_a_second_ledger_row() {
         billing: Billing::Api,
         provider: OTHER_PROVIDER.into(),
         model: LEDGER_MODEL.into(),
-        purpose: LedgerPurpose::Decision,
+        purpose,
         account: None,
     }));
     assert_eq!(app.state.cost, Some(GOAL_COST));
