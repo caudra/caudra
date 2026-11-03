@@ -194,6 +194,15 @@ pub fn load_stored_session(
     StoredSession::load(id, storage)
 }
 
+/// [`load_stored_session`] keeping the cursor the load produced, as
+/// [`open_stored_session_with_cursor`] does for an open.
+pub fn load_stored_session_with_cursor(
+    id: CaudraId,
+    storage: &StateDir,
+) -> Result<(StoredSession, SessionCursor), SessionError> {
+    read_stored_session_with_cursor(id, storage, &|_| {}, false)
+}
+
 /// The same open, keeping the cursor the load produced. A caller that will
 /// write the session back should hand this to its writer: without it the first
 /// save has no cursor to diff against and rewrites every payload.

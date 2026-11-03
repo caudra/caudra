@@ -1950,14 +1950,10 @@ mod tests {
             None,
             None,
         );
-        test.session()
-            .headless()
-            .saved_run
-            .record(REPLAY_RUN, || {
-                stored.replace_messages(history_items(&[Message::user(WAITING_TEXT.to_owned())]));
-                stored.save(&state_dir())
-            })
-            .unwrap();
+        let storing = test.session().headless().saved_run.begin();
+        stored.replace_messages(history_items(&[Message::user(WAITING_TEXT.to_owned())]));
+        stored.save(&state_dir()).unwrap();
+        storing.stored(REPLAY_RUN);
         drop(reading);
         test.settle_next();
         let carried: Vec<_> = test.frames.drain().map(|frame| frame.message()).collect();

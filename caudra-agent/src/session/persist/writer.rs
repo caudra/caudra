@@ -86,6 +86,15 @@ type PendingUsage = Arc<Mutex<Vec<QueuedUsage>>>;
 /// row references is on disk first.
 type PendingRows<R> = Arc<Mutex<Vec<QueuedRow<R>>>>;
 type PendingWarming = Arc<Mutex<Vec<WarmingWrite>>>;
+/// Waiters for the next whole pass, rows included.
+type PendingPasses = Arc<Mutex<Vec<SaveCallback>>>;
+/// The pass the writer holds before, and what releases it.
+#[cfg(any(test, feature = "test-support"))]
+type Gate = Arc<Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>>;
+
+/// Every state directory's writer this process shares, so one thread and one
+/// connection serve all of its sessions there.
+static SHARED_WRITERS: Mutex<Vec<(StateDir, Weak<SessionWriter>)>> = Mutex::new(Vec::new());
 
 type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
 type SaveCallback = flume::Sender<Result<(), SessionError>>;
@@ -224,6 +233,7 @@ pub struct SessionWriter {
     engine_decisions: PendingRows<StoredEngineDecision>,
     account_switches: PendingRows<StoredAccountSwitch>,
     warming: PendingWarming,
+    passes: PendingPasses,
     /// Where tool activity and calibrations are held for their deferred write.
     dir: StateDir,
     done_rx: flume::Receiver<Result<(), SessionError>>,
@@ -232,6 +242,15 @@ pub struct SessionWriter {
     permission_mutations: flume::Sender<PermissionWrite>,
     #[cfg(any(test, feature = "test-support"))]
     failing_save_sync: Mutex<Option<SessionError>>,
+    #[cfg(any(test, feature = "test-support"))]
+    gate: Gate,
+}
+
+/// Holds the writer before its next pass until dropped.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the writer resumes as soon as this drops"]
+pub struct WriterPause {
+    _release: flume::Sender<()>,
 }
 
 impl SessionWriter {
@@ -254,6 +273,12 @@ impl SessionWriter {
         let writer_account_switches = Arc::clone(&account_switches);
         let warming: PendingWarming = Arc::default();
         let writer_warming = Arc::clone(&warming);
+        let passes: PendingPasses = Arc::default();
+        let writer_passes = Arc::clone(&passes);
+        #[cfg(any(test, feature = "test-support"))]
+        let gate: Gate = Arc::default();
+        #[cfg(any(test, feature = "test-support"))]
+        let writer_gate = Arc::clone(&gate);
         let (wake, wake_rx) = flume::bounded::<()>(1);
         let wake = Arc::new(wake);
         let (done_tx, done_rx) = flume::bounded(1);
@@ -278,6 +303,7 @@ impl SessionWriter {
                     engine_decisions: writer_engine_decisions,
                     account_switches: writer_account_switches,
                     warming: writer_warming,
+                    passes: writer_passes,
                     warm_ledger: None,
                     deleted_sessions: HashMap::new(),
                     failing: HashSet::new(),
@@ -291,6 +317,8 @@ impl SessionWriter {
                     permission_mutations: permission_mutations_rx,
                 };
                 while wake_rx.recv().is_ok() {
+                    #[cfg(any(test, feature = "test-support"))]
+                    hold_at_gate(&writer_gate);
                     writer.drain(&writer_pending, &writer_workspace_tabs, &writer_usage);
                 }
                 let result = writer.finish(&writer_pending, &writer_workspace_tabs, &writer_usage);
@@ -310,6 +338,7 @@ impl SessionWriter {
             engine_decisions,
             account_switches,
             warming,
+            passes,
             dir,
             done_rx,
             thread,
@@ -317,7 +346,43 @@ impl SessionWriter {
             permission_mutations,
             #[cfg(any(test, feature = "test-support"))]
             failing_save_sync: Mutex::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            gate,
         }
+    }
+
+    /// The writer every session in `dir` this process opens shares. Nobody
+    /// listens for its warnings, so it logs them; it stops once the last
+    /// session holding it lets go.
+    pub fn shared(dir: &StateDir) -> Arc<Self> {
+        let mut writers = SHARED_WRITERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        writers.retain(|(_, writer)| writer.strong_count() > 0);
+        if let Some(writer) = writers
+            .iter()
+            .find(|(shared, _)| shared == dir)
+            .and_then(|(_, writer)| writer.upgrade())
+        {
+            return writer;
+        }
+        let writer = Arc::new(Self::new(dir.clone(), flume::unbounded().0));
+        writers.push((dir.clone(), Arc::downgrade(&writer)));
+        writer
+    }
+
+    /// Holds the writer before its next pass, so what is queued meanwhile
+    /// waits, until the returned guard drops.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause(&self) -> WriterPause {
+        let (entered, on_entered) = flume::bounded(1);
+        let (release, held) = flume::bounded(0);
+        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some((entered, held));
+        let _ = self.wake.try_send(());
+        on_entered
+            .recv()
+            .expect("the storage writer stopped before it could be paused");
+        WriterPause { _release: release }
     }
 
     /// Makes the next `save_sync` fail with `error` without touching storage,
@@ -519,6 +584,23 @@ impl SessionWriter {
         done_rx
     }
 
+    /// Answers once a whole pass that starts after this call is done: every
+    /// snapshot and row queued before it is on disk, or was refused with a
+    /// warning as rows are.
+    pub fn flushed(&self) -> SaveAcknowledgment {
+        let (done, ack) = flume::bounded(1);
+        self.passes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(done);
+        if let Err(flume::TrySendError::Disconnected(())) = self.wake.try_send(()) {
+            for done in mem::take(&mut *self.passes.lock().unwrap_or_else(|e| e.into_inner())) {
+                let _ = done.send(Err(writer_gone()));
+            }
+        }
+        ack
+    }
+
     pub fn submit_permission_mutation(
         &self,
         prepared: PreparedPermissionMutation,
@@ -598,6 +680,31 @@ impl SessionWriter {
             .map_err(writer_wait_error)?;
         self.thread.join().map_err(|_| writer_gone())?;
         result
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn hold_at_gate(gate: &Gate) {
+    let held = gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((entered, released)) = held {
+        let _ = entered.send(());
+        let _ = released.recv();
+    }
+}
+
+/// Waits for what a save's commit reports without blocking the executor.
+pub async fn acknowledged(ack: SaveAcknowledgment) -> Result<(), SessionError> {
+    ack.recv_async()
+        .await
+        .unwrap_or_else(|_| Err(writer_gone()))
+}
+
+/// What a save's commit reported, or `None` while it is still on its way.
+pub fn answered(ack: &SaveAcknowledgment) -> Option<Result<(), SessionError>> {
+    match ack.try_recv() {
+        Ok(result) => Some(result),
+        Err(flume::TryRecvError::Empty) => None,
+        Err(flume::TryRecvError::Disconnected) => Some(Err(writer_gone())),
     }
 }
 
@@ -690,6 +797,7 @@ struct Writer {
     engine_decisions: PendingRows<StoredEngineDecision>,
     account_switches: PendingRows<StoredAccountSwitch>,
     warming: PendingWarming,
+    passes: PendingPasses,
     warm_ledger: Option<CacheWarmLedger>,
     /// Explicit recreation capability retained only by the writer that
     /// completed an ordered delete; ordinary stale saves cannot cross tombstones.
@@ -710,6 +818,14 @@ struct Writer {
 }
 
 impl Writer {
+    /// Tells whoever listens, or the log when nobody does, as for a writer
+    /// shared by sessions without a screen.
+    fn notify(&self, message: String) {
+        if let Err(flume::SendError(message)) = self.warn_tx.send(message) {
+            warn!(message, "session writer notice");
+        }
+    }
+
     fn flush_permissions(&mut self) {
         for _ in 0..PERMISSION_QUEUE_CAPACITY {
             let Ok(PermissionWrite { prepared, done }) = self.permission_mutations.try_recv()
@@ -1028,6 +1144,7 @@ impl Writer {
     /// written, for [`SessionWriter::unwritten_autopilot`] and
     /// [`SessionWriter::unwritten_goal_log`].
     fn drain(&mut self, pending: &Pending, tabs: &PendingWorkspaceTabs, usage: &PendingUsage) {
+        let passes = mem::take(&mut *self.passes.lock().unwrap_or_else(|e| e.into_inner()));
         let request = tabs.lock().unwrap_or_else(|e| e.into_inner()).take();
         let autopilot_writes = snapshot(&self.autopilot_writes);
         let goal_writes = snapshot(&self.goal_writes);
@@ -1046,6 +1163,9 @@ impl Writer {
         }
         self.flush_usage(usage);
         self.write_warming();
+        for pass in passes {
+            let _ = pass.send(Ok(()));
+        }
     }
 
     fn finish(
@@ -1079,9 +1199,7 @@ impl Writer {
         let cwd = request.cwd.clone();
         if let Err(error) = self.write_workspace_tabs(request) {
             warn!(cwd = %cwd.display(), %error, "workspace tabs write failed");
-            let _ = self
-                .warn_tx
-                .send(format!("{WORKSPACE_TABS_SAVE_FAILED_PREFIX}: {error}"));
+            self.notify(format!("{WORKSPACE_TABS_SAVE_FAILED_PREFIX}: {error}"));
             self.workspace_tabs_errors.insert(cwd, error);
         } else {
             self.workspace_tabs_errors.remove(&cwd);
@@ -1247,13 +1365,13 @@ impl Writer {
         match result {
             Ok(()) => {
                 if self.failing.remove(&id) {
-                    let _ = self.warn_tx.send(SAVE_RECOVERED.to_string());
+                    self.notify(SAVE_RECOVERED.to_string());
                 }
             }
             Err(e) => {
                 warn!(error = %e, %id, "session write failed");
                 if self.failing.insert(id) {
-                    let _ = self.warn_tx.send(format!("{SAVE_FAILED_PREFIX}: {e}"));
+                    self.notify(format!("{SAVE_FAILED_PREFIX}: {e}"));
                 }
             }
         }
@@ -1292,7 +1410,7 @@ impl Writer {
                 if stalled {
                     self.checkpoint_stalls = self.checkpoint_stalls.saturating_add(1);
                     if self.checkpoint_stalls == CHECKPOINT_STALL_WARNING_COUNT {
-                        let _ = self.warn_tx.send(match result.frames {
+                        self.notify(match result.frames {
                             Some(frames) => {
                                 format!("{CHECKPOINT_STALLED} ({} frames remain)", frames.logged)
                             }
@@ -1317,14 +1435,14 @@ impl Writer {
             .checked_shl(self.size_warning_level)
             .unwrap_or(u64::MAX);
         if total >= threshold {
-            let _ = self.warn_tx.send(format!(
+            self.notify(format!(
                 "Session storage is {} MiB (database plus WAL)",
                 mib(total)
             ));
             self.size_warning_level = self.size_warning_level.saturating_add(1);
         }
         if self.wal_outgrew_its_limit(files.wal) {
-            let _ = self.warn_tx.send(format!(
+            self.notify(format!(
                 "Session WAL is {} MiB, past the {} MiB a checkpoint trims to; a reader may be blocking them",
                 mib(files.wal),
                 mib(WAL_RETENTION_LIMIT_BYTES)
@@ -1344,7 +1462,7 @@ impl Writer {
         if !self.session_size_warned.insert(id) {
             return;
         }
-        let _ = self.warn_tx.send(format!(
+        self.notify(format!(
             "Session is {} MiB of the {} MiB it can still be opened at; \
              run `caudra storage trim {id}` or start a new session",
             mib(logical_bytes as u64),
@@ -1813,6 +1931,7 @@ mod tests {
             engine_decisions: Arc::default(),
             account_switches: Arc::default(),
             warming: Arc::default(),
+            passes: Arc::default(),
             warm_ledger: None,
             deleted_sessions: HashMap::new(),
             failing: HashSet::new(),

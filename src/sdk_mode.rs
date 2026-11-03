@@ -2710,13 +2710,18 @@ fn answer_autopilot_log(
     };
     let state_dir = handle.state_dir.clone();
     let session_id = handle.session_id.id();
+    let written = handle.written();
     forward_control(
         writer,
         request_id,
-        smol::unblock(move || {
-            autopilot_log(&state_dir, session_id, &request)
-                .map_err(|error| format!("{AUTOPILOT_LOG}: {error}"))
-        }),
+        async move {
+            written.await;
+            smol::unblock(move || {
+                autopilot_log(&state_dir, session_id, &request)
+                    .map_err(|error| format!("{AUTOPILOT_LOG}: {error}"))
+            })
+            .await
+        },
         control_reply,
     );
     Ok(())
@@ -2809,13 +2814,18 @@ fn answer_goal_log(
     };
     let state_dir = handle.state_dir.clone();
     let session_id = handle.session_id.id();
+    let written = handle.written();
     forward_control(
         writer,
         request_id,
-        smol::unblock(move || {
-            goal_log(&state_dir, session_id, &request)
-                .map_err(|error| format!("{GOAL_LOG}: {error}"))
-        }),
+        async move {
+            written.await;
+            smol::unblock(move || {
+                goal_log(&state_dir, session_id, &request)
+                    .map_err(|error| format!("{GOAL_LOG}: {error}"))
+            })
+            .await
+        },
         control_reply,
     );
     Ok(())

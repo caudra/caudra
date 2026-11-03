@@ -3027,7 +3027,7 @@ mod tests {
                 .send(run_envelope(done(DoneReason::EndTurn), PROMPTED_RUN))
                 .unwrap();
             opener_frames.recv_async().await.unwrap();
-            saved.record(PROMPTED_RUN, || Ok::<(), ()>(())).unwrap();
+            saved.begin().stored(PROMPTED_RUN);
             let (late, late_frames) =
                 Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
             outbound

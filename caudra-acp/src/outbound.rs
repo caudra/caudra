@@ -2089,6 +2089,8 @@ pub(crate) fn next_request_id() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use agent_client_protocol_schema::v1::{
         ContentBlock, ContentChunk, MessageId, RequestPermissionRequest, TextContent, ToolCall,
         ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
@@ -2428,7 +2430,7 @@ mod tests {
         let second = session.begin_replay();
         let (updates, through) = second.read(|| Ok(vec![chunk(STORED)])).unwrap();
         session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
-        saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+        saved.begin().stored(RUN);
         drop(first);
         let (_, late, frames) = connection(&AskCaps::default());
         session
@@ -2496,7 +2498,7 @@ mod tests {
         let (updates, through) = reading.read(|| Ok(vec![chunk(STORED)])).unwrap();
         let oversized = "x".repeat(RUN_BUFFER_BYTES);
         session.run_update(&sid(), Some(RUN), chunk(&oversized), None, None);
-        saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+        saved.begin().stored(RUN);
         let (_, late, frames) = connection(&AskCaps::default());
         assert_eq!(
             session
@@ -2546,14 +2548,14 @@ mod tests {
         let (_, session, _) = opened();
         let saved = SavedRun::default();
         session.keep_runs(saved.clone());
-        saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+        saved.begin().stored(RUN);
         let reading = session.begin_replay();
         let mut reads = 0;
         let (updates, through) = reading
             .read(|| {
                 reads += 1;
                 if reads == 1 {
-                    saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+                    saved.begin().stored(RUN);
                     Ok(vec![chunk(LIVE)])
                 } else {
                     Ok(vec![chunk(STORED)])
@@ -2566,6 +2568,32 @@ mod tests {
             .unwrap();
         assert_eq!(reads, 2);
         assert_eq!(texts(&frames), [STORED]);
+    }
+
+    /// A run whose save is queued but not yet acknowledged may already be in
+    /// what a read sees, so the read waits for the fence to settle.
+    #[test]
+    fn a_read_waits_for_a_run_on_its_way_to_storage() {
+        let (_, session, _) = opened();
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
+        let storing = saved.begin();
+        let reading = session.begin_replay();
+        let reader = thread::spawn({
+            let saved = saved.clone();
+            move || {
+                reading.read(|| {
+                    assert_eq!(*saved.lock(), Some(RUN));
+                    Ok(vec![chunk(STORED)])
+                })
+            }
+        });
+
+        storing.stored(RUN);
+
+        let (updates, through) = reader.join().unwrap().unwrap();
+        assert_eq!(through, Some(RUN));
+        assert_eq!(updates.len(), 1);
     }
 
     /// A run that outgrows the buffer must reach storage before a load can
@@ -2588,7 +2616,7 @@ mod tests {
             replay_changed()
         );
         assert!(frames.is_empty());
-        saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+        saved.begin().stored(RUN);
         session
             .attach(&late, &sid(), || Ok(vec![chunk(STORED)]))
             .unwrap();
@@ -2607,7 +2635,7 @@ mod tests {
         session.keep_runs(saved.clone());
         session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
 
-        saved.record(RUN, || Ok::<(), ()>(())).unwrap();
+        saved.begin().stored(RUN);
         session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
 
         let audience = locked(&session.0);
@@ -2647,13 +2675,13 @@ mod tests {
         session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
         for (step, (subagent, frame)) in CHILD_FRAMES.into_iter().enumerate() {
             if stored == Stored::BeforeTheEnd && matches!(frame, ChildFrame::Ended) {
-                saved.record(RUN, || Ok::<(), ()>(())).unwrap();
+                saved.begin().stored(RUN);
                 session.run_update(&sid(), Some(RUN + 1), chunk(NEXT), None, None);
             }
             session.child_notice(subagent, frame, CHILD_NOTICE, json!({ STEP: step }));
         }
         match stored {
-            Stored::AfterTheEnd => saved.record(RUN, || Ok::<(), ()>(())).unwrap(),
+            Stored::AfterTheEnd => saved.begin().stored(RUN),
             Stored::AfterTheEndUntold => *saved.lock() = Some(RUN),
             Stored::Never | Stored::BeforeTheEnd => {}
         }
@@ -2980,7 +3008,7 @@ mod tests {
             let params = json!({ STEP: subagent });
             session.child_notice(subagent, ChildFrame::Announced, CHILD_NOTICE, params);
         }
-        saved.record(RUN, || Ok::<(), ()>(())).unwrap();
+        saved.begin().stored(RUN);
         session.run_update(&sid(), Some(RUN + 1), chunk(CALL), None, None);
         let working = json!({ STEP: WORKING });
         session.child_notice(WORKING, ChildFrame::Announced, CHILD_NOTICE, working);

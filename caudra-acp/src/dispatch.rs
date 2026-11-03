@@ -3487,20 +3487,17 @@ mod tests {
         );
         let (done, saved_rx) = flume::bounded(1);
         thread::spawn(move || {
-            saved
-                .record(TURN_RUN, || {
-                    let mut stored: StoredSession = SessionDatabase::open_read_only(&state_dir())
-                        .unwrap()
-                        .load(id)
-                        .unwrap();
-                    stored.replace_messages(history_items(&[
-                        Message::user(PROMPT_TEXT.into()),
-                        Message::user(STEER_TEXT.into()),
-                    ]));
-                    stored.save(&state_dir()).unwrap();
-                    Ok::<_, AcpError>(())
-                })
+            let storing = saved.begin();
+            let mut stored: StoredSession = SessionDatabase::open_read_only(&state_dir())
+                .unwrap()
+                .load(id)
                 .unwrap();
+            stored.replace_messages(history_items(&[
+                Message::user(PROMPT_TEXT.into()),
+                Message::user(STEER_TEXT.into()),
+            ]));
+            stored.save(&state_dir()).unwrap();
+            storing.stored(TURN_RUN);
             done.send(()).unwrap();
         });
         saved_rx.recv_timeout(FRAME_TIMEOUT).unwrap();

@@ -3,9 +3,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::agent::cache_warming::{CacheWarmer, WarmStop, WarmerContext, WarmerRef};
@@ -48,9 +49,9 @@ use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
 };
 use caudra_storage::sessions::{
-    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionCursor, SessionDatabase,
-    SessionError, SessionLease, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget,
-    StoredSubagent, StoredSubagentOutcome, add_cost,
+    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
+    SessionLease, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget, StoredSubagent,
+    StoredSubagentOutcome, add_cost,
 };
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -123,6 +124,10 @@ use crate::session::control::{
     QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
     QueueRemoval, QueueRequest, QueuedMessage,
 };
+use crate::session::persist::{
+    AutopilotWrite, SaveAcknowledgment, SessionWriter, WarmingWrite, acknowledged, answered,
+    tool_calls, turn_usage,
+};
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::scheduler::{
     AutomaticInput, DeliveryRetry, SessionFacts, Verdict, WAKES_SUPPRESSED_RUN_ERROR,
@@ -153,7 +158,7 @@ use crate::{
     DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, ImageSource, InterruptSource,
     McpHandle, McpSession, PermissionsConfig, PromptAdmission, QueueConsumedItem, QueueItemId,
     SessionMailbox, SharedHistory, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore,
-    TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session,
+    TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session_with_cursor,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -228,8 +233,14 @@ impl PermissionPublication for SessionPermissionPublication {
 struct SessionStore {
     dir: StateDir,
     lease: Arc<SessionLease>,
+    /// Reads, and the conversation's permission rules; every session write
+    /// goes through `writer`.
     database: Option<Arc<StdMutex<SessionDatabase>>>,
-    cursor: Option<SessionCursor>,
+    writer: Arc<SessionWriter>,
+    /// Saves submitted since the last barrier that have not answered yet.
+    unacked: Vec<SaveAcknowledgment>,
+    /// The first of those saves that failed, which the next barrier reports.
+    failed: Option<SessionError>,
     session: StoredSession,
     created: bool,
     subagent_history: SubagentHistoryStore,
@@ -296,8 +307,8 @@ impl SessionStore {
         workspace_binding: Option<&StoredWorkspaceBinding>,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         lease.validate(&dir, session_id)?;
-        match open_stored_session(session_id, &dir) {
-            Ok(mut session) => {
+        match open_stored_session_with_cursor(session_id, &dir) {
+            Ok((mut session, cursor)) => {
                 StoredWorkspaceBinding::validate_resume(
                     session.workspace_binding(),
                     workspace_binding,
@@ -305,7 +316,9 @@ impl SessionStore {
                 if let Some(binding) = workspace_binding.filter(|binding| !binding.is_local()) {
                     session.replace_workspace_cursor(binding.clone())?;
                 }
-                Ok(Self::from_session(dir, session, false, lease))
+                let store = Self::from_session(dir, session, false, lease);
+                store.writer.adopt_cursor(cursor);
+                Ok(store)
             }
             Err(caudra_storage::sessions::SessionError::Storage(
                 caudra_storage::StorageError::NotFound(_),
@@ -333,17 +346,6 @@ impl SessionStore {
         let database = SessionDatabase::open(&dir)
             .map_err(|error| warn!(%error, "session database unavailable"))
             .ok();
-        let cursor = database
-            .as_ref()
-            .and_then(|database| {
-                database
-                    .load_with_cursor::<HistoryItem, TokenUsage, ToolOutput>(session.id)
-                    .ok()
-            })
-            .map(|(_, cursor)| cursor)
-            // The compatibility loader and cursor lookup are separate reads.
-            // Never let a newer cursor authenticate saving an older snapshot.
-            .filter(|cursor| session.persisted_write_version() == Some(cursor.write_version()));
         let head = resolve_history_head(
             session.messages(),
             session.meta.history_head,
@@ -377,10 +379,12 @@ impl SessionStore {
             SubagentHistoryStore::seeded_with_versions(subagent_messages, specs, tasks.versions);
         let persisted_subagent_history = subagent_history.snapshot();
         Self {
+            writer: SessionWriter::shared(&dir),
             dir,
             lease,
             database: database.map(|database| Arc::new(StdMutex::new(database))),
-            cursor,
+            unacked: Vec::new(),
+            failed: None,
             goal: GoalHandle::from_meta(&session.meta),
             session,
             created,
@@ -405,7 +409,10 @@ impl SessionStore {
             .ok_or_else(|| StorageError::Io(io::Error::other(SESSION_DATABASE_UNAVAILABLE)).into())
     }
 
-    fn save(&mut self) -> Result<(), SessionError> {
+    /// Queues the session as it stands now, with what the runtime keeps in
+    /// its meta, behind every save submitted before it. What the write
+    /// reports reaches the next [`Self::barrier`].
+    fn submit(&mut self) -> Result<(), SessionError> {
         self.session.updated_at = caudra_storage::now_epoch();
         let goal = self.goal.stored();
         let meta = &mut self.session.meta;
@@ -423,8 +430,9 @@ impl SessionStore {
             queue.save(meta);
         }
         let database = self.database()?;
-        let mut database = database.lock().unwrap_or_else(|error| error.into_inner());
         database
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
             .permission_snapshot(PermissionOwner::Conversation(self.session.id))
             .and_then(|snapshot| {
                 if snapshot.revision.row_present {
@@ -433,43 +441,59 @@ impl SessionStore {
                 Ok(())
             })
             .map_err(|error| StorageError::Io(io::Error::other(error)))?;
-        self.cursor = Some(database.save(&self.session, self.cursor.as_ref())?);
-        drop(database);
+        self.settle_answered();
+        self.unacked
+            .push(self.writer.save_acked(Arc::new(self.session.clone())));
         self.write_goal_log();
         Ok(())
     }
 
-    /// Writes what the goal journaled since the last write, in order, so a goal's end never
+    /// Keeps the first failure among the saves that answered, and drops them.
+    fn settle_answered(&mut self) {
+        let failed = &mut self.failed;
+        self.unacked.retain(|ack| match answered(ack) {
+            None => true,
+            Some(result) => {
+                if let Err(error) = result {
+                    failed.get_or_insert(error);
+                }
+                false
+            }
+        });
+    }
+
+    /// Submits the session and covers every write since the last barrier:
+    /// its acknowledgment fails if any of them failed, and waits for a whole
+    /// writer pass, so the rows queued meanwhile are written too.
+    fn barrier(&mut self) -> Barrier {
+        let submitted = self.submit().err();
+        self.settle_answered();
+        Barrier {
+            acks: mem::take(&mut self.unacked),
+            pass: self.writer.flushed(),
+            failed: self.failed.take().or(submitted),
+        }
+    }
+
+    /// A barrier for a caller that cannot wait without blocking: opening a
+    /// session, and publishing its permissions before its first run.
+    fn save(&mut self) -> Result<(), SessionError> {
+        smol::block_on(self.barrier().acked())
+    }
+
+    /// Queues what the goal journaled since the last write, in order, so a goal's end never
     /// lands before its start.
-    /// Nothing is written before the session's own record exists, which the next save
+    /// Nothing is queued before the session's own record exists, which the next save
     /// writes. The log is a record, so a row that cannot be written is reported and the
     /// session carries on.
     fn write_goal_log(&mut self) {
-        if self.cursor.is_none() || !self.goal.has_unlogged() {
+        if !self.session.is_persisted() || !self.goal.has_unlogged() {
             return;
         }
-        let session_id = self.session.id;
         let mut writes = self.goal.take_log();
         GoalLogWrite::stamp_batch(&mut writes, self.autopilot_history_len());
         for write in writes {
-            let (goal, seq) = match &write {
-                GoalLogWrite::Begun(record) | GoalLogWrite::Ended(record) => (record.goal, None),
-                GoalLogWrite::Evaluated(evaluation) => (evaluation.goal, Some(evaluation.seq)),
-            };
-            let written = self.with_database(|database| match &write {
-                GoalLogWrite::Begun(record) => {
-                    database.begin_goal(session_id, record).map(|()| true)
-                }
-                GoalLogWrite::Evaluated(evaluation) => database
-                    .insert_goal_evaluation(session_id, evaluation)
-                    .map(|()| true),
-                GoalLogWrite::Ended(record) => database.end_goal(session_id, record),
-            });
-            match written {
-                Ok(true) => {}
-                Ok(false) => warn!(%session_id, goal, "ended a goal the log lacks"),
-                Err(error) => warn!(%error, %session_id, goal, ?seq, "goal log row not recorded"),
-            }
+            self.writer.record_goal_log(self.session.id, write);
         }
     }
 
@@ -524,31 +548,26 @@ impl SessionStore {
             })
     }
 
-    /// The decision log is a record of what autopilot did, so a decision that cannot be
-    /// written is reported and the session carries on.
-    fn record_autopilot_decision(&mut self, decision: StoredAutopilotDecision) {
-        let session_id = self.session.id;
-        if let Err(error) =
-            self.with_database(|database| database.insert_autopilot_decision(session_id, &decision))
-        {
-            warn!(%error, %session_id, seq = decision.seq, "autopilot decision not recorded");
-        }
+    /// The decision log is a record of what autopilot did, so the writer reports a decision
+    /// it cannot write and the session carries on.
+    fn record_autopilot_decision(&self, decision: StoredAutopilotDecision) {
+        self.writer.record_autopilot(
+            self.session.id,
+            AutopilotWrite::Decision(Box::new(decision)),
+        );
     }
 
-    fn settle_autopilot_decision(&mut self, seq: u32, outcome: &DecisionOutcome) {
-        let session_id = self.session.id;
-        match self.with_database(|database| {
-            database.settle_autopilot_decision(session_id, u64::from(seq), outcome)
-        }) {
-            Ok(true) => {}
-            Ok(false) => warn!(%session_id, seq, "settled an autopilot decision the log lacks"),
-            Err(error) => {
-                warn!(%error, %session_id, seq, "autopilot decision outcome not recorded");
-            }
-        }
+    fn settle_autopilot_decision(&self, seq: u32, outcome: &DecisionOutcome) {
+        self.writer.record_autopilot(
+            self.session.id,
+            AutopilotWrite::Settle {
+                seq: u64::from(seq),
+                outcome: outcome.clone(),
+            },
+        );
     }
 
-    fn begin_autopilot_engagement(&mut self, engagement: u32, goal: Option<String>) {
+    fn begin_autopilot_engagement(&self, engagement: u32, goal: Option<String>) {
         let Some(autopilot) = &self.autopilot else {
             return;
         };
@@ -571,16 +590,12 @@ impl SessionStore {
             elapsed_ms: 0,
             retries: 0,
         };
-        let session_id = self.session.id;
-        if let Err(error) =
-            self.with_database(|database| database.begin_autopilot_engagement(session_id, &row))
-        {
-            warn!(%error, %session_id, engagement, "autopilot engagement not recorded");
-        }
+        self.writer
+            .record_autopilot(self.session.id, AutopilotWrite::Engaged(row));
     }
 
     fn end_autopilot_engagement(
-        &mut self,
+        &self,
         engagement: u32,
         end: &AutopilotEnd,
         spend: &EngagementSpend,
@@ -604,16 +619,8 @@ impl SessionStore {
             elapsed_ms: spend.elapsed_ms,
             retries: spend.retries,
         };
-        let session_id = self.session.id;
-        match self.with_database(|database| database.end_autopilot_engagement(session_id, &row)) {
-            Ok(true) => {}
-            Ok(false) => {
-                warn!(%session_id, engagement, "ended an autopilot engagement the log lacks")
-            }
-            Err(error) => {
-                warn!(%error, %session_id, engagement, "autopilot engagement end not recorded")
-            }
-        }
+        self.writer
+            .record_autopilot(self.session.id, AutopilotWrite::Ended(row));
     }
 
     /// History items the session holds, counted as a decision's or a goal check's row counts
@@ -633,27 +640,48 @@ impl SessionStore {
             .map_or(stored, |snapshot| snapshot.history_len.max(stored))
     }
 
-    fn with_database<T>(
-        &mut self,
-        write: impl FnOnce(&SessionDatabase) -> Result<T, SessionError>,
-    ) -> Result<T, SessionError> {
-        let database = self.database()?;
-        write(&database.lock().unwrap_or_else(|error| error.into_inner()))
+    /// Kept for display alone, so the writer reports a row it cannot write and the session
+    /// carries on.
+    fn record_engine_decision(&self, note: &DecisionNote, agent: Option<String>) {
+        let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
+        self.writer
+            .record_engine_decision(self.session.id, note.stored(at_ms, agent));
     }
 
-    /// Kept for display alone, so a row that cannot be written is reported and the session
-    /// carries on.
-    fn record_engine_decision(&mut self, note: &DecisionNote, agent: Option<String>) {
-        let session_id = self.session.id;
-        let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
-        let row = note.stored(at_ms, agent);
-        if let Err(error) = self.database().and_then(|database| {
-            database
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert_engine_decisions(session_id, &[row])
-        }) {
-            warn!(%error, %session_id, feature = note.feature.name(), "decision row not recorded");
+    /// What `event` adds to the spend, tool and cache ledgers, as the TUI
+    /// records it for the sessions it runs.
+    fn record_ledgers(&self, event: &AgentEvent) {
+        let cwd = &self.session.cwd;
+        let chat_provider = self
+            .session
+            .model
+            .split_once('/')
+            .map_or(self.session.model.as_str(), |(provider, _)| provider);
+        if let Some(turn) = turn_usage(event, cwd, chat_provider) {
+            self.writer.record_usage(turn);
+        }
+        match event {
+            // A plan write the session already holds was counted when it first arrived.
+            AgentEvent::ToolDone(done)
+                if &*done.tool == plan::NAME
+                    && self.session.tool_outputs().contains_key(&done.id) => {}
+            AgentEvent::ToolDone(done) => {
+                for call in tool_calls(done, cwd) {
+                    self.writer.record_tool_call(call);
+                }
+            }
+            AgentEvent::CacheWarmEpisode(episode) => {
+                self.writer
+                    .record_cache_warm(WarmingWrite::Episode(episode.clone()));
+            }
+            AgentEvent::CacheHitSamples(samples) => {
+                self.writer
+                    .record_cache_warm(WarmingWrite::Samples(samples.clone()));
+            }
+            AgentEvent::TokenCalibration(calibration) => {
+                self.writer.record_calibration(calibration.clone());
+            }
+            _ => {}
         }
     }
 
@@ -716,16 +744,14 @@ impl SessionStore {
 
     /// Records the main run as open, so a session reopened with it still set
     /// knows the run was cut off.
-    fn open_run(&mut self, resumed: bool) {
+    fn open_run(&mut self, resumed: bool) -> Barrier {
         let meta = &mut self.session.meta;
         meta.open_run = Some(StoredOpenRun::start(
             meta.open_run.as_ref(),
             resumed,
             SystemClock::new().now_ms(),
         ));
-        if let Err(error) = self.save() {
-            warn!(session_id = %self.session.id, %error, "open run not recorded");
-        }
+        self.barrier()
     }
 
     /// A run that ended on its own leaves nothing to resume; one a shutdown
@@ -738,12 +764,26 @@ impl SessionStore {
         meta.open_run = StoredOpenRun::settle(meta.open_run.take());
     }
 
+    #[cfg(test)]
     fn record_turn(
         &mut self,
         history: &History,
         model_spec: String,
         permissions: &PermissionManager,
-    ) -> Result<(), caudra_storage::sessions::SessionError> {
+    ) -> Result<(), SessionError> {
+        smol::block_on(self.stage_turn(history, model_spec, permissions)?.acked())
+    }
+
+    /// Merges what the run left in `history` and the subagents' histories,
+    /// and covers it with a barrier. Saves submitted during the run carry
+    /// no transcript: storage holds a run only once this barrier answers,
+    /// which is what an ACP replay's [`SavedRun`] fence promises.
+    fn stage_turn(
+        &mut self,
+        history: &History,
+        model_spec: String,
+        permissions: &PermissionManager,
+    ) -> Result<Barrier, SessionError> {
         let mut merged = self.session.messages().to_vec();
         if let Err(error) = merge_history_items(&mut merged, history.active_items()) {
             warn!(%error, "refusing to persist invalid history graph");
@@ -803,16 +843,28 @@ impl SessionStore {
         }
         self.sync_permissions(permissions);
         self.session.update_title_if_default();
-        self.save()?;
         self.persisted_subagent_history = snapshot;
-        Ok(())
+        Ok(self.barrier())
+    }
+
+    /// [`Self::stage_turn`] for a run `saved` fences: it learns the run is on
+    /// its way before the save is queued.
+    fn stage_run(
+        &mut self,
+        saved: &SavedRun,
+        history: &History,
+        model_spec: String,
+        permissions: &PermissionManager,
+    ) -> Result<(StoringRun, Barrier), SessionError> {
+        let storing = saved.begin();
+        Ok((storing, self.stage_turn(history, model_spec, permissions)?))
     }
 
     /// Takes the conversation back to before the prompt committed as
     /// `message`, as the TUI's rewind does: `history` starts again from
     /// there, and what came after stays stored, so the TUI can still undo
     /// the rewind until the next turn.
-    fn rewind_before(
+    async fn rewind_before(
         &mut self,
         history: &mut History,
         message: Option<CaudraId>,
@@ -837,7 +889,7 @@ impl SessionStore {
         };
         self.session
             .set_conversation_state(before.head, Some(pending));
-        if let Err(error) = self.save() {
+        if let Err(error) = self.barrier().acked().await {
             self.session.set_conversation_state(kept_head, kept_revert);
             return Err(error.into());
         }
@@ -878,11 +930,12 @@ impl SessionStore {
         }
     }
 
-    fn record_event(
-        &mut self,
-        envelope: &Envelope,
-    ) -> Result<(), caudra_storage::sessions::SessionError> {
+    /// Takes what `envelope` changes in the session and submits it, without
+    /// waiting for the write: its failure reaches the next barrier. The error
+    /// returned here is one the save could not even be queued for.
+    fn record_event(&mut self, envelope: &Envelope) -> Result<(), SessionError> {
         self.write_goal_log();
+        self.record_ledgers(&envelope.event);
         match &envelope.event {
             AgentEvent::UserExchangeAdmitted { group_id } if envelope.subagent.is_none() => {
                 self.session
@@ -1029,8 +1082,43 @@ impl SessionStore {
             }
             _ => return Ok(()),
         }
-        self.save()
+        self.submit()
     }
+}
+
+/// Every session write since the previous barrier, and a writer pass behind
+/// them for the rows queued alongside.
+#[must_use = "a barrier reports nothing until it is awaited"]
+struct Barrier {
+    acks: Vec<SaveAcknowledgment>,
+    pass: SaveAcknowledgment,
+    failed: Option<SessionError>,
+}
+
+impl Barrier {
+    /// Succeeds only once every covered write has, and reports the first
+    /// that failed.
+    async fn acked(self) -> Result<(), SessionError> {
+        let mut first_failure = self.failed;
+        for ack in self.acks.into_iter().chain([self.pass]) {
+            if let Err(error) = acknowledged(ack).await {
+                first_failure.get_or_insert(error);
+            }
+        }
+        first_failure.map_or(Ok(()), Err)
+    }
+}
+
+/// Settles the fence on run `run_id` once its barrier answers: stored if
+/// every covered write succeeded, as it was otherwise.
+async fn store_run(
+    staged: Result<(StoringRun, Barrier), SessionError>,
+    run_id: u64,
+) -> Result<(), SessionError> {
+    let (storing, barrier) = staged?;
+    barrier.acked().await?;
+    storing.stored(run_id);
+    Ok(())
 }
 
 pub struct HeadlessParams {
@@ -1861,7 +1949,11 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 store.kill_unfinished_subagents();
             }
             let base = assembler.base();
-            if let Err(error) = store.record_turn(&history, base.model.spec(), &base.permissions) {
+            let stored = match store.stage_turn(&history, base.model.spec(), &base.permissions) {
+                Ok(barrier) => barrier.acked().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = stored {
                 let _ = error_tx.send(AgentEvent::Error {
                     message: format!("{PERSIST_FAILED}: {error}"),
                 });
@@ -2084,6 +2176,8 @@ pub struct InteractiveHandle {
     /// The session's record, which a goal the host changes reaches through
     /// [`Self::write_goal_log`]. Weak, so the session's task alone keeps it.
     store: Weak<Mutex<Option<SessionStore>>>,
+    /// The writer the session's record queues to; see [`Self::written`].
+    writer: Weak<SessionWriter>,
     mode_route: Arc<InteractiveModeRoute>,
     workspace_change_tx: flume::Sender<WorkspaceChangeRequest>,
     rewind_tx: flume::Sender<RewindRequest>,
@@ -2103,18 +2197,25 @@ pub struct InteractiveRun {
     pub automation_events: Vec<AutomationEventOrigin>,
 }
 
-/// The last run the session's storage holds. A run is stored while this is
-/// locked, so a host that reads storage under the lock knows which runs that
-/// read holds.
+/// The last run the session's storage holds. Storing a run takes two steps,
+/// [`Self::begin`] before its save is queued and [`StoringRun::stored`] once
+/// the save is acknowledged, so a host reading storage meanwhile can tell.
 #[derive(Clone, Default)]
 pub struct SavedRun(Arc<Saved>);
 
 #[derive(Default)]
 struct Saved {
     run: StdMutex<Option<u64>>,
+    /// Odd while a run is on its way to storage.
     revision: AtomicU64,
+    settled: Condvar,
     on_saved: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
+
+/// A run on its way to storage. Dropping it unstored settles the fence with
+/// the run storage held before.
+#[must_use = "dropping it settles the fence without the run"]
+pub struct StoringRun(Option<SavedRun>);
 
 impl SavedRun {
     pub fn lock(&self) -> MutexGuard<'_, Option<u64>> {
@@ -2122,10 +2223,39 @@ impl SavedRun {
     }
 
     /// Equal fences before and after a storage read mean no run was stored
-    /// during it, without holding the lock across that read.
+    /// during it, without holding the lock across that read. Blocks while a
+    /// run is on its way to storage, which a read could see before the fence.
     pub fn snapshot(&self) -> (u64, Option<u64>) {
-        let run = self.lock();
+        let run = self
+            .0
+            .settled
+            .wait_while(self.lock(), |_| self.storing())
+            .unwrap_or_else(PoisonError::into_inner);
         (self.0.revision.load(Ordering::Relaxed), *run)
+    }
+
+    /// Marks a run as on its way to storage. Call it before queueing the
+    /// run's save.
+    pub fn begin(&self) -> StoringRun {
+        let _run = self.lock();
+        debug_assert!(!self.storing(), "a run is already on its way to storage");
+        self.0.revision.fetch_add(1, Ordering::Relaxed);
+        StoringRun(Some(self.clone()))
+    }
+
+    fn storing(&self) -> bool {
+        self.0.revision.load(Ordering::Relaxed) % 2 == 1
+    }
+
+    fn settle(&self, stored: Option<u64>) {
+        {
+            let mut run = self.lock();
+            self.0.revision.fetch_add(1, Ordering::Relaxed);
+            if stored.is_some() {
+                *run = stored;
+            }
+        }
+        self.0.settled.notify_all();
     }
 
     /// Output delivery must not wait for a database writer under its own lock.
@@ -2138,19 +2268,26 @@ impl SavedRun {
     pub fn on_saved(&self, saved: impl Fn() + Send + Sync + 'static) {
         let _ = self.0.on_saved.set(Box::new(saved));
     }
+}
 
-    /// Runs `store`, which stores run `run_id`, under the lock.
-    pub fn record<E>(&self, run_id: u64, store: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
-        {
-            let mut saved = self.lock();
-            self.0.revision.fetch_add(1, Ordering::Relaxed);
-            store()?;
-            *saved = Some(run_id);
-        }
-        if let Some(on_saved) = self.0.on_saved.get() {
+impl StoringRun {
+    /// Storage holds run `run_id`: its save was acknowledged.
+    pub fn stored(mut self, run_id: u64) {
+        let Some(saved) = self.0.take() else {
+            return;
+        };
+        saved.settle(Some(run_id));
+        if let Some(on_saved) = saved.0.on_saved.get() {
             on_saved();
         }
-        Ok(())
+    }
+}
+
+impl Drop for StoringRun {
+    fn drop(&mut self) {
+        if let Some(saved) = self.0.take() {
+            saved.settle(None);
+        }
     }
 }
 
@@ -2317,6 +2454,48 @@ impl GoalDeferral {
         self.run_id
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// Keeps the main run's `Done` from hosts until the run's end is stored, so
+/// a host that reads storage once a run is done finds the run there.
+#[derive(Default)]
+struct RunEndHold(StdMutex<HeldRunEnd>);
+
+#[derive(Default)]
+struct HeldRunEnd {
+    run_id: Option<u64>,
+    done: Vec<Envelope>,
+}
+
+impl RunEndHold {
+    fn lock(&self) -> MutexGuard<'_, HeldRunEnd> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn arm(&self, run_id: u64) {
+        self.lock().run_id = Some(run_id);
+    }
+
+    /// Keeps `envelope` if it ends the armed run, and hands it back otherwise.
+    fn hold(&self, envelope: Envelope) -> Option<Envelope> {
+        let mut held = self.lock();
+        let ends_run = held.run_id == Some(envelope.run_id)
+            && envelope.subagent.is_none()
+            && envelope.task.is_none()
+            && matches!(envelope.event, AgentEvent::Done { .. });
+        if !ends_run {
+            return Some(envelope);
+        }
+        held.done.push(envelope);
+        None
+    }
+
+    /// Disarms, handing back what was kept for the hosts.
+    fn release(&self) -> Vec<Envelope> {
+        let mut held = self.lock();
+        held.run_id = None;
+        mem::take(&mut held.done)
     }
 }
 
@@ -3162,10 +3341,10 @@ async fn serve_automation_events(
         match event {
             None => break,
             Some(AutomationEvent::SaveSession) => {
-                let Some(saved) = store.lock().await.as_mut().map(SessionStore::save) else {
+                let Some(barrier) = store.lock().await.as_mut().map(SessionStore::barrier) else {
                     continue;
                 };
-                match saved {
+                match barrier.acked().await {
                     Ok(()) => automations.handle.signal(SessionSignal::Saved),
                     Err(error) => {
                         let _ = EventSender::new(errors.clone(), automations.last_run()).send(
@@ -3917,6 +4096,7 @@ impl InteractiveHandle {
             host_events: flume::unbounded().0.downgrade(),
             autopilot_check: None,
             store: Weak::new(),
+            writer: Weak::new(),
             mode_route: Arc::default(),
             workspace_change_tx: flume::unbounded().0,
             rewind_tx: flume::unbounded().0,
@@ -4155,7 +4335,8 @@ impl InteractiveHandle {
     }
 
     /// Writes the goal log rows a goal the host set or cleared owes, so they land without
-    /// waiting for the session's next event or save.
+    /// waiting for the session's next event or save, and returns once the writer took them,
+    /// so a read of the log that follows sees them.
     pub fn write_goal_log(&self) {
         if !self.goal.has_unlogged() {
             return;
@@ -4164,6 +4345,20 @@ impl InteractiveHandle {
             && let Some(store) = &mut *store.lock_blocking()
         {
             store.write_goal_log();
+        }
+        smol::block_on(self.written());
+    }
+
+    /// Answers once every row the session queued so far is written, so a
+    /// read of its logs that follows sees what its events recorded.
+    pub fn written(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let pass = self.writer.upgrade().map(|writer| writer.flushed());
+        async move {
+            if let Some(pass) = pass
+                && let Err(error) = acknowledged(pass).await
+            {
+                warn!(%error, "session rows may not be written");
+            }
         }
     }
 
@@ -4182,7 +4377,7 @@ impl InteractiveHandle {
             let mut store = store.lock().await;
             let store = store.as_mut().ok_or(TitleError::Unstored)?;
             store.session.set_title(title);
-            Ok(store.save()?)
+            Ok(store.barrier().acked().await?)
         }
     }
 
@@ -4469,8 +4664,8 @@ pub async fn prepare_interactive(
             .session_lease
             .validate(&dir, session_id)
             .map_err(|error| InteractiveStartError(error.to_string()))?;
-        let mut session = match crate::load_stored_session(session_id, &dir) {
-            Ok(session) => session,
+        let (mut session, cursor) = match crate::load_stored_session_with_cursor(session_id, &dir) {
+            Ok((session, cursor)) => (session, Some(cursor)),
             Err(caudra_storage::sessions::SessionError::Storage(
                 caudra_storage::StorageError::NotFound(_),
             )) => {
@@ -4480,7 +4675,7 @@ pub async fn prepare_interactive(
                 let mut session =
                     StoredSession::new_with_workspace(&model.spec(), &working_dir, binding);
                 session.id = session_id;
-                session
+                (session, None)
             }
             Err(error) => return Err(InteractiveStartError(error.to_string())),
         };
@@ -4507,7 +4702,12 @@ pub async fn prepare_interactive(
         params.workspace_session = Some(workspace);
         params.workspace_binding = session.workspace_binding().cloned();
         let created = session.persisted_write_version().is_none();
-        SessionStore::from_session(dir, session, created, Arc::clone(&params.session_lease))
+        let store =
+            SessionStore::from_session(dir, session, created, Arc::clone(&params.session_lease));
+        if let Some(cursor) = cursor {
+            store.writer.adopt_cursor(cursor);
+        }
+        store
     } else {
         SessionStore::open(
             session_id,
@@ -4530,7 +4730,9 @@ pub async fn prepare_interactive(
         &params.snapshots,
     );
     store
-        .save()
+        .barrier()
+        .acked()
+        .await
         .map_err(|error| InteractiveStartError(format!("{PERSIST_FAILED}: {error}")))?;
     Ok(PreparedInteractive {
         params,
@@ -4819,6 +5021,7 @@ async fn spawn_prepared_session(
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let mut held_wakes = WakeSuppression::restored(&store.session.meta);
+    let run_end = Arc::new(RunEndHold::default());
 
     let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
         session_id: Some(store.session.id),
@@ -4972,6 +5175,7 @@ async fn spawn_prepared_session(
         })
     };
     let store_cwd = store.session.cwd.clone();
+    let host_writer = Arc::downgrade(&store.writer);
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
     let context = ContextStore::new();
@@ -5293,6 +5497,7 @@ async fn spawn_prepared_session(
                 let workflow_wake_tx = workflow_wake_tx.clone();
                 let goal = goal.clone();
                 let goal_deferral = Arc::clone(&goal_deferral);
+                let run_end = Arc::clone(&run_end);
                 let automations = automations.clone();
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
@@ -5338,7 +5543,9 @@ async fn spawn_prepared_session(
                         {
                             warn!(%error, "background stop after persistence failure failed");
                         }
-                        if raw_tx.send_async(envelope).await.is_err() {
+                        if let Some(envelope) = run_end.hold(envelope)
+                            && raw_tx.send_async(envelope).await.is_err()
+                        {
                             break;
                         }
                         if let Some(error) = persistence_error
@@ -5757,15 +5964,17 @@ async fn spawn_prepared_session(
                         cancels.bump_epoch();
                         goal.end_wait();
                         held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
-                        if let Some(store) = &mut *store.lock().await {
+                        let barrier = store.lock().await.as_mut().map(|store| {
                             held_wakes.save(&mut store.session.meta);
-                            if let Err(error) = store.save() {
-                                let _ = EventSender::new(raw_tx.clone(), run_id).send(
-                                    AgentEvent::Error {
-                                        message: format!("{PERSIST_FAILED}: {error}"),
-                                    },
-                                );
-                            }
+                            store.barrier()
+                        });
+                        if let Some(barrier) = barrier
+                            && let Err(error) = barrier.acked().await
+                        {
+                            let _ =
+                                EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
+                                    message: format!("{PERSIST_FAILED}: {error}"),
+                                });
                         }
                         stop_session_work(background.as_ref(), workflow.as_ref()).await;
                         if let Some(peer) = &peer {
@@ -5777,15 +5986,17 @@ async fn spawn_prepared_session(
                         let Some((owed_run, owed_workflow)) = owed_save.take() else {
                             continue;
                         };
-                        let saved = match &mut *store.lock().await {
-                            Some(store) => saved_run
-                                .record(owed_run, || {
-                                    store.record_turn(
-                                        &history,
-                                        assembler.model_slot().load().model.spec(),
-                                        &permissions,
-                                    )
-                                })
+                        let staged = store.lock().await.as_mut().map(|store| {
+                            store.stage_run(
+                                &saved_run,
+                                &history,
+                                assembler.model_slot().load().model.spec(),
+                                &permissions,
+                            )
+                        });
+                        let saved = match staged {
+                            Some(staged) => store_run(staged, owed_run)
+                                .await
                                 .map_err(|error| error.to_string()),
                             None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
                         };
@@ -5913,14 +6124,16 @@ async fn spawn_prepared_session(
                             continue;
                         }
                         sidecars.after_compaction(&assembler, &history);
-                        if let Some(store) = &mut *store.lock().await
-                            && let Err(error) = saved_run.record(compaction_run, || {
-                                store.record_turn(
-                                    &history,
-                                    assembler.model_slot().load().model.spec(),
-                                    &permissions,
-                                )
-                            })
+                        let staged = store.lock().await.as_mut().map(|store| {
+                            store.stage_run(
+                                &saved_run,
+                                &history,
+                                assembler.model_slot().load().model.spec(),
+                                &permissions,
+                            )
+                        });
+                        if let Some(staged) = staged
+                            && let Err(error) = store_run(staged, compaction_run).await
                         {
                             let _ = event_tx.send(AgentEvent::Error {
                                 message: format!("{PERSIST_FAILED}: {error}"),
@@ -6017,7 +6230,7 @@ async fn spawn_prepared_session(
                         let rewound = if !queue_rx.is_empty() {
                             Err(RewindError::PromptsWaiting)
                         } else if let Some(store) = &mut *store.lock().await {
-                            store.rewind_before(&mut history, request.message)
+                            store.rewind_before(&mut history, request.message).await
                         } else {
                             Err(RewindError::Unstored)
                         };
@@ -6084,13 +6297,16 @@ async fn spawn_prepared_session(
                         } else {
                             let persisted = if let Some(store) = &mut *store.lock().await {
                                 let previous = store.session.clone();
-                                let result = store
+                                let result = match store
                                     .session
                                     .replace_workspace_cursor(change.binding.clone())
-                                    .and_then(|()| {
+                                {
+                                    Ok(()) => {
                                         store.session.set_cwd(change.cwd.clone());
-                                        store.save()
-                                    });
+                                        store.barrier().acked().await
+                                    }
+                                    Err(error) => Err(error),
+                                };
                                 if result.is_err() {
                                     store.session = previous;
                                 }
@@ -6257,8 +6473,15 @@ async fn spawn_prepared_session(
                     input.resume |= held.resume;
                     held.resume
                 });
-                if let Some(store) = &mut *store.lock().await {
-                    store.open_run(resumed);
+                let opened = store
+                    .lock()
+                    .await
+                    .as_mut()
+                    .map(|store| store.open_run(resumed));
+                if let Some(opened) = opened
+                    && let Err(error) = opened.acked().await
+                {
+                    warn!(%error, "open run not recorded");
                 }
                 if background_enabled {
                     let _ = run_tx.send(InteractiveRun {
@@ -6365,6 +6588,7 @@ async fn spawn_prepared_session(
 
                 sidecars.before_turn(&assembler, &turn).await;
                 let mut agent = assembler.build_agent(&mut history, turn, wiring);
+                run_end.arm(run_id);
                 let result = run_inputs(&mut agent, batched, run_kind).await;
                 let route = agent.conversation_route();
                 drop(agent);
@@ -6398,9 +6622,7 @@ async fn spawn_prepared_session(
                     held_wakes.suppress(reason);
                 }
 
-                // `None` without a store to save to, else whether the save went through.
-                let mut saved = None;
-                if let Some(store) = &mut *store.lock().await {
+                let staged = if let Some(store) = &mut *store.lock().await {
                     store.set_mode(&input_mode);
                     store.set_reasoning(&input_reasoning.0, input_reasoning.1);
                     if let Some(plan) = session_plan {
@@ -6415,20 +6637,29 @@ async fn spawn_prepared_session(
                             .is_some_and(BackgroundTasks::interrupting),
                     );
                     held_wakes.save(&mut store.session.meta);
-                    let recorded = saved_run.record(run_id, || {
-                        store.record_turn(
-                            &history,
-                            assembler.model_slot().load().model.spec(),
-                            &permissions,
-                        )
-                    });
-                    if let Err(error) = &recorded {
+                    Some(store.stage_run(
+                        &saved_run,
+                        &history,
+                        assembler.model_slot().load().model.spec(),
+                        &permissions,
+                    ))
+                } else {
+                    None
+                };
+                // `None` without a store to save to, else whether the save went through.
+                let mut saved = None;
+                if let Some(staged) = staged {
+                    let stored = store_run(staged, run_id).await;
+                    if let Err(error) = &stored {
                         let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                             message: format!("{PERSIST_FAILED}: {error}"),
                         });
                         owe_save(&mut retry, &error.to_string());
                     }
-                    saved = Some(recorded.is_ok());
+                    saved = Some(stored.is_ok());
+                }
+                for done in run_end.release() {
+                    let _ = raw_tx.send_async(done).await;
                 }
                 match saved {
                     Some(true) => {
@@ -6524,7 +6755,7 @@ async fn spawn_prepared_session(
                 if let Some(peer) = &peer {
                     store.session.meta.peer_controls = Some(peer.controls());
                 }
-                if let Err(error) = store.save() {
+                if let Err(error) = store.barrier().acked().await {
                     let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                         message: format!("{PERSIST_FAILED}: {error}"),
                     });
@@ -6577,6 +6808,7 @@ async fn spawn_prepared_session(
         host_events,
         autopilot_check,
         store: host_store,
+        writer: host_writer,
         mode_route,
         workspace_change_tx,
         rewind_tx,
@@ -6916,6 +7148,7 @@ mod tests {
         PermissionMutation, PermissionRecordIdentity, prepare_mutation,
     };
     use caudra_storage::sessions::{RecordCoverage, RuntimeRetry, generate_title};
+    use caudra_storage::usage_ledger::UsageLedger;
     use caudra_storage::workflow::WorkflowRunStatus;
     use caudra_workflow::{RunStatus, WorkflowError, WorkflowEvent};
     use caudra_workspace::PlanRef;
@@ -6950,11 +7183,11 @@ mod tests {
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::remote_project_context::tests::AssetService;
     use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL};
-    use crate::session::control::SessionSettings;
     use crate::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LiveCommand,
         QueueLane, QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
     };
+    use crate::session::control::{Controller, SessionSettings};
     use crate::session::turn::refreshed_environment;
     #[cfg(unix)]
     use crate::tools::WORKFLOW_TOOL_NAME;
@@ -6971,6 +7204,7 @@ mod tests {
     use crate::worktree::git::fixture::{Repository, git};
     use crate::{
         GoalResult, GoalVerdict, McpCommand, QueueDelivery, SettingsChange, TurnCompleteEvent,
+        open_stored_session,
     };
     use caudra_providers::ImageMediaType;
     use caudra_providers::model::ThinkingSupport;
@@ -6983,6 +7217,13 @@ mod tests {
     const PERMISSION_TOOL: &str = "bash";
     const PERMISSION_OPTION: &str = "allow_exact";
     const LOST_PERMISSION_ACK: &str = "permission committed but acknowledgment lost";
+    const EVENT_WRITE_FAILED: &str = "event write failed";
+    const FIRST_COST: f64 = 1.0;
+    const SECOND_COST: f64 = 2.0;
+    const AT_SOURCE_COST: f64 = 4.0;
+    const FENCED_RUN: u64 = 7;
+    const QUEUED_PROMPT: &str = "queued while a controller held it";
+    const CONTROLLER_LABEL: &str = "remote controller";
     const PLANNING_PROMPT: &str = "plan the migration";
     const COMPACTION_SUMMARY: &str = "the migration was planned";
     const FIRST_TODO_CALL: &str = "todo-1";
@@ -8625,6 +8866,154 @@ mod tests {
         ));
     }
 
+    /// Which submit fails: either event's, or the barrier's own.
+    #[test_case(0; "first_event")]
+    #[test_case(1; "second_event")]
+    #[test_case(2; "the_barrier")]
+    fn a_barrier_never_reports_success_over_a_failed_write(failing: usize) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let fail = |store: &SessionStore| {
+            store
+                .writer
+                .fail_next_save_sync(StorageError::Io(io::Error::other(EVENT_WRITE_FAILED)).into());
+        };
+        for event in 0..2 {
+            if event == failing {
+                fail(&store);
+            }
+            store.record_event(&main_run(answered(0.0))).unwrap();
+        }
+        if failing == 2 {
+            fail(&store);
+        }
+
+        let error = smol::block_on(store.barrier().acked()).unwrap_err();
+
+        assert!(error.to_string().contains(EVENT_WRITE_FAILED), "{error}");
+        smol::block_on(store.barrier().acked()).unwrap();
+        assert_eq!(load(&tmp).meta.activity.unwrap().main_model_turns, 2);
+    }
+
+    #[test]
+    fn a_barrier_answers_once_the_writes_it_covers_are_on_disk() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let pause = store.writer.pause();
+        store.record_event(&main_run(answered(0.0))).unwrap();
+        let mut acked = Box::pin(store.barrier().acked());
+
+        assert!(smol::block_on(future::poll_once(&mut acked)).is_none());
+        assert_eq!(
+            load(&tmp)
+                .meta
+                .activity
+                .map_or(0, |activity| activity.main_model_turns),
+            0
+        );
+        drop(pause);
+        smol::block_on(acked).unwrap();
+        assert_eq!(load(&tmp).meta.activity.unwrap().main_model_turns, 1);
+    }
+
+    /// Spend rows ride the writer beside the session, so the barrier that
+    /// answers has them on disk, each once; spend its maker ledgers is left
+    /// to it.
+    #[test]
+    fn event_spend_is_ledgered_once_by_the_barrier_that_covers_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let mut at_source = main_run(answered(AT_SOURCE_COST));
+        if let AgentEvent::TurnComplete(turn) = &mut at_source.event {
+            turn.purpose = LedgerPurpose::Decision;
+        }
+        for event in [
+            main_run(answered(FIRST_COST)),
+            main_run(answered(SECOND_COST)),
+            at_source,
+        ] {
+            store.record_event(&event).unwrap();
+        }
+
+        smol::block_on(store.barrier().acked()).unwrap();
+        smol::block_on(store.barrier().acked()).unwrap();
+
+        let total = UsageLedger::open(&store.dir).unwrap().lifetime().unwrap();
+        assert_eq!(total.cost, FIRST_COST + SECOND_COST);
+        assert_eq!(total.priced_turns, 2);
+    }
+
+    #[test]
+    fn a_run_is_saved_only_once_its_barrier_answers() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let saved = SavedRun::default();
+        let pause = store.writer.pause();
+        let staged = store.stage_run(
+            &saved,
+            &History::default(),
+            MODEL_SPEC.into(),
+            &permission_manager(),
+        );
+        let mut storing = Box::pin(store_run(staged, FENCED_RUN));
+
+        assert!(smol::block_on(future::poll_once(&mut storing)).is_none());
+        assert_eq!(*saved.lock(), None);
+        drop(pause);
+        smol::block_on(storing).unwrap();
+        assert_eq!(saved.snapshot().1, Some(FENCED_RUN));
+    }
+
+    #[test]
+    fn a_run_whose_save_failed_settles_the_fence_without_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let saved = SavedRun::default();
+        store
+            .writer
+            .fail_next_save_sync(StorageError::Io(io::Error::other(EVENT_WRITE_FAILED)).into());
+        let staged = store.stage_run(
+            &saved,
+            &History::default(),
+            MODEL_SPEC.into(),
+            &permission_manager(),
+        );
+
+        assert!(smol::block_on(store_run(staged, FENCED_RUN)).is_err());
+        let (revision, run) = saved.snapshot();
+        assert_eq!(revision % 2, 0);
+        assert_eq!(run, None);
+    }
+
+    /// Who queued a prompt is never saved, so a restored prompt has no
+    /// controller.
+    #[test]
+    fn a_restored_queue_keeps_its_prompts_and_none_of_their_controllers() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let (queue, _receiver) = detached_queue();
+        queue
+            .submit(
+                prompt(QUEUED_PROMPT),
+                PromptAdmission::Queue,
+                Some(Controller {
+                    id: CaudraId::generate(),
+                    label: CONTROLLER_LABEL.into(),
+                }),
+            )
+            .unwrap();
+        store.queue = Some(queue);
+        smol::block_on(store.barrier().acked()).unwrap();
+
+        let (restored, _receiver) = detached_queue();
+        restored.restore(&load(&tmp).meta);
+
+        let entries = restored.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].summary, QUEUED_PROMPT);
+        assert_eq!(entries[0].controller, None);
+    }
+
     #[test]
     fn record_turn_syncs_and_reloads_subagent_history() {
         let tmp = TempDir::new().unwrap();
@@ -8940,6 +9329,7 @@ mod tests {
                 workflow: None,
             })
             .unwrap();
+        store.save().unwrap();
 
         let loaded = load(&tmp);
         assert_eq!(
@@ -9082,6 +9472,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        store.save().unwrap();
 
         let session_id = store.session.id;
         let rows = store
@@ -14648,6 +15039,7 @@ return { report: first.output };
                 })
                 .unwrap();
         }
+        store.save().unwrap();
 
         let database = SessionDatabase::open(&store.dir).unwrap();
         let rows: Vec<_> = database
