@@ -33,7 +33,7 @@ use self::queue::{HeldLive, Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::claims::SESSION_CLOSED_METHOD;
-use crate::errors::{PAUSED, PAUSED_KIND, replay_changed, still_replaying};
+use crate::errors::{PAUSED, PAUSED_KIND, replay_changed, still_replaying, unknown_session};
 use crate::locked;
 use crate::prompt_queue::PromptQueue;
 use crate::structured::{OutputCache, OutputRequest};
@@ -463,6 +463,9 @@ struct Audience {
     opened_by: Option<ConnectionId>,
     live_session: Option<SessionId>,
     sequence: Option<u64>,
+    /// Whether the session was withdrawn, after which its connections hear
+    /// nothing more of it but the answers to their own requests.
+    closed: bool,
 }
 
 impl Rendering {
@@ -544,10 +547,24 @@ impl Audience {
         }
     }
 
+    /// Sends `line` to every member `wanted` names, as [`Self::reach`]
+    /// does, unless the session was withdrawn.
+    fn deliver(
+        &self,
+        line: &Line,
+        flush: bool,
+        wanted: impl Fn(ConnectionId, &Member) -> bool,
+    ) -> Vec<ConnectionId> {
+        if self.closed {
+            return Vec::new();
+        }
+        self.reach(line, flush, wanted)
+    }
+
     /// Sends `line` to every member `wanted` names, shaped once for each
     /// line limit among them it is longer than, and names those it could
     /// send nothing of it.
-    fn deliver(
+    fn reach(
         &self,
         line: &Line,
         flush: bool,
@@ -573,6 +590,9 @@ impl Audience {
         user_group: Option<CaudraId>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) -> Vec<ConnectionId> {
+        if self.closed {
+            return Vec::new();
+        }
         let sequence = self.sequence;
         let wanted = |id, member: &Member| {
             wanted(id, member)
@@ -997,7 +1017,11 @@ impl Outbound {
         }) else {
             return;
         };
-        for member in locked(&self.0).members.values_mut() {
+        let mut audience = locked(&self.0);
+        if audience.closed {
+            return;
+        }
+        for member in audience.members.values_mut() {
             if member
                 .live_fence
                 .as_ref()
@@ -1138,6 +1162,9 @@ impl Outbound {
     ) -> Result<Vec<i64>, AcpError> {
         let joining = connection.members();
         let mut audience = locked(&self.0);
+        if audience.closed {
+            return Err(unknown_session(sid));
+        }
         if joining.keys().any(|id| {
             audience.members.get(id).is_none_or(|member| {
                 member.boundary
@@ -1313,6 +1340,24 @@ impl Outbound {
         }
     }
 
+    /// Tells every connection the session closed, with `params`, the last
+    /// they hear of it but the answers to their own requests. It takes the
+    /// lock every frame of the session takes, so nothing published after it
+    /// reaches them.
+    pub(crate) fn close(&self, params: Value) {
+        let mut audience = locked(&self.0);
+        if audience.closed {
+            return;
+        }
+        audience.closed = true;
+        if let Some(line) = frame(Notification {
+            method: Arc::from(SESSION_CLOSED_METHOD),
+            params: Some(params),
+        }) {
+            audience.reach(&line, false, |_, _| true);
+        }
+    }
+
     pub(crate) fn send(&self, message: impl Serialize) {
         if let Some(line) = frame(message) {
             locked(&self.0).deliver(&line, false, |_, _| true);
@@ -1320,13 +1365,15 @@ impl Outbound {
     }
 
     pub(crate) fn respond(&self, id: RequestId, result: Result<AgentResponse, AcpError>) {
-        self.send(Response::new(id, result));
+        if let Some(line) = frame(Response::new(id, result)) {
+            locked(&self.0).reach(&line, false, |_, _| true);
+        }
     }
 
     /// Answers in a write of its own, ahead of what is sent after it.
     pub(crate) fn respond_flushed(&self, id: RequestId, result: Result<AgentResponse, AcpError>) {
         if let Some(line) = frame(Response::new(id, result)) {
-            locked(&self.0).deliver(&line, true, |_, _| true);
+            locked(&self.0).reach(&line, true, |_, _| true);
         }
     }
 
@@ -1337,7 +1384,7 @@ impl Outbound {
             request,
         } = caller;
         if let Some(line) = frame(Response::new(request, result)) {
-            locked(&self.0).deliver(&line, false, |id, _| id == connection);
+            locked(&self.0).reach(&line, false, |id, _| id == connection);
         }
     }
 
@@ -1612,6 +1659,9 @@ impl Outbound {
         subagent: Option<&str>,
     ) {
         let mut audience = locked(&self.0);
+        if audience.closed {
+            return;
+        }
         let wanted = |member: &Member| subagent.is_none_or(|subagent| member.knows(subagent));
         let Audience {
             members,
@@ -1756,26 +1806,26 @@ impl Outbound {
             members,
             asks,
             buffer,
+            closed,
             ..
         } = &mut *audience;
         let children = buffer.as_ref().map(|buffer| &buffer.children);
+        let asked = |member: &Member| {
+            !*closed
+                && !member.boundary
+                && !member.during_replay.as_ref().is_some_and(|held| held.live)
+                && member.asks.renders(rendering)
+        };
         let eligible = members
             .values()
-            .filter(|member| {
-                !member.boundary
-                    && !member.during_replay.as_ref().is_some_and(|held| held.live)
-                    && member.asks.renders(rendering)
-            })
+            .filter(|member| asked(member))
             .map(|member| &member.queue);
         let shaped = Shaped::live(&line, eligible);
         let mut sent_to = BTreeSet::new();
         let mut replaced = BTreeSet::new();
         let mut undeliverable = 0_usize;
         for (&connection, member) in members.iter_mut() {
-            if member.boundary
-                || member.during_replay.as_ref().is_some_and(|held| held.live)
-                || !member.asks.renders(rendering)
-            {
+            if !asked(member) {
                 continue;
             }
             member.introduce(subagent, children);
@@ -2064,6 +2114,7 @@ mod tests {
     use super::run_buffer::RUN_BUFFER_BYTES;
     use super::*;
     use crate::activity::{ActivityChange, SessionActivity};
+    use crate::errors::session_ended;
     use crate::{permissions, translate};
 
     const SESSION: &str = "session";
@@ -2154,6 +2205,36 @@ mod tests {
             format!("{UNNAMED_PREFIX}{unnamed}")
         );
         assert_eq!(session.controller(unnamed), other.controller(unnamed));
+    }
+
+    /// A closed session tells each connection once that it closed, then
+    /// nothing more of it but the answers to that connection's requests.
+    #[test]
+    fn a_closed_session_only_answers_after_its_notice() {
+        let (id, session, frames) = opened();
+        let pending = PendingState::default();
+        let closed = json!({"sessionId": sid()});
+        session.close(closed.clone());
+        session.close(closed.clone());
+        session.session_update(&sid(), chunk(LIVE));
+        session.notify_ext(BOUNDARY_METHOD, json!({}));
+        session.boundary(&sid(), &SessionSnapshot::default());
+        let asked = session.ask(
+            &pending,
+            AskKind::ResolvedPermission,
+            Rendering::Permission,
+            request(),
+            None,
+        );
+        let caller = prompted(id);
+        session.reply(caller.clone(), Err(session_ended()));
+
+        assert!(asked.is_ok());
+        let sent: Vec<Value> = frames.drain().map(|frame| frame.message()).collect();
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert_eq!(sent[0]["method"], SESSION_CLOSED_METHOD);
+        assert_eq!(sent[0]["params"], closed);
+        assert_eq!(sent[1]["id"], json!(caller.request));
     }
 
     #[test_case(true; "prompt_between_subscribe_and_read")]

@@ -27,6 +27,7 @@ use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::SessionLease;
 use caudra_workspace::WorkspaceSession;
 use flume::{Receiver, WeakSender};
+use serde_json::json;
 use smol::Task;
 
 use crate::adopted::SharedTurns;
@@ -37,6 +38,7 @@ use crate::server::Incoming;
 use crate::{AcpRuntime, AcpRuntimeGuard};
 
 const REWIND_NOT_APPLIED: &str = "the session did not rewind";
+const WITHDRAWN: &str = "withdrawn";
 
 pub(crate) type OwnerFuture<T> = Pin<Box<dyn Future<Output = Result<T, AcpError>> + Send>>;
 
@@ -51,7 +53,9 @@ pub enum AdoptError {
 }
 
 /// Keeps an external session registered. Dropping it withdraws ACP access,
-/// without stopping the session or taking over its persistence.
+/// without stopping the session or taking over its persistence: every
+/// attached client is told the session closed, and hears nothing published
+/// after the drop.
 pub struct Adoption {
     pub(crate) session: SessionId,
     pub(crate) outbound: Outbound,
@@ -86,6 +90,8 @@ impl Adopter {
 
 impl Drop for Adoption {
     fn drop(&mut self) {
+        self.outbound
+            .close(json!({ "sessionId": self.session, "reason": WITHDRAWN }));
         if let Some(events) = self.events.upgrade() {
             let _ = events.send(Incoming::Withdraw {
                 session: self.session.clone(),

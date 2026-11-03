@@ -994,120 +994,252 @@ mod tests {
         }));
     }
 
-    /// A side question asked in a private tab reaches no hub client, not
-    /// even one watching a shared tab of the same terminal, and no hub
-    /// client can ask one there.
+    /// What a hub's client of the terminal's shared tabs hears.
     #[cfg(unix)]
-    #[test]
-    fn a_private_tabs_side_question_reaches_no_hub_client() {
+    mod hub_client {
         use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::Duration;
 
-        use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use caudra_acp::AcpHost;
+        use caudra_agent::AgentEvent;
+        use caudra_storage::sessions::SessionLease;
+        use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
         use futures_lite::{StreamExt, future};
-        use serde_json::Value;
-        use smol::Async;
+        use serde_json::{Value, json};
+        use smol::{Async, Timer};
 
+        use super::{adopted, host, privacy_result};
         use crate::app::tests::btw_ready_app;
+        use crate::event_loop::tests::idle_runtime_with_context;
+        use crate::event_loop::{SessionRuntime, SpawnCtx};
+        use crate::loading_screen::LoadProgress;
+        use crate::{AppSession, SessionTab};
 
         const INITIALIZE: u64 = 1;
         const LOAD: u64 = 2;
         const ASK: u64 = 3;
+        const LIST: u64 = 4;
+        const CANCEL: u64 = 5;
         const MAX_LINE: usize = 1024 * 1024;
         const QUESTION: &str = "which database did we pick?";
+        const AFTER_PRIVATE: &str = "written after the tab went private";
         const BTW_ASK: &str = "_caudra/btw/ask";
         const BTW_STARTED: &str = "_caudra/btw/started";
+        const BTW_CANCEL: &str = "_caudra/btw/cancel";
+        const BTW_ENDED: &str = "_caudra/btw/ended";
+        const SESSION_CLOSED: &str = "_caudra/session/closed";
+        const DEADLINE: Duration = Duration::from_secs(30);
+        const UNHEARD: &str = "the hub client never heard the frame it waited for";
 
-        smol::block_on(Box::pin(async {
-            let (mut shared, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&shared, &ctx);
-            shared.sync_link(&ctx, Some(&linked));
-            adopted(&mut shared).await;
-            let current = &shared.app.state.session;
-            let session = AppSession::new(&current.model, &current.cwd);
-            let lease = SessionLease::acquire_private(&ctx.storage, session.id, true).unwrap();
-            let mut private = ctx
-                .spawn_runtime(
-                    SessionTab {
-                        session,
-                        lease: Arc::new(lease),
-                        link_private: true,
-                        cursor: None,
-                    },
-                    Vec::new(),
-                    LoadProgress::SILENT,
-                )
-                .unwrap();
-            private.sync_link(&ctx, Some(&linked));
-            assert!(private.link.registration.is_none());
+        struct HubClient {
+            output: Async<UnixStream>,
+            input: Lines<BufReader<Async<UnixStream>>>,
+            frames: Vec<Value>,
+        }
 
-            let (client, server) = UnixStream::pair().unwrap();
-            host.connect(
-                BufReader::new(Async::new(server.try_clone().unwrap()).unwrap()),
-                Async::new(server).unwrap(),
-                MAX_LINE,
-            );
-            let mut output = Async::new(client.try_clone().unwrap()).unwrap();
-            let mut input = BufReader::new(Async::new(client).unwrap()).lines();
-            let mut frames = Vec::new();
-            let mut until = async |shared: &mut SessionRuntime, done: &dyn Fn(&Value) -> bool| {
+        impl HubClient {
+            /// A client of `host` that loaded `runtime`'s tab.
+            async fn attached(
+                host: &AcpHost,
+                runtime: &mut SessionRuntime,
+                ctx: &SpawnCtx,
+            ) -> Self {
+                let (client, server) = UnixStream::pair().unwrap();
+                host.connect(
+                    BufReader::new(Async::new(server.try_clone().unwrap()).unwrap()),
+                    Async::new(server).unwrap(),
+                    MAX_LINE,
+                );
+                let mut hub = Self {
+                    output: Async::new(client.try_clone().unwrap()).unwrap(),
+                    input: BufReader::new(Async::new(client).unwrap()).lines(),
+                    frames: Vec::new(),
+                };
+                for request in [
+                    json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+                    json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}}),
+                ] {
+                    let response = hub.request(request, runtime, ctx).await;
+                    assert!(response.get("error").is_none(), "{response}");
+                }
+                hub
+            }
+
+            /// Sends `request` and returns its response.
+            async fn request(
+                &mut self,
+                request: Value,
+                runtime: &mut SessionRuntime,
+                ctx: &SpawnCtx,
+            ) -> Value {
+                let line = format!("{request}\n");
+                self.output.write_all(line.as_bytes()).await.unwrap();
+                self.until(runtime, ctx, |frame| frame["id"] == request["id"])
+                    .await
+            }
+
+            /// Reads frames until one `done` takes, answering what `runtime`
+            /// is asked meanwhile.
+            async fn until(
+                &mut self,
+                runtime: &mut SessionRuntime,
+                ctx: &SpawnCtx,
+                done: impl Fn(&Value) -> bool,
+            ) -> Value {
                 future::race(
                     async {
                         loop {
-                            let frame: Value =
-                                serde_json::from_str(&input.next().await.unwrap().unwrap())
-                                    .unwrap();
-                            frames.push(frame.clone());
+                            let line = self.input.next().await.unwrap().unwrap();
+                            let frame: Value = serde_json::from_str(&line).unwrap();
+                            self.frames.push(frame.clone());
                             if done(&frame) {
                                 return frame;
                             }
                         }
                     },
-                    async {
-                        loop {
-                            let request = shared.handles.control_rx.recv_async().await.unwrap();
-                            shared.apply_control(request, &ctx);
-                        }
-                    },
+                    future::race(
+                        async {
+                            loop {
+                                let request =
+                                    runtime.handles.control_rx.recv_async().await.unwrap();
+                                runtime.apply_control(request, ctx);
+                            }
+                        },
+                        async {
+                            Timer::after(DEADLINE).await;
+                            panic!("{UNHEARD}");
+                        },
+                    ),
                 )
                 .await
-            };
-            for request in [
-                json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
-                json!({"id": LOAD, "method": "session/load", "params": {"sessionId": shared.id(), "cwd": shared.app.state.session.cwd, "mcpServers": []}}),
-                json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": private.id(), "question": QUESTION}}),
-            ] {
-                let line = format!("{request}\n");
-                output.write_all(line.as_bytes()).await.unwrap();
-                let response = until(&mut shared, &|frame| frame["id"] == request["id"]).await;
-                assert_eq!(
-                    response.get("error").is_some(),
-                    request["id"] == ASK,
-                    "{response}"
-                );
             }
+        }
 
-            for runtime in [&mut private, &mut shared] {
-                let source = btw_ready_app();
-                runtime.app.task_host = source.task_host;
-                runtime.app.btw_prompt = source.btw_prompt;
-                runtime.app.shared_history = source.shared_history;
+        fn ready_for_side_questions(runtime: &mut SessionRuntime) {
+            let source = btw_ready_app();
+            runtime.app.task_host = source.task_host;
+            runtime.app.btw_prompt = source.btw_prompt;
+            runtime.app.shared_history = source.shared_history;
+        }
+
+        /// A side question asked in a private tab reaches no hub client, not
+        /// even one watching a shared tab of the same terminal, and no hub
+        /// client can ask one there.
+        #[test]
+        fn a_private_tabs_side_question_reaches_no_hub_client() {
+            smol::block_on(Box::pin(async {
+                let (mut shared, ctx) = idle_runtime_with_context();
+                let (host, linked) = host(&shared, &ctx);
+                shared.sync_link(&ctx, Some(&linked));
+                adopted(&mut shared).await;
+                let current = &shared.app.state.session;
+                let session = AppSession::new(&current.model, &current.cwd);
+                let lease = SessionLease::acquire_private(&ctx.storage, session.id, true).unwrap();
+                let mut private = ctx
+                    .spawn_runtime(
+                        SessionTab {
+                            session,
+                            lease: Arc::new(lease),
+                            link_private: true,
+                            cursor: None,
+                        },
+                        Vec::new(),
+                        LoadProgress::SILENT,
+                    )
+                    .unwrap();
+                private.sync_link(&ctx, Some(&linked));
+                assert!(private.link.registration.is_none());
+                let mut client = HubClient::attached(&host, &mut shared, &ctx).await;
+                let ask = json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": private.id(), "question": QUESTION}});
+                let refused = client.request(ask, &mut shared, &ctx).await;
+                assert!(refused.get("error").is_some(), "{refused}");
+
+                for runtime in [&mut private, &mut shared] {
+                    ready_for_side_questions(runtime);
+                    runtime.app.start_btw(QUESTION.into());
+                    assert!(runtime.app.btw.is_running());
+                }
+                let started = client
+                    .until(&mut shared, &ctx, |frame| frame["method"] == BTW_STARTED)
+                    .await;
+                assert_eq!(started["params"]["sessionId"], json!(shared.id()));
+                let private_id = json!(private.id());
+                assert!(
+                    client
+                        .frames
+                        .iter()
+                        .all(|frame| frame["params"]["sessionId"] != private_id),
+                    "{:#?}",
+                    client.frames
+                );
+
+                shared.withdraw_link();
+                host.shutdown().await.unwrap();
+                shared.handles.cancel();
+                private.handles.cancel();
+            }));
+        }
+
+        /// Making a tab private tells its attached clients it closed, and
+        /// nothing its session publishes after, a side question or anything
+        /// else, reaches them.
+        #[test]
+        fn a_tab_made_private_tells_its_clients_it_closed_and_nothing_after() {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, ctx) = idle_runtime_with_context();
+                let (host, linked) = host(&runtime, &ctx);
+                runtime.sync_link(&ctx, Some(&linked));
+                adopted(&mut runtime).await;
+                let mut client = HubClient::attached(&host, &mut runtime, &ctx).await;
+                ready_for_side_questions(&mut runtime);
+                // A client that controlled the tab holds its withdrawal until
+                // the tab answers, so the session's events still flow.
+                let ask = json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": runtime.id(), "question": QUESTION}});
+                let run_id =
+                    client.request(ask, &mut runtime, &ctx).await["result"]["runId"].clone();
+                let cancel = json!({"id": CANCEL, "method": BTW_CANCEL, "params": {"sessionId": runtime.id(), "runId": run_id}});
+                client.request(cancel, &mut runtime, &ctx).await;
+                let ended = |frame: &Value| frame["method"] == BTW_ENDED;
+                if !client.frames.iter().any(ended) {
+                    client.until(&mut runtime, &ctx, ended).await;
+                }
+
+                runtime.request_link_private(true, &linked).unwrap();
+                privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
                 runtime.app.start_btw(QUESTION.into());
                 assert!(runtime.app.btw.is_running());
-            }
-            let started = until(&mut shared, &|frame| frame["method"] == BTW_STARTED).await;
-            assert_eq!(started["params"]["sessionId"], json!(shared.id()));
-            let private_id = json!(private.id());
-            assert!(
-                frames
-                    .iter()
-                    .all(|frame| frame["params"]["sessionId"] != private_id),
-                "{frames:#?}"
-            );
+                runtime
+                    .app
+                    .restore_event_tx
+                    .as_ref()
+                    .unwrap()
+                    .send(AgentEvent::TextDelta {
+                        text: AFTER_PRIVATE.into(),
+                    })
+                    .unwrap();
+                let list = json!({"id": LIST, "method": "session/list", "params": {}});
+                let listed = client.request(list, &mut runtime, &ctx).await;
 
-            shared.withdraw_link();
-            host.shutdown().await.unwrap();
-            shared.handles.cancel();
-            private.handles.cancel();
-        }));
+                let closed = client
+                    .frames
+                    .iter()
+                    .position(|frame| frame["method"] == SESSION_CLOSED)
+                    .unwrap();
+                assert_eq!(
+                    client.frames[closed]["params"]["sessionId"],
+                    json!(runtime.id())
+                );
+                assert_eq!(
+                    client.frames[closed + 1..],
+                    [listed],
+                    "{:#?}",
+                    client.frames
+                );
+
+                host.shutdown().await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
     }
 }

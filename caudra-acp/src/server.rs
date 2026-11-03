@@ -977,10 +977,6 @@ impl Server {
             return;
         }
         if let Some(SessionSlot::Active(state)) = self.sessions.remove(&session) {
-            state.outbound.notify_ext(
-                SESSION_CLOSED_METHOD,
-                json!({ "sessionId": session, "reason": "withdrawn" }),
-            );
             smol::spawn(async move {
                 state.stop().await;
             })
