@@ -1568,6 +1568,45 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_cancelled_compaction_reports_cancelled_and_keeps_the_conversation() {
+        const COMPACT: &str = "/compact";
+        const COMPACTION_UPDATE: &str = "compaction_update";
+        const IN_PROGRESS: &str = "in_progress";
+        const COMPACTION_CANCELLED: &str = "cancelled";
+        const KEPT: &str = "a cancelled compaction must leave the conversation unsummarized";
+        isolated(|| {
+            let mut client = Client::start();
+            client.initialize_as(&json!({"session": {"compaction": {}}}));
+            let (cwd, script) = client.project(PROJECT);
+            let sid = prompted(&mut client, &cwd, &script);
+            script.reply(Reply::Hang);
+            let compact = client.prompt(&sid, COMPACT);
+            script.requested();
+
+            client.cancel(&sid);
+            let frames = client.until_response(compact);
+            let statuses: Vec<&str> = frames
+                .iter()
+                .filter(|frame| update_kind(frame) == Some(COMPACTION_UPDATE))
+                .filter_map(|frame| frame["params"]["update"]["status"].as_str())
+                .collect();
+            assert_eq!(statuses, [IN_PROGRESS, COMPACTION_CANCELLED]);
+            assert_eq!(frames.last().unwrap()["result"]["stopReason"], CANCELLED);
+
+            script.reply(Reply::Text(REPLY));
+            let next = client.prompt(&sid, PROMPT);
+            assert_eq!(client.response(next)["result"]["stopReason"], END_TURN);
+            assert!(
+                !script
+                    .last_sent()
+                    .iter()
+                    .any(|message| message.is_compaction_summary),
+                "{KEPT}"
+            );
+        });
+    }
+
     /// The session is stored by one server and loaded by the next, which
     /// opens new sessions on another model.
     #[test]

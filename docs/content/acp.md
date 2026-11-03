@@ -262,7 +262,7 @@ The editor gets an `available_commands_update` after it opens a session, and aga
 
 | Command | What it does |
 | --- | --- |
-| `compact` | Summarizes and compacts the conversation, as the TUI's `/compact` does. The prompt ends with `end_turn` once compaction completes. |
+| `compact` | Summarizes and compacts the conversation, as the TUI's `/compact` does. The prompt ends with `end_turn` once compaction completes, or with `cancelled` after `session/cancel` stops it. |
 | A skill's name | Loads that skill into the turn, then sends your prompt. Text after the name is optional instructions. |
 | An MCP prompt's `server:prompt` name | Expands the prompt, as the TUI does. Words after the name fill its arguments in order, the last taking the rest of the line. A missing required argument gets an `invalid_params` error. |
 

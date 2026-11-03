@@ -1,3 +1,4 @@
+mod compaction;
 pub mod control;
 pub mod events;
 mod resources;
@@ -6,6 +7,7 @@ mod settings;
 pub mod snapshot;
 pub mod turn;
 
+pub use compaction::{Compaction, Selection, compact_between_runs};
 pub use events::{
     EventEncoder, NativeSubscription, RemoteEnvelope, RemoteEvent, RemoteSubscription,
     SequencedEnvelope, SessionEvent, SessionEvents,

@@ -74,7 +74,7 @@ use crate::agent::change_recording::{ChangeRecorder, ChangeSource, cover_records
 use crate::agent::task_runner::{
     HostExtras, ModeResolver, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
 };
-use crate::agent::{self, ActiveContext, ContextRefresh, History, StandingState};
+use crate::agent::{self, History};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::automation::frontend::{
@@ -110,7 +110,6 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemP
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
 };
-use crate::session::LiveSettings;
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     ControlCapabilities, ControlError, ControlReply, GoalRequest, RemoteDirectoryChange,
@@ -122,11 +121,12 @@ use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
     TurnWiring, run_inputs, spawn_mcp_oauth, tool_names,
 };
+use crate::session::{Compaction, LiveSettings, Selection, compact_between_runs};
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
-    FileReadTracker, LocalTools, PathLocks, TASK_TOOL_NAME, ToolAudience, ToolFilter, ToolRegistry,
+    FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolFilter, ToolRegistry,
 };
 use crate::types::{
     AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, HOST_EVENT_RUN_ID,
@@ -134,12 +134,11 @@ use crate::types::{
 };
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime, WorkspaceRebind};
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams,
-    BackgroundReminderContext, DoneReason, Envelope, EventSender, ExtractedCommand, GoalHandle,
-    HistorySnapshot, ImageSource, InterruptSource, McpHandle, McpSession, PermissionsConfig,
-    SessionMailbox, SharedHistory, SteeringQueue, SteeringQueueReceiver, StoredSession,
-    SubagentHistorySnapshot, SubagentHistoryStore, TaskCard, ThinkingConfig, ToolOutput,
-    ToolOutputLines, open_stored_session, steering_queue,
+    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, DoneReason, Envelope,
+    EventSender, ExtractedCommand, GoalHandle, HistorySnapshot, ImageSource, InterruptSource,
+    McpHandle, McpSession, PermissionsConfig, SessionMailbox, SharedHistory, SteeringQueue,
+    SteeringQueueReceiver, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, TaskCard,
+    ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session, steering_queue,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -2136,6 +2135,32 @@ impl InteractiveModeRoute {
     }
 }
 
+/// Puts the session's cancel path on the work starting now: a cancel request
+/// cancels it and calls off what the session deferred, until the returned
+/// task is cancelled or the guard drops.
+fn arm_run_cancel(
+    mode_route: &Arc<InteractiveModeRoute>,
+    cancel_rx: &flume::Receiver<()>,
+) -> (CancelToken, ActiveInteractiveRun, smol::Task<()>) {
+    let (trigger, cancel) = CancelToken::new();
+    *mode_route
+        .active
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(trigger);
+    let active = ActiveInteractiveRun(Arc::clone(mode_route));
+    let watch = smol::spawn({
+        let cancel_rx = cancel_rx.clone();
+        let mode_route = Arc::clone(mode_route);
+        async move {
+            if cancel_rx.recv_async().await.is_ok() {
+                mode_route.control_epoch.fetch_add(1, Ordering::AcqRel);
+                mode_route.cancel_run();
+            }
+        }
+    });
+    (cancel, active, watch)
+}
+
 struct ActiveInteractiveRun(Arc<InteractiveModeRoute>);
 
 impl Drop for ActiveInteractiveRun {
@@ -3814,81 +3839,6 @@ impl PreparedInteractive {
     }
 }
 
-/// The TUI's `/compact` between runs: the conversation's summary replaces its
-/// history, and the goal pays for it. The caller persists before reporting `Done`.
-#[allow(clippy::too_many_arguments)]
-async fn compact_conversation(
-    (provider, model): (&Arc<dyn Provider>, &Model),
-    history: &mut History,
-    event_tx: &EventSender,
-    config: &AgentConfig,
-    (timeouts, model_policy): (Timeouts, &ModelPolicy),
-    permissions: &Arc<PermissionManager>,
-    goal: &GoalHandle,
-    session: BackgroundReminderContext<'_>,
-    refresh: &mut dyn ContextRefresh,
-    active: ActiveContext<'_>,
-    mcp: Option<&McpSession>,
-    autopilot: Option<&AutopilotHandle>,
-) -> Result<TokenUsage, AgentError> {
-    let (compact_provider, compact_model) =
-        agent::resolve_compaction_model(provider, model, timeouts, model_policy)?;
-    let extractor = agent::resolve_extractor(config, provider, model, timeouts, model_policy).await;
-    let retention = agent::Retention::new(permissions, goal, history);
-    event_tx.send(AgentEvent::Compacting)?;
-    let mut prepared = agent::prepare_compaction(
-        &*compact_provider,
-        &compact_model,
-        history,
-        event_tx,
-        config,
-        extractor.as_ref(),
-        retention,
-        &CancelToken::none(),
-        &Nudge::default(),
-    )
-    .await?;
-    let cost = compact_model.billed_cost(&prepared.spend.usage, false);
-    goal.record_external_usage(prepared.spend.usage, cost, compact_model.billing);
-    if let Some(extraction) = &prepared.spend.extraction {
-        goal.record_external_usage(extraction.usage, extraction.cost, extraction.billing);
-    }
-    prepared.validate()?;
-    let mode = active.mode;
-    let listed = if config.task_model_choice {
-        agent::favorite_models(model_policy).await
-    } else {
-        None
-    };
-    let refreshed = refresh.refresh(&prepared.history, active).await?;
-    let mcp = mcp.cloned().map(|mcp| {
-        if refreshed.tool_filter.is_read_only() {
-            mcp.narrowed(&ToolFilter::ReadOnly(Box::new(ToolFilter::All)))
-        } else {
-            mcp
-        }
-    });
-    let reminders = StandingState {
-        environment: refreshed.environment.as_deref(),
-        instructions: refreshed.instructions.as_deref(),
-        memory: refreshed.memory.as_deref(),
-        configuration: refreshed.configuration.as_deref(),
-        mode_notice: None,
-        mode,
-        autopilot: autopilot.map(AutopilotHandle::is_engaged),
-        favorites: config.task_model_choice && refreshed.tool_filter.matches(TASK_TOOL_NAME),
-        model_policy,
-        mcp: mcp.as_ref(),
-        decisions: permissions.decisions().is_some(),
-        tools: &refreshed.tool_filter,
-    }
-    .collect_with_favorites(prepared.history.as_slice(), listed);
-    prepared.refresh_reminders(reminders);
-    let spend = prepared.finish(history, event_tx, config, session)?;
-    agent::append_post_compaction_instructions(history, event_tx, config)?;
-    Ok(spend.usage)
-}
-
 pub async fn prepare_interactive(
     mut params: InteractiveParams,
 ) -> Result<PreparedInteractive, InteractiveStartError> {
@@ -4976,48 +4926,42 @@ async fn spawn_prepared_session(
                                 continue;
                             }
                         };
-                        let tools = assembler.tools().clone();
-                        let tool_filter = assembler.effective_tool_filter();
-                        let config = assembler.base().config.clone();
-                        let compaction_mcp = assembler.mcp().cloned();
-                        let compacted = compact_conversation(
-                            (&route.effective.provider, &route.effective.model),
+                        let (cancel, _active_run, cancel_task) =
+                            arm_run_cancel(&mode_route, &cancel_rx);
+                        let compacted = compact_between_runs(
+                            &mut assembler,
                             &mut history,
-                            &event_tx,
-                            &config,
-                            (params.timeouts, &params.model_policy),
-                            &permissions,
-                            &goal,
-                            BackgroundReminderContext {
-                                background: background.as_ref(),
-                                jobs: None,
-                                workflow: workflow.as_ref(),
-                                automation: automations
-                                    .as_ref()
-                                    .map(|automations| &automations.handle),
+                            Compaction {
+                                event_tx: &event_tx,
+                                goal: &goal,
+                                retry_now: &Nudge::default(),
+                                cache_warmer: &cache_warmer,
+                                selection: Selection {
+                                    route,
+                                    mode,
+                                    plan,
+                                    options,
+                                },
                             },
-                            assembler.refresher(route.selected.model.clone()),
-                            ActiveContext {
-                                provider: &route.effective.provider,
-                                model: &route.effective.model,
-                                system: "",
-                                tools: &tools,
-                                tool_filter: &tool_filter,
-                                mode: &mode,
-                                plan: plan.as_ref(),
-                                options: &options,
-                            },
-                            compaction_mcp.as_ref(),
-                            autopilot.as_ref(),
+                            &cancel,
                         )
                         .await;
+                        cancel_task.cancel().await;
                         let usage = match compacted {
                             Ok(usage) => usage,
                             Err(error) => {
-                                error!(%error, "compaction failed");
-                                let _ = event_tx.send(AgentEvent::Error {
-                                    message: error.user_message(),
-                                });
+                                if matches!(error, AgentError::Cancelled) {
+                                    let _ = event_tx.send(AgentEvent::Done {
+                                        usage: TokenUsage::default(),
+                                        num_turns: 1,
+                                        reason: DoneReason::Cancelled,
+                                    });
+                                } else {
+                                    error!(%error, "compaction failed");
+                                    let _ = event_tx.send(AgentEvent::Error {
+                                        message: error.user_message(),
+                                    });
+                                }
                                 stop_session_work(background.as_ref(), workflow.as_ref()).await;
                                 continue;
                             }
@@ -5383,22 +5327,7 @@ async fn spawn_prepared_session(
                 let input_mode = input.mode.clone();
                 let input_reasoning = (input.thinking.clone(), input.fast);
                 let session_plan = input.session_plan();
-                let (trigger, cancel) = CancelToken::new();
-                *mode_route
-                    .active
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(trigger);
-                let _active_run = ActiveInteractiveRun(Arc::clone(&mode_route));
-                let cancel_task = smol::spawn({
-                    let cancel_rx = cancel_rx.clone();
-                    let mode_route = Arc::clone(&mode_route);
-                    async move {
-                        if cancel_rx.recv_async().await.is_ok() {
-                            mode_route.control_epoch.fetch_add(1, Ordering::AcqRel);
-                            mode_route.cancel_run();
-                        }
-                    }
-                });
+                let (cancel, _active_run, cancel_task) = arm_run_cancel(&mode_route, &cancel_rx);
                 drop(admission);
 
                 assembler.mcp_ready(&cancel).await;
@@ -5817,8 +5746,8 @@ mod tests {
     use caudra_config::CODE_TOOL_NAME;
     use caudra_config::decisions::FeatureMode;
     use caudra_providers::{
-        AgentError, HistoryItemKind, ProviderEvent, RequestOptions, StandingReminderKind,
-        StopReason, StreamResponse, TaskEventOrigin, expand_message,
+        AgentError, HistoryItemKind, ModelPricing, ProviderEvent, RequestOptions,
+        StandingReminderKind, StopReason, StreamResponse, TaskEventOrigin, expand_message,
     };
     use caudra_storage::autopilot::{AutopilotBudget, StoredAutopilot};
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
@@ -7991,6 +7920,7 @@ return { report: first.output };
         append_system: Option<String>,
         /// The conversation the session resumes.
         history: Vec<Message>,
+        model: Model,
     }
 
     impl WorkflowSession {
@@ -8027,6 +7957,7 @@ return { report: first.output };
                 system_override: None,
                 append_system: None,
                 history: Vec::new(),
+                model: Model::from_spec(MODEL_SPEC).unwrap(),
                 _temp: temp,
             }
         }
@@ -8106,7 +8037,7 @@ return { report: first.output };
             )
             .unwrap();
             let params = InteractiveParams {
-                model: Model::from_spec(MODEL_SPEC).unwrap(),
+                model: self.model.clone(),
                 config: self.config(),
                 permissions_config: PermissionsConfig::default(),
                 decisions_config: DecisionsConfig::default(),
@@ -8155,7 +8086,7 @@ return { report: first.output };
                         items.extend(expand_message(message, parent));
                         items
                     }),
-                    model: Model::from_spec(MODEL_SPEC).unwrap(),
+                    model: self.model.clone(),
                     provider: Arc::clone(&self.provider) as Arc<dyn Provider>,
                     store,
                     changes: None,
@@ -9525,6 +9456,100 @@ return { report: first.output };
             ] {
                 assert!(texts.iter().any(|text| text == notice), "{NOTICE_MISSING}");
             }
+        });
+    }
+
+    /// The conversation a session saved, as a resume would restore it.
+    fn saved_conversation(state_dir: &StateDir) -> Value {
+        let saved = crate::load_stored_session(session_id(), state_dir).unwrap();
+        let head = resolve_history_head(
+            saved.messages(),
+            saved.meta.history_head,
+            saved.meta.pending_revert.is_some(),
+        );
+        let history =
+            History::restored(active_history_items(saved.messages(), head).unwrap()).unwrap();
+        serde_json::to_value(history.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn a_cancelled_compaction_keeps_the_conversation_and_ends_cancelled() {
+        const KEPT: &str = "a cancelled compaction must leave the saved conversation as it was";
+        const ENDED: &str = "a cancelled compaction must end its run as cancelled";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let before = {
+                let _turn = handle.mode_route.turn.lock().await;
+                saved_conversation(&session.state_dir)
+            };
+            let (_unanswered, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            session.started.drain();
+
+            handle.compact_tx.send(()).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.cancel_tx.send(()).unwrap();
+            let reason = loop {
+                match handle.event_rx.recv_async().await.unwrap().event {
+                    AgentEvent::Done { reason, .. } => break reason,
+                    AgentEvent::Error { message } => panic!("{ENDED}: {message}"),
+                    _ => {}
+                }
+            };
+            let after = {
+                let _turn = handle.mode_route.turn.lock().await;
+                saved_conversation(&session.state_dir)
+            };
+            shutdown_interactive(handle).await;
+
+            assert_eq!(reason, DoneReason::Cancelled, "{ENDED}");
+            assert_eq!(after, before, "{KEPT}");
+        });
+    }
+
+    #[test]
+    fn an_engaged_autopilot_pays_for_a_compaction() {
+        const PAID: &str = "a compaction while autopilot is engaged must count toward its cost";
+        /// USD per million tokens.
+        const PRICE: f64 = 3.0;
+        const SUMMARY_TOKENS: u32 = 1_000;
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.pricing = ModelPricing {
+                input: PRICE,
+                output: PRICE,
+                ..ModelPricing::default()
+            };
+            session.history = vec![Message::user(PROMPT.into())];
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+            let autopilot = handle.autopilot.clone().unwrap();
+            autopilot.engage(false, None);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let mut summary = text_answer();
+            summary.usage = TokenUsage {
+                input: SUMMARY_TOKENS,
+                output: SUMMARY_TOKENS,
+                ..TokenUsage::default()
+            };
+            let billed = session.model.billed_cost(&summary.usage, false);
+            responses.send(summary).unwrap();
+
+            handle.compact_tx.send(()).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert!(billed.is_some_and(|cost| cost > 0.0));
+            assert_eq!(
+                autopilot.stored().map(|stored| stored.cost_usd),
+                billed,
+                "{PAID}"
+            );
         });
     }
 
