@@ -1063,6 +1063,7 @@ impl<'h> Agent<'h> {
         queued: bool,
         peer_wake: bool,
     ) -> Result<DoneReason, AgentError> {
+        caudra_providers::tokens::loaded().await;
         self.goal_blocks = 0;
         if let Some(name) = self.active_prompt_profile_name.as_deref() {
             self.prompt_profiles

@@ -1469,6 +1469,7 @@ fn after_runtime_release<T, U>(
 }
 
 pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
+    caudra_providers::tokens::warm_up();
     let permission_mode_override = cli.permission_mode_override();
     // Every phase up to `init_logging` runs without a subscriber, so its cost is
     // invisible unless it is measured here and reported once the sink exists.

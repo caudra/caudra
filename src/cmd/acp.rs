@@ -249,6 +249,7 @@ pub(super) fn prepare(
     mode: &'static str,
     started: Instant,
 ) -> Result<Served> {
+    caudra_providers::tokens::warm_up();
     // Every phase up to `init_logging` runs without a subscriber, so its cost is
     // invisible unless it is measured here and reported once the sink exists.
     let mut phase_start = started;

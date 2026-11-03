@@ -390,10 +390,16 @@ pub fn run(mut params: EventLoopParams, initial_prompt: Option<String>) -> Resul
         let auto_theme = event_loop::start_theme(&params.ui_config, &mut params.startup_warnings);
         let backdrop = draw_backdrop(&mut terminal);
         let loading = startup_loading(&params, backdrop.as_ref());
+        // Here rather than in a tab's agent, whose first count would load it
+        // on the executor an adopted host answers on.
+        let waiting = Instant::now();
+        caudra_providers::tokens::load();
+        let tokenizer_ms = waiting.elapsed().as_millis() as u64;
         let el = event_loop::EventLoop::new(&mut terminal, params, auto_theme, loading)?;
         tracing::info!(
             terminal_ms,
             color_compat_ms,
+            tokenizer_ms,
             event_loop_new_ms = lap(),
             total_ms = started.elapsed().as_millis() as u64,
             "ui startup phases"
