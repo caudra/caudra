@@ -1,4 +1,5 @@
 mod cancel;
+pub mod choice;
 mod compaction;
 pub mod control;
 pub mod events;

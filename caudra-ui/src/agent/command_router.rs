@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use caudra_agent::agent::cache_warming::{WarmStop, WarmerRef};
+use caudra_agent::session::RunCancels;
+use caudra_agent::session::control::CancelTarget;
 use caudra_agent::{CancelMap, Nudge};
 
 use super::AgentCommand;
-use super::cancel_map::RunCancelMap;
 
 pub(super) fn spawn_command_router(
     cmd_rx: flume::Receiver<AgentCommand>,
-    cancel_map: Arc<RunCancelMap>,
+    cancels: Arc<RunCancels>,
     subagent_cancels: Arc<CancelMap<String>>,
     retry_now: Nudge,
     cache_warmer: WarmerRef,
@@ -17,10 +18,10 @@ pub(super) fn spawn_command_router(
         while let Ok(cmd) = cmd_rx.recv_async().await {
             match cmd {
                 AgentCommand::Cancel { run_id } => {
-                    cancel_map.cancel_or_precancel(run_id);
+                    cancels.cancel(CancelTarget::Run(run_id));
                 }
                 AgentCommand::CancelAll => {
-                    cancel_map.cancel_all();
+                    cancels.cancel_all();
                     subagent_cancels.cancel_all();
                 }
                 AgentCommand::CancelSubagent { tool_use_id } => {

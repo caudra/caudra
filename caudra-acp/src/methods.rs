@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     AgentCapabilities, AuthMethod, Implementation, InitializeResponse, LoadSessionResponse,
@@ -10,7 +8,6 @@ use agent_client_protocol_schema::v1::{
     SessionResumeCapabilities,
 };
 use caudra_agent::session::control::UnsupportedControl;
-use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_providers::ThinkingConfig;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::model::Model;
@@ -377,37 +374,6 @@ pub fn permission_mode(value: &str) -> Option<PermissionMode> {
         .iter()
         .find(|choice| choice.id == value)
         .map(|choice| choice.mode.clone())
-}
-
-pub fn mode_id_to_agent_mode(mode_id: &str, cwd: &Path) -> Option<caudra_agent::AgentMode> {
-    match mode_id {
-        MODE_BUILD => Some(caudra_agent::AgentMode::Build),
-        MODE_PLAN => {
-            let storage = caudra_storage::StateDir::resolve().ok()?;
-            let plan_path = caudra_storage::plans::new_plan_path(&storage, cwd).ok()?;
-            Some(caudra_agent::AgentMode::Plan(plan_path))
-        }
-        _ => None,
-    }
-}
-
-/// Plan reuses the session's plan and allocates one only when it has none.
-pub fn mode_id_to_agent_mode_for_session(
-    mode_id: &str,
-    cwd: &Path,
-    workspace: Option<&caudra_workspace::WorkspaceSession>,
-    documents: Option<&caudra_storage::local_documents::LocalDocumentStore>,
-    session_id: &str,
-    plan: Option<&PlanTarget>,
-) -> Option<caudra_agent::AgentMode> {
-    match (mode_id, plan, workspace, documents) {
-        (MODE_PLAN, Some(plan), _, _) => Some(caudra_agent::AgentMode::planning(plan.clone())),
-        (MODE_PLAN, None, Some(workspace), Some(documents)) => documents
-            .create_plan(workspace.binding().project().key(), session_id)
-            .ok()
-            .map(caudra_agent::AgentMode::RemotePlan),
-        _ => mode_id_to_agent_mode(mode_id, cwd),
-    }
 }
 
 #[cfg(test)]

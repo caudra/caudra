@@ -51,6 +51,10 @@ mod workbench;
 pub(crate) mod workflow;
 
 use caudra_agent::AnswerBroker;
+use caudra_agent::session::choice;
+#[cfg(test)]
+pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORTED_MSG;
+pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
@@ -290,9 +294,6 @@ const WORKFLOW_REQUESTER_PREFIX: &str = "workflow";
 const COPY_FAILED: &str = "Copy failed: ";
 const HISTORY_UNREADABLE: &str = "Failed to read session history: ";
 const UNRECORDED_MSG: &str = "A call ran without file revert";
-pub(crate) const FAST_UNSUPPORTED_MSG: &str =
-    "Fast mode needs a model that sells a fast tier (API only)";
-pub(crate) const THINKING_UNSUPPORTED_MSG: &str = "Thinking requires a model that supports it";
 const FAVORITE_SAVE_ERR: &str = "Could not save favorite models";
 const MODEL_SWITCH_PREFIX: &str = "Model: ";
 const FAST_ON_MSG: &str = "Fast mode: on";
@@ -1792,11 +1793,7 @@ impl App {
     /// Takes the spelling both `/thinking` and `caudra.model.set` accept; a
     /// blank {input} toggles.
     pub(crate) fn set_thinking(&mut self, input: &str) -> Result<ThinkingConfig, String> {
-        if !self.state.model.supports_thinking() {
-            return Err(THINKING_UNSUPPORTED_MSG.into());
-        }
-        let parsed =
-            ThinkingConfig::parse(input.trim(), &self.state.thinking).map_err(str::to_owned)?;
+        let parsed = choice::parse_thinking(&self.state.model, &self.state.thinking, input)?;
         self.apply_thinking(parsed);
         Ok(self.state.thinking.clone())
     }
@@ -1837,9 +1834,7 @@ impl App {
     }
 
     pub(crate) fn set_fast(&mut self, fast: bool) -> Result<(), String> {
-        if fast && !self.state.model.supports_fast() {
-            return Err(FAST_UNSUPPORTED_MSG.into());
-        }
+        choice::check_fast(&self.state.model, fast)?;
         if self.state.fast != fast {
             self.prefix_changed();
         }

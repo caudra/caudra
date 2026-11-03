@@ -16,9 +16,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::session::control::{QueueRequest, SessionCommand, SessionModel};
 use caudra_agent::types::Answerer;
 use caudra_agent::{AgentMode, History};
-use caudra_config::ModelPolicy;
 use caudra_providers::ThinkingConfig;
-use caudra_providers::model::Model;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{StoredMode, mark_opened};
 use flume::{Sender, WeakSender};
@@ -79,9 +77,9 @@ const SESSION_METHOD_PREFIX: &str = "session/";
 const VALUE_ID_EXPECTED: &str = "config option expects a value id";
 const BOOLEAN_EXPECTED: &str = "config option expects a boolean value";
 const UNKNOWN_CONFIG_OPTION: &str = "this session offers no config option";
-const UNKNOWN_EFFORT: &str = "the session's model offers no effort level";
 const UNKNOWN_PERMISSION_MODE: &str = "unknown permission mode";
 pub(crate) const MODEL_NOT_ALLOWED: &str = "model is not allowed by policy";
+const UNKNOWN_EFFORT: &str = "the session's model offers no effort level";
 const RELATIVE_DIRECTORY: &str = "additionalDirectories entries must be absolute paths";
 pub(crate) const MAX_STARTS_IN_FLIGHT: usize = 64;
 
@@ -1015,16 +1013,12 @@ impl Server {
                 return self.respond(caller, Err(error));
             }
         };
-        if matches!(state.owner, Owner::Adopted { .. }) && method != SESSION_PROMPT {
-            let context = ConfigContext {
-                policy: &self.params.model_policy,
-                model_specs: &self.model_specs,
-                connection: self
-                    .connections
-                    .get(&caller.connection)
-                    .and_then(|connection| connection.policy.as_deref()),
-            };
-            let selecting = match adopted_setting(state, &context, method, &raw) {
+        if method != SESSION_PROMPT {
+            let connection = self
+                .connections
+                .get(&caller.connection)
+                .and_then(|connection| connection.policy.as_deref());
+            let selecting = match session_setting(state, connection, method, &raw) {
                 Ok(selecting) => selecting,
                 Err(error) => return self.respond(caller, Err(error)),
             };
@@ -1050,33 +1044,11 @@ impl Server {
             });
             return;
         }
-        let result = match method {
-            SESSION_PROMPT => {
-                let prompted = parse_params::<PromptRequest>(&raw)
-                    .and_then(|request| state.prompt(caller.clone(), &request));
-                match prompted {
-                    Ok(()) => return,
-                    Err(error) => Err(error),
-                }
-            }
-            SESSION_SET_MODE => set_mode(state, &self.model_specs, &raw),
-            _ => {
-                let settings = ConfigContext {
-                    policy: &self.params.model_policy,
-                    model_specs: &self.model_specs,
-                    connection: self
-                        .connections
-                        .get(&caller.connection)
-                        .and_then(|connection| connection.policy.as_deref()),
-                };
-                let model_tx = state.owner.spawned().map(|handle| handle.model_tx.clone());
-                match model_tx {
-                    Some(model_tx) => set_config(state, &settings, &raw, model_tx),
-                    None => Err(session_ended()),
-                }
-            }
-        };
-        self.respond(caller, result);
+        let prompted = parse_params::<PromptRequest>(&raw)
+            .and_then(|request| state.prompt(caller.clone(), &request));
+        if let Err(error) = prompted {
+            self.respond(caller, Err(error));
+        }
     }
 
     pub(crate) fn settle_settings(&mut self, selected: SettingsSelected) {
@@ -1441,82 +1413,11 @@ fn check_additional_directories(
     Ok(directories)
 }
 
-fn set_mode(
-    state: &mut SessionState,
-    model_specs: &[String],
-    raw: &Value,
-) -> Result<AgentResponse, AcpError> {
-    let request: SetSessionModeRequest = parse_params(raw)?;
-    state.set_mode(&request.mode_id.0)?;
-    state.announce_options(model_specs);
-    Ok(AgentResponse::SetSessionModeResponse(
-        SetSessionModeResponse::new(),
-    ))
-}
-
-/// What applying a config option needs from the server.
-struct ConfigContext<'a> {
-    policy: &'a ModelPolicy,
-    model_specs: &'a [String],
-    /// What the asking connection may do, when it is a hub's.
-    connection: Option<&'a ConnectionPolicy>,
-}
-
-/// Applies one option, announces what changed, and answers with every option,
-/// which is what a client re-renders its pickers from.
-fn set_config(
-    state: &mut SessionState,
-    settings: &ConfigContext<'_>,
-    raw: &Value,
-    model_tx: Sender<Model>,
-) -> Result<AgentResponse, AcpError> {
-    let request: SetSessionConfigOptionRequest = parse_params(raw)?;
-    let value = &request.value;
-    match request.config_id.0.as_ref() {
-        methods::MODEL_CONFIG_ID => {
-            let spec = value_id(value)?;
-            if !settings.policy.allows(spec) {
-                return Err(invalid_params(MODEL_NOT_ALLOWED));
-            }
-            let model = Model::from_spec(spec).map_err(|e| invalid_params(&e))?;
-            model_tx.send(model.clone()).map_err(|_| session_ended())?;
-            state.follow_model(model);
-        }
-        methods::EFFORT_CONFIG_ID if state.model.supports_thinking() => {
-            let level = value_id(value)?;
-            state.thinking = methods::effort_choice(&state.model, level)
-                .ok_or_else(|| invalid_params(&format!("{UNKNOWN_EFFORT}: {level}")))?;
-        }
-        methods::MODE_CONFIG_ID => state.set_mode(value_id(value)?)?,
-        methods::PERMISSIONS_CONFIG_ID => {
-            let id = value_id(value)?;
-            let mode = methods::permission_mode(id)
-                .ok_or_else(|| invalid_params(&format!("{UNKNOWN_PERMISSION_MODE}: {id}")))?;
-            if let Some(policy) = settings.connection {
-                policy.admit_mode(&mode)?;
-            }
-            state.owner.permissions().set_session_mode(Some(mode));
-        }
-        methods::FAST_CONFIG_ID if state.offers_fast() => {
-            state.fast = value
-                .as_bool()
-                .ok_or_else(|| invalid_params(BOOLEAN_EXPECTED))?;
-        }
-        unknown => {
-            return Err(invalid_params(&format!(
-                "{UNKNOWN_CONFIG_OPTION}: {unknown}"
-            )));
-        }
-    }
-    let options = state.announce_options(settings.model_specs);
-    Ok(AgentResponse::SetSessionConfigOptionResponse(
-        SetSessionConfigOptionResponse::new(options),
-    ))
-}
-
-fn adopted_setting(
+/// Hands the option to the session's owner, which resolves it as it resolves
+/// its own pickers; the reply carries what it selected.
+fn session_setting(
     state: &SessionState,
-    settings: &ConfigContext<'_>,
+    connection: Option<&ConnectionPolicy>,
     method: &str,
     raw: &Value,
 ) -> Result<SettingFuture, AcpError> {
@@ -1535,10 +1436,6 @@ fn adopted_setting(
     Ok(match id.as_str() {
         methods::MODEL_CONFIG_ID => {
             let spec = value_id(&value)?.to_owned();
-            if !settings.policy.allows(&spec) {
-                return Err(invalid_params(MODEL_NOT_ALLOWED));
-            }
-            Model::from_spec(&spec).map_err(|error| invalid_params(&error))?;
             let selecting = state
                 .owner
                 .command(move |reply| SessionCommand::SetModel { spec, reply });
@@ -1565,8 +1462,11 @@ fn adopted_setting(
                     .map_err(control_error)
             })
         }
-        methods::EFFORT_CONFIG_ID => {
+        methods::EFFORT_CONFIG_ID if state.model.supports_thinking() => {
             let thinking = value_id(&value)?.to_owned();
+            if methods::effort_choice(&state.model, &thinking).is_none() {
+                return Err(invalid_params(&format!("{UNKNOWN_EFFORT}: {thinking}")));
+            }
             let selecting = state
                 .owner
                 .command(move |reply| SessionCommand::SetThinking { thinking, reply });
@@ -1577,7 +1477,7 @@ fn adopted_setting(
                     .map_err(control_error)
             })
         }
-        methods::FAST_CONFIG_ID => {
+        methods::FAST_CONFIG_ID if state.offers_fast() => {
             let fast = value
                 .as_bool()
                 .ok_or_else(|| invalid_params(BOOLEAN_EXPECTED))?;
@@ -1595,7 +1495,7 @@ fn adopted_setting(
             let id = value_id(&value)?;
             let mode = methods::permission_mode(id)
                 .ok_or_else(|| invalid_params(&format!("{UNKNOWN_PERMISSION_MODE}: {id}")))?;
-            if let Some(policy) = settings.connection {
+            if let Some(policy) = connection {
                 policy.admit_mode(&mode)?;
             }
             state.owner.permissions().set_session_mode(Some(mode));
@@ -1639,7 +1539,6 @@ mod tests {
     };
     use caudra_agent::session::{EnvelopeSender, SessionEvents};
     use caudra_agent::tools::PermissionScopes;
-    use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{
         AgentInput, CancelToken, DoneReason, ElicitAction, Envelope, EventSender, ExtractedCommand,
@@ -1684,7 +1583,7 @@ mod tests {
     use crate::test_support::{
         ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
         FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
-        MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PLAN_FILE, PROMPT_ID, RefusingGuard,
+        MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
         SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, USER_MESSAGE_CHUNK,
         allow_once, caller, control_request, effort_model, history_items, mcp_form, no_server,
         owed, owed_request, permission_manager, project_dir, selected_permission, settled,
@@ -1693,6 +1592,7 @@ mod tests {
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO};
     use crate::{AcpRuntime, AcpRuntimeGuard, locked};
+    use caudra_providers::model::Model;
 
     const MCP_SERVER: &str = "deploys";
     const INTERRUPTED_TASK: &str = "task-7";
@@ -2335,13 +2235,23 @@ mod tests {
         );
     }
 
-    #[test_case(Some(TURN_RUN), true; "matching_pump_run")]
-    #[test_case(Some(TURN_RUN + 1), false; "stale_pump_run")]
-    #[test_case(None, true; "legacy_without_run_id")]
-    fn spawned_cancel_fences_only_explicit_run_ids(run: Option<u64>, cancels: bool) {
+    /// The session's stop, sent to whatever runs when it lands, is left to a
+    /// cancel naming no run; the agent fences one naming a run.
+    #[test_case(Some(TURN_RUN), json!({"status": "cancelled", "runId": TURN_RUN}), true; "the_announced_run")]
+    #[test_case(Some(TURN_RUN - 1), json!({"status": "stale", "currentRunId": TURN_RUN}), false; "an_ended_run")]
+    #[test_case(Some(TURN_RUN + 1), json!({"status": "cancelled", "runId": TURN_RUN + 1}), false; "a_run_not_started_yet")]
+    #[test_case(None, json!({"status": "cancelled", "runId": TURN_RUN}), true; "no_run_id")]
+    fn a_spawned_cancel_stops_only_the_run_it_names(
+        named: Option<u64>,
+        expected: Value,
+        stops_turn: bool,
+    ) {
         let mut test = TestServer::with_session();
-        let (cancelled, cancellations) = flume::unbounded();
-        test.session_mut().headless_mut().cancel_tx = cancelled;
+        let (stop_tx, stops) = flume::unbounded();
+        test.session_mut().headless_mut().cancel_tx = stop_tx;
+        let cancels = Arc::clone(&test.session().headless().cancels);
+        cancels.retire_below(TURN_RUN);
+        let running = cancels.arm(TURN_RUN);
         {
             let mut pending = locked(&test.session().pending);
             pending.announced_run = Some(TURN_RUN);
@@ -2350,24 +2260,27 @@ mod tests {
         test.server.handle_message(request(
             SECOND_PROMPT_ID,
             SESSION_CANCEL_FENCED,
-            json!({"sessionId": test.sid, "_meta": {"caudra": {"runId": run}}}),
+            json!({"sessionId": test.sid, "_meta": {"caudra": {"runId": named}}}),
         ));
+
         let response = test.next_message();
-        let expected = if cancels {
-            json!({"status": "cancelled", "runId": TURN_RUN})
-        } else {
-            json!({"status": "stale", "currentRunId": TURN_RUN})
-        };
         assert_eq!(response["result"]["_meta"]["caudra"]["cancel"], expected);
-        assert_eq!(cancellations.try_recv().is_ok(), cancels);
+        assert_eq!(stops.try_recv().is_ok(), named.is_none());
+        assert_eq!(
+            running.token().is_cancelled(),
+            stops_turn && named.is_some()
+        );
         assert_eq!(
             locked(&test.session().pending)
                 .prompt
                 .as_ref()
                 .unwrap()
                 .cancelled,
-            cancels
+            stops_turn
         );
+        drop(running);
+        let next = cancels.arm(TURN_RUN + 1);
+        assert_eq!(next.token().is_cancelled(), named == Some(TURN_RUN + 1));
     }
 
     fn cancel_request(id: i64) -> Value {
@@ -4476,16 +4389,36 @@ mod tests {
         request(PROMPT_ID, SESSION_SET_CONFIG_OPTION, params)
     }
 
-    /// A session on a model with known levels, whose agent takes model
-    /// switches, and whose Plan mode needs no plan allocated.
+    /// A session whose agent runs, and takes switches to, a model with known
+    /// levels.
     fn reasoning_session() -> (TestServer, Receiver<Model>) {
         let mut test = TestServer::with_session();
+        let models = session_on(&mut test, effort_model(&LEVELS, true));
+        (test, models)
+    }
+
+    /// Moves the session's agent onto `model`, as a selection does, and
+    /// returns what it is told of later switches.
+    fn session_on(test: &mut TestServer, model: Model) -> Receiver<Model> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+            let dir = state_dir();
+            fs::create_dir_all(dir.persistent_path()).unwrap();
+            fs::set_permissions(
+                dir.persistent_path(),
+                fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
+            )
+            .unwrap();
+        }
         let (model_tx, models) = flume::unbounded();
         let session = test.session_mut();
         session.headless_mut().model_tx = model_tx;
-        session.model = effort_model(&LEVELS, true);
-        session.plan = Some(PlanTarget::Local(PathBuf::from(PLAN_FILE)));
-        (test, models)
+        smol::block_on(session.headless().set_model(model.clone())).unwrap();
+        session.model = model;
+        models.drain();
+        models
     }
 
     fn current<'a>(options: &'a Value, id: &str) -> &'a Value {
@@ -4516,6 +4449,7 @@ mod tests {
 
         test.server
             .handle_message(set_option(&sid, config_id, value));
+        test.settle_next();
 
         if config_id == methods::MODE_CONFIG_ID {
             let mode = test.next_message();
@@ -4545,6 +4479,7 @@ mod tests {
             SESSION_SET_MODE,
             json!({"sessionId": sid, "modeId": methods::MODE_PLAN}),
         ));
+        test.settle_next();
 
         assert_eq!(
             session_update_kind(&test.next_message()),
@@ -4568,12 +4503,14 @@ mod tests {
             || set_option(&sid, methods::PERMISSIONS_CONFIG_ID, json!({"value": YOLO}));
 
         test.server.handle_message(choose_yolo());
+        test.settle_next();
         assert_eq!(
             session_update_kind(&test.next_message()),
             CONFIG_OPTION_UPDATE
         );
         test.next_message();
         test.server.handle_message(choose_yolo());
+        test.settle_next();
 
         let answer = test.next_message();
         assert_eq!(
@@ -4596,6 +4533,7 @@ mod tests {
             methods::MODEL_CONFIG_ID,
             json!({"value": OFFLINE_SPEC}),
         ));
+        test.settle_next();
 
         assert_eq!(models.try_recv().unwrap().spec(), OFFLINE_SPEC);
         assert_eq!(test.session().model.spec(), OFFLINE_SPEC);
@@ -4609,9 +4547,8 @@ mod tests {
         let level = ThinkingConfig::choices(&model)
             .pop()
             .expect("a fast model reasons");
-        let session = test.session_mut();
-        session.model = model;
-        session.boolean_options = true;
+        let _models = session_on(&mut test, model);
+        test.session_mut().boolean_options = true;
         let sid = test.sid.clone();
 
         for (config_id, value) in [
@@ -4626,6 +4563,7 @@ mod tests {
         ] {
             test.server
                 .handle_message(set_option(&sid, config_id, value));
+            test.settle_next();
             assert_eq!(
                 session_update_kind(&test.next_message()),
                 CONFIG_OPTION_UPDATE

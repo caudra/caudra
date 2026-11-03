@@ -1173,6 +1173,7 @@ fn interactive_params(
         timeouts: params.timeouts,
         prompt_slots: runtime.prompt_slots.clone(),
         thinking: start.thinking,
+        fast,
         system_prompt_profile,
         system_prompt_profile_name: Some(system_prompt_profile_name),
         prompt_profiles: Arc::clone(&runtime.prompt_profiles),

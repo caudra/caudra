@@ -101,7 +101,7 @@ The model-written session name reaches the editor as a `session_info_update`. Lo
 
 MCP servers the editor passes on `session/new` and `session/load` join the servers from `mcp.toml`. Caudra connects to stdio and HTTP servers and drops other transports with a warning. A remote Workcell session refuses editor servers with `invalid_params`. Project MCP startup trust must already be approved through `/mcp` in the TUI. ACP returns an actionable session error instead of silently omitting a parked server.
 
-Plan mode in ACP uses the same state-directory plan files as the TUI (`…/projects/<project-id>/plans/<slug>.md`) rather than the SDK's `./plan.md`. A session keeps one plan across mode switches, so returning to plan revises the same document.
+Plan mode in ACP uses the same state-directory plan files as the TUI and the SDK (`…/projects/<project-id>/plans/<slug>.md`). A session keeps one plan across mode switches, so returning to plan revises the same document.
 
 ### Rewind, retry, and fork (experimental)
 
@@ -168,7 +168,7 @@ Every request below takes `sessionId`. A `?` marks an optional field. Workflow, 
 | `_caudra/session/unrevert` | None | The same status shape as revert |
 | `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation |
 | `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
-| `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, or `{status: "idle"}`. A stale id never cancels a later run |
+| `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, or `{status: "idle"}`. A stale id never cancels a later run. An id the owner admitted but has not started yet is answered `cancelled`, and that run starts cancelled |
 | `_caudra/btw/ask` | `question`, `taskId?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
 | `_caudra/btw/cancel` | `runId` | `{cancelled}`. The id must name the native aside, so a late stop cannot cancel its replacement |
 
@@ -216,7 +216,7 @@ A mutation returns `{outcome, queue}` with the current listing. `outcome.status`
 
 Prompts can use `_meta.caudra.delivery: "interrupt"` as well as `queue` and `steer`. Native queue admission keeps the prepared attachments and command context. If a native restart cannot keep that prepared content, a notice names the prompt so it can be resubmitted. On a session that also advertises `queue/lanes`, `/compact` goes through the native compact queue, even while a turn runs, and its prompt response waits for that compaction to finish. A session started by ACP advertises `session/compact` without `queue/lanes`. It runs `/compact` only when no turn is running and refuses one sent during a turn with `invalid_request`. Controller ids and labels identify live submissions and echoes. They are not retained across process restarts.
 
-Both `session/cancel` and `_caudra/session/cancel` accept `_meta.caudra.runId`. Without it, native cancellation withdraws that controller's unconsumed prompts and cancels the current run. A disconnect only withdraws that controller's unconsumed prompts. Another controller's queued prompts remain.
+Both `session/cancel` and `_caudra/session/cancel` accept `_meta.caudra.runId`, in sessions `caudra acp` starts too. With it, the cancel reaches only that run, so one that arrives after its run ended never reaches the next one. Without it, native cancellation withdraws that controller's unconsumed prompts and cancels the current run. A disconnect only withdraws that controller's unconsumed prompts. Another controller's queued prompts remain.
 
 When the native owner replaces its conversation, clients receive `_caudra/session/boundary` with `{sessionId, sequence, epoch, historyRevision, runId}`. Clear the old live view and call `session/load` again. The connection receives no further live content until the new replay is attached. `epoch` tracks history rewrites, not every native restart. A restart can advance `sequence` and `runId` without changing `epoch`. If the conversation changes again during replay, load is refused with `-32003` so the client can retry.
 

@@ -513,7 +513,7 @@ impl SessionRuntime {
                 reply.send(self.handles.run_command(command));
             }
             SessionCommand::CancelRun { target, reply } => {
-                reply.send(self.cancel_target(target));
+                reply.send(Ok(self.cancel_target(target)));
             }
             SessionCommand::SetTitle { title, reply } => {
                 let title = normalize_title(&title);
@@ -850,20 +850,27 @@ impl SessionRuntime {
         self.app.stop_background_work();
     }
 
-    fn cancel_target(&mut self, target: CancelTarget) -> Result<CancelOutcome, ControlError> {
-        let current = (self.app.cancelling_run.is_none()
+    /// The app knows which run is live, since it admits them. The agent's
+    /// cancels reach it whether or not it has started: the id a draining
+    /// native cancel hands its kept queue starts cancelled.
+    fn cancel_target(&mut self, target: CancelTarget) -> CancelOutcome {
+        let draining = self.app.cancelling_run.is_some();
+        let current = (!draining
             && (self.app.status == Status::Streaming || self.handles.queue.is_processing()))
         .then_some(self.app.run_id);
-        if let CancelTarget::Run(expected) = target
-            && current != Some(expected)
-        {
-            return Ok(CancelOutcome::Stale { current });
-        }
-        let Some(run_id) = current else {
-            return Ok(CancelOutcome::Idle);
+        let run_id = match target {
+            CancelTarget::Current => match current {
+                Some(run_id) => run_id,
+                None => return CancelOutcome::Idle,
+            },
+            CancelTarget::Run(run_id)
+                if run_id == self.app.run_id && (current.is_some() || draining) =>
+            {
+                run_id
+            }
+            CancelTarget::Run(_) => return CancelOutcome::Stale { current },
         };
-        self.handles.run_command(AgentCommand::Cancel { run_id })?;
-        Ok(CancelOutcome::Cancelled { run_id })
+        self.handles.cancels.cancel(CancelTarget::Run(run_id))
     }
 
     pub(super) fn cancel_task(&mut self, task_id: String) {
@@ -1060,13 +1067,13 @@ mod tests {
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
-        AgentCommand, AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt,
-        AutopilotRequest, CancelOutcome, CancelTarget, ControlError, ControlReply, Controller,
-        GoalAdmission, GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueItem,
-        QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
-        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunController,
-        SessionCommand, SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState,
-        TaskOperation, TaskTarget, WorkspaceRebindTarget,
+        AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
+        CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, GoalAdmission,
+        GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueItem, QueueLane, QueueOutcome,
+        QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
+        RemoteDirectoryChange, RestoreMode, RestoreOutcome, SessionCommand, SessionControl,
+        SessionRequest, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
+        WorkspaceRebindTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
@@ -1161,42 +1168,42 @@ mod tests {
         expected: CancelOutcome,
     ) {
         let (mut runtime, ctx) = idle_runtime_with_context();
-        let (control, commands) = RunController::channel();
-        let native = runtime.handles.replace_run_control(control);
+        let previous = runtime.handles.cancels.arm(PREVIOUS_RUN);
         runtime.app.run_id = PREVIOUS_RUN;
         let (reply, answered) = ControlReply::channel();
         runtime
             .handles
             .request(SessionCommand::CancelRun { target, reply }.into())
             .unwrap();
+        drop(previous);
         runtime.app.run_id = CURRENT_RUN;
         runtime.app.status = if running {
             Status::Streaming
         } else {
             Status::Idle
         };
+        let current = running.then(|| runtime.handles.cancels.arm(CURRENT_RUN));
         runtime.drain_pending_control(&ctx).unwrap();
         assert_eq!(answered.try_recv().unwrap().unwrap(), expected);
-        match expected {
-            CancelOutcome::Cancelled { run_id } => assert!(
-                matches!(commands.try_recv(), Ok(AgentCommand::Cancel { run_id: sent }) if sent == run_id)
-            ),
-            _ => assert!(commands.is_empty()),
-        }
+        assert_eq!(
+            current.is_some_and(|run| run.token().is_cancelled()),
+            matches!(expected, CancelOutcome::Cancelled { .. })
+        );
         assert_eq!(runtime.app.run_id, CURRENT_RUN);
-        runtime.handles.replace_run_control(native);
         runtime.handles.cancel();
     }
 
-    #[test_case(CancelTarget::Current, CancelOutcome::Idle; "current")]
-    #[test_case(CancelTarget::Run(CURRENT_RUN), CancelOutcome::Stale { current: None }; "not_yet_started")]
-    fn a_draining_native_cancel_does_not_precancel_its_next_run(
+    /// The id a draining native cancel moves its kept queue to has not
+    /// started, so a cancel naming it waits for that run.
+    #[test_case(CancelTarget::Current, CancelOutcome::Idle, false; "current_is_idle")]
+    #[test_case(CancelTarget::Run(CURRENT_RUN), CancelOutcome::Cancelled { run_id: CURRENT_RUN }, true; "named_run_starts_cancelled")]
+    fn a_cancel_during_a_native_drain_reaches_only_the_named_next_run(
         target: CancelTarget,
         expected: CancelOutcome,
+        next_cancelled: bool,
     ) {
         let (mut runtime, ctx) = idle_runtime_with_context();
-        let (control, commands) = RunController::channel();
-        let native = runtime.handles.replace_run_control(control);
+        let draining = runtime.handles.cancels.arm(PREVIOUS_RUN);
         runtime.app.run_id = CURRENT_RUN;
         runtime.app.status = Status::Streaming;
         runtime.app.cancelling_run = Some(PREVIOUS_RUN);
@@ -1206,8 +1213,10 @@ mod tests {
                 .unwrap(),
             expected
         );
-        assert!(commands.is_empty());
-        runtime.handles.replace_run_control(native);
+        assert!(!draining.token().is_cancelled());
+        drop(draining);
+        let next = runtime.handles.cancels.arm(CURRENT_RUN);
+        assert_eq!(next.token().is_cancelled(), next_cancelled);
         runtime.handles.cancel();
     }
 

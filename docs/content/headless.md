@@ -102,7 +102,7 @@ A headless run reads the active [decision endpoint](/docs/providers/#decision-en
 Two caveats:
 
 - One-shot `--print` always starts a **new** session in **build** mode, unlike the TUI, which opens in plan mode unless [`ui.default_mode`](/docs/configuration/#ui) is `build`. Plan mode and session resume need the SDK path (or the TUI). The run saves its session, with its transcript and [retained tool outputs](/docs/sessions/#managed-tool-outputs), when it ends, so it appears in session lists and `caudra --session <ID>` resumes it. Its `session_id` is in the JSON output. With `--ephemeral`, the session is saved in the temporary store and removed when the run exits.
-- In embedded mode, the plan file for SDK `--permission-mode plan` is `./plan.md` under cwd rather than the state-dir `projects/<project-id>/plans/<slug>.md` files the TUI uses. Remote plans remain client-owned documents addressed by opaque reference. A `--fork-session` fork starts without a plan.
+- SDK `--permission-mode plan` writes the same state-dir plan files as the TUI and ACP (`projects/<project-id>/plans/<slug>.md`). A session keeps one plan across mode switches. Remote plans remain client-owned documents addressed by opaque reference. A `--fork-session` fork starts without a plan.
 
 With a Workcell selector, SDK stream sessions handle text-only `/remote` recovery commands and standalone `cd` messages before model dispatch. Recovery responses have system subtype `remote` or `remote_error`. Directory changes return `cwd` or `cwd_error`. See [Remote Workspaces](/docs/remote-workspaces/#recovery-commands) for exact commands, acknowledgement requirements, and the no-retry policy. For recovery without a model session, use [`caudra remote`](/docs/cli/#caudra-remote).
 
@@ -148,7 +148,7 @@ A parent `result` ends that run, not the session's background work. Keep stdin o
 
 The `interrupt` control stops the parent and all session tasks, shell jobs, and workflows and suppresses late automatic continuations. A new user prompt re-enables them. It also [pauses the session's automations](#pause-and-resume) until the next prompt or `automation_resume`, even on an idle session. `automation_pause` pauses them and lets the run go on. Closing stdin cancels and drains owned work. It does not leave a daemon running.
 
-A `set_permission_mode` request does not cancel the running turn. The turn finishes in the mode it started in. When it ends, Caudra stops the session's tasks and workflows and switches to the new mode, and the next run starts in it. On an idle session the switch happens before the response.
+A `set_permission_mode` request does not cancel the running turn. The turn finishes in the mode it started in, and the next run starts in the new mode. On an idle session the switch happens before the response. As in the TUI, a switch into plan mode stops the session's tasks and workflows, and a switch out of it leaves them running.
 
 ### Goals
 

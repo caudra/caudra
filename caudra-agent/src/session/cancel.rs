@@ -102,6 +102,11 @@ impl RunCancels {
         self.lock().current
     }
 
+    /// The first run id that can still start.
+    pub fn min_run_id(&self) -> u64 {
+        self.lock().min_run_id
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
@@ -149,11 +154,68 @@ impl Drop for ArmedRun {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use test_case::test_case;
 
     use super::*;
 
     const RUN: u64 = 7;
+    /// Each race may land either way; every way must hold.
+    const RACES: usize = 64;
+    const CONTROLLERS: usize = 2;
+
+    /// A controller's cancel racing on another thread with the run's end and
+    /// the next run's start.
+    fn race_handoff(target: CancelTarget) -> (CancelOutcome, ArmedRun) {
+        let cancels = cancels();
+        let run = cancels.arm(RUN);
+        let controller = {
+            let cancels = Arc::clone(&cancels);
+            thread::spawn(move || cancels.cancel(target))
+        };
+        run.finish();
+        let next = cancels.arm(RUN + 1);
+        (controller.join().unwrap(), next)
+    }
+
+    #[test]
+    fn a_cancel_racing_its_runs_end_never_reaches_the_next_run() {
+        for _ in 0..RACES {
+            let (outcome, next) = race_handoff(CancelTarget::Run(RUN));
+            assert!(!next.token().is_cancelled(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_pre_cancel_racing_the_runs_start_always_reaches_it() {
+        for _ in 0..RACES {
+            let (outcome, next) = race_handoff(CancelTarget::Run(RUN + 1));
+            assert_eq!(outcome, CancelOutcome::Cancelled { run_id: RUN + 1 });
+            assert!(next.token().is_cancelled());
+        }
+    }
+
+    /// Controllers naming the same run at once are each answered for it.
+    #[test]
+    fn controllers_cancelling_one_run_together_all_reach_it() {
+        let cancels = cancels();
+        let run = cancels.arm(RUN);
+        let controllers: Vec<_> = (0..CONTROLLERS)
+            .map(|_| {
+                let cancels = Arc::clone(&cancels);
+                thread::spawn(move || cancels.cancel(CancelTarget::Run(RUN)))
+            })
+            .collect();
+
+        for controller in controllers {
+            assert_eq!(
+                controller.join().unwrap(),
+                CancelOutcome::Cancelled { run_id: RUN }
+            );
+        }
+        assert!(run.token().is_cancelled());
+    }
 
     fn cancels() -> Arc<RunCancels> {
         Arc::new(RunCancels::default())

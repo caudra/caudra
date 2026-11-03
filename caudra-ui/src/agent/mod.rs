@@ -1,6 +1,5 @@
 mod agent_loop;
 mod automation;
-mod cancel_map;
 mod command_router;
 pub(crate) mod shared_queue;
 mod workflow;
@@ -28,14 +27,14 @@ use caudra_agent::session::control::{
     TaskFuture, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
 };
 use caudra_agent::session::turn::RemoteRefresh;
-use caudra_agent::session::{SessionReadResources, SessionResourceSlot};
+use caudra_agent::session::{RunCancels, SessionReadResources, SessionResourceSlot};
 use caudra_agent::tools::{PathLocks, ToolContext, ToolRegistry};
 use caudra_agent::types::TodoItem;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentMode, CancelMap, CancelToken, ConversationControl, EventSender,
-    HistorySnapshot, McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox,
-    SharedHistory, SubagentHistoryStore, ToolOutputLines,
+    AgentConfig, AgentMode, CancelMap, CancelToken, EventSender, HistorySnapshot, McpCommand,
+    McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox, SharedHistory,
+    SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_automation::event::SessionView;
 use caudra_automation::request::{
@@ -55,7 +54,6 @@ use caudra_workspace::WorkspaceSession;
 use futures_lite::future;
 use jiff::Timestamp;
 
-use self::cancel_map::new_run_cancel_map;
 use caudra_agent::session::{EnvelopeSender, NativeSubscription, SessionEvents, SessionSnapshot};
 use caudra_providers::{CacheKey, HistoryItem, Message, project_messages};
 use tracing::{info, warn};
@@ -79,6 +77,8 @@ pub(crate) use caudra_agent::session::turn::ModelSlot;
 pub(crate) use caudra_agent::session::{BtwPrompt, SharedBtwPrompt, ToolsPreviewSource};
 use caudra_agent::session::{LiveSettings, PrefixPublisher};
 
+/// Startup is cancelled like a run under this id, before any real run.
+const STARTUP_RUN_ID: u64 = 0;
 const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const BACKGROUND_TRANSITION_BUSY: &str =
     "Wait for background tasks to settle before changing the workspace";
@@ -150,8 +150,9 @@ pub(crate) struct AgentHandles {
     tools_preview_source: Arc<ToolsPreviewSource>,
     /// Resolved for the active lane without replacing the selected Chat slot.
     pub(crate) effective_model_slot: Arc<ArcSwap<ModelSlot>>,
-    /// The main run's picks and backoff wake, which the app holds a clone of.
-    pub(crate) control: ConversationControl,
+    /// The main runs' cancels, picks and backoff wake. The app holds a clone
+    /// of the control.
+    pub(crate) cancels: Arc<RunCancels>,
     pub(crate) execution_mode: SharedMode,
     pub(crate) mcp_handle: Option<McpHandle>,
     pub(crate) mcp_config_errors: McpConfigErrors,
@@ -244,11 +245,6 @@ impl AutomationControl for AgentHandles {
 }
 
 impl AgentHandles {
-    #[cfg(test)]
-    pub(crate) fn replace_run_control(&mut self, control: RunController) -> RunController {
-        mem::replace(&mut self.run_control, control)
-    }
-
     /// MCP is shared across sessions and agent respawns; the event loop starts it
     /// once and shuts it down at exit. Only the agent loop task lives here.
     /// The workflow runtime needs `state_dir` alongside a session id; without
@@ -490,7 +486,7 @@ impl AgentHandles {
         self.queue
             .set_execution_mode(AgentMode::clone(&self.execution_mode.load()));
         app.effective_model_slot = Some(Arc::clone(&self.effective_model_slot));
-        app.main_control = Some(self.control.clone());
+        app.main_control = Some(self.cancels.control().clone());
         app.queue.set_shared(self.queue.clone());
         if self.goal.status().is_none() {
             self.goal.adopt(&app.state.goal);
@@ -872,10 +868,9 @@ fn spawn_agent_internal(
         session_id.as_ref().map(CacheKey::session),
     );
     let context_store = ContextStore::new();
-    let (init_trigger, init_cancel) = CancelToken::new();
-    let cancel_map = Arc::new(new_run_cancel_map(0, init_trigger));
+    let cancels = Arc::new(RunCancels::default());
+    let startup = cancels.arm(STARTUP_RUN_ID);
     let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
-    let control = ConversationControl::default();
     let mailbox = session_id
         .as_ref()
         .map(|session_id| SessionMailbox::register(session_id.id()));
@@ -942,9 +937,7 @@ fn spawn_agent_internal(
         agent_tx.clone(),
         Arc::clone(&answers),
         queue_rx,
-        Arc::clone(&cancel_map),
-        control.clone(),
-        init_cancel,
+        Arc::clone(&cancels),
         session_id.clone(),
         mailbox.clone(),
         timeouts,
@@ -969,9 +962,9 @@ fn spawn_agent_internal(
 
     spawn_command_router(
         cmd_rx,
-        cancel_map,
+        Arc::clone(&cancels),
         Arc::clone(&subagent_cancels),
-        control.retry_now.clone(),
+        cancels.control().retry_now.clone(),
         agent_loop.cache_warmer(),
     );
     let btw_prompt = agent_loop.btw_prompt();
@@ -1004,7 +997,7 @@ fn spawn_agent_internal(
     let session_lease = session_lease.map(LetGoOffLoop::new);
     let task = smol::spawn(async move {
         let _session_lease = session_lease;
-        agent_loop.run().await;
+        agent_loop.run(startup).await;
     });
 
     AgentHandles {
@@ -1022,7 +1015,7 @@ fn spawn_agent_internal(
         context_store,
         tools_preview_source,
         effective_model_slot,
-        control,
+        cancels,
         execution_mode,
         mcp_handle,
         mcp_config_errors,

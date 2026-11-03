@@ -32,8 +32,10 @@ use caudra_agent::permissions::{
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use caudra_agent::session::NativeSubscription;
+use caudra_agent::session::choice::PlanPlace;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session_fork::{ForkTarget, fork_stored_session};
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{
     AutopilotEvent, BACKGROUND_EVENT_RUN_ID, TaskProvenance, WorkflowProvenance,
@@ -90,6 +92,7 @@ use crate::cli::Cli;
 
 pub(crate) const AUTO_PERMISSION_MODE: &str = "auto";
 const WORKFLOW_SYSTEM_SUBTYPE: &str = "workflow";
+const MODEL_VALUE_EXPECTED: &str = "model must be a model id or null";
 const TASK_CONTROLS: &[&str] = &["task_list", "task_status", "task_cancel", "task_promote"];
 const STALE_TASK_INVOCATION: &str = "Task invocation is no longer current";
 /// The `type` of an image source that names a file in Caudra's media store.
@@ -307,10 +310,10 @@ impl PermissionMode {
         }
     }
 
-    fn agent_mode(self, cwd: &Path) -> AgentMode {
+    fn stored_mode(self) -> StoredMode {
         match self {
-            Self::Plan => AgentMode::Plan(cwd.join("plan.md")),
-            _ => AgentMode::Build,
+            Self::Plan => StoredMode::Plan,
+            _ => StoredMode::Build,
         }
     }
 }
@@ -1543,46 +1546,20 @@ pub struct SdkParams {
 struct Shared {
     model: Model,
     permission_mode: PermissionMode,
+    /// What the session's prompts run in, as the session selected it.
+    mode: AgentMode,
     pending: HashMap<String, String>,
     task_permissions: HashMap<String, (BackgroundTasks, Envelope)>,
     resolved_permission_requests: HashSet<String>,
-    workspace_session: Option<WorkspaceSession>,
-    local_documents: Option<Arc<LocalDocumentStore>>,
-    session_id: SessionRef,
-    remote_plan: Option<PlanRef>,
 }
 
 impl Shared {
-    fn agent_mode(&mut self, cwd: &Path) -> AgentMode {
-        self.agent_mode_for(self.permission_mode, cwd)
-    }
-
     /// Plan mode gives way to default, as implementing a plan leaves it.
     fn leave_plan(&mut self) {
         if self.permission_mode == PermissionMode::Plan {
             self.permission_mode = PermissionMode::Default;
+            self.mode = AgentMode::Build;
         }
-    }
-
-    fn agent_mode_for(&mut self, permission_mode: PermissionMode, cwd: &Path) -> AgentMode {
-        if permission_mode != PermissionMode::Plan || self.workspace_session.is_none() {
-            return permission_mode.agent_mode(cwd);
-        }
-        if self.remote_plan.is_none()
-            && let (Some(workspace), Some(store)) = (&self.workspace_session, &self.local_documents)
-        {
-            self.remote_plan = store
-                .create_plan(
-                    workspace.binding().project().key(),
-                    self.session_id.as_str(),
-                )
-                .map_err(|error| warn!(%error, "remote plan could not be created"))
-                .ok();
-        }
-        self.remote_plan
-            .clone()
-            .map(AgentMode::RemotePlan)
-            .unwrap_or(AgentMode::ReadOnly)
     }
 }
 
@@ -1598,7 +1575,7 @@ struct PromptContext<'a> {
 
 impl PromptContext<'_> {
     fn input(&self, prompt: String, images: Vec<ImageSource>) -> AgentInput {
-        let mode = self.shared.lock().unwrap().agent_mode(self.cwd);
+        let mode = self.shared.lock().unwrap().mode.clone();
         let mentions = if self.remote {
             caudra_agent::mentions::scan_remote(&prompt)
                 .into_iter()
@@ -1786,18 +1763,15 @@ pub fn run(params: SdkParams) -> Result<()> {
         pending: HashMap::new(),
         task_permissions: HashMap::new(),
         resolved_permission_requests: HashSet::new(),
-        workspace_session: workspace_session.clone(),
-        local_documents: local_documents.clone(),
-        session_id: session_id.clone(),
-        remote_plan: restored_plan,
+        mode: AgentMode::Build,
     }));
     // Workflow agents start under whatever mode the client last set, which
     // may be long after the prompt that launched their run.
     let workflow_mode = Arc::new({
         let shared = Arc::clone(&shared);
-        let cwd = cwd.clone();
-        move || shared.lock().unwrap().agent_mode(&cwd)
+        move || shared.lock().unwrap().mode.clone()
     });
+    let plan_documents = local_documents.clone();
     let mut handle = smol::block_on(headless::spawn_persistent_interactive(InteractiveParams {
         model,
         config: config.clone(),
@@ -1807,6 +1781,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         timeouts,
         prompt_slots: Arc::new(prompt_slots),
         thinking: thinking.clone(),
+        fast,
         system_prompt_profile,
         system_prompt_profile_name,
         prompt_profiles,
@@ -1859,12 +1834,31 @@ pub fn run(params: SdkParams) -> Result<()> {
         local_documents,
     }))
     .map_err(|error| eyre!(error))?;
-    if let Some(workspace) = handle.remote_workspace_session() {
-        shared.lock().unwrap().workspace_session = Some(workspace);
-    }
     let permission_mode =
         effective_permission_mode(requested_permission_mode, handle.permissions.mode());
-    shared.lock().unwrap().permission_mode = permission_mode;
+    let mode = if permission_mode == PermissionMode::Plan {
+        let workspace = handle.remote_workspace_session();
+        let plan = match restored_plan {
+            Some(reference) => Some(PlanTarget::Remote(reference)),
+            None if workspace.is_none() => restored_legacy_plan.map(PlanTarget::Local),
+            None => None,
+        };
+        PlanPlace {
+            cwd: &cwd,
+            state_dir: &handle.state_dir,
+            remote: workspace.as_ref().zip(plan_documents.as_deref()),
+            session_id: handle.session_id.as_str(),
+        }
+        .mode(StoredMode::Plan, plan.as_ref())
+        .map_err(|error| eyre!(error))?
+    } else {
+        AgentMode::Build
+    };
+    {
+        let mut shared = shared.lock().unwrap();
+        shared.permission_mode = permission_mode;
+        shared.mode = mode;
+    }
 
     let (out_tx, out_rx) = flume::unbounded::<String>();
     let writer_thread = std::thread::spawn(move || {
@@ -1988,8 +1982,6 @@ pub fn run(params: SdkParams) -> Result<()> {
                     {
                         match smol::block_on(handle.change_remote_directory(path)) {
                             Ok(cwd) => {
-                                shared.lock().unwrap().workspace_session =
-                                    handle.remote_workspace_session();
                                 writer.emit_system("cwd", serde_json::json!({ "cwd": cwd }))?
                             }
                             Err(error) => writer
@@ -2029,14 +2021,7 @@ pub fn run(params: SdkParams) -> Result<()> {
                     else {
                         continue;
                     };
-                    handle_control_request(
-                        &cr,
-                        &writer,
-                        &handle,
-                        &prompts,
-                        &startup_model,
-                        &model_policy,
-                    )?;
+                    handle_control_request(&cr, &writer, &handle, &prompts, &startup_model)?;
                 }
                 "control_response" => {
                     let Some(cr) =
@@ -2415,7 +2400,6 @@ fn handle_control_request(
     handle: &InteractiveHandle,
     prompts: &PromptContext,
     startup_model: &Model,
-    model_policy: &ModelPolicy,
 ) -> Result<()> {
     let ok = Some(Value::Object(Default::default()));
     match cr.request.subtype.as_str() {
@@ -2444,14 +2428,14 @@ fn handle_control_request(
                 Some(mode) => {
                     let execution_mode =
                         mode.preserve_plan(prompts.shared.lock().unwrap().permission_mode);
-                    let agent_mode = prompts
-                        .shared
-                        .lock()
-                        .unwrap()
-                        .agent_mode_for(execution_mode, &handle.permissions.project_cwd());
-                    match smol::block_on(handle.set_mode(agent_mode, mode.storage_mode())) {
-                        Ok(()) => {
-                            prompts.shared.lock().unwrap().permission_mode = execution_mode;
+                    let selecting =
+                        handle.select_mode(execution_mode.stored_mode(), Some(mode.storage_mode()));
+                    match smol::block_on(selecting) {
+                        Ok(agent_mode) => {
+                            let mut shared = prompts.shared.lock().unwrap();
+                            shared.permission_mode = execution_mode;
+                            shared.mode = agent_mode;
+                            drop(shared);
                             writer.emit_control_response(&cr.request_id, ok, None)
                         }
                         Err(error) => {
@@ -2469,26 +2453,20 @@ fn handle_control_request(
                 ),
             }
         }
-        "set_model" => {
-            match resolve_set_model(cr.request.extra.get("model"), startup_model, model_policy) {
-                Some(model) => match smol::block_on(handle.set_model(model)) {
-                    Ok(model) => {
-                        prompts.shared.lock().unwrap().model = model;
-                        writer.emit_control_response(&cr.request_id, ok, None)
-                    }
-                    Err(error) => writer.emit_control_response(
-                        &cr.request_id,
-                        None,
-                        Some(error.user_message()),
-                    ),
-                },
-                None => writer.emit_control_response(
-                    &cr.request_id,
-                    None,
-                    Some("invalid or disallowed model".into()),
-                ),
-            }
-        }
+        "set_model" => match requested_model_spec(cr.request.extra.get("model"), startup_model) {
+            Some(spec) => match smol::block_on(handle.select_model(&spec)) {
+                Ok(selected) => {
+                    prompts.shared.lock().unwrap().model = selected.model;
+                    writer.emit_control_response(&cr.request_id, ok, None)
+                }
+                Err(error) => writer.emit_control_response(&cr.request_id, None, Some(error)),
+            },
+            None => writer.emit_control_response(
+                &cr.request_id,
+                None,
+                Some(MODEL_VALUE_EXPECTED.into()),
+            ),
+        },
         GOAL_SET => {
             let answer = goal_set(
                 &cr.request.extra,
@@ -3158,27 +3136,12 @@ fn workflow_control_response(
     }
 }
 
-fn resolve_set_model(
-    model_val: Option<&Value>,
-    startup_model: &Model,
-    model_policy: &ModelPolicy,
-) -> Option<Model> {
+/// The spec a `set_model` request names: the startup model for `null`, and a
+/// bare Claude id under its provider.
+fn requested_model_spec(model_val: Option<&Value>, startup_model: &Model) -> Option<String> {
     match model_val? {
-        Value::Null => Some(startup_model.clone()),
-        Value::String(model_str) => {
-            let spec = resolve_model_spec(model_str);
-            if !model_policy.allows(&spec) {
-                warn!(model = %spec, "ignoring model disallowed by policy");
-                return None;
-            }
-            match Model::from_spec(&spec) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    warn!(model = %model_str, error = %e, "ignoring invalid model");
-                    None
-                }
-            }
-        }
+        Value::Null => Some(startup_model.spec()),
+        Value::String(model_str) => Some(resolve_model_spec(model_str)),
         _ => None,
     }
 }
@@ -4264,10 +4227,7 @@ mod tests {
             pending,
             task_permissions: HashMap::new(),
             resolved_permission_requests: HashSet::new(),
-            workspace_session: None,
-            local_documents: None,
-            session_id: SessionRef::generate(),
-            remote_plan: None,
+            mode: AgentMode::Build,
         }))
     }
 
@@ -5628,34 +5588,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_set_model_null_returns_startup() {
+    fn set_model_null_names_the_startup_model() {
         let startup = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
-        let result = resolve_set_model(
-            Some(&Value::Null),
-            &startup,
-            &caudra_config::ModelPolicy::default(),
-        )
-        .unwrap();
-        assert_eq!(result.id, startup.id);
-    }
 
-    #[test]
-    fn resolve_set_model_rejects_disallowed_exact_spec() {
-        let startup = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
-        let raw: caudra_config::RawConfig = serde_json::from_value(serde_json::json!({
-            "provider": {"allowed_models": [startup.spec()]}
-        }))
-        .unwrap();
-        let policy = raw.into_config(false).unwrap().provider.model_policy;
+        let spec = requested_model_spec(Some(&Value::Null), &startup);
 
-        assert!(
-            resolve_set_model(
-                Some(&Value::String("openai/gpt-5".into())),
-                &startup,
-                &policy
-            )
-            .is_none()
-        );
+        assert_eq!(spec, Some(startup.spec()));
     }
 
     #[test]
@@ -6578,7 +6516,6 @@ mod tests {
             session,
             &goal_prompts(&shared),
             &model,
-            &ModelPolicy::default(),
         )
         .unwrap();
     }

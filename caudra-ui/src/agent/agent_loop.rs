@@ -25,8 +25,8 @@ use caudra_agent::session::turn::{
     run_inputs, spawn_mcp_oauth,
 };
 use caudra_agent::session::{
-    Compaction, EnvelopeSender, LiveSettings, PrefixPublisher, Selection, SessionSidecars,
-    SidecarDeps, compact_between_runs,
+    ArmedRun, Compaction, EnvelopeSender, LiveSettings, PrefixPublisher, RunCancels, Selection,
+    SessionSidecars, SidecarDeps, compact_between_runs,
 };
 use caudra_agent::template;
 use caudra_agent::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter, ToolRegistry};
@@ -34,8 +34,8 @@ use caudra_agent::types::{CompactOutcome, TodoItem};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentParams, AnswerBroker, CancelMap, CancelToken,
-    CancelTrigger, ConversationControl, DoneReason, EventSender, GoalHandle, History,
-    InterruptSource, SessionMailbox, SharedHistory, SubagentHistoryStore, ToolOutputLines,
+    DoneReason, EventSender, GoalHandle, History, InterruptSource, SessionMailbox, SharedHistory,
+    SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_config::ModelPolicy;
 use caudra_lua::EventHandle;
@@ -46,7 +46,6 @@ use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_workspace::WorkspaceSession;
 use tracing::{error, warn};
 
-use super::cancel_map::RunCancelMap;
 use super::shared_queue::{QueueItem, QueueReceiver};
 use super::workflow::SharedMode;
 use super::{ModelSlot, SharedBtwPrompt, ToolsPreviewSource};
@@ -59,10 +58,7 @@ pub(super) struct AgentLoop {
     code: CodeSession,
     history: History,
     history_restore_error: Option<String>,
-    cancel_map: Arc<RunCancelMap>,
-    control: ConversationControl,
-    init_cancel: CancelToken,
-    min_run_id: u64,
+    cancels: Arc<RunCancels>,
     agent_tx: EnvelopeSender,
     answer_rx: Arc<AnswerBroker>,
     queue: Arc<QueueReceiver>,
@@ -94,9 +90,7 @@ impl AgentLoop {
         agent_tx: impl Into<EnvelopeSender>,
         answer_rx: Arc<AnswerBroker>,
         queue: Arc<QueueReceiver>,
-        cancel_map: Arc<RunCancelMap>,
-        control: ConversationControl,
-        init_cancel: CancelToken,
+        cancels: Arc<RunCancels>,
         session_id: Option<SessionRef>,
         mailbox: Option<SessionMailbox>,
         timeouts: caudra_providers::Timeouts,
@@ -235,10 +229,7 @@ impl AgentLoop {
             code,
             history,
             history_restore_error,
-            cancel_map,
-            control,
-            init_cancel,
-            min_run_id: 0,
+            cancels,
             agent_tx,
             answer_rx,
             queue,
@@ -248,7 +239,9 @@ impl AgentLoop {
         }
     }
 
-    pub(super) async fn run(mut self) {
+    /// `startup` cancels the loop before its first run, and is let go once
+    /// the loop is ready.
+    pub(super) async fn run(mut self, startup: ArmedRun) {
         let _render_host = self
             .assembler
             .base()
@@ -257,14 +250,17 @@ impl AgentLoop {
             .map(|session| RenderHost::new(session.id(), || true));
         if let Some(error) = self.history_restore_error.take() {
             error!(%error, "failed to restore history");
-            let _ = EventSender::new(self.agent_tx, self.min_run_id).send(AgentEvent::Error {
-                message: format!("Failed to restore history: {error}"),
-            });
+            let _ = EventSender::new(self.agent_tx, self.cancels.min_run_id()).send(
+                AgentEvent::Error {
+                    message: format!("Failed to restore history: {error}"),
+                },
+            );
             return;
         }
-        if !self.initialize().await {
+        if !self.initialize(startup.token()).await {
             return;
         }
+        drop(startup);
 
         let mut drain_run_id = None;
         while let Ok(()) = self.queue.recv_notify().await {
@@ -272,7 +268,7 @@ impl AgentLoop {
             let mut last_run_id = None;
             let mut paused = false;
             loop {
-                let mut claimed = self.queue.claim_idle(self.min_run_id);
+                let mut claimed = self.queue.claim_idle(self.cancels.min_run_id());
                 if claimed.is_empty() {
                     break;
                 }
@@ -322,6 +318,7 @@ impl AgentLoop {
                 displayed,
                 ..
             } => {
+                let run = self.cancels.arm(run_id);
                 if !displayed {
                     let _ = event_tx.send(AgentEvent::QueueItemConsumed {
                         id,
@@ -330,15 +327,15 @@ impl AgentLoop {
                         images: input.images.clone(),
                     });
                 }
-                self.do_agent_run(*input, event_tx, run_id).await
+                self.do_agent_inputs(vec![*input], event_tx, run, false)
+                    .await
             }
             QueueItem::Compact { message_id, .. } => {
                 if let Some(message_id) = message_id {
+                    let run = self.cancels.arm(run_id);
                     event_tx.try_send(AgentEvent::QueueCompactStarted { id, message_id });
-                    let (trigger, cancel) = CancelToken::new();
-                    self.set_cancel_trigger(run_id, trigger);
-                    let result = Box::pin(self.do_compact(&event_tx, &cancel)).await;
-                    self.clear_cancel_trigger(run_id);
+                    let result = Box::pin(self.do_compact(&event_tx, run.token())).await;
+                    drop(run);
                     event_tx.try_send(AgentEvent::QueueCompactFinished {
                         id,
                         message_id,
@@ -398,8 +395,9 @@ impl AgentLoop {
             self.queue.finish_run(run_id, false);
             return true;
         }
+        let run = self.cancels.arm(run_id);
         let _ = event_tx.send(AgentEvent::QueueBatchConsumed { items: consumed });
-        let result = self.do_agent_batch(inputs, event_tx, run_id, initial).await;
+        let result = self.do_agent_inputs(inputs, event_tx, run, initial).await;
         let proceed = self.queue.finish_run(run_id, result.is_err());
         if let Err(error) = result {
             self.emit_error(run_id, error);
@@ -407,18 +405,18 @@ impl AgentLoop {
         proceed
     }
 
-    async fn initialize(&mut self) -> bool {
+    async fn initialize(&mut self, cancel: &CancelToken) -> bool {
         if let Err(error) = self.assembler.initialize(&mut self.history).await {
-            self.emit_error(self.min_run_id, error);
+            self.emit_error(self.cancels.min_run_id(), error);
             return false;
         }
         self.sidecars.on_relocated(&self.assembler).await;
-        if self.init_cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return false;
         }
         // The queue is drained right after this, and a prompt typed during
         // startup must still carry the MCP tools.
-        if !self.assembler.mcp_ready(&self.init_cancel).await {
+        if !self.assembler.mcp_ready(cancel).await {
             return false;
         }
         if let Some(mcp) = self.assembler.mcp() {
@@ -432,7 +430,7 @@ impl AgentLoop {
             &self.history,
             &self.assembler.effective_model_slot().load_full(),
         );
-        !self.init_cancel.is_cancelled()
+        !cancel.is_cancelled()
     }
 
     async fn do_compact(
@@ -448,7 +446,7 @@ impl AgentLoop {
             Compaction {
                 event_tx,
                 goal: &self.goal,
-                retry_now: &self.control.retry_now,
+                retry_now: &self.cancels.control().retry_now,
                 cache_warmer: &cache_warmer,
                 selection,
             },
@@ -465,32 +463,11 @@ impl AgentLoop {
         Ok(())
     }
 
-    async fn do_agent_run(
-        &mut self,
-        input: AgentInput,
-        event_tx: EventSender,
-        run_id: u64,
-    ) -> Result<(), AgentError> {
-        self.do_agent_inputs(vec![input], event_tx, run_id, false)
-            .await
-    }
-
-    async fn do_agent_batch(
-        &mut self,
-        inputs: Vec<AgentInput>,
-        event_tx: EventSender,
-        run_id: u64,
-        initial: bool,
-    ) -> Result<(), AgentError> {
-        self.do_agent_inputs(inputs, event_tx, run_id, initial)
-            .await
-    }
-
     async fn do_agent_inputs(
         &mut self,
         mut inputs: Vec<AgentInput>,
         event_tx: EventSender,
-        run_id: u64,
+        run: ArmedRun,
         initial_batch: bool,
     ) -> Result<(), AgentError> {
         let automatic = inputs.iter().all(is_automatic_input);
@@ -522,23 +499,22 @@ impl AgentLoop {
             .prepare(&self.history, &mut inputs, route)
             .await?;
         self.sidecars.before_turn(&self.assembler, &turn).await;
-        let (trigger, cancel) = CancelToken::new();
-        self.set_cancel_trigger(run_id, trigger);
         self.assembler.base_mut().changes = self.change_recorder.load_full().as_deref().cloned();
         // A pick made after the last run settled is already in the slots this
         // run starts from, and must not override one made since.
-        drop(self.control.live.take_pending());
+        let control = self.cancels.control();
+        drop(control.live.take_pending());
         let wiring = TurnWiring {
             event_tx,
             answers: Some(Arc::clone(&self.answer_rx)),
             interrupts: Some(Arc::clone(&self.queue) as Arc<dyn InterruptSource>),
-            cancel,
+            cancel: run.token().clone(),
             goal: self.goal.clone(),
             code: self.code.clone(),
             cache_warmer: self.sidecars.cache_warmer(),
             autopilot: self.assembler.base().permissions.autopilot(),
-            retry_now: Some(self.control.retry_now.clone()),
-            live: Some(self.control.live.clone()),
+            retry_now: Some(control.retry_now.clone()),
+            live: Some(control.live.clone()),
             peer_checkpoint: true,
         };
         let mut agent = self.assembler.build_agent(&mut self.history, turn, wiring);
@@ -547,10 +523,10 @@ impl AgentLoop {
         self.assembler.finish_turn();
         self.sidecars.after_turn(&self.assembler);
 
-        self.clear_cancel_trigger(run_id);
-
+        // A finished run's id is kept by the prompts queued under it, so only
+        // a cancelled one drops them and turns a cancel naming it stale.
         if matches!(result, Ok(DoneReason::Cancelled)) {
-            self.min_run_id = run_id + 1;
+            self.cancels.retire_below(run.run_id() + 1);
         }
 
         result.map(|_| ())
@@ -606,16 +582,6 @@ impl AgentLoop {
 
     pub(super) fn tools_preview_source(&self) -> Arc<ToolsPreviewSource> {
         self.sidecars.tools_preview()
-    }
-
-    fn set_cancel_trigger(&self, run_id: u64, trigger: CancelTrigger) {
-        // One trigger per run, and `clear_cancel_trigger` drops the whole
-        // key, so the slot is not worth carrying around.
-        let _ = self.cancel_map.insert(run_id, trigger);
-    }
-
-    fn clear_cancel_trigger(&self, run_id: u64) {
-        self.cancel_map.remove(&run_id);
     }
 
     fn emit_error(&self, run_id: u64, error: AgentError) {

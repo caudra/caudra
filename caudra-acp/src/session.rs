@@ -6,25 +6,23 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
     AvailableCommand, AvailableCommandsUpdate, CompactionId, CompactionStatus, ConfigOptionUpdate,
-    ContentBlock, CurrentModeUpdate, EmbeddedResourceResource, Error as AcpError, ImageContent,
-    Meta, PromptRequest, SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeId,
-    SessionUpdate, StopReason, TextContent,
+    ContentBlock, EmbeddedResourceResource, Error as AcpError, ImageContent, Meta, PromptRequest,
+    SessionConfigOption, SessionId, SessionInfoUpdate, SessionUpdate, StopReason, TextContent,
 };
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::render::RenderHost;
-#[cfg(test)]
-use caudra_agent::headless::InteractiveHandle;
-use caudra_agent::headless::{InteractiveRun, billed_cost};
+use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, CancelOutcome, CancelTarget, ControlError, ControlReply,
     SessionCommand, SessionControl, UnsupportedControl,
 };
 use caudra_agent::session::{
-    NativeSubscription, SessionEvent, SessionResourceSlot, SessionSnapshot,
+    NativeSubscription, RunCancels, SessionEvent, SessionResourceSlot, SessionSnapshot,
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -50,7 +48,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
-use flume::{Receiver, Sender, WeakSender};
+use flume::{Receiver, WeakSender};
 use serde_json::json;
 use smol::{Timer, future};
 use tracing::warn;
@@ -292,32 +290,6 @@ impl SessionState {
         self.boolean_options && self.model.supports_fast()
     }
 
-    /// Where `session/set_mode` and the `mode` option both land.
-    pub(crate) fn set_mode(&mut self, mode_id: &str) -> Result<(), AcpError> {
-        self.switch_mode(mode_id)?;
-        let update = CurrentModeUpdate::new(SessionModeId::from(mode_id.to_owned()));
-        self.outbound
-            .session_update(&self.id(), SessionUpdate::CurrentModeUpdate(update));
-        Ok(())
-    }
-
-    pub(crate) fn switch_mode(&mut self, mode_id: &str) -> Result<(), AcpError> {
-        let mode = methods::mode_id_to_agent_mode_for_session(
-            mode_id,
-            &self.cwd,
-            self.runtime.workspace_session.as_ref(),
-            self.runtime.local_documents.as_deref(),
-            self.owner.session().as_str(),
-            self.plan.as_ref(),
-        )
-        .ok_or_else(|| invalid_params(&format!("unknown mode: {mode_id}")))?;
-        if let Some(plan) = mode.plan_target() {
-            self.plan = Some(plan);
-        }
-        self.current_mode.set(mode);
-        Ok(())
-    }
-
     /// Registers `caller` as the turn's answer before the agent can finish it.
     /// While one is still owed an answer, a prompt delivered as a steer joins
     /// the running turn, one delivered to the queue waits for a turn of its
@@ -496,15 +468,10 @@ impl SessionState {
         self.fit_reasoning();
     }
 
-    /// As the TUI reconciles a model switch: what the model cannot honour
-    /// turns off, and a level it can stays as asked, snapped on each turn.
     pub(crate) fn fit_reasoning(&mut self) {
-        if !self.model.supports_thinking() {
-            self.thinking = ThinkingConfig::Off;
-        }
-        if !self.model.supports_fast() {
-            self.fast = false;
-        }
+        let fitted = Reasoning::fitted(mem::take(&mut self.thinking), self.fast, &self.model);
+        self.thinking = fitted.thinking;
+        self.fast = fitted.fast;
     }
 
     /// Withdraws every question the turn still has before the client, whose
@@ -515,6 +482,13 @@ impl SessionState {
     /// in the TUI does, it ends autopilot and holds the session's automations
     /// until the next prompt.
     pub(crate) fn cancel(&self) {
+        self.stop_turn(|handle| {
+            let _ = handle.cancel_tx.try_send(());
+        });
+    }
+
+    /// What [`Self::cancel`] does, with `stop` reaching the agent.
+    fn stop_turn(&self, stop: impl FnOnce(&InteractiveHandle)) {
         let handle = match &self.owner {
             Owner::Spawned { handle, .. } => handle,
             Owner::Adopted { .. } => return,
@@ -540,7 +514,7 @@ impl SessionState {
             .queue
             .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         drop(pending);
-        let _ = handle.cancel_tx.try_send(());
+        stop(handle);
         handle.end_autopilot(AutopilotStopper::Interrupt);
         handle.automation_signal(SessionSignal::Pause {
             by: PauseSource::User,
@@ -557,18 +531,36 @@ impl SessionState {
             return crate::adopted::cancel(self, turns, connection, run_id, caller);
         }
         let current = locked(&self.pending).announced_run;
-        let outcome = if run_id.is_some() && run_id != current {
-            CancelOutcome::Stale { current }
-        } else {
-            let running = self.busy();
-            self.cancel();
-            current
-                .filter(|_| running)
-                .map_or(CancelOutcome::Idle, |run_id| CancelOutcome::Cancelled {
-                    run_id,
-                })
+        let outcome = match (run_id, self.owner.spawned()) {
+            (Some(run_id), Some(handle)) => self.cancel_run(handle, run_id, current),
+            _ => {
+                let running = self.busy();
+                self.cancel();
+                current
+                    .filter(|_| running)
+                    .map_or(CancelOutcome::Idle, |run_id| CancelOutcome::Cancelled {
+                        run_id,
+                    })
+            }
         };
         crate::adopted::reply_cancel(&self.outbound, caller, Ok(outcome));
+    }
+
+    /// The agent decides whether `run_id` is still to stop, so a cancel meant
+    /// for a run that ended never reaches the next one, and one naming a run
+    /// not started yet waits for it. Stopping the announced run ends its
+    /// prompt and the queue as [`Self::cancel`] does.
+    fn cancel_run(
+        &self,
+        handle: &InteractiveHandle,
+        run_id: u64,
+        announced: Option<u64>,
+    ) -> CancelOutcome {
+        let outcome = handle.cancel_run(CancelTarget::Run(run_id));
+        if announced == Some(run_id) && outcome == (CancelOutcome::Cancelled { run_id }) {
+            self.stop_turn(|_| {});
+        }
+        outcome
     }
 
     pub(crate) fn detach(&self, connection: ConnectionId) {
@@ -722,7 +714,7 @@ impl SessionState {
         match &self.owner {
             Owner::Spawned { handle, .. } => PumpSource::Spawned {
                 runs: handle.run_rx.clone(),
-                cancel: handle.cancel_tx.clone(),
+                cancels: Arc::clone(&handle.cancels),
                 input: handle.input_tx.downgrade(),
                 steering: handle.steering.clone(),
             },
@@ -826,7 +818,7 @@ pub(crate) struct EventPump {
 pub(crate) enum PumpSource {
     Spawned {
         runs: Receiver<InteractiveRun>,
-        cancel: Sender<()>,
+        cancels: Arc<RunCancels>,
         input: WeakSender<AgentInput>,
         steering: SteeringQueue,
     },
@@ -858,8 +850,8 @@ impl PumpSource {
 
     fn cancel(&self, run_id: u64) {
         match self {
-            Self::Spawned { cancel, .. } => {
-                let _ = cancel.try_send(());
+            Self::Spawned { cancels, .. } => {
+                cancels.cancel(CancelTarget::Run(run_id));
             }
             Self::Adopted { control, .. } => {
                 let _ = control.request(
@@ -876,9 +868,9 @@ impl PumpSource {
 
 impl EventPump {
     #[cfg(test)]
-    fn with_cancel(mut self, sender: Sender<()>) -> Self {
-        if let PumpSource::Spawned { cancel, .. } = &mut self.source {
-            *cancel = sender;
+    fn with_cancels(mut self, run_cancels: Arc<RunCancels>) -> Self {
+        if let PumpSource::Spawned { cancels, .. } = &mut self.source {
+            *cancels = run_cancels;
         }
         self
     }
@@ -1951,6 +1943,7 @@ mod tests {
     const TURN_COST: f64 = 0.5;
     const CLIENT_PROMPT_ID: &str = "client-prompt-7";
     const SECOND_PROMPT: i64 = 9;
+    const ENVELOPE_RUN: u64 = 0;
     const STALE_RUN: u64 = 4;
     const AUTOMATIC_RUN: u64 = 6;
     /// How long a run's announcement may take to reach the connections.
@@ -1974,7 +1967,7 @@ mod tests {
             event,
             task: None,
             subagent: None,
-            run_id: 0,
+            run_id: ENVELOPE_RUN,
             workflow: None,
         }
     }
@@ -2018,7 +2011,7 @@ mod tests {
             events,
             source: PumpSource::Spawned {
                 runs: flume::unbounded().1,
-                cancel: flume::unbounded().0,
+                cancels: Arc::default(),
                 input: flume::unbounded().0.downgrade(),
                 steering: steering_queue().0,
             },
@@ -2521,12 +2514,11 @@ mod tests {
         }
     }
 
-    /// A pump owing `PROMPT_ID` an answer, and the receiver its cancel lands on.
-    fn prompted() -> (PendingState, Receiver<()>, Sender<()>) {
+    /// A pump's pending state, owing `PROMPT_ID` an answer.
+    fn prompted() -> PendingState {
         let pending = PendingState::default();
         locked(&pending).prompt = Some(owed(PROMPT_ID));
-        let (cancel_tx, cancel_rx) = flume::unbounded();
-        (pending, cancel_rx, cancel_tx)
+        pending
     }
 
     fn shell_start(id: &str) -> AgentEvent {
@@ -2653,7 +2645,7 @@ mod tests {
     #[test_case(vec![failed()] ; "failed_turn")]
     #[test_case(vec![turn_complete(TURN_COST), done(DoneReason::EndTurn)] ; "completed_turn")]
     fn a_summary_after_a_turn_ended_never_reuses_its_reply_id(end: Vec<AgentEvent>) {
-        let (pending, _cancel_rx, cancel) = prompted();
+        let pending = prompted();
         let reply = CaudraId::generate();
         let events = streamed_blocks(reply, &[said(REPLY_TEXT)])
             .into_iter()
@@ -2665,10 +2657,7 @@ mod tests {
                 },
             ])
             .collect();
-        let frames = pump_frames(
-            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
-            events,
-        );
+        let frames = pump_frames(|pump| EventPump { pending, ..pump }, events);
 
         let chunks = chunks(frames.iter().map(|frame| &frame["params"]["update"]));
         let [(_, reply_id, _), (_, summary_id, summary)] = chunks.as_slice() else {
@@ -2684,9 +2673,9 @@ mod tests {
     #[test_case(done(DoneReason::EndTurn), "result" ; "ended_turn")]
     #[test_case(failed(), "error" ; "failed_turn")]
     fn calls_left_open_fail_before_the_prompt_is_answered(end: AgentEvent, answer: &str) {
-        let (pending, _cancel_rx, cancel) = prompted();
+        let pending = prompted();
         let frames = pump_frames(
-            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
+            |pump| EventPump { pending, ..pump },
             vec![shell_start(OPEN_CALL), end],
         );
 
@@ -2711,9 +2700,9 @@ mod tests {
 
     #[test]
     fn a_refusal_ends_the_prompt_as_refused() {
-        let (pending, _cancel_rx, cancel) = prompted();
+        let pending = prompted();
         let frames = pump_frames(
-            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
+            |pump| EventPump { pending, ..pump },
             vec![done(DoneReason::Refusal)],
         );
         assert_eq!(frames[0]["result"]["stopReason"], REFUSAL);
@@ -2722,9 +2711,9 @@ mod tests {
     #[test_case(AUTH_FAILURE, i32::from(ErrorCode::AuthRequired) ; "auth_failure")]
     #[test_case(COMPACTION_FAILURE, i32::from(ErrorCode::InternalError) ; "other_failure")]
     fn a_failed_turn_answers_with_its_text(message: &str, code: i32) {
-        let (pending, _cancel_rx, cancel) = prompted();
+        let pending = prompted();
         let frames = pump_frames(
-            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
+            |pump| EventPump { pending, ..pump },
             vec![AgentEvent::Error {
                 message: message.into(),
             }],
@@ -2740,9 +2729,11 @@ mod tests {
     /// prompt is answered and the run stopped.
     #[test]
     fn a_rejected_credential_mid_turn_asks_for_sign_in_and_stops_the_run() {
-        let (pending, cancel_rx, cancel) = prompted();
+        let pending = prompted();
+        let cancels = Arc::new(RunCancels::default());
+        let run = cancels.arm(ENVELOPE_RUN);
         let frames = pump_frames(
-            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
+            |pump| EventPump { pending, ..pump }.with_cancels(Arc::clone(&cancels)),
             vec![AgentEvent::AuthRequired {
                 request_id: String::new(),
             }],
@@ -2751,7 +2742,7 @@ mod tests {
         let error = &frames[0]["error"];
         assert_eq!(error["code"], i32::from(ErrorCode::AuthRequired));
         assert_eq!(error["data"][DATA_DETAILS], AUTH_REQUIRED_DETAILS);
-        assert_eq!(cancel_rx.try_recv(), Ok(()));
+        assert!(run.token().is_cancelled());
     }
 
     #[test]
@@ -2827,23 +2818,6 @@ mod tests {
         assert_eq!(turn.as_deref(), (!compacts).then_some(text));
     }
 
-    #[test]
-    fn plan_mode_reuses_the_session_plan_across_switches() {
-        let mut test = TestServer::with_session();
-        let session = test.session_mut();
-        let plan = PlanTarget::Local(PathBuf::from(PLAN_FILE));
-        session.plan = Some(plan.clone());
-        for (mode_id, expected) in [
-            (methods::MODE_PLAN, AgentMode::planning(plan.clone())),
-            (methods::MODE_BUILD, AgentMode::Build),
-            (methods::MODE_PLAN, AgentMode::planning(plan.clone())),
-        ] {
-            session.switch_mode(mode_id).unwrap();
-            assert_eq!(session.current_mode.get(), expected);
-            assert_eq!(session.plan.as_ref(), Some(&plan));
-        }
-    }
-
     #[test_case(Some(StoredMode::Plan), true; "plan_session")]
     #[test_case(Some(StoredMode::Build), false; "build_session")]
     #[test_case(None, false; "unrecorded_mode")]
@@ -2866,8 +2840,6 @@ mod tests {
             .set(restored_mode(stored, plan.as_ref()));
         session.plan = plan;
         assert_eq!(session.current_mode.get().is_planning(), planning);
-        session.switch_mode(methods::MODE_PLAN).unwrap();
-        assert_eq!(session.current_mode.get(), AgentMode::Plan(path));
     }
 
     #[test]
@@ -3390,13 +3362,12 @@ mod tests {
         smol::block_on(async {
             let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (outbound, out_rx) = Outbound::channel();
-            let (pending, _cancel_rx, cancel) = prompted();
+            let pending = prompted();
             EventPump {
                 pending: Arc::clone(&pending),
                 drain_timeout: Duration::ZERO,
                 ..test_pump(events, outbound)
             }
-            .with_cancel(cancel)
             .spawn();
             event_tx
                 .send(run_envelope(shell_start(OPEN_CALL), STALE_RUN))
