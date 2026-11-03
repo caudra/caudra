@@ -22,6 +22,7 @@ use isahc::http::header::{AUTHORIZATION, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
 use isahc::http::{Method, Request, StatusCode};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
 use serde_json::{Value, json};
+use test_case::test_case;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
@@ -50,6 +51,8 @@ const BUFFER_BYTES: usize = 8192;
 const SCREEN_LIMIT: usize = 1 << 17;
 const NATIVE_STACK_BYTES: usize = 8 << 20;
 const ALT_SCREEN: &str = "\x1b[?1049h";
+const DEVICE_ATTRIBUTES_REQUEST: &[u8] = b"\x1b[c";
+const DEVICE_ATTRIBUTES_REPLY: &[u8] = b"\x1b[?62;22c";
 const OFF_REASON: &str = "linking turned off in the TUI";
 const REVOKED_REASON: &str = "this hub revoked the machine";
 const OFF_CODE: u16 = 1008;
@@ -69,7 +72,7 @@ fn mkdir(path: &Path) {
 struct Tui {
     child: Box<dyn Child + Send + Sync>,
     _master: Box<dyn MasterPty + Send>,
-    input: Box<dyn Write + Send>,
+    input: Arc<Mutex<Box<dyn Write + Send>>>,
     screen: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -96,16 +99,24 @@ impl Tui {
         command.env(TEST_NAME, name);
         command.cwd(cwd);
         let mut output = pair.master.try_clone_reader().unwrap();
-        let input = pair.master.take_writer().unwrap();
+        let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let child = pair.slave.spawn_command(command).unwrap();
         drop(pair.slave);
         let screen = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&screen);
+        let terminal = Arc::clone(&input);
         thread::spawn(move || {
             let mut bytes = [0; BUFFER_BYTES];
+            let mut unanswered = Vec::new();
             while let Ok(count) = output.read(&mut bytes) {
                 if count == 0 {
                     break;
+                }
+                for _ in 0..device_attribute_requests(&mut unanswered, &bytes[..count]) {
+                    let mut terminal = terminal.lock().unwrap();
+                    let _ = terminal
+                        .write_all(DEVICE_ATTRIBUTES_REPLY)
+                        .and_then(|()| terminal.flush());
                 }
                 let mut screen = captured.lock().unwrap();
                 screen.extend_from_slice(&bytes[..count]);
@@ -132,8 +143,9 @@ impl Tui {
     }
 
     fn input(&mut self, command: &str) {
-        write!(self.input, "\x01\x7f\x1b[200~{command}\x1b[201~\r").unwrap();
-        self.input.flush().unwrap();
+        let mut input = self.input.lock().unwrap();
+        write!(input, "\x01\x7f\x1b[200~{command}\x1b[201~\r").unwrap();
+        input.flush().unwrap();
     }
 
     fn output(&self) -> String {
@@ -149,6 +161,21 @@ impl Drop for Tui {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The primary device attributes requests completed by `bytes`, which every
+/// terminal answers and every startup probe ends with, so a probe here takes
+/// one round trip as it does in a real terminal, not its whole timeout.
+/// `pending` carries a request split across reads.
+fn device_attribute_requests(pending: &mut Vec<u8>, bytes: &[u8]) -> usize {
+    pending.extend_from_slice(bytes);
+    let requests = pending
+        .windows(DEVICE_ATTRIBUTES_REQUEST.len())
+        .filter(|window| *window == DEVICE_ATTRIBUTES_REQUEST)
+        .count();
+    let kept = pending.len().min(DEVICE_ATTRIBUTES_REQUEST.len() - 1);
+    pending.drain(..pending.len() - kept);
+    requests
 }
 
 struct Check {
@@ -720,4 +747,18 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     });
     assert!(instance(&hub, &node, first.pid()).is_none());
     assert!(instance(&hub, &node, second.pid()).is_none());
+}
+
+#[test_case(&[b"\x1b[c"], 1 ; "whole_request")]
+#[test_case(&[b"probe\x1b[", b"c\x1b[c"], 2 ; "request_split_across_reads")]
+#[test_case(&[b"\x1b", b"[", b"c"], 1 ; "request_split_byte_by_byte")]
+#[test_case(&[b"\x1b[c", b"c"], 1 ; "answered_request_is_not_counted_again")]
+#[test_case(&[b"\x1b[?62;22c\x1b[0m"], 0 ; "no_request")]
+fn device_attribute_requests_are_counted_once(reads: &[&[u8]], expected: usize) {
+    let mut pending = Vec::new();
+    let requests: usize = reads
+        .iter()
+        .map(|bytes| device_attribute_requests(&mut pending, bytes))
+        .sum();
+    assert_eq!(requests, expected);
 }
