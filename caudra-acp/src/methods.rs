@@ -49,7 +49,7 @@ pub(crate) const META_FEATURES: &str = "features";
 pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 17] = [
+pub(crate) const FEATURES: [&str; 18] = [
     "queue",
     "queue/messageId",
     "session/fork",
@@ -64,6 +64,7 @@ pub(crate) const FEATURES: [&str; 17] = [
     PROMPT_PDF_FEATURE,
     "task/transcript/tail",
     "btw",
+    "btw/shared",
     "session/changes",
     "mcp/resources",
     "session/new/model",
@@ -137,8 +138,10 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
                     &[UnsupportedControl::CancelAll]
                 }
                 "session/cancel" => &[UnsupportedControl::CancelRun],
-                "btw" if state.owner.spawned().is_some() => return state.owner.aside().is_some(),
-                "btw" | "btw/tasks" => &[UnsupportedControl::AsideThreads],
+                "btw" | "btw/shared" if state.owner.spawned().is_some() => {
+                    return state.owner.aside().is_some();
+                }
+                "btw" | "btw/shared" | "btw/tasks" => &[UnsupportedControl::AsideThreads],
                 "task/transcript" | "task/transcript/tail"
                     if state.owner.background().is_none() =>
                 {
@@ -414,6 +417,7 @@ mod tests {
             "session/revert",
             "session/unrevert",
             "btw",
+            "btw/shared",
             "btw/tasks",
             "workflow",
             "automation",
@@ -428,7 +432,7 @@ mod tests {
         let _requests = test.adopt_session_control();
         let features = session_features(test.session());
         assert!(!features.contains(&"session/fork"));
-        for feature in SESSION_CONTROLS {
+        for feature in SESSION_CONTROLS.into_iter().chain(["btw", "btw/shared"]) {
             assert!(features.contains(&feature), "{feature}");
         }
     }

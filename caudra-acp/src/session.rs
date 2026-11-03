@@ -60,7 +60,7 @@ use crate::asks::{
     present_native_question, present_permission_update, request_permission,
     resolve_presented_permission, resolve_presented_question, withdraw_asks,
 };
-use crate::btw::Btw;
+use crate::btw::{self, Btw};
 use crate::child_work::{
     ChildContext, ChildTier, ChildWork, Children, StopOutcome, TaskEnds, UNKNOWN_SUBAGENT,
     watch_tasks,
@@ -1122,6 +1122,11 @@ impl EventPump {
             add_cost(&mut cost_total, billed_cost(&event));
             if let AgentEvent::TurnComplete(tc) = &event {
                 turn_spend.add(tc);
+            }
+            if let AgentEvent::Aside(aside) = &event {
+                let (method, params) = btw::published(&sid, aside);
+                outbound.notify_ext(method, params);
+                continue;
             }
             if matches!(source, PumpSource::Adopted { .. }) {
                 match &event {

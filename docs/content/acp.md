@@ -126,7 +126,7 @@ A side question asks about a session's conversation without adding to it, as `/b
 | `_caudra/btw/ask` | Takes `sessionId`, `question`, and optionally `newThread`. Answers `{"asideId": "…"}` at once, then streams the answer as notifications. A follow-up continues the earlier questions and answers while the conversation has not moved. Once it has moved, the side conversation starts again from the conversation as it stands and quotes the earlier side questions, as the TUI does. `newThread: true` starts it again without them |
 | `_caudra/btw/cancel` | Takes `sessionId`. Stops the side question being answered and answers `{"cancelled": true}`, or `{"cancelled": false}` when none was running |
 
-Every connection attached to the session gets `_caudra/btw/update` with `sessionId`, `asideId`, and one step of the answer: `{"type": "text", "text"}`, `{"type": "thinking", "text"}`, or `{"type": "tool", "toolCallId", "tool", "status", "summary"}`, where `status` is `running`, `completed`, or `failed`. The answer ends with `_caudra/btw/ended`, which carries `outcome` (`answered`, `cancelled`, or `failed`), the `answer` text when answered, and the `error` when failed. A tool call that needs approval asks through `session/request_permission`, as a turn's calls do. The session's usage counts the side question's requests.
+Every connection attached to the session gets each notification, whichever connection asked. `_caudra/btw/started` carries `sessionId`, `asideId`, and the `question`. Then `_caudra/btw/update` carries `sessionId`, `asideId`, and one step of the answer: `{"type": "text", "text"}`, `{"type": "thinking", "text"}`, or `{"type": "tool", "toolCallId", "tool", "status", "summary"}`, where `status` is `running`, `completed`, or `failed`. The answer ends with `_caudra/btw/ended`, which carries `outcome` (`answered`, `cancelled`, or `failed`), the `answer` text when answered, and the `error` when failed. A tool call that needs approval asks through `session/request_permission`, as a turn's calls do. The session's usage counts the side question's requests.
 
 One side question runs at a time per session, and a second fails with `invalid_request`. A side question reuses the request settings the session bound last. The session binds them when it opens, so a side question works before the first prompt. An empty question, or one over 64 KiB, fails with `invalid_params`.
 
@@ -172,7 +172,15 @@ Every request below takes `sessionId`. A `?` marks an optional field. Workflow, 
 | `_caudra/btw/ask` | `question`, `taskId?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
 | `_caudra/btw/cancel` | `runId` | `{cancelled}`. The id must name the native aside, so a late stop cannot cancel its replacement |
 
-Native side questions send `_caudra/btw/ended` with their final answer or outcome. They do not yet send `_caudra/btw/update` streaming deltas. `newThread: true` is refused for a native aside rather than silently discarding its thread.
+Every connection attached to a native session gets the same `_caudra/btw/started`, `_caudra/btw/update`, and `_caudra/btw/ended` notifications as above for every side question the owner runs. That includes questions asked in the TUI or by another connection. On a native session, each notification also carries:
+
+- `runId`, the number `_caudra/btw/cancel` takes. `asideId` is the same number as a string.
+- `threadId`, the side conversation the question continues. Clearing it starts a thread with a new id.
+- `taskId`, the task whose conversation the question reads. It is left out for the main conversation.
+- `controller`, the `{id, label}` of the connection that asked. It is left out when the question was asked in the TUI. Caudra keeps it in memory only.
+- `clarifying: true` when the question asks about a question form waiting in the TUI. Only the TUI takes a follow-up in that thread.
+
+The owner runs one side question at a time. An ask while one runs fails with `invalid_request`, so when two clients ask at once, only the first question runs. Either client can stop the running question with its `runId`, and every client then gets `_caudra/btw/ended` with `outcome: "cancelled"`. `newThread: true` is refused for a native aside rather than silently discarding its thread.
 
 | Workflow `request.action` | Other request fields |
 | --- | --- |
@@ -370,6 +378,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `prompt/pdf` | PDFs in prompts, as `application/pdf` blob resources |
 | `task/transcript/tail` | `from: "end"`, `prevCursor`, and `total` on `_caudra/task/transcript`, and the `task_transcript_saved` event |
 | `btw` | [Side questions](#side-questions-experimental): `_caudra/btw/*` |
+| `btw/shared` | `_caudra/btw/started`, and side question notifications sent to every attached connection, with `runId`, `threadId`, `taskId`, `controller`, and `clarifying` on native sessions |
 | `session/changes` | [Changed files](#changed-files-experimental): `_caudra/session/changes` and `_caudra/session/changes/diff` |
 | `mcp/resources` | [MCP resources](#mcp-resources-experimental): `_caudra/mcp/resources` and `_caudra/mcp/resource/read` |
 | `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |

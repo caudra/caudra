@@ -20,6 +20,9 @@ pub struct AsideEvent {
     pub task_id: Option<String>,
     /// Who asked, `None` for the session's own front end. Never saved.
     pub controller: Option<Controller>,
+    /// The thread asks about a question form waiting on an answer. Only the
+    /// screen showing that form takes a follow-up in it.
+    pub clarifying: bool,
     #[serde(flatten)]
     pub change: AsideChange,
 }

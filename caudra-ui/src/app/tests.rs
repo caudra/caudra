@@ -21538,6 +21538,130 @@ fn a_stopped_task_aside_tells_clients_it_was_cancelled() {
     );
 }
 
+fn started_by(published: &[AsideEvent]) -> Vec<Option<String>> {
+    published
+        .iter()
+        .filter(|event| matches!(event.change, AsideChange::Started { .. }))
+        .map(|event| event.controller.as_ref().map(|asker| asker.label.clone()))
+        .collect()
+}
+
+/// Two sides ask one conversation at once: the first one in runs, the other
+/// is refused, and clients hear of the run that started only.
+#[test_case(true; "screen_first")]
+#[test_case(false; "remote_first")]
+fn asking_at_once_runs_only_the_first_question(screen_first: bool) {
+    let mut app = btw_ready_app();
+    let received = attach_aside_client(&mut app);
+    let remote_ask = |app: &mut App| {
+        aside_asked_by(
+            app,
+            None,
+            AsidePrompt::Question(BTW_FOLLOW_UP.into()),
+            Some(remote_controller()),
+        )
+    };
+    if screen_first {
+        app.start_btw(BTW_QUESTION.into());
+        assert!(matches!(remote_ask(&mut app), AsideAdmission::Refused));
+    } else {
+        assert!(matches!(
+            remote_ask(&mut app),
+            AsideAdmission::Started { .. }
+        ));
+        app.start_btw(BTW_QUESTION.into());
+    }
+    let first = (!screen_first).then(|| REMOTE_ASKER.to_owned());
+    assert_eq!(started_by(&published_asides(&received)), [first]);
+    assert!(app.btw.is_running());
+}
+
+/// Two remote sides follow up on one answered thread at once: the second is
+/// refused, and the follow-up that runs stays in the first thread.
+#[test]
+fn following_up_at_once_runs_only_the_first_follow_up() {
+    let (mut app, script) = btw_scripted_app();
+    let received = attach_aside_client(&mut app);
+    app.start_btw(BTW_QUESTION.into());
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+    let thread_id = app.btw.thread().unwrap().id;
+    let follow_up = |app: &mut App, label: &str| {
+        aside_asked_by(
+            app,
+            None,
+            AsidePrompt::Question(BTW_FOLLOW_UP.into()),
+            Some(Controller {
+                id: CaudraId::generate(),
+                label: label.into(),
+            }),
+        )
+    };
+    assert!(matches!(
+        follow_up(&mut app, REMOTE_ASKER),
+        AsideAdmission::Started { .. }
+    ));
+    assert!(matches!(
+        follow_up(&mut app, OTHER_REMOTE_ASKER),
+        AsideAdmission::Refused
+    ));
+    let published = published_asides(&received);
+    assert_eq!(
+        started_by(&published),
+        [None, Some(REMOTE_ASKER.to_owned())]
+    );
+    assert!(published.iter().all(|event| event.thread_id == thread_id));
+}
+
+/// One side stops the run the other asked: whoever asked, every client
+/// hears it ended cancelled under its asker, and the asker's completion
+/// says so.
+#[test_case(true; "screen_stops_a_remote_question")]
+#[test_case(false; "remote_stops_a_screen_question")]
+fn a_stop_from_the_other_side_ends_the_run_for_everyone(remote_asks: bool) {
+    let mut app = btw_ready_app();
+    let received = attach_aside_client(&mut app);
+    if remote_asks {
+        let AsideAdmission::Started { completion, .. } = aside_asked_by(
+            &mut app,
+            None,
+            AsidePrompt::Question(BTW_QUESTION.into()),
+            Some(remote_controller()),
+        ) else {
+            panic!("{BTW_NOT_SENT}")
+        };
+        app.stop_btw_run();
+        assert_eq!(completion.try_recv().unwrap().1, Ok(DoneReason::Cancelled));
+    } else {
+        app.start_btw(BTW_QUESTION.into());
+        let run_id = published_asides(&received)[0].aside_id;
+        assert!(stop_controlled_aside(&mut app, run_id));
+    }
+    let published = published_asides(&received);
+    let ended = published.last().unwrap();
+    assert_eq!(
+        ended.change,
+        AsideChange::Ended {
+            end: AsideEnd::cancelled()
+        }
+    );
+    assert_eq!(
+        ended.controller.as_ref().map(|asker| asker.label.as_str()),
+        remote_asks.then_some(REMOTE_ASKER)
+    );
+    assert!(!app.btw.is_running());
+}
+
+#[test]
+fn a_clarification_reaches_clients_marked_as_one() {
+    let (mut app, _answers) = question_btw_app();
+    let received = attach_aside_client(&mut app);
+    question_btw_streaming(&mut app);
+    let published = published_asides(&received);
+    assert!(published.iter().all(|event| event.clarifying));
+    assert_eq!(started_by(&published), [None]);
+}
+
 fn btw_window_notices(app: &App) -> Vec<String> {
     app.btw.window().map_or_else(Vec::new, |window| {
         let chat = window.chat();
@@ -22555,6 +22679,7 @@ fn catchup_in_a_task_chat_summarizes_that_task() {
 
 const BTW_QUESTION: &str = "why sqlite?";
 const REMOTE_ASKER: &str = "ACP 7";
+const OTHER_REMOTE_ASKER: &str = "ACP 8";
 const BTW_NOT_ENDED: &str = "a published side question must end";
 const BTW_ANSWER: &str = "it ships in the binary";
 const BTW_FOLLOW_UP: &str = "and postgres?";

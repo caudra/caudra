@@ -3365,7 +3365,7 @@ mod tests {
                 for feature in features {
                     let (method, mut params) = match feature.as_str().unwrap() {
                         "queue/messageId" | "prompt/pdf" | "session/new/model"
-                        | "session/compact" => continue,
+                        | "session/compact" | "btw/shared" => continue,
                         "queue" => ("_caudra/queue/list", json!({})),
                         "queue/lanes" => (
                             "_caudra/queue/delivery",

@@ -3,16 +3,20 @@
 //! read-only tools, and never enters the transcript or waits on a turn.
 
 use std::collections::HashSet;
+use std::ops::Not;
 use std::sync::{Arc, Mutex, Weak};
 
 use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
 use caudra_agent::agent::aside::{
-    AsideQuestion, AsideReply, AsideSource, AsideThread, final_answer,
+    AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideSource,
+    AsideThread,
 };
 use caudra_agent::context::RequestPrefix;
 use caudra_agent::permissions::PermissionManager;
-use caudra_agent::session::control::{AsideAdmission, AsidePrompt, AsideRequest, SessionCommand};
-use caudra_agent::{AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender};
+use caudra_agent::session::control::{
+    AsideAdmission, AsidePrompt, AsideRequest, Controller, SessionCommand,
+};
+use caudra_agent::{AgentEvent, CancelToken, CancelTrigger, Envelope, EventSender};
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use serde::{Deserialize, Serialize};
@@ -32,6 +36,7 @@ use crate::session::SessionState;
 
 pub(crate) const BTW_ASK: &str = "_caudra/btw/ask";
 pub(crate) const BTW_CANCEL: &str = "_caudra/btw/cancel";
+pub(crate) const BTW_STARTED: &str = "_caudra/btw/started";
 pub(crate) const BTW_UPDATE: &str = "_caudra/btw/update";
 pub(crate) const BTW_ENDED: &str = "_caudra/btw/ended";
 pub(crate) const STILL_ANSWERING: &str = "a side question is still being answered";
@@ -77,77 +82,23 @@ struct Cancelled {
     cancelled: bool,
 }
 
-/// One step of an answer as `_caudra/btw/update` carries it.
-#[derive(Debug, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub(crate) enum Delta {
-    Text {
-        text: String,
-    },
-    Thinking {
-        text: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Tool {
-        tool_call_id: String,
-        tool: String,
-        status: ToolStatus,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-    },
-}
-
-#[derive(Debug, PartialEq, Serialize)]
+/// Which thread a published side question asks in, beside its change.
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum ToolStatus {
-    Running,
-    Completed,
-    Failed,
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Outcome {
-    Answered,
-    Cancelled,
-    Failed,
-}
-
-/// How a side question ended, as `_caudra/btw/ended` carries it.
-#[derive(Debug, PartialEq, Serialize)]
-pub(crate) struct Ended {
-    outcome: Outcome,
+struct Origin<'a> {
+    run_id: u64,
+    thread_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    answer: Option<String>,
+    task_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    controller: Option<&'a Controller>,
+    #[serde(skip_serializing_if = "Not::not")]
+    clarifying: bool,
 }
 
-impl Ended {
-    /// What `reply` says of the run, and what the thread keeps of it.
-    pub(crate) fn of(reply: AsideReply) -> (Self, Option<Vec<Message>>) {
-        let (messages, done) = reply;
-        match done {
-            Ok(DoneReason::Cancelled) => (Self::bare(Outcome::Cancelled, None), None),
-            Ok(_) => (
-                Self {
-                    outcome: Outcome::Answered,
-                    answer: Some(final_answer(&messages)),
-                    error: None,
-                },
-                Some(messages),
-            ),
-            Err(error) => (Self::bare(Outcome::Failed, Some(error)), None),
-        }
-    }
-
-    fn bare(outcome: Outcome, error: Option<String>) -> Self {
-        Self {
-            outcome,
-            answer: None,
-            error,
-        }
-    }
+#[derive(Serialize)]
+struct Started<'a> {
+    question: &'a str,
 }
 
 /// A session's side conversation: the thread it keeps between questions and
@@ -167,30 +118,6 @@ struct Running {
     _stop: CancelTrigger,
 }
 
-/// What the client is told of `event`, `None` for what it never sees.
-pub(crate) fn delta(event: &AgentEvent) -> Option<Delta> {
-    Some(match event {
-        AgentEvent::TextDelta { text } => Delta::Text { text: text.clone() },
-        AgentEvent::ThinkingDelta { text } => Delta::Thinking { text: text.clone() },
-        AgentEvent::ToolStart(start) => Delta::Tool {
-            tool_call_id: start.id.clone(),
-            tool: start.tool.to_string(),
-            status: ToolStatus::Running,
-            summary: Some(start.summary.clone()).filter(|summary| !summary.is_empty()),
-        },
-        AgentEvent::ToolDone(done) => Delta::Tool {
-            tool_call_id: done.id.clone(),
-            tool: done.tool.to_string(),
-            status: match done.is_error {
-                true => ToolStatus::Failed,
-                false => ToolStatus::Completed,
-            },
-            summary: None,
-        },
-        _ => return None,
-    })
-}
-
 fn validated(question: &str) -> Result<(), AcpError> {
     if question.trim().is_empty() {
         return Err(invalid_params(EMPTY_QUESTION));
@@ -204,12 +131,47 @@ fn validated(question: &str) -> Result<(), AcpError> {
 /// A notification's params for `aside_id`: `body`'s fields beside the ids.
 pub(crate) fn notice(sid: &SessionId, aside_id: &str, body: &impl Serialize) -> Value {
     let mut params = json!({ "sessionId": sid, "asideId": aside_id });
+    extend(&mut params, body);
+    params
+}
+
+fn extend(params: &mut Value, body: &impl Serialize) {
     if let (Some(params), Ok(Value::Object(body))) =
         (params.as_object_mut(), serde_json::to_value(body))
     {
         params.extend(body);
     }
-    params
+}
+
+/// The notification every client of `sid` gets of `event`, a side question
+/// the session's owner runs.
+pub(crate) fn published(sid: &SessionId, event: &AsideEvent) -> (&'static str, Value) {
+    let mut params = notice(
+        sid,
+        &event.aside_id.to_string(),
+        &Origin {
+            run_id: event.aside_id,
+            thread_id: event.thread_id,
+            task_id: event.task_id.as_deref(),
+            controller: event.controller.as_ref(),
+            clarifying: event.clarifying,
+        },
+    );
+    let method = match &event.change {
+        AsideChange::Started { question } => {
+            extend(&mut params, &Started { question });
+            BTW_STARTED
+        }
+        AsideChange::Update { delta } => {
+            extend(&mut params, delta);
+            BTW_UPDATE
+        }
+        AsideChange::Ended { end } => {
+            extend(&mut params, end);
+            BTW_ENDED
+        }
+    };
+    (method, params)
 }
 
 /// Where a run reports: the session's clients, and its permission asks.
@@ -225,7 +187,7 @@ struct Relay {
 
 impl Relay {
     async fn take(&mut self, envelope: Envelope) {
-        if let Some(delta) = delta(&envelope.event) {
+        if let Some(delta) = AsideDelta::of(&envelope.event) {
             self.outbound
                 .notify_ext(BTW_UPDATE, notice(&self.sid, &self.aside_id, &delta));
             return;
@@ -261,8 +223,9 @@ impl Relay {
 }
 
 impl Server {
-    /// Answers at admission. Spawned sessions stream updates; both owners
-    /// finish with `_caudra/btw/ended`.
+    /// Answers at admission. Every client attached to the session hears the
+    /// run start, stream and end: from the relay here, or from the native
+    /// owner's event stream.
     pub(crate) fn ask_btw(&self, caller: Caller, raw: &Value) {
         let prepared = parse_params::<Ask>(raw).and_then(|ask| {
             validated(&ask.question)?;
@@ -355,27 +318,15 @@ fn ask_owner(state: &SessionState, caller: Caller, ask: Ask) {
         })
     });
     let outbound = state.outbound.clone();
-    let sid = state.id();
     state.owner.dispatch(async move {
-        let (run_id, completion) = match starting.await {
-            Ok(AsideAdmission::Started { run_id, completion }) => (run_id, completion),
-            Ok(AsideAdmission::Refused) => {
-                return outbound.reply(caller, Err(invalid_request(NO_ASIDES)));
+        let result = match starting.await {
+            Ok(AsideAdmission::Started { run_id, .. }) => {
+                ext_response(&json!({"asideId": run_id.to_string(), "runId": run_id}))
             }
-            Err(error) => return outbound.reply(caller, Err(control_error(error))),
+            Ok(AsideAdmission::Refused) => Err(invalid_request(NO_ASIDES)),
+            Err(error) => Err(control_error(error)),
         };
-        outbound.reply(
-            caller,
-            ext_response(&json!({"asideId": run_id.to_string(), "runId": run_id})),
-        );
-        smol::spawn(async move {
-            let ended = match completion.recv_async().await {
-                Ok(reply) => Ended::of(reply).0,
-                Err(_) => Ended::bare(Outcome::Cancelled, None),
-            };
-            outbound.notify_ext(BTW_ENDED, notice(&sid, &run_id.to_string(), &ended));
-        })
-        .detach();
+        outbound.reply(caller, result);
     });
 }
 
@@ -407,6 +358,16 @@ fn start(btw: &Btw, relay: Relay, ask: Ask) -> Result<AgentResponse, AcpError> {
     let Some(thread) = slot.thread.as_mut() else {
         return Err(internal(NO_ASIDES));
     };
+    relay.outbound.notify_ext(
+        BTW_STARTED,
+        notice(
+            &relay.sid,
+            &relay.aside_id,
+            &Started {
+                question: &ask.question,
+            },
+        ),
+    );
     thread.ask(AsideQuestion::text(ask.question));
     let (stop, cancel) = CancelToken::new();
     let asked = thread.asked();
@@ -450,7 +411,8 @@ async fn answer(
         relay.take(envelope).await;
     }
     relay.withdraw();
-    let (ended, answered) = Ended::of(reply);
+    let ended = AsideEnd::of(&reply);
+    let answered = (ended.outcome == AsideOutcome::Answered).then_some(reply.0);
     if let Some(btw) = btw.upgrade() {
         let mut slot = locked(&btw);
         if slot
@@ -471,14 +433,18 @@ async fn answer(
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::ToolStartEvent;
+    use caudra_agent::agent::aside::AsideToolStatus;
+    use caudra_agent::session::SessionEvents;
     use caudra_agent::session::control::SessionRequest;
-    use caudra_agent::tools::ToolEffect;
-    use caudra_providers::{ContentBlock, Role};
+    use flume::Receiver;
     use test_case::test_case;
 
     use super::*;
-    use crate::test_support::{PROMPT_ID, TestServer, chat_fixture, control_request};
+    use crate::outbound::{ConnectionId, Frame};
+    use crate::session::EventPump;
+    use crate::test_support::{
+        PROMPT_ID, TestServer, chat_fixture, control_request, no_server, settled,
+    };
 
     const SID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
     const ASIDE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
@@ -490,9 +456,13 @@ mod tests {
     const PROVIDER_DOWN: &str = "the provider is unavailable";
     const TASK_ID: &str = "native-task";
     const RUN_ID: u64 = 17;
+    const THREAD_ID: u64 = 3;
+    const ASKER: &str = "ACP 7";
+    const CONTROLLER_ID: &str = "CDcHjQuzqZTiHXXc2Xiib";
+    const BTW_FRAME: &str = "a side question notification";
 
     #[test]
-    fn an_adopted_task_aside_preserves_its_target_and_final_answer() {
+    fn an_adopted_aside_names_its_asker_and_leaves_its_end_to_the_session_stream() {
         let mut test = TestServer::with_session();
         let requests = test.adopt_session_control();
         test.server
@@ -502,15 +472,19 @@ mod tests {
         let SessionRequest::Command(SessionCommand::Aside(AsideRequest::Start {
             task_id,
             prompt,
+            controller,
             reply,
-            ..
         })) = control_request(&requests)
         else {
             panic!("expected native aside request")
         };
         assert_eq!(task_id.as_deref(), Some(TASK_ID));
         assert!(matches!(prompt, AsidePrompt::Question(question) if question == QUESTION));
-        let (finished, completion) = flume::bounded(1);
+        assert_eq!(
+            controller.map(|controller| controller.label),
+            Some(format!("ACP {}", ConnectionId::TEST))
+        );
+        let (_finished, completion) = flume::bounded(1);
         reply.send(Ok(AsideAdmission::Started {
             run_id: RUN_ID,
             completion,
@@ -519,11 +493,7 @@ mod tests {
             test.awaited_message()["result"],
             json!({"asideId": RUN_ID.to_string(), "runId": RUN_ID})
         );
-        finished.send(answered()).unwrap();
-        let ended = test.awaited_message();
-        assert_eq!(ended["method"], BTW_ENDED);
-        assert_eq!(ended["params"]["answer"], ANSWER);
-        assert_eq!(ended["params"]["asideId"], RUN_ID.to_string());
+        assert!(test.frames.is_empty());
     }
 
     #[test_case(BTW_ASK, json!({"question": QUESTION, "newThread": true}), RETAINED_THREAD; "no_silent_new_thread")]
@@ -542,69 +512,112 @@ mod tests {
         assert!(requests.is_empty());
     }
 
-    fn tool_start(summary: &str) -> AgentEvent {
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: TOOL_CALL_ID.into(),
-            tool: Arc::from(TOOL),
-            effect: ToolEffect::Unknown,
-            summary: summary.into(),
-            render_header: None,
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-        }))
-    }
-
-    fn running(summary: Option<&str>) -> Delta {
-        Delta::Tool {
+    fn running(summary: Option<&str>) -> AsideDelta {
+        AsideDelta::Tool {
             tool_call_id: TOOL_CALL_ID.into(),
             tool: TOOL.into(),
-            status: ToolStatus::Running,
+            status: AsideToolStatus::Running,
             summary: summary.map(Into::into),
         }
     }
 
-    fn answered() -> AsideReply {
-        let answer = Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Text {
-                text: ANSWER.into(),
-            }],
-            ..Default::default()
-        };
-        (vec![answer], Ok(DoneReason::EndTurn))
+    fn answered() -> AsideEnd {
+        AsideEnd {
+            outcome: AsideOutcome::Answered,
+            answer: Some(ANSWER.into()),
+            error: None,
+        }
     }
 
-    #[test_case(AgentEvent::TextDelta { text: ANSWER.into() }, Some(Delta::Text { text: ANSWER.into() }) ; "text")]
-    #[test_case(AgentEvent::ThinkingDelta { text: ANSWER.into() }, Some(Delta::Thinking { text: ANSWER.into() }) ; "thinking")]
-    #[test_case(tool_start(SUMMARY), Some(running(Some(SUMMARY))) ; "tool_start")]
-    #[test_case(tool_start(""), Some(running(None)) ; "tool_start_without_summary")]
-    #[test_case(AgentEvent::Compacting, None ; "hidden")]
-    fn an_event_reaches_the_client_as_its_delta(event: AgentEvent, expected: Option<Delta>) {
-        assert_eq!(delta(&event), expected);
+    fn asker() -> Controller {
+        Controller {
+            id: CONTROLLER_ID.parse().unwrap(),
+            label: ASKER.into(),
+        }
     }
 
-    #[test]
-    fn an_answered_run_hands_its_history_to_the_thread() {
-        let (ended, kept) = Ended::of(answered());
-        assert_eq!(ended.outcome, Outcome::Answered);
-        assert_eq!(ended.answer.as_deref(), Some(ANSWER));
-        assert!(kept.is_some());
+    fn shared(change: AsideChange, controller: Option<Controller>) -> AsideEvent {
+        AsideEvent {
+            aside_id: RUN_ID,
+            thread_id: THREAD_ID,
+            task_id: Some(TASK_ID.into()),
+            controller,
+            clarifying: false,
+            change,
+        }
     }
 
-    #[test_case(Ok(DoneReason::Cancelled), Outcome::Cancelled, None ; "cancelled")]
-    #[test_case(Err(PROVIDER_DOWN.into()), Outcome::Failed, Some(PROVIDER_DOWN) ; "failed")]
-    fn an_unanswered_run_leaves_the_thread_as_it_was(
-        done: Result<DoneReason, String>,
-        outcome: Outcome,
-        error: Option<&str>,
-    ) {
-        let (ended, kept) = Ended::of((answered().0, done));
-        assert_eq!(ended.outcome, outcome);
-        assert_eq!(ended.error.as_deref(), error);
-        assert_eq!(ended.answer, None);
-        assert!(kept.is_none());
+    async fn btw_frame(frames: &Receiver<Frame>) -> Value {
+        loop {
+            let frame = settled(BTW_FRAME, frames.recv_async())
+                .await
+                .unwrap()
+                .message();
+            if frame["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("_caudra/btw/"))
+            {
+                return frame;
+            }
+        }
+    }
+
+    /// A side question the owner runs reaches every client attached to the
+    /// session, whoever asked it, under the run, thread, task and asker.
+    #[test_case(Some(asker()); "asked_remotely")]
+    #[test_case(None; "asked_on_the_owner")]
+    fn an_owner_aside_reaches_every_attached_client(controller: Option<Controller>) {
+        smol::block_on(Box::pin(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let (other, other_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&other].outbound)
+                    .is_empty()
+            );
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            EventPump {
+                events,
+                ..test.session_mut().event_pump(no_server(), None)
+            }
+            .spawn();
+            let changes = [
+                AsideChange::Started {
+                    question: QUESTION.into(),
+                },
+                AsideChange::Update {
+                    delta: AsideDelta::Text {
+                        text: ANSWER.into(),
+                    },
+                },
+                AsideChange::Ended { end: answered() },
+            ];
+            for change in changes.clone() {
+                publisher
+                    .send(shared(change, controller.clone()).envelope())
+                    .unwrap();
+            }
+            for frames in [&test.frames, &other_frames] {
+                for change in &changes {
+                    let frame = btw_frame(frames).await;
+                    let (method, params) =
+                        published(&test.sid, &shared(change.clone(), controller.clone()));
+                    assert_eq!(frame["method"], method);
+                    assert_eq!(frame["params"], params);
+                    assert_eq!(frame["params"]["runId"], RUN_ID);
+                    assert_eq!(frame["params"]["threadId"], THREAD_ID);
+                    assert_eq!(frame["params"]["taskId"], TASK_ID);
+                    assert_eq!(
+                        frame["params"]["controller"]["label"].as_str(),
+                        controller
+                            .as_ref()
+                            .map(|controller| controller.label.as_str())
+                    );
+                }
+            }
+        }));
     }
 
     fn ask(params: Value) -> Value {
@@ -651,27 +664,62 @@ mod tests {
             new_thread: false,
         };
         let updates = [
-            Delta::Thinking {
+            AsideDelta::Thinking {
                 text: "Looking for the loop".into(),
             },
             running(Some(SUMMARY)),
-            Delta::Tool {
+            AsideDelta::Tool {
                 tool_call_id: TOOL_CALL_ID.into(),
                 tool: TOOL.into(),
-                status: ToolStatus::Completed,
+                status: AsideToolStatus::Completed,
                 summary: None,
             },
-            Delta::Text {
+            AsideDelta::Text {
                 text: ANSWER.into(),
             },
         ]
         .map(|delta| notice(&sid, ASIDE_ID, &delta));
         let endings = [
-            Ended::of(answered()).0,
-            Ended::of((Vec::new(), Ok(DoneReason::Cancelled))).0,
-            Ended::of((Vec::new(), Err(PROVIDER_DOWN.into()))).0,
+            answered(),
+            AsideEnd::cancelled(),
+            AsideEnd {
+                outcome: AsideOutcome::Failed,
+                answer: None,
+                error: Some(PROVIDER_DOWN.into()),
+            },
         ]
         .map(|ended| notice(&sid, ASIDE_ID, &ended));
+        let clarifying = AsideEvent {
+            task_id: None,
+            controller: None,
+            clarifying: true,
+            ..shared(
+                AsideChange::Started {
+                    question: QUESTION.into(),
+                },
+                None,
+            )
+        };
+        let shared = [
+            shared(
+                AsideChange::Started {
+                    question: QUESTION.into(),
+                },
+                Some(asker()),
+            ),
+            shared(
+                AsideChange::Update {
+                    delta: running(Some(SUMMARY)),
+                },
+                Some(asker()),
+            ),
+            shared(AsideChange::Ended { end: answered() }, Some(asker())),
+            clarifying,
+        ]
+        .map(|event| {
+            let (method, params) = published(&sid, &event);
+            json!({"method": method, "params": params})
+        });
 
         chat_fixture("btw-ask", &serde_json::to_value(ask).unwrap());
         chat_fixture(
@@ -681,7 +729,12 @@ mod tests {
             })
             .unwrap(),
         );
+        chat_fixture(
+            "btw-started",
+            &notice(&sid, ASIDE_ID, &Started { question: QUESTION }),
+        );
         chat_fixture("btw-update", &json!(updates));
         chat_fixture("btw-ended", &json!(endings));
+        chat_fixture("btw-shared", &json!(shared));
     }
 }

@@ -1478,14 +1478,9 @@ impl App {
         let _ = self.refresh_btw_header();
     }
 
-    /// Tells every attached client of `run`'s change. A clarification is
-    /// about the question form on this screen, so only this screen shows it.
+    /// Tells every attached client of `run`'s change.
     fn publish_aside(&self, run: &AsideRun, change: AsideChange) {
-        let Some(events) = self
-            .restore_event_tx
-            .as_ref()
-            .filter(|_| !run.owner.clarifying)
-        else {
+        let Some(events) = &self.restore_event_tx else {
             return;
         };
         let event = AsideEvent {
@@ -1493,6 +1488,7 @@ impl App {
             thread_id: run.thread,
             task_id: run.owner.task.clone(),
             controller: run.controller.clone(),
+            clarifying: run.owner.clarifying,
             change,
         };
         let _ = events.send_envelope(event.envelope());

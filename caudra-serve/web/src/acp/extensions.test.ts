@@ -2,7 +2,14 @@ import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import type { ZodType } from "zod"
 
-import { btwAskedSchema, btwAskSchema, btwEndedSchema, btwUpdateSchema } from "@/acp/btw"
+import {
+  btwAskedSchema,
+  btwAskSchema,
+  btwEndedSchema,
+  btwNotificationSchema,
+  btwStartedSchema,
+  btwUpdateSchema
+} from "@/acp/btw"
 import { changeDiffSchema, changesPageSchema, changesRequestSchema } from "@/acp/changes"
 import { mcpReadSchema, mcpResourcesSchema } from "@/acp/mcp"
 
@@ -12,6 +19,8 @@ const SCHEMAS: Record<string, ZodType> = {
   "btw-asked.json": btwAskedSchema,
   "btw-update.json": btwUpdateSchema.array(),
   "btw-ended.json": btwEndedSchema.array(),
+  "btw-started.json": btwStartedSchema,
+  "btw-shared.json": btwNotificationSchema.array(),
   "session-changes-request.json": changesRequestSchema,
   "session-changes.json": changesPageSchema,
   "session-changes-diff.json": changeDiffSchema,

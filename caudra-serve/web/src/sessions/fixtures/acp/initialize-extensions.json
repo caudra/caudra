@@ -16,6 +16,7 @@
     "prompt/pdf",
     "task/transcript/tail",
     "btw",
+    "btw/shared",
     "session/changes",
     "mcp/resources",
     "session/new/model"
