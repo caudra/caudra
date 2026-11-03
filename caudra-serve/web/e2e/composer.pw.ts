@@ -271,13 +271,16 @@ test("composer shares its server queue, favourites, file context and rewind acro
       )
     )
     .toBe(true)
-  await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(2)
+  await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(3)
+  await expect(page.locator('[data-testid="owner-queued-prompt"][data-lane="steer"]')).toContainText(STEER_PROMPT)
+  await expect(page.getByTestId("user-message").filter({ hasText: STEER_PROMPT })).toHaveCount(0)
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-queue.png`),
     animations: "disabled"
   })
   await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
   await expect(page.getByText(STEER_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("user-message").filter({ hasText: STEER_PROMPT })).toBeVisible()
   await expect(page.getByText(QUEUE_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByText(QUEUE_SECOND_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(0)

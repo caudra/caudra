@@ -203,6 +203,7 @@ impl SessionState {
             });
             return;
         }
+        let mut refreshed = None;
         let changed: MutationFuture = if method == QUEUE_DELIVERY {
             let target = match parse_params::<OwnerDelivery>(raw) {
                 Ok(target) => target,
@@ -222,9 +223,10 @@ impl SessionState {
         } else {
             let parsed = match method {
                 QUEUE_EDIT => parse_params::<OwnerEdit>(raw).and_then(|edit| {
-                    let Submission::Turn(input) = self.submission(&edit.prompt, None)? else {
+                    let Submission::Turn(mut input) = self.submission(&edit.prompt, None)? else {
                         return Err(invalid_request(EDIT_INTO_COMPACT));
                     };
+                    refreshed = self.edited_echo(edit.target.id, &mut input);
                     Ok((edit.target, Mutation::Edit(input)))
                 }),
                 QUEUE_MOVE => parse_params::<OwnerMove>(raw)
@@ -244,10 +246,14 @@ impl SessionState {
         };
         let listing = self.listing();
         let sid = self.id();
+        let pending = Arc::clone(&self.pending);
         self.owner.dispatch(async move {
             let result = async {
                 let changed = changed.await;
                 let applied = matches!(changed, Ok(true));
+                if applied && let Some((item, echo)) = refreshed {
+                    locked(&pending).turns.edited(item, echo);
+                }
                 let outcome = match changed {
                     Ok(applied) => {
                         json!({"status": if applied { "applied" } else { "notApplied" }})
@@ -275,6 +281,21 @@ impl SessionState {
     fn listing(&self) -> impl Future<Output = Result<QueueListing, ControlError>> + Send + use<> {
         self.owner
             .command(|reply| SessionCommand::Queue(QueueRequest::List { reply }))
+    }
+
+    /// In a session Caudra runs itself, what shows the prompt waiting as
+    /// `item` once an edit to `input` applies, since its echo was built from
+    /// what it held when it was sent. Names `input` by the prompt's message
+    /// id, which the edit keeps.
+    fn edited_echo(
+        &self,
+        item: QueueItemId,
+        input: &mut AgentInput,
+    ) -> Option<(QueueItemId, Echo)> {
+        self.owner.spawned()?;
+        let (group, caller, delivery) = locked(&self.pending).turns.waiting(item)?;
+        input.message_id = Some(group);
+        Some((item, self.echo(&caller, input, delivery)))
     }
 
     /// Hands a prompt to the session's queue under its message id, once
@@ -414,9 +435,11 @@ mod tests {
 
     use super::*;
     use crate::commands::COMPACT_COMMAND;
+    use crate::outbound::ConnectionId;
+    use crate::server::{Hosting, Incoming};
     use crate::test_support::{
-        AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, SECOND_PROMPT_ID,
-        TestServer, control_request, web_fixture,
+        AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PROMPT_ID,
+        SECOND_PROMPT_ID, TestServer, control_request, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
@@ -747,6 +770,79 @@ mod tests {
             END_TURN
         );
         assert!(owed_prompts(&test).is_empty());
+    }
+
+    /// A queued prompt edited before its turn shows its new text once a run
+    /// takes it in, under the message id it was queued with.
+    #[test]
+    fn queued_prompt_echo_shows_the_edit_in_a_native_session() {
+        let (mut test, inputs, events) = running();
+        let sid = test.sid.clone();
+        test.server
+            .handle_message(queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_QUEUE));
+        let listing = test.awaited_message()["params"].clone();
+        let item = &listing["items"][0];
+        test.server.handle_message(request(
+            QUEUE_REQUEST_ID,
+            QUEUE_EDIT,
+            json!({
+                "sessionId": sid,
+                "expectedRevision": listing["revision"],
+                "id": item["id"],
+                "prompt": [{"type": "text", "text": EDITED}],
+            }),
+        ));
+        let frames = until_answered(&test, &[QUEUE_REQUEST_ID]);
+        assert_eq!(
+            answer(&frames, QUEUE_REQUEST_ID)["result"]["outcome"],
+            json!({"status": "applied"})
+        );
+
+        events.send(run_event(TURN_RUN, done())).unwrap();
+        assert_eq!(test.awaited_message()["id"], PROMPT_ID);
+        let [echo, _emptied] = inputs
+            .started_turn(&test, &events, NEXT_RUN)
+            .try_into()
+            .unwrap();
+        assert_eq!(echo["params"]["update"]["content"]["text"], EDITED);
+        assert_eq!(echo["params"]["update"]["messageId"], item["messageId"]);
+    }
+
+    /// A queued prompt is the session's: the connection that queued it
+    /// leaving, as a reloading browser tab does, leaves it waiting for every
+    /// other connection to list and for the next run to take.
+    #[test]
+    fn a_queued_prompt_outlives_the_connection_that_queued_it() {
+        let (mut test, inputs, events) = running();
+        test.server.hosting = Hosting::Shared { budget: usize::MAX };
+        let (other, other_frames) = test.connect();
+        let outbound = test.server.reach(other).unwrap().clone();
+        test.session().outbound.join(&outbound);
+        let sid = test.sid.clone();
+        test.server
+            .handle_message(queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_QUEUE));
+        assert_eq!(test.awaited_message()["method"], QUEUE_CHANGED);
+
+        assert!(
+            test.server
+                .handle_incoming(Incoming::Disconnected(ConnectionId::TEST))
+                .is_continue()
+        );
+        test.server.server.handle_message(
+            other,
+            request(QUEUE_REQUEST_ID, QUEUE_LIST, json!({"sessionId": sid})),
+        );
+
+        let listing = loop {
+            let frame = other_frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+            if frame["id"] == QUEUE_REQUEST_ID {
+                break frame["result"].clone();
+            }
+        };
+        assert_eq!(lanes(&listing), [DELIVERY_QUEUE]);
+        assert_eq!(owed_prompts(&test), [PROMPT_ID, SECOND_PROMPT_ID]);
+        events.send(run_event(TURN_RUN, done())).unwrap();
+        assert_eq!(inputs.start_turn(&events, NEXT_RUN).message, FIRST);
     }
 
     fn native_listing() -> QueueListing {

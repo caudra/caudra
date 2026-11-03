@@ -309,6 +309,7 @@ A prompt sent with `_meta.caudra.delivery: "queue"` while a turn runs waits in t
 - When a turn ends, the next turn takes a waiting interrupt first, then a steer the turn did not take, then the queued prompts in order. Each queued prompt runs as a turn of its own, or, with `batch` delivery, the queued prompts run together in one turn, as the TUI's Together mode does.
 - A turn that fails answers the prompts it took in with its error. Queued prompts keep waiting for the next turn.
 - `session/cancel` drops every prompt queued behind the cancelled run and answers each one `cancelled`. A prompt sent after the cancel waits for the next turn. `session/close` answers every prompt `cancelled`. `$/cancel_request` naming a queued prompt removes it and answers only that one `cancelled`.
+- A queued prompt stays in the queue when the connection that sent it closes, as when a browser tab reloads. Every connection still lists it, and it runs in its turn. In a native session that an ACP host shares, a disconnect withdraws it instead, as [Native session controls](#native-session-controls-experimental) describes.
 - `/compact` sent while a turn runs waits in the `compact` lane. Its prompt is answered when the compaction ends, as [Slash commands](#slash-commands) describes. A compaction that fails answers it with an error.
 - A prompt whose `_meta.caudra.messageId` a pending prompt already has is refused with `invalid_params`.
 

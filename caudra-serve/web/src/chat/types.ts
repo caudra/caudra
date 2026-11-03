@@ -184,7 +184,7 @@ export type ChatEvent =
   | { type: "structured"; notification: StructuredNotification }
   | { type: "background-task"; report: TaskReport }
   | { type: "update"; update: SessionUpdate; meta?: unknown }
-  | { type: "prompt-sent"; promptId: string; messageId?: string; text: string; steer: boolean; content?: ContentBlock[] }
+  | { type: "prompt-sent"; promptId: string; messageId?: string; text: string; content?: ContentBlock[] }
   | { type: "turn-started"; promptId: string | null }
   | {
       type: "turn-ended"

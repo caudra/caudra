@@ -991,8 +991,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       const promptId = deps.newPromptId()
       const id = messageId()
       sent.add(id)
-      enqueue(session.id, { type: "prompt-sent", promptId, messageId: id, text, steer, content })
-      flush()
+      // A steer waits in the queue's steer lane until a turn takes it in, and the server's echo shows it then.
+      if (!steer) {
+        enqueue(session.id, { type: "prompt-sent", promptId, messageId: id, text, content })
+        flush()
+      }
       try {
         const answered = await through.prompt(session.id, promptId, content, steer, id)
         if (!steer) {

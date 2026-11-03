@@ -583,6 +583,27 @@ impl Turns {
         true
     }
 
+    /// The message id of the prompt still waiting as queue item `item`, who
+    /// sent it, and how.
+    pub(crate) fn waiting(&self, item: QueueItemId) -> Option<(CaudraId, Caller, Delivery)> {
+        self.prompts
+            .iter()
+            .find(|prompt| prompt.item == Some(item) && prompt.run.is_none())
+            .map(|prompt| (prompt.group, prompt.caller.clone(), prompt.delivery))
+    }
+
+    /// Shows the prompt still waiting as queue item `item` by `echo`, built
+    /// from what an edit left there, once a run takes it in.
+    pub(crate) fn edited(&mut self, item: QueueItemId, echo: Echo) {
+        if let Some(prompt) = self
+            .prompts
+            .iter_mut()
+            .find(|prompt| prompt.item == Some(item) && prompt.run.is_none())
+        {
+            prompt.echo = echo;
+        }
+    }
+
     /// Records that the queue took the prompt stored under `group` as `item`.
     pub(crate) fn queued(&mut self, group: CaudraId, item: QueueItemId) -> Option<&mut Prompt> {
         let prompt = self

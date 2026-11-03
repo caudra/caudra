@@ -493,11 +493,16 @@ impl SessionState {
         outcome
     }
 
-    /// Forgets `connection`: its retry is answered `cancelled`, and its
-    /// prompts leave the queue.
+    /// Forgets `connection`. In a session another owner runs, its retry is
+    /// answered `cancelled` and its prompts leave the owner's queue. In one
+    /// Caudra runs itself, its prompts are the session's and wait on in the
+    /// queue for every connection, as a reloading browser tab expects.
     pub(crate) fn detach(&self, connection: ConnectionId) {
         self.outbound.detach(|id| id == connection);
-        crate::adopted::detach(self, connection);
+        match &self.owner {
+            Owner::Adopted { .. } => crate::adopted::detach(self, connection),
+            Owner::Spawned { .. } => locked(&self.pending).turns.forget_controller(connection),
+        }
     }
 
     /// Stops one running subagent, leaving the turn that delegated to it

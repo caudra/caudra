@@ -60,7 +60,7 @@ test("chunks of one message join, and another message starts its own", () => {
 
 test("a turn ends only for its own prompt, and a cancelled one says so", () => {
   const running = reduce(emptySession(SESSION, DIR), [
-    { type: "prompt-sent", promptId: PROMPT, text: "hi", steer: false },
+    { type: "prompt-sent", promptId: PROMPT, text: "hi" },
   ])
 
   const stale = reduce(running, [{ type: "turn-ended", promptId: OTHER_PROMPT, stopReason: "end_turn", error: null }])
@@ -91,7 +91,7 @@ const statuses = (session: ChatSession) =>
 
 test("a turn's end shows every call it left running as interrupted, but a working subagent's", () => {
   const running = reduce(emptySession(SESSION, DIR), [
-    { type: "prompt-sent", promptId: PROMPT, text: "hi", steer: false },
+    { type: "prompt-sent", promptId: PROMPT, text: "hi" },
     toolCall("missed-end"),
     toolCall("done"),
     toolDone("done"),
@@ -115,7 +115,7 @@ test("a subagent's end shows the calls it left running as interrupted, after its
     report: { sessionId: SESSION, subagentId, state },
   })
   const running = reduce(emptySession(SESSION, DIR), [
-    { type: "prompt-sent", promptId: PROMPT, text: "hi", steer: false },
+    { type: "prompt-sent", promptId: PROMPT, text: "hi" },
     subagent("child", "working"),
     subagent("sibling", "working"),
     { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null },
@@ -148,23 +148,12 @@ test("a settings list the host cut short counts the settings left out, and a ful
   expect(cleared.configOmitted).toBeNull()
 })
 
-test("a steer joins the running turn without replacing it", () => {
-  const session = reduce(emptySession(SESSION, DIR), [
-    { type: "turn-started", promptId: PROMPT },
-    { type: "prompt-sent", promptId: OTHER_PROMPT, text: "also this", steer: true },
-  ])
-
-  expect(session.turn).toEqual({ promptId: PROMPT })
-  expect(session.items).toHaveLength(1)
-})
-
 test("a sender echo replaces the optimistic prompt and appends its remaining blocks", () => {
   const messageId = "local-message"
   const first = "Hello"
   const rest = " again"
   const optimistic = reduce(emptySession(SESSION, DIR), [
-    { type: "turn-started", promptId: PROMPT },
-    { type: "prompt-sent", promptId: OTHER_PROMPT, messageId, text: first + rest, steer: true },
+    { type: "prompt-sent", promptId: PROMPT, messageId, text: first + rest },
   ])
   const echoed = reduce(optimistic, [{
     type: "update",

@@ -374,10 +374,8 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
         text: event.text,
         ...(media.length ? { media } : {}),
       })
-      if (!event.steer) {
-        session.turn = { promptId: event.promptId }
-        session.interrupted = null
-      }
+      session.turn = { promptId: event.promptId }
+      session.interrupted = null
       return
     }
     case "turn-started":

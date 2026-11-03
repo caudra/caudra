@@ -687,7 +687,7 @@ test("a session with a running turn opens in no terminal", async () => {
   expect(agent.requests(SESSION_CLOSE)).toEqual([])
 })
 
-test("a prompt sent while a turn runs steers it", async () => {
+test("a prompt sent while a turn runs steers it and shows once the server echoes it", async () => {
   const agent = new ScriptedAgent()
   const { store } = start(agent)
   await running(store, agent)
@@ -699,6 +699,11 @@ test("a prompt sent while a turn runs steers it", async () => {
   const messageId = expect.stringMatching(/^[1-9A-HJ-NP-Za-km-z]{16,22}$/)
   expect(first!.params._meta).toEqual({ promptId: expect.any(String), caudra: { messageId } })
   expect(steer!.params._meta).toEqual({ promptId: expect.any(String), caudra: { delivery: STEER_DELIVERY, messageId } })
+  await tick()
+  expect(transcript(store)).not.toContainEqual(["user", STEER_PROMPT])
+
+  agent.push(chunk(SESSION, "user_message_chunk", STEER_PROMPT))
+  await until(() => transcript(store).some(([role, text]) => role === "user" && text === STEER_PROMPT))
 })
 
 test("stop cancels the running turn", async () => {
