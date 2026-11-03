@@ -18,6 +18,7 @@ use caudra_storage::{
     sandbox_auth::{
         SandboxApiKey, SandboxCredentialRef, list_sandbox_credentials, save_sandbox_api_key,
     },
+    sessions::SessionLease,
     workspace_binding::StoredWorkspaceBinding,
 };
 use caudra_workspace::WorkspacePath;
@@ -717,7 +718,13 @@ impl SandboxControl {
         )
     }
 
-    pub fn execute(self, storage: &StateDir) -> Result<InstanceRecord, String> {
+    /// `held` are the leases of the tabs this process keeps open through the
+    /// control; quiescence accepts them as idle.
+    pub fn execute(
+        self,
+        storage: &StateDir,
+        held: Vec<Arc<SessionLease>>,
+    ) -> Result<InstanceRecord, String> {
         let execute =
             || -> color_eyre::Result<InstanceRecord> {
                 if SandboxStore::user_global()?.load()?.saved().revision()
@@ -727,7 +734,7 @@ impl SandboxControl {
                         "Saved configuration changed. Reload and review; nothing was sent."
                     );
                 }
-                let controller = Controller::new(storage)?;
+                let controller = Controller::new(storage)?.holding(held);
                 Ok(match self.action {
                     ControlAction::Lifecycle(action) => {
                         smol::block_on(controller.action_at(&self.name, &self.revision, action))?

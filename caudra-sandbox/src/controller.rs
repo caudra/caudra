@@ -11,7 +11,7 @@ use caudra_storage::{
     id::CaudraId,
     remote_operation_journal::RemoteOperationJournal,
     sandbox_auth::load_sandbox_api_key,
-    sessions::{SessionDatabase, SessionLease},
+    sessions::{SessionDatabase, SessionLease, session_holder},
     workflow::WorkflowRunStatus,
     workspace_binding::StoredWorkspaceBinding,
 };
@@ -19,7 +19,9 @@ use caudra_workspace::WorkspacePath;
 use serde::Serialize;
 use std::{
     num::NonZeroU32,
+    process,
     result::Result as StdResult,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -37,6 +39,7 @@ use crate::{
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const READINESS_BUDGET: Duration = Duration::from_secs(120);
 const MIB_BYTES: u64 = 1024 * 1024;
+const HELD_LEASE_PROBE_WITHIN: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumePolicy {
@@ -100,6 +103,7 @@ pub struct CreateReview {
 
 pub struct Controller {
     store: Store,
+    held: Vec<Arc<SessionLease>>,
 }
 
 /// No bearer is serializable or printable. The caller must complete a live Workcell
@@ -121,8 +125,18 @@ impl Controller {
     pub fn new(state: &StateDir) -> Result<Self> {
         Ok(Self {
             store: Store::open(state)?,
+            held: Vec::new(),
         })
     }
+
+    /// Session leases the caller keeps through every control, so a session never
+    /// becomes free mid-control. Quiescence verifies each is still held by this
+    /// process instead of acquiring it; workflow runs are checked as for any session.
+    pub fn holding(mut self, leases: Vec<Arc<SessionLease>>) -> Self {
+        self.held = leases;
+        self
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -945,8 +959,16 @@ impl Controller {
             .list_for_workspace_identity(binding)
             .map_err(|_| Error::Store)?
         {
-            let _writer =
-                SessionLease::acquire(self.store.state(), session.id).map_err(|_| Error::Busy)?;
+            let _writer = match self.held.iter().find(|lease| lease.id() == session.id) {
+                Some(lease) => {
+                    self.require_held(lease)?;
+                    None
+                }
+                None => Some(
+                    SessionLease::acquire(self.store.state(), session.id)
+                        .map_err(|_| Error::Busy)?,
+                ),
+            };
             if database
                 .load_workflow_runs(session.id)
                 .map_err(|_| Error::Store)?
@@ -955,6 +977,17 @@ impl Controller {
             {
                 return Err(Error::Busy);
             }
+        }
+        Ok(())
+    }
+
+    fn require_held(&self, lease: &SessionLease) -> Result<()> {
+        let state = self.store.state();
+        lease.validate(state, lease.id()).map_err(|_| Error::Busy)?;
+        let holder =
+            session_holder(state, lease.id(), HELD_LEASE_PROBE_WITHIN).map_err(|_| Error::Busy)?;
+        if holder.and_then(|held| held.pid) != Some(process::id()) {
+            return Err(Error::Busy);
         }
         Ok(())
     }
@@ -1499,10 +1532,14 @@ mod tests {
         Error, InstanceRecord, LifecycleClient, Ownership,
         dto::{Instance, InstanceState, OperationStatus, Policy, Template},
         generate_api_key,
+        test_support::{
+            CHANGED_EXECUTION, DIGEST, EXECUTION, INSTANCE, LATER, LEASE_CAP, NAME, OWNER, Server,
+            binding, create_bound, create_ready, credentials, discovery, instance, name, operation,
+            provider, regular, restartable, setup_in, template,
+        },
     };
     use caudra_config::sandbox::{
-        LeaseSeconds, ProviderKind, SandboxDraft, SandboxName, SandboxOrigin, SandboxProvider,
-        persistence::SandboxStore,
+        LeaseSeconds, SandboxName, SandboxOrigin, persistence::SandboxStore,
     };
     use caudra_storage::{
         StateDir,
@@ -1510,49 +1547,36 @@ mod tests {
         remote_operation_journal::{
             RemoteOperationJournal, RemoteOperationReservation, RequestDigest,
         },
-        sandbox_auth::{SandboxCredentialRef, save_sandbox_api_key},
+        sessions::SessionLease,
         workspace_binding::StoredWorkspaceBinding,
     };
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, OperationId, ProjectIdentity,
-        ProjectKey, SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor, WorkspacePath,
-    };
+    use caudra_workspace::{OperationId, WorkspacePath};
     use futures_lite::future;
     use serde_json::{Value, json};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::{
+        env,
+        ffi::OsString,
         fs,
-        io::{BufRead, BufReader, Read, Write},
-        net::{SocketAddr, TcpListener, TcpStream},
+        io::{self, BufRead, BufReader, Write},
+        process::{Command, Stdio},
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         },
-        thread::{self, JoinHandle},
-        time::Duration,
     };
     use tempfile::TempDir;
     use test_case::test_case;
 
-    const OWNER: &str = "owner-test";
-    const INSTANCE: &str = "instance-test";
-    const EXECUTION: &str = "execution-test";
-    const GENERATION: &str = "generation-test";
     const MODEL: &str = "test/model";
-    const NOW: &str = "2026-09-20T12:00:00Z";
-    const LATER: &str = "2026-09-20T13:00:00Z";
     const EARLIER: &str = "2026-09-20T11:00:00Z";
-    const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const HEAD_REVISION: &str =
         "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const HEAD_ROUTE: &str = "/daemon/v1/templates/base";
-    const REQUEST_DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const NAME: &str = "saved";
     #[cfg(unix)]
     const PRIVATE_MODE: u32 = 0o700;
     const DOMAIN: &str = "example.test";
-    const CHANGED_EXECUTION: &str = "execution-resumed";
     const SETTLED_REVISION: u64 = 2;
     const ENFORCED_TOPOLOGY: &str = "slirp-enforced";
     const SHORT_LEASE: &str = "2026-09-20T12:01:00Z";
@@ -1560,7 +1584,11 @@ mod tests {
     const ALLOW_REVISION: &str = "9702568256299b79c8a8a32db948ac6bba9a0e476cdadbbc7168f6c84394a017";
     const INSTANCE_STORE: &str = "sandboxes/instances.json";
     const LEASE: LeaseSeconds = LeaseSeconds::new(300);
-    const LEASE_CAP: LeaseSeconds = LeaseSeconds::new(3600);
+    const HOLDER_STATE: &str = "CAUDRA_SANDBOX_TEST_HOLDER_STATE";
+    const HOLDER_SESSION: &str = "CAUDRA_SANDBOX_TEST_HOLDER_SESSION";
+    const HOLDER_TEST: &str =
+        "controller::tests::a_passed_lease_counts_as_idle_only_while_this_process_holds_it";
+    const HOLDER_READY: &str = "lease held";
 
     #[test]
     fn interrupted_restart_after_pause_requires_explicit_resume() {
@@ -3297,144 +3325,10 @@ mod tests {
         }
     }
 
-    struct Server {
-        address: SocketAddr,
-        stopped: Arc<AtomicBool>,
-        worker: Option<JoinHandle<()>>,
-    }
-
-    impl Server {
-        fn new(
-            mut handler: impl FnMut(&str, &str, &Value, &str) -> Option<(u16, Value)> + Send + 'static,
-        ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let stopped = Arc::new(AtomicBool::new(false));
-            let stop = stopped.clone();
-            let worker = thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let mut stream = stream.unwrap();
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut headers = String::new();
-                    loop {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
-                        if line == "\r\n" || line.is_empty() {
-                            break;
-                        }
-                        headers.push_str(&line);
-                    }
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .and_then(|n| n.parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    let mut body = vec![0; length];
-                    reader.read_exact(&mut body).unwrap();
-                    let body = if body.is_empty() {
-                        Value::Null
-                    } else {
-                        serde_json::from_slice(&body).unwrap()
-                    };
-                    let mut parts = headers.lines().next().unwrap().split_whitespace();
-                    if let Some((status, value)) = handler(
-                        parts.next().unwrap(),
-                        parts.next().unwrap(),
-                        &body,
-                        &headers,
-                    ) {
-                        let body = serde_json::to_vec(&value).unwrap();
-                        write!(stream, "HTTP/1.1 {status} response\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
-                        let _ = stream.write_all(&body);
-                    }
-                }
-            });
-            Self {
-                address,
-                stopped,
-                worker: Some(worker),
-            }
-        }
-        fn origin(&self) -> SandboxOrigin {
-            SandboxOrigin::parse(&format!("http://{}", self.address)).unwrap()
-        }
-    }
-
-    impl Drop for Server {
-        fn drop(&mut self) {
-            self.stopped.store(true, Ordering::Release);
-            let _ = TcpStream::connect(self.address);
-            if let Some(worker) = self.worker.take() {
-                worker.join().unwrap();
-            }
-        }
-    }
-
-    fn name() -> SandboxName {
-        SandboxName::parse(NAME).unwrap()
-    }
-    fn template() -> Value {
-        json!({"schemaVersion":1,"id":"base","architecture":"x86_64","machine":"q35",
-            "minimum":{"cpuCount":1,"memoryMB":512,"diskSizeMB":1024},"defaults":{"cpuCount":2,"memoryMB":1024,"diskSizeMB":1024},
-            "networkTopology":"slirp-unrestricted","workcell":{"version":"test","sha256":"","protocolVersion":"2026-07-28","transferProtocol":"workcell-reviewed-v1","remoteWorkspace":true,"workspaceSnapshots":true,"reviewedTransfer":true},
-            "build":{"recipe":"import","recipeSHA256":"","sourceRevision":""},"revision":DIGEST,"imageSHA256":DIGEST,"warmStart":false,
-            "image":{"format":"qcow2","fileSizeBytes":1024,"virtualSizeBytes":1073741824_u64,"clusterSize":65536,"backingPolicy":"standalone"}})
-    }
-    fn discovery(owner: &str) -> Value {
-        json!({"apiVersion":"1","ownerID":owner,"serverTime":NOW,"authentication":"api_key_namespace","templateID":"base","networkTopology":"slirp-unrestricted",
-            "capabilities":{"idempotentCreate":true,"operationLookup":true,"conditionalMutations":true,"explicitCredentials":true,"persistentDisk":true,"memoryPause":false,"egressPolicy":false,"cancelCreate":true,"templateCatalog":true,"conditionalTemplateCreate":true,"warmStart":false,"localTemplateAdmin":true,"httpTemplateAdmin":false},
-            "limits":{"maxLeaseSeconds":LEASE_CAP,"runtimeAdmission":4,"operationJournalEntries":4096,"listPageSize":100,"resources":{"cpuCount":4,"memoryMB":4096,"diskSizeMB":8192},"newKeyMaxAgeSeconds":300,"newKeyFutureSkewSeconds":30},
-            "retention":{"pausedDiskMaxAgeSeconds":0,"operationHistorySeconds":86400,"historyStartsAfter":"instance_removed"},"idempotencyKey":"uuidv7","recovery":"query_operation_never_replay_unknown","credentialScope":"sandbox_lifetime","proxyOrigin":"client_configured"})
-    }
-    fn instance() -> Value {
-        json!({"ownerID":OWNER,"sandboxID":INSTANCE,"executionID":EXECUTION,"revision":1,"state":"running","workspaceGeneration":GENERATION,
-            "expectedWorkcell":{"serverID":INSTANCE,"workspaceID":INSTANCE,"workspaceGeneration":GENERATION,"projectID":INSTANCE,"principalID":OWNER},
-            "template":{"id":"base","revision":DIGEST,"imageIdentity":DIGEST},"resources":{"cpuCount":2,"memoryMB":1024,"diskSizeMB":1024},"networkTopology":"slirp-unrestricted","persistent":true,"pauseUnclean":false,"leaseDeadline":LATER,
-            "retention":{"pausedDiskMaxAgeSeconds":0,"deadline":null},"egress":{"enforced":false,"revision":"unrestricted","effectiveRevision":"unrestricted","policy":null}})
-    }
-    fn credentials(instance: Value) -> Value {
-        json!({"instance":instance,"trafficAccessToken":"b".repeat(64),"mcpPath":format!("/sandboxes/{INSTANCE}/mcp"),"filesPath":"/files","credentialScope":"sandbox_lifetime"})
-    }
-    fn operation(key: &str, instance: Value) -> Value {
-        json!({"operationID":key,"ownerID":OWNER,"sandboxID":INSTANCE,"executionID":EXECUTION,"requestDigest":REQUEST_DIGEST,"status":"succeeded","cancelRequested":false,"createdAt":NOW,"updatedAt":NOW,"historyDeadline":null,"instance":instance})
-    }
-    fn provider(server: &Server) -> SandboxProvider {
-        SandboxProvider {
-            kind: ProviderKind::E2bLibvirt,
-            api_endpoint: server.origin(),
-            proxy_endpoint: server.origin(),
-            credential_ref: SandboxCredentialRef::new("lifecycle").unwrap(),
-        }
-    }
     fn setup(server: &Server) -> (TempDir, Controller, caudra_config::sandbox::SavedSandboxes) {
         let temp = tempdir();
-        let state = StateDir::from_path(temp.path().join("state"));
-        let provider = provider(server);
-        save_sandbox_api_key(
-            &state,
-            &provider.credential_ref,
-            &generate_api_key().unwrap(),
-        )
-        .unwrap();
-        let draft: SandboxDraft = serde_json::from_value(json!({"providers":{"daemon":provider},"networks":{"net":{"enforcement":"off"}},"transfers":{"transfer":{}},
-            "profiles":{"dev":{"provider":"daemon","template":"base","cpus":2,"memory_mib":1024,"disk_gib":1,"cwd":".","network":"net","transfer":"transfer","persistent":true,"running_ttl_seconds":300,"on_exit":"detach"}}})).unwrap();
-        let store = SandboxStore::from_config_dir(&temp.path().join("config")).unwrap();
-        let loaded = store.load().unwrap();
-        let saved = store.save(&loaded, &draft).unwrap();
-        (
-            temp,
-            Controller::new(&state).unwrap(),
-            saved.saved().clone(),
-        )
+        let (controller, saved) = setup_in(temp.path(), server);
+        (temp, controller, saved)
     }
 
     #[test]
@@ -3544,38 +3438,6 @@ mod tests {
                 .count(),
             1
         );
-    }
-
-    fn create_ready(
-        controller: &Controller,
-        saved: &caudra_config::sandbox::SavedSandboxes,
-    ) -> crate::InstanceRecord {
-        smol::block_on(controller.create(saved, &SandboxName::parse("dev").unwrap(), name()))
-            .unwrap()
-    }
-
-    fn regular(method: &str, path: &str, headers: &str) -> Option<(u16, Value)> {
-        if path.ends_with("/discover") {
-            Some((200, discovery(OWNER)))
-        } else if path.starts_with("/daemon/v1/templates/") {
-            Some((200, template()))
-        } else if path.ends_with("/credentials") {
-            Some((200, credentials(instance())))
-        } else if method == "POST" {
-            let key = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("idempotency-key: ")
-                        .map(str::to_owned)
-                })
-                .unwrap();
-            Some((200, operation(&key, instance())))
-        } else if path.contains("/operations/") {
-            Some((200, operation(path.rsplit('/').next().unwrap(), instance())))
-        } else {
-            Some((200, instance()))
-        }
     }
 
     fn uncapped(method: &str, path: &str, headers: &str) -> Option<(u16, Value)> {
@@ -3800,47 +3662,6 @@ mod tests {
         ));
     }
 
-    fn binding(record: &crate::InstanceRecord, part: &str) -> StoredWorkspaceBinding {
-        let value = |key, original: &str| {
-            if part == key {
-                "mismatch".to_owned()
-            } else {
-                original.to_owned()
-            }
-        };
-        let anchor = if part == "origin" {
-            "https://different.test"
-        } else {
-            record.provider.proxy_endpoint.as_str()
-        };
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new(anchor).unwrap(),
-            value("server", INSTANCE),
-            value("workspace", INSTANCE),
-            value("generation", GENERATION),
-            value("namespace", "1"),
-        )
-        .unwrap();
-        let principal =
-            AuthenticatedPrincipalId::new(authority.clone(), value("principal", OWNER)).unwrap();
-        let project = ProjectIdentity::new(
-            authority.clone(),
-            ProjectKey::new(value("project", INSTANCE)).unwrap(),
-        );
-        StoredWorkspaceBinding::new(
-            SessionWorkspaceBinding::new(
-                SessionBindingId::new("binding").unwrap(),
-                authority,
-                principal,
-                project,
-            )
-            .unwrap(),
-            CwdHandle::new("cwd").unwrap(),
-            None,
-        )
-        .unwrap()
-    }
-
     #[test_case("origin")]
     #[test_case("server")]
     #[test_case("workspace")]
@@ -4048,6 +3869,69 @@ mod tests {
             smol::block_on(controller.action(&name(), LifecycleAction::Pause)),
             Err(Error::Busy)
         ));
+    }
+
+    #[test]
+    fn a_passed_lease_counts_as_idle_only_while_this_process_holds_it() {
+        if let Some(state) = env::var_os(HOLDER_STATE) {
+            hold_lease_until_stdin_closes(state);
+            return;
+        }
+        let server = Server::new(|method, path, _, headers| restartable(method, path, headers));
+        let (temp, controller, saved) = setup(&server);
+        let bound = create_bound(&controller, &saved);
+        let state = controller.store.state().clone();
+        let mut session = caudra_storage::sessions::Session::<Message, (), ()>::new_with_workspace(
+            MODEL,
+            ".",
+            bound.workcell_binding.clone().unwrap(),
+        );
+        session.save(&state).unwrap();
+        let restart = |held: Vec<Arc<SessionLease>>| {
+            let revision = controller.store.get(&name()).unwrap().revision().unwrap();
+            smol::block_on(Controller::new(&state).unwrap().holding(held).restart_at(
+                &name(),
+                &revision,
+                LEASE,
+            ))
+            .map_err(|failure| failure.source)
+        };
+
+        let held = Arc::new(SessionLease::acquire(&state, session.id).unwrap());
+        assert!(matches!(restart(Vec::new()), Err(Error::Busy)));
+        restart(vec![Arc::clone(&held)]).unwrap();
+        drop(held);
+
+        let mut holder = Command::new(env::current_exe().unwrap())
+            .args(["--exact", HOLDER_TEST, "--nocapture"])
+            .env(HOLDER_STATE, state.path())
+            .env(HOLDER_SESSION, session.id.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(holder.stdout.take().unwrap()).lines();
+        assert!(
+            output
+                .by_ref()
+                .map_while(Result::ok)
+                .any(|line| line == HOLDER_READY)
+        );
+        let elsewhere = StateDir::from_path(temp.path().join("elsewhere"));
+        fs::create_dir_all(elsewhere.path()).unwrap();
+        let unheld = Arc::new(SessionLease::acquire(&elsewhere, session.id).unwrap());
+        assert!(matches!(restart(vec![unheld]), Err(Error::Busy)));
+        drop(holder.stdin.take());
+        output.for_each(drop);
+        assert!(holder.wait().unwrap().success());
+    }
+
+    fn hold_lease_until_stdin_closes(state: OsString) {
+        let id = env::var(HOLDER_SESSION).unwrap().parse().unwrap();
+        let _lease = SessionLease::acquire(&StateDir::from_path(state.into()), id).unwrap();
+        println!("{HOLDER_READY}");
+        io::stdout().flush().unwrap();
+        io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
     }
 
     #[test]

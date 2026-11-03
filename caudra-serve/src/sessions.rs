@@ -98,7 +98,7 @@ pub enum SessionVisibility {
 }
 
 impl SessionVisibility {
-    pub(crate) fn contains(&self, session: CaudraId) -> bool {
+    pub fn contains(&self, session: CaudraId) -> bool {
         match self {
             Self::All => true,
             Self::Only(sessions) => sessions.contains(&session),
@@ -106,7 +106,9 @@ impl SessionVisibility {
         }
     }
 
-    pub(crate) fn snapshot(self, storage: &StateDir) -> Result<Self, SessionError> {
+    /// This visibility less every session a held private lease hides: what
+    /// a listing or a request on `storage` may show right now.
+    pub fn snapshot(self, storage: &StateDir) -> Result<Self, SessionError> {
         Ok(self.excluding(private_sessions(storage)?))
     }
 
