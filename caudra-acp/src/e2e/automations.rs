@@ -264,11 +264,6 @@ fn an_engaged_autopilot_answers_a_prompt_the_client_answers_otherwise() {
             json!({"action": "engage"}),
         );
         let engaged = client.response(engage);
-        // Autopilot reads the conversation only once an engaged turn ends or
-        // runs a call, and escalates a prompt asked before that.
-        script.reply(Reply::Text(REPLY));
-        let read = client.prompt(&sid, PROMPT);
-        client.until_response(read);
         script.reply(Reply::Tool {
             id: AUTOPILOT_TOOL_ID,
         });

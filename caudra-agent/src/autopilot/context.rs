@@ -57,8 +57,8 @@ const AUTO_MODE: &str = "auto";
 const YOLO_MODE: &str = "yolo";
 
 /// The session as the main loop last published it while autopilot is engaged.
-/// It is published before every tool dispatch, so it holds only what the
-/// delegate can read, never the whole conversation.
+/// It is published as each request is sent and before every tool dispatch,
+/// so it holds only what the delegate can read, never the whole conversation.
 #[derive(Clone)]
 pub struct AutopilotSnapshot {
     /// The newest of the request history that fits [`MAX_CONTEXT_BYTES`],

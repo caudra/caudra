@@ -2628,6 +2628,9 @@ impl<'h> Agent<'h> {
         } else {
             false
         };
+        // Eager dispatch can prompt before the response ends, so the delegate
+        // must already hold the conversation this request sends.
+        self.observe_autopilot();
         let sent_at_history_len = self.history.len();
         self.tool_name_aliases = None;
         let repair_state = Arc::new(RepairState::default());
