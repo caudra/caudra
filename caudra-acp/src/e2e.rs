@@ -699,7 +699,17 @@ impl Host {
     /// A client past `initialize` that takes lines of at most `max_line`
     /// bytes, as a browser does.
     fn connect_taking(&self, max_line: usize) -> Client {
-        let mut client = self.connect_limited_through(max_line, |pipe| pipe);
+        let mut client = self.connect_limited_through(max_line, None, |pipe| pipe);
+        client.initialize_as(&json!({}));
+        client
+    }
+
+    /// A client past `initialize` whom its hub names `controller`.
+    fn connect_held_by(&self, controller: &str) -> Client {
+        let mut client =
+            self.connect_limited_through(UNLIMITED_LINE_BYTES, Some(controller.into()), |pipe| {
+                pipe
+            });
         client.initialize_as(&json!({}));
         client
     }
@@ -710,19 +720,22 @@ impl Host {
         &self,
         output: impl FnOnce(PipeWriter) -> W,
     ) -> Client {
-        self.connect_limited_through(UNLIMITED_LINE_BYTES, output)
+        self.connect_limited_through(UNLIMITED_LINE_BYTES, None, output)
     }
 
     fn connect_limited_through<W: Write + Send + 'static>(
         &self,
         max_line: usize,
+        controller: Option<String>,
         output: impl FnOnce(PipeWriter) -> W,
     ) -> Client {
         let pipes = Pipes::new();
-        self.host.connect(
+        self.host.connect_for(
             smol::io::BufReader::new(Unblock::new(pipes.server_in)),
             Unblock::new(output(pipes.server_out)),
             max_line,
+            controller,
+            None,
         );
         Client {
             input: Some(pipes.input),
@@ -1081,7 +1094,7 @@ mod tests {
         parse, prompt_params, reading_files, script_for, stopping_slowly, titling, update_kind,
         updates, viewing_images, writing_files,
     };
-    use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, STILL_ANSWERING};
+    use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
     use crate::changes::{SESSION_CHANGES, SESSION_CHANGES_DIFF, UNKNOWN_TURN};
     use crate::child_work::{
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
@@ -1156,6 +1169,7 @@ mod tests {
     const BTW_QUESTION: &str = "why bar and not baz?";
     const BTW_FOLLOW_UP: &str = "and qux?";
     const BTW_ANSWER: &str = "Bar was the name the issue asked for.";
+    const DEVICE: &str = "Pixel 8";
     const GUIDANCE: &str = "Skip the generated files.";
     const GUIDANCE_QUEUED: &str = "queued";
     const GUIDANCE_QUEUED_EVENT: &str = "task_guidance_queued";
@@ -2436,6 +2450,7 @@ mod tests {
             host.shutdown();
 
             let aside_id = &asked["result"]["asideId"];
+            let run_id = &asked["result"]["runId"];
             assert!(aside_id.is_string(), "{asked}");
             let texts: Vec<&Value> = streamed
                 .iter()
@@ -2443,10 +2458,15 @@ mod tests {
                 .map(|frame| &frame["params"]["text"])
                 .collect();
             assert_eq!(texts, [BTW_ANSWER]);
-            let ended = &streamed.last().unwrap()["params"];
+            let mut ended = streamed.last().unwrap()["params"].clone();
+            let controller = ended.as_object_mut().unwrap().remove("controller");
+            assert!(controller.is_some_and(|controller| controller["label"].is_string()));
             assert_eq!(
-                *ended,
-                json!({"sessionId": sid, "asideId": aside_id, "outcome": "answered", "answer": BTW_ANSWER})
+                ended,
+                json!({
+                    "sessionId": sid, "asideId": aside_id, "runId": run_id, "threadId": 1,
+                    "outcome": "answered", "answer": BTW_ANSWER,
+                })
             );
             let sent = |messages: &[Message]| format!("{messages:?}");
             assert!(sent(&first).contains(REPLY), "the conversation goes out");
@@ -2478,6 +2498,61 @@ mod tests {
             assert_eq!(busy["error"]["message"], json!(STILL_ANSWERING));
             assert_eq!(cancelled["result"], json!({"cancelled": true}));
             assert_eq!(ended.last().unwrap()["params"]["outcome"], "cancelled");
+        });
+    }
+
+    /// A side question in a server-held session reaches every client under
+    /// its run, its thread and whoever asked it, as the hub names them, and
+    /// either client follows up in that thread or stops its run.
+    #[test]
+    fn a_side_question_reaches_every_client_under_its_asker() {
+        isolated(|| {
+            let host = Host::start();
+            let mut asker = host.connect_held_by(DEVICE);
+            let mut other = host.connect();
+            let (sid, cwd, _, script) = two_turns(&mut asker);
+            other.load(&sid, &cwd);
+            drained(&mut other);
+
+            script.reply(Reply::Text(BTW_ANSWER));
+            let (asked, early) = ask_btw(&mut asker, &sid, BTW_QUESTION);
+            btw_ended(&asker, early);
+            let heard = other.until(|frame| frame["method"] == BTW_ENDED);
+            script.reply(Reply::Hang);
+            let (followed, _) = ask_btw(&mut other, &sid, BTW_FOLLOW_UP);
+            script.requested();
+            let follow_up = &followed["result"]["runId"];
+            let (stopped, early) = answered(
+                &mut asker,
+                BTW_CANCEL,
+                json!({"sessionId": sid, "runId": follow_up}),
+            );
+            let follow_up_heard = btw_ended(&asker, early);
+            host.shutdown();
+
+            let btw: Vec<&Value> = heard
+                .iter()
+                .filter(|frame| {
+                    frame["method"]
+                        .as_str()
+                        .is_some_and(|method| method.starts_with("_caudra/btw/"))
+                })
+                .collect();
+            assert_eq!(btw.first().unwrap()["method"], BTW_STARTED);
+            assert_eq!(btw.first().unwrap()["params"]["question"], BTW_QUESTION);
+            let thread = &btw[0]["params"]["threadId"];
+            assert!(
+                btw.iter()
+                    .all(|frame| frame["params"]["runId"] == asked["result"]["runId"]
+                        && frame["params"]["threadId"] == *thread
+                        && frame["params"]["controller"]["label"] == DEVICE)
+            );
+            assert_eq!(stopped["result"], json!({"cancelled": true}));
+            let ended = &follow_up_heard.last().unwrap()["params"];
+            assert_eq!(ended["runId"], *follow_up);
+            assert_eq!(ended["threadId"], *thread);
+            assert_eq!(ended["outcome"], "cancelled");
+            assert_ne!(ended["controller"]["label"], DEVICE);
         });
     }
 

@@ -1321,7 +1321,7 @@ impl Server {
                     let by = match &state.owner {
                         Owner::Spawned { .. } => Answerer::User,
                         Owner::Adopted { turns, .. } => Answerer::Controller {
-                            label: locked(turns).controller(from).label,
+                            label: locked(turns).controller(from, &state.outbound).label,
                         },
                     };
                     return settle(state, kind, raw, replaced, by);

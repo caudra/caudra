@@ -125,11 +125,18 @@ struct Queued {
 /// What serves ACP to the sockets: in `caudra serve`, its one shared host.
 pub trait AcpConnector: HostSessions {
     /// Serves one more client: requests in on `input`, frames out on
-    /// `output`, each a line of at most `max_line` bytes. Either one ending
+    /// `output`, each a line of at most `max_line` bytes, held by the
+    /// `controller` the hub names, when it names one. Either stream ending
     /// detaches the client. The number the host gave the client, which
     /// [`HostSessions::close_unclaimed`] takes; `None` from a host that
     /// numbers none, or once it stopped.
-    fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64>;
+    fn connect(
+        &self,
+        input: AcpInput,
+        output: AcpOutput,
+        max_line: usize,
+        controller: Option<String>,
+    ) -> Option<u64>;
 
     /// Stops every session, blocking until they have. The server calls it
     /// once its sockets have closed and lets go of its claim only once it
@@ -977,7 +984,12 @@ mod tests {
 
     impl Node for AcpOnly {
         fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<LinkCloseCode>> {
-            self.0.connect(client.input, client.output, client.max_line);
+            self.0.connect(
+                client.input,
+                client.output,
+                client.max_line,
+                Some(client.controller),
+            );
             None
         }
 
@@ -1001,7 +1013,13 @@ mod tests {
     }
 
     impl AcpConnector for Deaf {
-        fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
+        fn connect(
+            &self,
+            input: AcpInput,
+            output: AcpOutput,
+            max_line: usize,
+            _: Option<String>,
+        ) -> Option<u64> {
             self.0.lock().unwrap().push((input, output, max_line));
             None
         }
@@ -1050,6 +1068,23 @@ mod tests {
         let mut answer = String::new();
         io::Read::read_to_string(&mut stream, &mut answer).unwrap();
         answer
+    }
+
+    /// The host serves a browser's socket as held by the device it signed
+    /// in as, by the name its Devices panel shows.
+    #[test]
+    fn a_socket_reaches_its_host_held_by_the_device_that_opened_it() {
+        let (echo, _) = Echo::new();
+        let rig = Rig::start(SERVE_LIMITS, SOCKET_LIMITS, echo.clone());
+        let token = rig.server.device_token();
+        let protocols = format!(
+            "{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+            rig.ticket_for(&token)
+        );
+        let (mut client, _) = rig.open(&protocols).unwrap();
+        rig.round_trip(&mut client);
+
+        assert_eq!(echo.controllers(), [Some(rig.server.device_label(&token))]);
     }
 
     #[test]

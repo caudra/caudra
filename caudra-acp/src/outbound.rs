@@ -14,6 +14,7 @@ use agent_client_protocol_schema::v1::{
     SessionNotification, SessionUpdate, StopReason,
 };
 use caudra_agent::headless::SavedRun;
+use caudra_agent::session::control::Controller;
 use caudra_agent::session::{NativeSubscription, SessionEvents, SessionSnapshot};
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::BlockKind;
@@ -70,6 +71,7 @@ pub(crate) const LOAD_ADMITTED_BYTES: usize = 8 * 1024 * 1024;
 /// session cannot match a request of another session, nor of another
 /// connection.
 static NEXT_OUTGOING_REQUEST_ID: AtomicI64 = AtomicI64::new(FIRST_OUTGOING_REQUEST_ID);
+const UNNAMED_PREFIX: &str = "ACP ";
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -83,6 +85,15 @@ impl ConnectionId {
 
     pub(crate) fn next() -> Self {
         Self(NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Who holds the connection when its hub named no one, as a plain
+    /// `caudra acp` client is.
+    fn unnamed(self) -> Controller {
+        Controller {
+            id: CaudraId::generate(),
+            label: format!("{UNNAMED_PREFIX}{self}"),
+        }
     }
 }
 
@@ -225,6 +236,8 @@ type Line = Arc<str>;
 struct Member {
     queue: Queue,
     asks: AskCaps,
+    /// Who holds the connection, in memory only.
+    controller: Controller,
     /// The last run the stored conversation this connection was replayed
     /// held. No output of that run or an earlier one reaches it again.
     loaded_through: Option<u64>,
@@ -305,10 +318,11 @@ impl DuringReplay {
 }
 
 impl Member {
-    fn new(queue: Queue, asks: AskCaps) -> Self {
+    fn new(queue: Queue, asks: AskCaps, controller: Controller) -> Self {
         Self {
             queue,
             asks,
+            controller,
             loaded_through: None,
             strangers: HashSet::new(),
             during_replay: None,
@@ -842,7 +856,7 @@ impl Outbound {
     pub(crate) fn connection(id: ConnectionId, budget: usize, max_line: usize) -> (Self, Frames) {
         let (queue, frames) = Queue::new(budget, max_line);
         let audience = Audience {
-            members: BTreeMap::from([(id, Member::new(queue, AskCaps::default()))]),
+            members: BTreeMap::from([(id, Member::new(queue, AskCaps::default(), id.unnamed()))]),
             ..Audience::default()
         };
         (Self(Arc::new(Mutex::new(audience))), frames)
@@ -897,8 +911,30 @@ impl Outbound {
         locked(&self.0)
             .members
             .iter()
-            .map(|(&id, member)| (id, Member::new(member.queue.clone(), member.asks.clone())))
+            .map(|(&id, member)| {
+                let copy = Member::new(
+                    member.queue.clone(),
+                    member.asks.clone(),
+                    member.controller.clone(),
+                );
+                (id, copy)
+            })
             .collect()
+    }
+
+    /// Names whoever holds this connection `label`, as its hub attributes it.
+    pub(crate) fn attribute(&self, label: String) {
+        for member in locked(&self.0).members.values_mut() {
+            member.controller.label.clone_from(&label);
+        }
+    }
+
+    /// Who holds `connection`, which an attached connection's hub named.
+    pub(crate) fn controller(&self, connection: ConnectionId) -> Controller {
+        locked(&self.0)
+            .members
+            .get(&connection)
+            .map_or_else(|| connection.unnamed(), |member| member.controller.clone())
     }
 
     /// Tells `sink` what session `sid` does from now on, each time it changes.
@@ -2031,6 +2067,7 @@ mod tests {
     use crate::{permissions, translate};
 
     const SESSION: &str = "session";
+    const DEVICE: &str = "Pixel 8";
     const PROMPT_ID: &str = "prompt";
     const ENDED: &str = "ended-subagent";
     const WORKING: &str = "working-subagent";
@@ -2098,6 +2135,25 @@ mod tests {
             ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
                 .message_id(MessageId::new(group.to_string())),
         )
+    }
+
+    /// A session knows each attached connection by whom its hub named, and
+    /// one its hub named no one by its number, the same in every session.
+    #[test]
+    fn a_session_names_each_connection_as_its_hub_did() {
+        let (named, named_outbound, _named_frames) = connection(&AskCaps::default());
+        named_outbound.attribute(DEVICE.into());
+        let (unnamed, unnamed_outbound, _unnamed_frames) = connection(&AskCaps::default());
+        let session = named_outbound.session();
+        session.join(&unnamed_outbound);
+        let other = unnamed_outbound.session();
+
+        assert_eq!(session.controller(named).label, DEVICE);
+        assert_eq!(
+            session.controller(unnamed).label,
+            format!("{UNNAMED_PREFIX}{unnamed}")
+        );
+        assert_eq!(session.controller(unnamed), other.controller(unnamed));
     }
 
     #[test_case(true; "prompt_between_subscribe_and_read")]

@@ -59,7 +59,7 @@ import { outputPageSchema, structuredEventNotificationSchema, type OutputPage, t
 import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 import { taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
-import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwUpdate } from "@/acp/btw"
+import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwStarted, type BtwUpdate } from "@/acp/btw"
 import { SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changesPageSchema, type ChangeDiff, type ChangesPage, type ChangesRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
 import type { Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
@@ -108,6 +108,7 @@ export interface AcpEvents {
   sessionRenamed?: (params: RenameParams) => void
   structured?: (notification: StructuredNotification) => void
   backgroundTask?: (notification: TaskReport) => void
+  btwStarted?: (started: BtwStarted) => void
   btwUpdate?: (update: BtwUpdate) => void
   btwEnded?: (ended: BtwEnded) => void
   models: (catalog: ModelCatalog) => void
@@ -343,6 +344,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       if (parsed.success) events.backgroundTask?.(parsed.data)
     })
   }
+  app.onNotification(BTW_STARTED, identity, ({ params }) => {
+    const parsed = btwStartedSchema.safeParse(params)
+    if (parsed.success) events.btwStarted?.(parsed.data)
+  })
   app.onNotification(BTW_UPDATE, identity, ({ params }) => {
     const parsed = btwUpdateSchema.safeParse(params)
     if (parsed.success) events.btwUpdate?.(parsed.data)

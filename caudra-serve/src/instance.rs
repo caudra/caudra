@@ -1242,7 +1242,13 @@ mod tests {
     }
 
     impl AcpConnector for Stalling {
-        fn connect(&self, _input: AcpInput, _output: AcpOutput, _max_line: usize) -> Option<u64> {
+        fn connect(
+            &self,
+            _input: AcpInput,
+            _output: AcpOutput,
+            _max_line: usize,
+            _controller: Option<String>,
+        ) -> Option<u64> {
             None
         }
 
@@ -1297,7 +1303,13 @@ mod tests {
     }
 
     impl AcpConnector for Refusing {
-        fn connect(&self, _input: AcpInput, _output: AcpOutput, _max_line: usize) -> Option<u64> {
+        fn connect(
+            &self,
+            _input: AcpInput,
+            _output: AcpOutput,
+            _max_line: usize,
+            _controller: Option<String>,
+        ) -> Option<u64> {
             None
         }
 

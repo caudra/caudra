@@ -9,7 +9,7 @@
       "taskId": "native-task",
       "controller": {
         "id": "CDcHjQuzqZTiHXXc2Xiib",
-        "label": "ACP 7"
+        "label": "Firefox on macOS"
       },
       "question": "what does the retry loop back off to?"
     }
@@ -24,7 +24,7 @@
       "taskId": "native-task",
       "controller": {
         "id": "CDcHjQuzqZTiHXXc2Xiib",
-        "label": "ACP 7"
+        "label": "Firefox on macOS"
       },
       "type": "tool",
       "toolCallId": "toolu_01",
@@ -43,7 +43,7 @@
       "taskId": "native-task",
       "controller": {
         "id": "CDcHjQuzqZTiHXXc2Xiib",
-        "label": "ACP 7"
+        "label": "Firefox on macOS"
       },
       "outcome": "answered",
       "answer": "Thirty seconds, doubling from one."

@@ -1237,6 +1237,10 @@ impl App {
                 controller,
                 reply,
             } => {
+                if controller.is_some() && self.btw_running() {
+                    reply.send(Ok(AsideAdmission::Busy));
+                    return;
+                }
                 let started = match prompt {
                     AsidePrompt::Question(question) => {
                         self.start_btw_for(task_id, question, controller)
@@ -1275,18 +1279,25 @@ impl App {
         }
     }
 
+    fn btw_running(&mut self) -> bool {
+        let _ = self.poll_btw_run();
+        self.btw.run.is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn start_btw(&mut self, question: String) {
         self.start_btw_for(self.active_subagent_id().map(str::to_owned), question, None);
     }
 
-    /// Keeps an unasked question in the open window's composer.
+    /// Keeps a question this screen did not get to ask in the open window's
+    /// composer. An attached client's question goes back to that client.
     fn start_btw_for(
         &mut self,
         task: Option<String>,
         question: String,
         controller: Option<Controller>,
     ) -> bool {
+        let local = controller.is_none();
         if !self.open_btw(
             task,
             question.clone(),
@@ -1294,6 +1305,9 @@ impl App {
             |_| true,
             controller,
         ) {
+            if !local {
+                return false;
+            }
             let draft = InputDraft {
                 text: question,
                 ..InputDraft::default()

@@ -1,13 +1,25 @@
 [
   {
     "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
-    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "label": "Firefox on macOS"
+    },
     "type": "thinking",
     "text": "Looking for the loop"
   },
   {
     "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
-    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "label": "Firefox on macOS"
+    },
     "type": "tool",
     "toolCallId": "toolu_01",
     "tool": "file_read",
@@ -16,7 +28,13 @@
   },
   {
     "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
-    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "label": "Firefox on macOS"
+    },
     "type": "tool",
     "toolCallId": "toolu_01",
     "tool": "file_read",
@@ -24,7 +42,13 @@
   },
   {
     "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
-    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "label": "Firefox on macOS"
+    },
     "type": "text",
     "text": "Thirty seconds, doubling from one."
   }

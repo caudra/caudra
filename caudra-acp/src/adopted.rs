@@ -48,13 +48,15 @@ struct Prompt {
 }
 
 impl Turns {
-    pub(crate) fn controller(&mut self, connection: ConnectionId) -> Controller {
+    /// Who holds `connection`, as `outbound`, the session's, names it.
+    pub(crate) fn controller(
+        &mut self,
+        connection: ConnectionId,
+        outbound: &Outbound,
+    ) -> Controller {
         self.controllers
             .entry(connection)
-            .or_insert_with(|| Controller {
-                id: CaudraId::generate(),
-                label: format!("ACP {connection}"),
-            })
+            .or_insert_with(|| outbound.controller(connection))
             .clone()
     }
 
@@ -406,7 +408,7 @@ pub(crate) fn prompt(
         if pending.prompts.iter().any(|prompt| prompt.group == group) {
             return Err(invalid_target(DUPLICATE_MESSAGE));
         }
-        let controller = pending.controller(caller.connection);
+        let controller = pending.controller(caller.connection, &state.outbound);
         let skips = directive.delivery.echo_skips(caller.connection);
         pending.prompts.push(Prompt {
             group,
@@ -469,7 +471,7 @@ pub(crate) fn submit_retry(
     input.message_id = Some(group);
     let controller = {
         let mut pending = locked(turns);
-        let controller = pending.controller(owed.request.connection);
+        let controller = pending.controller(owed.request.connection, &outbound);
         pending.prompts.push(Prompt {
             group,
             caller: owed.request,

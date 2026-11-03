@@ -993,4 +993,121 @@ mod tests {
             runtime.handles.cancel();
         }));
     }
+
+    /// A side question asked in a private tab reaches no hub client, not
+    /// even one watching a shared tab of the same terminal, and no hub
+    /// client can ask one there.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_tabs_side_question_reaches_no_hub_client() {
+        use std::os::unix::net::UnixStream;
+
+        use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use futures_lite::{StreamExt, future};
+        use serde_json::Value;
+        use smol::Async;
+
+        use crate::app::tests::btw_ready_app;
+
+        const INITIALIZE: u64 = 1;
+        const LOAD: u64 = 2;
+        const ASK: u64 = 3;
+        const MAX_LINE: usize = 1024 * 1024;
+        const QUESTION: &str = "which database did we pick?";
+        const BTW_ASK: &str = "_caudra/btw/ask";
+        const BTW_STARTED: &str = "_caudra/btw/started";
+
+        smol::block_on(Box::pin(async {
+            let (mut shared, ctx) = idle_runtime_with_context();
+            let (host, linked) = host(&shared, &ctx);
+            shared.sync_link(&ctx, Some(&linked));
+            adopted(&mut shared).await;
+            let current = &shared.app.state.session;
+            let session = AppSession::new(&current.model, &current.cwd);
+            let lease = SessionLease::acquire_private(&ctx.storage, session.id, true).unwrap();
+            let mut private = ctx
+                .spawn_runtime(
+                    SessionTab {
+                        session,
+                        lease: Arc::new(lease),
+                        link_private: true,
+                        cursor: None,
+                    },
+                    Vec::new(),
+                    LoadProgress::SILENT,
+                )
+                .unwrap();
+            private.sync_link(&ctx, Some(&linked));
+            assert!(private.link.registration.is_none());
+
+            let (client, server) = UnixStream::pair().unwrap();
+            host.connect(
+                BufReader::new(Async::new(server.try_clone().unwrap()).unwrap()),
+                Async::new(server).unwrap(),
+                MAX_LINE,
+            );
+            let mut output = Async::new(client.try_clone().unwrap()).unwrap();
+            let mut input = BufReader::new(Async::new(client).unwrap()).lines();
+            let mut frames = Vec::new();
+            let mut until = async |shared: &mut SessionRuntime, done: &dyn Fn(&Value) -> bool| {
+                future::race(
+                    async {
+                        loop {
+                            let frame: Value =
+                                serde_json::from_str(&input.next().await.unwrap().unwrap())
+                                    .unwrap();
+                            frames.push(frame.clone());
+                            if done(&frame) {
+                                return frame;
+                            }
+                        }
+                    },
+                    async {
+                        loop {
+                            let request = shared.handles.control_rx.recv_async().await.unwrap();
+                            shared.apply_control(request, &ctx);
+                        }
+                    },
+                )
+                .await
+            };
+            for request in [
+                json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+                json!({"id": LOAD, "method": "session/load", "params": {"sessionId": shared.id(), "cwd": shared.app.state.session.cwd, "mcpServers": []}}),
+                json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": private.id(), "question": QUESTION}}),
+            ] {
+                let line = format!("{request}\n");
+                output.write_all(line.as_bytes()).await.unwrap();
+                let response = until(&mut shared, &|frame| frame["id"] == request["id"]).await;
+                assert_eq!(
+                    response.get("error").is_some(),
+                    request["id"] == ASK,
+                    "{response}"
+                );
+            }
+
+            for runtime in [&mut private, &mut shared] {
+                let source = btw_ready_app();
+                runtime.app.task_host = source.task_host;
+                runtime.app.btw_prompt = source.btw_prompt;
+                runtime.app.shared_history = source.shared_history;
+                runtime.app.start_btw(QUESTION.into());
+                assert!(runtime.app.btw.is_running());
+            }
+            let started = until(&mut shared, &|frame| frame["method"] == BTW_STARTED).await;
+            assert_eq!(started["params"]["sessionId"], json!(shared.id()));
+            let private_id = json!(private.id());
+            assert!(
+                frames
+                    .iter()
+                    .all(|frame| frame["params"]["sessionId"] != private_id),
+                "{frames:#?}"
+            );
+
+            shared.withdraw_link();
+            host.shutdown().await.unwrap();
+            shared.handles.cancel();
+            private.handles.cancel();
+        }));
+    }
 }

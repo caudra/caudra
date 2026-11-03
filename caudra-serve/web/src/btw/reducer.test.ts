@@ -1,8 +1,21 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 
-import { btwEndedSchema, btwUpdateSchema, type BtwEnded, type BtwUpdate } from "@/acp/btw"
-import { btwRunning, EMPTY_THREAD, reduceBtw, type BtwAction, type BtwThread } from "@/btw/reducer"
+import {
+  btwEndedSchema,
+  btwStartedSchema,
+  btwUpdateSchema,
+  type BtwEnded,
+  type BtwUpdate
+} from "@/acp/btw"
+import {
+  btwRunning,
+  EMPTY_THREAD,
+  reduceBtw,
+  TERMINAL_ASKER,
+  type BtwAction,
+  type BtwThread
+} from "@/btw/reducer"
 
 const fixture = (name: string): unknown =>
   JSON.parse(readFileSync(new URL(`../chat/fixtures/acp/${name}`, import.meta.url), "utf8"))
@@ -10,6 +23,7 @@ const UPDATES: BtwUpdate[] = btwUpdateSchema.array().parse(fixture("btw-update.j
 const [ANSWERED, CANCELLED, FAILED]: BtwEnded[] = btwEndedSchema
   .array()
   .parse(fixture("btw-ended.json"))
+const STARTED = btwStartedSchema.parse(fixture("btw-started.json"))
 const ASIDE_ID = ANSWERED.asideId
 const KEY = "local"
 const QUESTION = "what does the retry loop back off to?"
@@ -34,6 +48,8 @@ describe("side question thread", () => {
         key: KEY,
         question: QUESTION,
         asideId: ASIDE_ID,
+        runId: STARTED.runId,
+        threadId: STARTED.threadId,
         outcome: "pending",
         steps: [
           { type: "thinking", text: "Looking for the loop" },
@@ -108,9 +124,41 @@ describe("side question thread", () => {
     })
   })
 
-  test("another tab's question shows without its text", () => {
+  test("a question asked elsewhere shows with its asker, run and thread", () => {
+    const [exchange] = run([
+      { type: "started", started: STARTED },
+      ...updates,
+      { type: "ended", ended: ANSWERED }
+    ]).exchanges
+    expect(exchange).toMatchObject({
+      question: STARTED.question,
+      from: STARTED.controller!.label,
+      runId: STARTED.runId,
+      threadId: STARTED.threadId,
+      outcome: "answered"
+    })
+  })
+
+  test("a question the terminal asked names the terminal", () => {
+    const { controller: _, ...started } = STARTED
+    const [exchange] = run([{ type: "started", started }]).exchanges
+    expect(exchange.from).toBe(TERMINAL_ASKER)
+  })
+
+  test("a question heard only after it started shows without its text", () => {
     const [exchange] = run([...updates, { type: "ended", ended: ANSWERED }]).exchanges
     expect(exchange).toMatchObject({ question: null, asideId: ASIDE_ID, outcome: "answered" })
+  })
+
+  test("this tab's question heard starting before its answer stays its own", () => {
+    const thread = run([
+      { type: "asked", key: KEY, question: QUESTION },
+      { type: "started", started: STARTED },
+      { type: "accepted", key: KEY, asideId: ASIDE_ID, runId: STARTED.runId }
+    ])
+    expect(thread.exchanges).toHaveLength(1)
+    expect(thread.exchanges[0]).toMatchObject({ key: KEY, threadId: STARTED.threadId })
+    expect(thread.exchanges[0].from).toBeUndefined()
   })
 
   test("a new thread clears the questions and starts the next one afresh", () => {

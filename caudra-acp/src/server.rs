@@ -66,13 +66,15 @@ pub(crate) enum Incoming {
         outbound: Outbound,
     },
     /// A client the host serves from now on, which takes lines of at most
-    /// the bytes it names, held to the policy of the hub it is when it is one.
-    Connected(
-        ConnectionId,
-        Box<(Input, Output)>,
-        usize,
-        Option<PolicySource>,
-    ),
+    /// `max_line` bytes, held by whom its hub names and to that hub's policy
+    /// when it is one.
+    Connected {
+        connection: ConnectionId,
+        streams: Box<(Input, Output)>,
+        max_line: usize,
+        controller: Option<String>,
+        policy: Option<PolicySource>,
+    },
     Inbound(ConnectionId, Inbound),
     /// The connection's input ended.
     Disconnected(ConnectionId),
@@ -493,7 +495,7 @@ impl AcpHost {
         output: impl AsyncWrite + Unpin + Send + 'static,
         max_line: usize,
     ) -> ConnectionId {
-        self.attach(Box::new(input), Box::new(output), max_line, None)
+        self.attach(Box::new(input), Box::new(output), max_line, None, None)
     }
 
     /// Serves a hub's client across a link as [`AcpHost::connect`] does,
@@ -510,6 +512,7 @@ impl AcpHost {
             Box::new(input),
             Box::new(output),
             max_line,
+            None,
             Some(Arc::new(move || RemotePolicy {
                 connection: policy.clone(),
                 paused: false,
@@ -518,14 +521,24 @@ impl AcpHost {
         )
     }
 
-    pub fn connect_under_live(
+    /// Serves a hub's client as [`AcpHost::connect`] does, held by the
+    /// `controller` the hub names, in memory only, and to `policy` when the
+    /// hub is across a link.
+    pub fn connect_for(
         &self,
         input: impl AsyncBufRead + Unpin + Send + 'static,
         output: impl AsyncWrite + Unpin + Send + 'static,
         max_line: usize,
-        policy: PolicySource,
+        controller: Option<String>,
+        policy: Option<PolicySource>,
     ) -> ConnectionId {
-        self.attach(Box::new(input), Box::new(output), max_line, Some(policy))
+        self.attach(
+            Box::new(input),
+            Box::new(output),
+            max_line,
+            controller,
+            policy,
+        )
     }
 
     fn attach(
@@ -533,15 +546,17 @@ impl AcpHost {
         input: Input,
         output: Output,
         max_line: usize,
+        controller: Option<String>,
         policy: Option<PolicySource>,
     ) -> ConnectionId {
         let connection = ConnectionId::next();
-        let _ = self.events.send(Incoming::Connected(
+        let _ = self.events.send(Incoming::Connected {
             connection,
-            Box::new((input, output)),
+            streams: Box::new((input, output)),
             max_line,
+            controller,
             policy,
-        ));
+        });
         connection
     }
 
@@ -858,9 +873,13 @@ impl Server {
             Incoming::Forked(outcome) => self.settle_fork(*outcome),
             Incoming::Created(outcome) => self.settle_created(*outcome),
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
-            Incoming::Connected(connection, streams, max_line, policy) => {
-                self.connect(connection, *streams, max_line, policy);
-            }
+            Incoming::Connected {
+                connection,
+                streams,
+                max_line,
+                controller,
+                policy,
+            } => self.connect(connection, *streams, max_line, controller, policy),
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
             Incoming::Inbound(from, Inbound::Oversized(request)) => self.respond(
                 Caller {
@@ -976,6 +995,7 @@ impl Server {
         connection: ConnectionId,
         (input, output): (Input, Output),
         max_line: usize,
+        controller: Option<String>,
         policy: Option<PolicySource>,
     ) {
         let (Hosting::Shared { budget }, Some(events)) = (self.hosting, self.events.upgrade())
@@ -983,6 +1003,9 @@ impl Server {
             return;
         };
         let (outbound, frames) = Outbound::connection(connection, budget, max_line);
+        if let Some(label) = controller {
+            outbound.attribute(label);
+        }
         let writer = spawn_writer(connection, frames, output, self.events.clone());
         let reader = smol::spawn(async move {
             if let Err(error) = read_from(connection, input, events).await {

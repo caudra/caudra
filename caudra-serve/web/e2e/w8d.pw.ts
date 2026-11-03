@@ -5,10 +5,9 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { BTW_ANSWER, BTW_FOLLOWUP, BTW_FOLLOWUP_ANSWER, BTW_HOLD, BTW_HOLD_TEXT, BTW_QUESTION, BTW_THINKING, W8D_PROMPT, W8D_REPLY, W8D_SHELL_PROMPT, W8D_SHELL_REPLY } from "./model"
-import { BTW_STOPPED, OTHER_TAB_QUESTION } from "../src/btw/reducer"
+import { BTW_STOPPED } from "../src/btw/reducer"
 import { MAY_MISS_EDITS } from "../src/changes/tree"
 
-const SEND_A_PROMPT_FIRST = "send a prompt first"
 const exec = promisify(execFile)
 
 async function shot(page: Page, name: string) {
@@ -66,7 +65,7 @@ test("side questions answer beside the conversation in every tab and never join 
   await expect(side).toBeFocused()
   await side.fill(BTW_QUESTION)
   await side.press("Enter")
-  await expect(exchanges.getByRole("alert")).toContainText(SEND_A_PROMPT_FIRST)
+  await expect(exchanges.last()).toHaveAttribute("data-outcome", "answered")
   await panel.getByRole("button", { name: "New thread" }).click()
   await expect(exchanges).toHaveCount(0)
   await side.press("Escape")
@@ -89,7 +88,8 @@ test("side questions answer beside the conversation in every tab and never join 
   await expect(input).toHaveValue("")
   if (other) {
     const mirrored = other.getByTestId("btw-exchange")
-    await expect(mirrored).toContainText(OTHER_TAB_QUESTION)
+    await expect(mirrored).toContainText(BTW_QUESTION)
+    await expect(mirrored.getByTestId("btw-from")).toContainText("Asked from ")
     await expect(mirrored).toContainText(BTW_ANSWER)
     await other.close()
   }

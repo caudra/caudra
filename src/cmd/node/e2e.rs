@@ -324,7 +324,7 @@ impl HostSessions for NoSessions {
 }
 
 impl AcpConnector for NoSessions {
-    fn connect(&self, _: AcpInput, _: AcpOutput, _: usize) -> Option<u64> {
+    fn connect(&self, _: AcpInput, _: AcpOutput, _: usize, _: Option<String>) -> Option<u64> {
         None
     }
 

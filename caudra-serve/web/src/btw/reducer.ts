@@ -1,4 +1,4 @@
-import type { BtwEnded, BtwToolStatus, BtwUpdate } from "@/acp/btw"
+import type { BtwEnded, BtwStarted, BtwToolStatus, BtwUpdate } from "@/acp/btw"
 
 export type BtwStep =
   | { type: "text"; text: string }
@@ -7,13 +7,19 @@ export type BtwStep =
 
 export interface BtwExchange {
   key: string
-  /** `null` for a question another tab asked. */
+  /** `null` for a question asked elsewhere before this tab heard it start. */
   question: string | null
   asideId: string | null
-  /** The native run answering, which a stop names. */
+  /** Who asked it, for a question asked anywhere but this tab. */
+  from?: string
+  /** The run answering, which a stop names. */
   runId?: number
+  /** The side conversation it continues. */
+  threadId?: number
   /** The task it asks about, or none for the conversation. */
   taskId?: string
+  /** It asks about a question form the terminal shows. */
+  clarifying?: boolean
   steps: BtwStep[]
   outcome: "pending" | BtwEnded["outcome"]
   error?: string
@@ -29,11 +35,15 @@ export type BtwAction =
   | { type: "asked"; key: string; question: string; taskId?: string }
   | { type: "accepted"; key: string; asideId: string; runId?: number }
   | { type: "refused"; key: string; error: string }
+  | { type: "started"; started: BtwStarted }
   | { type: "update"; update: BtwUpdate }
   | { type: "ended"; ended: BtwEnded }
   | { type: "new-thread" }
 
-export const OTHER_TAB_QUESTION = "Asked in another tab"
+/** A question that started before this tab heard of it. */
+export const UNSEEN_QUESTION = "Asked before this tab joined"
+/** Who asked a question the session's own terminal asked. */
+export const TERMINAL_ASKER = "the terminal"
 export const BTW_STOPPED = "Stopped."
 export const EMPTY_THREAD: BtwThread = { exchanges: [], fresh: false }
 
@@ -46,21 +56,40 @@ export function btwRunId(thread: BtwThread): number | undefined {
   return thread.exchanges.findLast((exchange) => exchange.outcome === "pending")?.runId
 }
 
-function foreign(asideId: string): BtwExchange {
-  return { key: `aside:${asideId}`, question: null, asideId, steps: [], outcome: "pending" }
+type Notice = BtwStarted | BtwUpdate | BtwEnded
+
+/** Where a notification places its question: run, thread, task, form. */
+function placed({ runId, threadId, taskId, clarifying }: Notice): Partial<BtwExchange> {
+  return {
+    ...(runId !== undefined && { runId }),
+    ...(threadId !== undefined && { threadId }),
+    ...(taskId !== undefined && { taskId }),
+    ...(clarifying && { clarifying })
+  }
+}
+
+function foreign(notice: Notice): BtwExchange {
+  return {
+    key: `aside:${notice.asideId}`,
+    question: null,
+    asideId: notice.asideId,
+    from: notice.controller?.label ?? TERMINAL_ASKER,
+    steps: [],
+    outcome: "pending"
+  }
 }
 
 function withAside(
   thread: BtwThread,
-  asideId: string,
+  notice: Notice,
   change: (exchange: BtwExchange) => BtwExchange
 ): BtwThread {
-  const known = thread.exchanges.some((exchange) => exchange.asideId === asideId)
-  const exchanges = known ? thread.exchanges : [...thread.exchanges, foreign(asideId)]
+  const known = thread.exchanges.some((exchange) => exchange.asideId === notice.asideId)
+  const exchanges = known ? thread.exchanges : [...thread.exchanges, foreign(notice)]
   return {
     ...thread,
     exchanges: exchanges.map((exchange) =>
-      exchange.asideId === asideId ? change(exchange) : exchange
+      exchange.asideId === notice.asideId ? change({ ...exchange, ...placed(notice) }) : exchange
     )
   }
 }
@@ -110,6 +139,7 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
             exchange.key === action.key
               ? {
                   ...exchange,
+                  ...(early?.threadId !== undefined && { threadId: early.threadId }),
                   asideId: action.asideId,
                   ...(action.runId === undefined ? {} : { runId: action.runId }),
                   steps: early?.steps ?? [],
@@ -129,14 +159,19 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
             : exchange
         )
       }
+    case "started":
+      return withAside(thread, action.started, (exchange) => ({
+        ...exchange,
+        question: exchange.question ?? action.started.question
+      }))
     case "update":
-      return withAside(thread, action.update.asideId, (exchange) => ({
+      return withAside(thread, action.update, (exchange) => ({
         ...exchange,
         steps: step(exchange.steps, action.update)
       }))
     case "ended": {
-      const { asideId, outcome, answer, error } = action.ended
-      return withAside(thread, asideId, (exchange) => ({
+      const { outcome, answer, error } = action.ended
+      return withAside(thread, action.ended, (exchange) => ({
         ...exchange,
         outcome,
         error,

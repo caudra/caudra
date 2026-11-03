@@ -21563,7 +21563,8 @@ fn asking_at_once_runs_only_the_first_question(screen_first: bool) {
     };
     if screen_first {
         app.start_btw(BTW_QUESTION.into());
-        assert!(matches!(remote_ask(&mut app), AsideAdmission::Refused));
+        assert!(matches!(remote_ask(&mut app), AsideAdmission::Busy));
+        assert_eq!(btw_input(&app), "");
     } else {
         assert!(matches!(
             remote_ask(&mut app),
@@ -21603,8 +21604,9 @@ fn following_up_at_once_runs_only_the_first_follow_up() {
     ));
     assert!(matches!(
         follow_up(&mut app, OTHER_REMOTE_ASKER),
-        AsideAdmission::Refused
+        AsideAdmission::Busy
     ));
+    assert_eq!(btw_input(&app), "");
     let published = published_asides(&received);
     assert_eq!(
         started_by(&published),

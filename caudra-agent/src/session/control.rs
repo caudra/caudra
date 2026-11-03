@@ -422,6 +422,8 @@ pub enum AsideAdmission {
         run_id: u64,
         completion: flume::Receiver<AsideReply>,
     },
+    /// Another side question is still being answered.
+    Busy,
     Refused,
 }
 

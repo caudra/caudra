@@ -226,13 +226,17 @@ fn holders(activity: Vec<(CaudraId, Activity)>) -> Holders {
 }
 
 impl AcpConnector for SharedHost {
-    fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
+    fn connect(
+        &self,
+        input: AcpInput,
+        output: AcpOutput,
+        max_line: usize,
+        controller: Option<String>,
+    ) -> Option<u64> {
         let host = self.host();
-        let host = host.as_ref()?;
-        let connection = match &self.policy {
-            Some(policy) => host.connect_under_live(input, output, max_line, Arc::clone(policy)),
-            None => host.connect(input, output, max_line),
-        };
+        let connection =
+            host.as_ref()?
+                .connect_for(input, output, max_line, controller, self.policy.clone());
         Some(connection.into())
     }
 
@@ -614,6 +618,7 @@ mod tests {
                     Box::new(smol::io::empty()),
                     Box::new(smol::io::sink()),
                     ANY_LINE,
+                    None,
                 );
                 let _ = connected.send(());
             });
@@ -778,7 +783,13 @@ mod tests {
     }
 
     impl AcpConnector for Host {
-        fn connect(&self, _input: AcpInput, _output: AcpOutput, _max_line: usize) -> Option<u64> {
+        fn connect(
+            &self,
+            _input: AcpInput,
+            _output: AcpOutput,
+            _max_line: usize,
+            _controller: Option<String>,
+        ) -> Option<u64> {
             None
         }
 

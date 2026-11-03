@@ -69,6 +69,7 @@ const CLAIMED_ALREADY: &str = "another server holds a fresh state directory";
 const TOKEN_FIELD: &str = "token";
 const ID_FIELD: &str = "id";
 const CURRENT_FIELD: &str = "current";
+const LABEL_FIELD: &str = "label";
 /// The page every build serves, with or without the web UI.
 pub(crate) const PAGE_PATH: &str = "/";
 const WORKTREES_DIRECTORY: &str = "worktrees";
@@ -431,6 +432,15 @@ impl TestServer {
 
     /// The id of the device that holds `token`, as its Devices panel marks it.
     pub(crate) fn device_id(&self, token: &str) -> String {
+        self.current_device(token, ID_FIELD)
+    }
+
+    /// The name the Devices panel gives the device that holds `token`.
+    pub(crate) fn device_label(&self, token: &str) -> String {
+        self.current_device(token, LABEL_FIELD)
+    }
+
+    fn current_device(&self, token: &str, field: &str) -> String {
         let reply = self.send(Method::GET, DEVICES_PATH, |request| {
             request.bearer_auth(token)
         });
@@ -439,7 +449,7 @@ impl TestServer {
             .iter()
             .find(|device| device[CURRENT_FIELD] == Value::Bool(true))
             .unwrap();
-        current[ID_FIELD].as_str().unwrap().to_owned()
+        current[field].as_str().unwrap().to_owned()
     }
 
     /// Signs out the device with `id`, as the command line would.
@@ -460,6 +470,7 @@ pub(crate) struct Echo {
     open: Vec<OpenSession>,
     stopping: Vec<CaudraId>,
     visible: Mutex<Option<HashSet<CaudraId>>>,
+    controllers: Mutex<Vec<Option<String>>>,
 }
 
 impl Echo {
@@ -481,8 +492,14 @@ impl Echo {
             open,
             stopping,
             visible: Mutex::new(None),
+            controllers: Mutex::default(),
         };
         (Arc::new(echo), detaches)
+    }
+
+    /// Whom the hub named as holding each client, in the order they came.
+    pub(crate) fn controllers(&self) -> Vec<Option<String>> {
+        self.controllers.lock().unwrap().clone()
     }
 
     pub(crate) fn show_only(&self, sessions: impl IntoIterator<Item = CaudraId>) {
@@ -517,7 +534,14 @@ impl HostSessions for Echo {
 }
 
 impl AcpConnector for Echo {
-    fn connect(&self, mut input: AcpInput, mut output: AcpOutput, _max_line: usize) -> Option<u64> {
+    fn connect(
+        &self,
+        mut input: AcpInput,
+        mut output: AcpOutput,
+        _max_line: usize,
+        controller: Option<String>,
+    ) -> Option<u64> {
+        self.controllers.lock().unwrap().push(controller);
         let detached = self.detached.clone();
         thread::spawn(move || {
             future::block_on(async {
@@ -558,7 +582,7 @@ impl HostSessions for Stops {
 }
 
 impl AcpConnector for Stops {
-    fn connect(&self, _: AcpInput, _: AcpOutput, _: usize) -> Option<u64> {
+    fn connect(&self, _: AcpInput, _: AcpOutput, _: usize, _: Option<String>) -> Option<u64> {
         None
     }
 

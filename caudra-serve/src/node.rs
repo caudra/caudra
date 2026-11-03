@@ -165,8 +165,9 @@ impl LocalNode {
 
 impl Node for LocalNode {
     fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+        let controller = Some(client.controller).filter(|label| !label.is_empty());
         self.host
-            .connect(client.input, client.output, client.max_line);
+            .connect(client.input, client.output, client.max_line, controller);
         None
     }
 

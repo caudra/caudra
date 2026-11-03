@@ -508,6 +508,7 @@ async fn open_here(
         Box::new(BufReader::new(host_input)),
         Box::new(host_output),
         SOCKET_LIMITS.max_frame_bytes,
+        None,
     );
     if let Some(opener) = opener {
         close_if_unclaimed(Arc::clone(host), session, opener);
@@ -888,6 +889,7 @@ mod tests {
             mut input: AcpInput,
             mut output: AcpOutput,
             _max_line: usize,
+            _controller: Option<String>,
         ) -> Option<u64> {
             let opener = self.clone();
             let client = self.0.clients.fetch_add(1, Ordering::SeqCst);

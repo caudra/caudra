@@ -311,7 +311,7 @@ impl SessionRuntime {
         .drain_until(0, response)
     }
 
-    fn apply_control(&mut self, request: SessionRequest, ctx: &SpawnCtx) {
+    pub(super) fn apply_control(&mut self, request: SessionRequest, ctx: &SpawnCtx) {
         if self.handling_control {
             request.reject(ControlError::Reentrant);
             return;

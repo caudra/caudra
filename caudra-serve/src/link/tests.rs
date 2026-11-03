@@ -626,7 +626,13 @@ impl HostSessions for Agent {
 }
 
 impl AcpConnector for Agent {
-    fn connect(&self, mut input: AcpInput, mut output: AcpOutput, _: usize) -> Option<u64> {
+    fn connect(
+        &self,
+        mut input: AcpInput,
+        mut output: AcpOutput,
+        _: usize,
+        _: Option<String>,
+    ) -> Option<u64> {
         self.connections.fetch_add(1, Ordering::Relaxed);
         let marker = self.marker;
         thread::spawn(move || {

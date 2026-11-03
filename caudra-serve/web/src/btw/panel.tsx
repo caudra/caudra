@@ -7,7 +7,7 @@ import {
   BTW_STOPPED,
   btwRunning,
   EMPTY_THREAD,
-  OTHER_TAB_QUESTION,
+  UNSEEN_QUESTION,
   type BtwExchange,
   type BtwStep
 } from "@/btw/reducer"
@@ -37,16 +37,34 @@ function Step({ step, stepKey }: { step: BtwStep; stepKey: string }) {
   )
 }
 
-function Exchange({ exchange }: { exchange: BtwExchange }) {
+function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: boolean }) {
   return (
     <article
       className="flex flex-col gap-2 text-sm leading-6"
       data-testid="btw-exchange"
       data-outcome={exchange.outcome}
     >
+      {newThread && (
+        <p
+          className="flex items-center gap-2 text-xs text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border"
+          data-testid="btw-thread-break"
+        >
+          New thread
+        </p>
+      )}
       <p className="ml-auto w-fit max-w-[90%] rounded-lg bg-muted px-3 py-2 whitespace-pre-wrap">
-        {exchange.question ?? <span className="text-muted-foreground">{OTHER_TAB_QUESTION}</span>}
+        {exchange.question ?? <span className="text-muted-foreground">{UNSEEN_QUESTION}</span>}
       </p>
+      {exchange.from !== undefined && (
+        <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-from">
+          Asked from {exchange.from}
+        </p>
+      )}
+      {exchange.clarifying && (
+        <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-clarifying">
+          About the open question form
+        </p>
+      )}
       {exchange.taskId !== undefined && (
         <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-task">
           About task {exchange.taskId}
@@ -93,6 +111,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const opener = useRef<HTMLElement | null>(null)
   const following = useRef(true)
   const running = btwRunning(thread)
+  const followed = thread.exchanges.at(-1)
 
   useLayoutEffect(() => {
     if (!open) return
@@ -116,7 +135,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
     if (!ready || running || !text) return
     setQuestion("")
     following.current = true
-    void askBtw(sessionId, text)
+    void askBtw(sessionId, text, native ? followed?.taskId : undefined)
   }
 
   return (
@@ -167,9 +186,18 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           following.current = scrollHeight - scrollTop - clientHeight < NEAR_END_PX
         }}
       >
-        {thread.exchanges.map((exchange) => (
-          <Exchange key={exchange.key} exchange={exchange} />
-        ))}
+        {thread.exchanges.map((exchange, index) => {
+          const before = thread.exchanges[index - 1]?.threadId
+          return (
+            <Exchange
+              key={exchange.key}
+              exchange={exchange}
+              newThread={
+                before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId
+              }
+            />
+          )
+        })}
       </div>
       <form
         className="flex flex-col gap-2 border-t p-4"

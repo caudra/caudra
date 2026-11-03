@@ -18,7 +18,6 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::{AgentEvent, CancelToken, CancelTrigger, Envelope, EventSender};
 use caudra_providers::Message;
-use caudra_storage::id::CaudraId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smol::future;
@@ -29,7 +28,7 @@ use crate::asks::{
 use crate::dispatch::ext_response;
 use crate::errors::{control_error, internal, invalid_params, invalid_request, parse_params};
 use crate::locked;
-use crate::outbound::{Caller, Outbound, PendingState};
+use crate::outbound::{Caller, ConnectionId, Outbound, PendingState};
 use crate::owner::Owner;
 use crate::server::Server;
 use crate::session::SessionState;
@@ -67,6 +66,16 @@ struct Ask {
 #[serde(rename_all = "camelCase")]
 struct Asked {
     aside_id: String,
+    run_id: u64,
+}
+
+impl Asked {
+    fn run(run_id: u64) -> Self {
+        Self {
+            aside_id: run_id.to_string(),
+            run_id,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -110,11 +119,13 @@ pub(crate) struct Btw(Arc<Mutex<BtwSlot>>);
 struct BtwSlot {
     thread: Option<AsideThread>,
     run: Option<Running>,
+    runs: u64,
+    threads: u64,
 }
 
 /// Dropping it stops the run, so a closed session stops its side question.
 struct Running {
-    id: String,
+    id: u64,
     _stop: CancelTrigger,
 }
 
@@ -146,18 +157,19 @@ fn extend(params: &mut Value, body: &impl Serialize) {
 /// The notification every client of `sid` gets of `event`, a side question
 /// the session's owner runs.
 pub(crate) fn published(sid: &SessionId, event: &AsideEvent) -> (&'static str, Value) {
-    let mut params = notice(
-        sid,
-        &event.aside_id.to_string(),
-        &Origin {
-            run_id: event.aside_id,
-            thread_id: event.thread_id,
-            task_id: event.task_id.as_deref(),
-            controller: event.controller.as_ref(),
-            clarifying: event.clarifying,
-        },
-    );
-    let method = match &event.change {
+    let origin = Origin {
+        run_id: event.aside_id,
+        thread_id: event.thread_id,
+        task_id: event.task_id.as_deref(),
+        controller: event.controller.as_ref(),
+        clarifying: event.clarifying,
+    };
+    notification(sid, &origin, &event.change)
+}
+
+fn notification(sid: &SessionId, origin: &Origin, change: &AsideChange) -> (&'static str, Value) {
+    let mut params = notice(sid, &origin.run_id.to_string(), origin);
+    let method = match change {
         AsideChange::Started { question } => {
             extend(&mut params, &Started { question });
             BTW_STARTED
@@ -177,7 +189,9 @@ pub(crate) fn published(sid: &SessionId, event: &AsideEvent) -> (&'static str, V
 /// Where a run reports: the session's clients, and its permission asks.
 struct Relay {
     sid: SessionId,
-    aside_id: String,
+    run_id: u64,
+    thread_id: u64,
+    controller: Controller,
     outbound: Outbound,
     pending: PendingState,
     source: AsideSource,
@@ -186,11 +200,22 @@ struct Relay {
 }
 
 impl Relay {
+    /// Tells every client of the session, as the owner's runs are told.
+    fn publish(&self, change: &AsideChange) {
+        let origin = Origin {
+            run_id: self.run_id,
+            thread_id: self.thread_id,
+            task_id: None,
+            controller: Some(&self.controller),
+            clarifying: false,
+        };
+        let (method, params) = notification(&self.sid, &origin, change);
+        self.outbound.notify_ext(method, params);
+    }
+
     async fn take(&mut self, envelope: Envelope) {
         if let Some(delta) = AsideDelta::of(&envelope.event) {
-            self.outbound
-                .notify_ext(BTW_UPDATE, notice(&self.sid, &self.aside_id, &delta));
-            return;
+            return self.publish(&AsideChange::Update { delta });
         }
         match envelope.event {
             AgentEvent::TurnComplete(turn) => self.source.bill(&turn).await,
@@ -247,16 +272,7 @@ impl Server {
                 .aside()
                 .cloned()
                 .ok_or_else(|| invalid_request(NO_ASIDES))?;
-            let relay = Relay {
-                sid: state.id(),
-                aside_id: CaudraId::generate().to_string(),
-                outbound: state.outbound.clone(),
-                pending: Arc::clone(&state.pending),
-                source,
-                permissions: Arc::clone(state.owner.permissions()),
-                asked: HashSet::new(),
-            };
-            start(&state.btw, relay, ask)
+            start(state, source, caller.connection, ask)
         })();
         self.respond(caller, result);
     }
@@ -290,7 +306,10 @@ impl Server {
             return;
         }
         let mut slot = locked(&state.btw.0);
-        let cancelled = slot.run.take().is_some();
+        let cancelled = slot
+            .run
+            .take_if(|run| target.run_id.is_none_or(|run_id| run_id == run.id))
+            .is_some();
         if let Some(thread) = slot.thread.as_mut().filter(|_| cancelled) {
             thread.settle(None);
         }
@@ -306,7 +325,9 @@ fn ask_owner(state: &SessionState, caller: Caller, ask: Ask) {
             .reply(caller, Err(invalid_params(RETAINED_THREAD)));
     }
     let controller = match &state.owner {
-        Owner::Adopted { turns, .. } => Some(locked(turns).controller(caller.connection)),
+        Owner::Adopted { turns, .. } => {
+            Some(locked(turns).controller(caller.connection, &state.outbound))
+        }
         Owner::Spawned { .. } => None,
     };
     let starting = state.owner.command(|reply| {
@@ -320,9 +341,8 @@ fn ask_owner(state: &SessionState, caller: Caller, ask: Ask) {
     let outbound = state.outbound.clone();
     state.owner.dispatch(async move {
         let result = match starting.await {
-            Ok(AsideAdmission::Started { run_id, .. }) => {
-                ext_response(&json!({"asideId": run_id.to_string(), "runId": run_id}))
-            }
+            Ok(AsideAdmission::Started { run_id, .. }) => ext_response(&Asked::run(run_id)),
+            Ok(AsideAdmission::Busy) => Err(invalid_request(STILL_ANSWERING)),
             Ok(AsideAdmission::Refused) => Err(invalid_request(NO_ASIDES)),
             Err(error) => Err(control_error(error)),
         };
@@ -331,56 +351,66 @@ fn ask_owner(state: &SessionState, caller: Caller, ask: Ask) {
 }
 
 /// Puts `ask` to the session's thread, caught up with the conversation or
-/// begun anew, and starts the run that answers it.
-fn start(btw: &Btw, relay: Relay, ask: Ask) -> Result<AgentResponse, AcpError> {
-    let mut slot = locked(&btw.0);
+/// begun anew, and starts the run that answers it, every client told under
+/// the asking connection's controller.
+fn start(
+    state: &SessionState,
+    source: AsideSource,
+    asker: ConnectionId,
+    ask: Ask,
+) -> Result<AgentResponse, AcpError> {
+    let mut slot = locked(&state.btw.0);
     if slot.run.is_some() {
         return Err(invalid_request(STILL_ANSWERING));
     }
-    let prefix = relay
-        .source
+    let prefix = source
         .prefix()
         .ok_or_else(|| invalid_request(SEND_A_PROMPT_FIRST))?;
     let current = slot
         .thread
         .as_ref()
-        .is_some_and(|thread| !ask.new_thread && thread.mark() == relay.source.mark());
+        .is_some_and(|thread| !ask.new_thread && thread.mark() == source.mark());
     if !current {
-        let (messages, mark) = relay
-            .source
-            .conversation()
-            .map_err(|error| internal(&error))?;
+        let (messages, mark) = source.conversation().map_err(|error| internal(&error))?;
         match slot.thread.as_mut().filter(|_| !ask.new_thread) {
             Some(thread) => thread.rebase(prefix, messages, mark),
-            None => slot.thread = Some(AsideThread::new(prefix, messages, mark)),
+            None => {
+                slot.threads += 1;
+                slot.thread = Some(AsideThread::new(prefix, messages, mark));
+            }
         }
     }
+    slot.runs += 1;
+    let relay = Relay {
+        sid: state.id(),
+        run_id: slot.runs,
+        thread_id: slot.threads,
+        controller: state.outbound.controller(asker),
+        outbound: state.outbound.clone(),
+        pending: Arc::clone(&state.pending),
+        source,
+        permissions: Arc::clone(state.owner.permissions()),
+        asked: HashSet::new(),
+    };
     let Some(thread) = slot.thread.as_mut() else {
         return Err(internal(NO_ASIDES));
     };
-    relay.outbound.notify_ext(
-        BTW_STARTED,
-        notice(
-            &relay.sid,
-            &relay.aside_id,
-            &Started {
-                question: &ask.question,
-            },
-        ),
-    );
+    relay.publish(&AsideChange::Started {
+        question: ask.question.clone(),
+    });
     thread.ask(AsideQuestion::text(ask.question));
     let (stop, cancel) = CancelToken::new();
     let asked = thread.asked();
     let prefix = Arc::clone(thread.prefix());
     let messages = thread.messages().to_vec();
-    let aside_id = relay.aside_id.clone();
     slot.run = Some(Running {
-        id: aside_id.clone(),
+        id: relay.run_id,
         _stop: stop,
     });
-    let weak = Arc::downgrade(&btw.0);
+    let asked_reply = Asked::run(relay.run_id);
+    let weak = Arc::downgrade(&state.btw.0);
     smol::spawn(answer(relay, weak, prefix, messages, cancel, asked)).detach();
-    ext_response(&Asked { aside_id })
+    ext_response(&asked_reply)
 }
 
 async fn answer(
@@ -415,20 +445,14 @@ async fn answer(
     let answered = (ended.outcome == AsideOutcome::Answered).then_some(reply.0);
     if let Some(btw) = btw.upgrade() {
         let mut slot = locked(&btw);
-        if slot
-            .run
-            .as_ref()
-            .is_some_and(|run| run.id == relay.aside_id)
-        {
+        if slot.run.as_ref().is_some_and(|run| run.id == relay.run_id) {
             slot.run = None;
             if let Some(thread) = slot.thread.as_mut() {
                 thread.settle(answered);
             }
         }
     }
-    relay
-        .outbound
-        .notify_ext(BTW_ENDED, notice(&relay.sid, &relay.aside_id, &ended));
+    relay.publish(&AsideChange::Ended { end: ended });
 }
 
 #[cfg(test)]
@@ -440,14 +464,13 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::outbound::{ConnectionId, Frame};
+    use crate::outbound::Frame;
     use crate::session::EventPump;
     use crate::test_support::{
         PROMPT_ID, TestServer, chat_fixture, control_request, no_server, settled,
     };
 
     const SID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
-    const ASIDE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
     const QUESTION: &str = "what does the retry loop back off to?";
     const ANSWER: &str = "Thirty seconds, doubling from one.";
     const TOOL_CALL_ID: &str = "toolu_01";
@@ -457,7 +480,7 @@ mod tests {
     const TASK_ID: &str = "native-task";
     const RUN_ID: u64 = 17;
     const THREAD_ID: u64 = 3;
-    const ASKER: &str = "ACP 7";
+    const ASKER: &str = "Firefox on macOS";
     const CONTROLLER_ID: &str = "CDcHjQuzqZTiHXXc2Xiib";
     const BTW_FRAME: &str = "a side question notification";
 
@@ -494,6 +517,24 @@ mod tests {
             json!({"asideId": RUN_ID.to_string(), "runId": RUN_ID})
         );
         assert!(test.frames.is_empty());
+    }
+
+    #[test_case(AsideAdmission::Busy, STILL_ANSWERING; "busy")]
+    #[test_case(AsideAdmission::Refused, NO_ASIDES; "refused")]
+    fn an_adopted_refusal_says_why(admission: AsideAdmission, reason: &str) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.server
+            .handle_message(json!({"id": PROMPT_ID, "method": BTW_ASK, "params": {
+                "sessionId": test.sid, "question": QUESTION,
+            }}));
+        let SessionRequest::Command(SessionCommand::Aside(AsideRequest::Start { reply, .. })) =
+            control_request(&requests)
+        else {
+            panic!("expected native aside request")
+        };
+        reply.send(Ok(admission));
+        assert_eq!(test.awaited_message()["error"]["message"], json!(reason));
     }
 
     #[test_case(BTW_ASK, json!({"question": QUESTION, "newThread": true}), RETAINED_THREAD; "no_silent_new_thread")]
@@ -654,6 +695,16 @@ mod tests {
         assert_eq!(test.next_message()["result"], json!({"cancelled": false}));
     }
 
+    /// What a client hears of a server-held session's side question, which
+    /// takes no task target.
+    fn spawned_params(sid: &SessionId, change: AsideChange) -> Value {
+        let event = AsideEvent {
+            task_id: None,
+            ..shared(change, Some(asker()))
+        };
+        published(sid, &event).1
+    }
+
     #[test]
     fn the_payloads_match_the_web_fixtures() {
         let sid = SessionId::new(SID);
@@ -678,7 +729,7 @@ mod tests {
                 text: ANSWER.into(),
             },
         ]
-        .map(|delta| notice(&sid, ASIDE_ID, &delta));
+        .map(|delta| spawned_params(&sid, AsideChange::Update { delta }));
         let endings = [
             answered(),
             AsideEnd::cancelled(),
@@ -688,7 +739,7 @@ mod tests {
                 error: Some(PROVIDER_DOWN.into()),
             },
         ]
-        .map(|ended| notice(&sid, ASIDE_ID, &ended));
+        .map(|end| spawned_params(&sid, AsideChange::Ended { end }));
         let clarifying = AsideEvent {
             task_id: None,
             controller: None,
@@ -724,14 +775,16 @@ mod tests {
         chat_fixture("btw-ask", &serde_json::to_value(ask).unwrap());
         chat_fixture(
             "btw-asked",
-            &serde_json::to_value(Asked {
-                aside_id: ASIDE_ID.into(),
-            })
-            .unwrap(),
+            &serde_json::to_value(Asked::run(RUN_ID)).unwrap(),
         );
         chat_fixture(
             "btw-started",
-            &notice(&sid, ASIDE_ID, &Started { question: QUESTION }),
+            &spawned_params(
+                &sid,
+                AsideChange::Started {
+                    question: QUESTION.into(),
+                },
+            ),
         );
         chat_fixture("btw-update", &json!(updates));
         chat_fixture("btw-ended", &json!(endings));
