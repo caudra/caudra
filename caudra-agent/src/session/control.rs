@@ -945,7 +945,7 @@ pub struct QueueWithdrawal {
     pub removed: Vec<QueueRemoval>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueRemoval {
     pub id: QueueItemId,
     pub message_id: Option<CaudraId>,

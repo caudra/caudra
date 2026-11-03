@@ -3,7 +3,6 @@ import type { AnyMessage, ContentBlock } from "@agentclientprotocol/sdk"
 
 import { MODELS_CHANGED, MODELS_LIST, TURN_ENDED } from "@/acp/wire"
 import { EMPTY_DRAFT, MAX_CONTEXT_BYTES, type Draft } from "@/composer/draft"
-import { changeQueue, type QueueItem, type QueueChange } from "@/acp/composer"
 import { emptySession, reduce } from "@/chat/reducer"
 import { promptBlocks } from "@/composer/draft"
 import {
@@ -40,7 +39,6 @@ function fixture(storage?: TokenStorage) {
     }
   }
   const sent: { id: number; method: string; params: Record<string, unknown> }[] = []
-  let queue: QueueItem[] = []
   const replies = new Map<string, unknown>()
   let incoming: ReadableStreamDefaultController<AnyMessage>
   let sessions = 0
@@ -60,55 +58,19 @@ function fixture(storage?: TokenStorage) {
         }),
         writable: new WritableStream<AnyMessage>({
           write: (frame) => {
-            if (!("method" in frame)) return
-            if (frame.method === "session/cancel") {
-              queue = []
-              incoming.enqueue({
-                jsonrpc: "2.0",
-                method: "_caudra/queue/changed",
-                params: { sessionId: SESSION, items: queue }
-              })
-            }
-            if (!("id" in frame)) return
+            if (!("method" in frame) || !("id" in frame)) return
             const request = frame as (typeof sent)[number]
             sent.push(request)
-            if (request.method === "session/prompt") {
-              const meta = request.params._meta as { promptId: string; caudra?: { delivery?: string } }
-              if (meta.caudra?.delivery === "queue") {
-                queue = [
-                  ...queue,
-                  { promptId: meta.promptId, prompt: request.params.prompt as ContentBlock[] }
-                ]
-                incoming.enqueue({
-                  jsonrpc: "2.0",
-                  method: "_caudra/queue/changed",
-                  params: { sessionId: SESSION, items: queue }
-                })
-              }
-              return
-            }
-            if (["edit", "move", "remove"].some((kind) => request.method === `_caudra/queue/${kind}`)) {
-              queue = changeQueue(queue, {
-                kind: request.method.split("/").at(-1),
-                ...request.params
-              } as QueueChange)
-              incoming.enqueue({
-                jsonrpc: "2.0",
-                method: "_caudra/queue/changed",
-                params: { sessionId: SESSION, items: queue }
-              })
-            }
+            if (request.method === "session/prompt") return
             const result = replies.has(request.method)
               ? replies.get(request.method)
-              : request.method === "_caudra/queue/list"
-                ? { items: queue }
-                : request.method === "initialize"
-                  ? { protocolVersion: 1, agentCapabilities: {}, _meta: { caudra: CATALOG } }
-                  : request.method === "session/new"
-                    ? { sessionId: ++sessions === 1 ? SESSION : OTHER }
-                    : request.method === MODELS_LIST
-                      ? CATALOG
-                      : {}
+              : request.method === "initialize"
+                ? { protocolVersion: 1, agentCapabilities: {}, _meta: { caudra: CATALOG } }
+                : request.method === "session/new"
+                  ? { sessionId: ++sessions === 1 ? SESSION : OTHER }
+                  : request.method === MODELS_LIST
+                    ? CATALOG
+                    : {}
             incoming.enqueue({ jsonrpc: "2.0", id: request.id, result })
           }
         })
@@ -224,31 +186,20 @@ test("commands and model updates arrive through ACP", async () => {
   expect(store.getState().modelCatalog).toEqual(CATALOG)
 })
 
-test("queued prompts go to ACP at once and edits reconcile with the shared queue", async () => {
+test("queued prompts go to ACP at once and wait in the server's queue", async () => {
   const { store, prompts, push } = fixture()
   await store.getState().newSession("/project")
   expect(store.getState().submitDraft(SESSION, draft(FIRST), "queue")).toBe(true)
   expect(store.getState().submitDraft(SESSION, draft(FOLLOWUP), "queue")).toBe(true)
-  expect(store.getState().submitDraft(SESSION, draft("Remove me"), "queue")).toBe(true)
   await settled()
-  const [edit, remove] = store.getState().queuedPrompts[SESSION]
-  await store
-    .getState()
-    .mutateQueue(SESSION, { kind: "edit", promptId: edit.promptId, prompt: [{ type: "text", text: EDITED }] })
-  await store.getState().mutateQueue(SESSION, { kind: "remove", promptId: remove.promptId })
-  expect(prompts()).toHaveLength(3)
+  expect(prompts()).toHaveLength(2)
   expect(prompts()[1].params._meta).toMatchObject({
     caudra: { delivery: "queue", messageId: expect.any(String) }
   })
-  expect(store.getState().queuedPrompts[SESSION]).toEqual([
-    { ...edit, prompt: [{ type: "text", text: EDITED }] }
-  ])
   await store.getState().newSession("/other")
   const firstId = (prompts()[0].params._meta as { promptId: string }).promptId
   await push(TURN_ENDED, { sessionId: SESSION, promptId: firstId, stopReason: "end_turn" })
-  expect(prompts()).toHaveLength(3)
-  await push("_caudra/queue/changed", { sessionId: SESSION, items: [] })
-  expect(store.getState().queuedPrompts[SESSION]).toEqual([])
+  expect(prompts()).toHaveLength(2)
   expect(store.getState().activeSessionId).toBe(OTHER)
 })
 
@@ -278,45 +229,17 @@ test("steering sends content blocks immediately and keeps the existing turn", as
   expect(store.getState().drafts[SESSION]).toEqual(EMPTY_DRAFT)
 })
 
-test("queue snapshots from another tab replace optimistic edits and a stale failure cannot restore removed work", async () => {
-  const { store, push } = fixture()
-  await store.getState().newSession("/project")
-  store.getState().submitDraft(SESSION, draft(FIRST), "queue")
-  store.getState().submitDraft(SESSION, draft(FOLLOWUP), "queue")
-  await settled()
-  const item = store.getState().queuedPrompts[SESSION][0]
-  let reject!: (reason: Error) => void
-  store.setState({
-    changeServerQueue: () =>
-      new Promise((_, fail) => {
-        reject = fail
-      }),
-    refreshQueue: async () => undefined
-  })
-  const pending = store
-    .getState()
-    .mutateQueue(SESSION, { kind: "edit", promptId: item.promptId, prompt: [{ type: "text", text: EDITED }] })
-  expect(store.getState().queuedPrompts[SESSION][0].prompt).toEqual([{ type: "text", text: EDITED }])
-  await push("_caudra/queue/changed", { sessionId: SESSION, items: [] })
-  const refusal = "The prompt has already started."
-  reject(new Error(refusal))
-  await expect(pending).rejects.toThrow(refusal)
-  expect(store.getState().queuedPrompts[SESSION]).toEqual([])
-})
-
-test("stop clears the server queue rather than leaving a resumable local queue", async () => {
+test("stop leaves the queue to the server rather than resending it", async () => {
   const { store, prompts, push } = fixture()
   await store.getState().newSession("/project")
   store.getState().submitDraft(SESSION, draft(FIRST), "queue")
   store.getState().submitDraft(SESSION, draft(FOLLOWUP), "queue")
   await settled()
-  expect(store.getState().queuedPrompts[SESSION]).toHaveLength(1)
   store.getState().stop()
   await settled()
   const promptId = (prompts()[0].params._meta as { promptId: string }).promptId
   await push(TURN_ENDED, { sessionId: SESSION, promptId, stopReason: "cancelled" })
   expect(prompts()).toHaveLength(2)
-  expect(store.getState().queuedPrompts[SESSION]).toEqual([])
 })
 
 test("sent prompts and their replay use the same message key for Edit", async () => {
@@ -356,14 +279,9 @@ test("rewind removes the shared timeline tail and refills only the requesting ta
   expect(promptBlocks(store.getState().drafts[SESSION])).toEqual(blocks)
 })
 
-test("refresh lists the server queue and model favourites update across clients", async () => {
+test("model favourites update across clients", async () => {
   const { store, replies, push, sent } = fixture()
   await store.getState().newSession("/project")
-  const items: QueueItem[] = [{ promptId: "queued", prompt: [{ type: "text", text: FOLLOWUP }] }]
-  replies.set("_caudra/queue/list", { items })
-  await store.getState().refreshQueue(SESSION)
-  await settled()
-  expect(store.getState().queuedPrompts[SESSION]).toEqual(items)
   const starred = { ...CATALOG, models: [{ ...CATALOG.models[0], favorite: true }] }
   replies.set("_caudra/models/favorite", starred)
   await store.getState().favoriteModel("p/m", true)

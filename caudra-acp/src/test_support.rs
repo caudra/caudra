@@ -16,13 +16,17 @@ use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
 use caudra_agent::session::control::{
-    ControlCapabilities, QueueControl, QueueItem, SessionController, SessionRequest,
+    ControlCapabilities, Controller, QueueControl, QueueItem, QueueRemoval, SessionController,
+    SessionRequest,
 };
 use caudra_agent::session::queue::{QueueReceiver, queue};
 use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::session::{SessionReadResources, SessionResourceSlot};
+use caudra_agent::session::{
+    EnvelopeSender, SessionEvents, SessionReadResources, SessionResourceSlot,
+};
+use caudra_agent::types::HOST_EVENT_RUN_ID;
 use caudra_agent::{
-    AgentEvent, AgentInput, AnswerBroker, EventSender, PromptAdmission, QueueItemId,
+    AgentEvent, AgentInput, AnswerBroker, Envelope, EventSender, PromptAdmission, QueueItemId,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -50,7 +54,7 @@ use crate::outbound::{AskKind, Caller, ConnectionId, Frame, Outbound, Pending, P
 use crate::owner::{Owner, SessionResources};
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
-use crate::turn::{Echo, OwedPrompt, PromptIdentity};
+use crate::turn::{Delivery, Echo, Prompt, PromptDirective, PromptIdentity, Turns};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
@@ -80,6 +84,7 @@ const PROJECT: &str = "/project";
 /// How long a frame or a spawned task's report may take before the test
 /// fails instead of hanging.
 pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const TURN_TOOK_PROMPT: &str = "the run took the prompt";
 /// How long an ask settled at once may take before the test fails instead
 /// of waiting on it for good.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -337,14 +342,36 @@ fn fixture(dir: &str, name: &str, value: &Value) {
     );
 }
 
-/// A prompt the session owes `id` an answer for, as a client without a prompt
-/// id would send it.
-pub(crate) fn owed(id: i64) -> OwedPrompt {
-    OwedPrompt::new(
+/// The run a prompt [`owe`] makes owed was taken in by.
+pub(crate) const OWED_RUN: u64 = 1;
+
+/// Makes `pending` owe request `id`, which named its prompt `prompt_id`, the
+/// answer of the turn run [`OWED_RUN`] took its prompt in.
+pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
+    let group = CaudraId::generate();
+    let prompt = Prompt::new(
+        group,
         caller(id),
-        PromptIdentity::new(CaudraId::generate().to_string()),
+        PromptDirective {
+            identity: PromptIdentity::new(prompt_id.to_owned()),
+            delivery: Delivery::Start,
+            message: None,
+        },
+        Controller {
+            id: CaudraId::generate(),
+            label: String::new(),
+        },
         Echo::default(),
-    )
+        false,
+    );
+    let mut pending = locked(pending);
+    pending.turns.push(prompt).unwrap();
+    pending.turns.admitted(group, OWED_RUN);
+}
+
+/// [`owe_named`], as a client without a prompt id would send it.
+pub(crate) fn owe(pending: &PendingState, id: i64) {
+    owe_named(pending, id, &CaudraId::generate().to_string());
 }
 
 /// Request `id` on the one connection a test speaks for.
@@ -358,9 +385,10 @@ pub(crate) fn caller(id: i64) -> Caller {
 /// The request id of the prompt `pending` owes an answer, if any.
 pub(crate) fn owed_request(pending: &PendingState) -> Option<RequestId> {
     locked(pending)
-        .prompt
-        .as_ref()
-        .map(|owed| owed.request.request.clone())
+        .turns
+        .prompts
+        .first()
+        .map(|owed| owed.caller.request.clone())
 }
 
 /// A main loop that has already gone, for a pump nothing reroutes.
@@ -686,6 +714,7 @@ impl TestServer {
             resources,
             None,
         );
+        locked(&state.pending).turns = Turns::adopted();
         requests
     }
 
@@ -746,6 +775,16 @@ impl TestServer {
 
     pub(crate) fn session(&self) -> &SessionState {
         self.active(&self.sid)
+    }
+
+    /// The session's agent events come from the returned sender, and its
+    /// pump answers prompts the way a live session does.
+    pub(crate) fn pumped(&mut self) -> EnvelopeSender {
+        let (event_tx, _, events) = SessionEvents::channel(Default::default());
+        let mut pump = self.session_mut().event_pump(no_server(), None);
+        pump.events = events;
+        pump.spawn();
+        event_tx
     }
 
     pub(crate) fn session_mut(&mut self) -> &mut SessionState {
@@ -874,27 +913,91 @@ impl AgentQueue {
         }
     }
 
-    /// The prompt the agent starts its next turn with.
+    /// The prompt the agent starts its next turn with, claimed as an idle
+    /// agent claims it: a steer no turn took before a queued prompt.
     pub(crate) fn next_prompt(&self) -> Option<AgentInput> {
-        self.take(PromptAdmission::Queue).map(|(_, input)| input)
+        self.claim().map(|(_, input)| input)
     }
 
-    /// The next prompt, which a task the server spawned may still queue.
-    pub(crate) fn awaited_prompt(&self) -> AgentInput {
-        smol::block_on(future::or(
-            async {
-                loop {
-                    if let Some(input) = self.next_prompt() {
-                        return input;
-                    }
-                    let _ = self.receiver.recv_notify().await;
-                }
-            },
-            async {
-                Timer::after(FRAME_TIMEOUT).await;
-                panic!("a prompt within FRAME_TIMEOUT");
-            },
-        ))
+    fn claim(&self) -> Option<(QueueItemId, AgentInput)> {
+        self.receiver
+            .claim_idle(0)
+            .into_iter()
+            .find_map(|(id, item)| match item {
+                QueueItem::Message { input, .. } => Some((id, *input)),
+                QueueItem::Compact { .. } => None,
+            })
+    }
+
+    /// Claims the next prompt as [`Self::next_prompt`] does, and tells the
+    /// session on `events` that run `run_id` took it, as the agent does.
+    pub(crate) fn start_turn(&self, events: &EnvelopeSender, run_id: u64) -> AgentInput {
+        let (id, input) = self.claim().expect("a prompt waits for the agent");
+        events
+            .send(Envelope {
+                event: AgentEvent::QueueItemConsumed {
+                    id,
+                    message_id: input.message_id,
+                    text: input.message.clone(),
+                    images: Vec::new(),
+                },
+                run_id,
+                subagent: None,
+                workflow: None,
+                task: None,
+            })
+            .unwrap();
+        input
+    }
+
+    /// Has the agent take the next prompt as run `run_id`, and hands back
+    /// what reached the client of `test` until the session saw the run take
+    /// it.
+    pub(crate) fn started_turn(
+        &self,
+        test: &TestServer,
+        events: &EnvelopeSender,
+        run_id: u64,
+    ) -> Vec<Value> {
+        self.start_turn(events, run_id);
+        events
+            .send(Envelope {
+                event: AgentEvent::TextDelta {
+                    text: TURN_TOOK_PROMPT.into(),
+                },
+                run_id,
+                subagent: None,
+                workflow: None,
+                task: None,
+            })
+            .unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let frame = test.awaited_message();
+            if frame["params"]["update"]["content"]["text"] == TURN_TOOK_PROMPT {
+                return seen;
+            }
+            seen.push(frame);
+        }
+    }
+
+    /// Tells the session on `events` what leaves the queue untaken, as the
+    /// agent does.
+    pub(crate) fn announce_removals(&self, events: EnvelopeSender) {
+        self.queue
+            .sender()
+            .announce_removals(Arc::new(move |removal: QueueRemoval| {
+                let _ = events.send(Envelope {
+                    event: AgentEvent::QueueItemRemoved {
+                        id: removal.id,
+                        message_id: removal.message_id,
+                    },
+                    run_id: HOST_EVENT_RUN_ID,
+                    subagent: None,
+                    workflow: None,
+                    task: None,
+                });
+            }));
     }
 
     /// The steer the agent takes in at its next boundary.

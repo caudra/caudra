@@ -1,15 +1,18 @@
 {
   "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+  "revision": 17,
+  "delivery": "separate",
   "items": [
     {
-      "promptId": "then rename baz",
+      "id": 3,
       "messageId": "CUhBfhm2csHNXtpwnyEjF",
-      "prompt": [
-        {
-          "type": "text",
-          "text": "then rename baz"
-        }
-      ]
+      "lane": "queue",
+      "controller": {
+        "id": "7YzQx1rB4mLkPq2sVt9wHn",
+        "label": "Browser on this computer"
+      },
+      "summary": "then rename baz",
+      "editing": false
     }
   ]
 }

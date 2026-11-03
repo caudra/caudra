@@ -29,15 +29,7 @@ import {
   type TurnNotice,
 } from "@/acp/meta"
 import type { AcpSocket } from "@/acp/socket"
-import {
-  queueSchema,
-  queueChangedSchema,
-  rewoundSchema,
-  rewindSchema,
-  serverFeatures,
-  type QueueItem,
-  type QueueChange
-} from "@/acp/composer"
+import { rewoundSchema, rewindSchema, serverFeatures } from "@/acp/composer"
 import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
@@ -102,7 +94,6 @@ const CLIENT_VERSION = "0"
 
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
-  queueChanged?: (sessionId: string, items: QueueItem[]) => void
   rewound?: (sessionId: string, messageId: string) => void
   features?: (features: string[]) => void
   sessionRenamed?: (params: RenameParams) => void
@@ -148,8 +139,7 @@ export interface AcpChannel {
   listTasks: (sessionId: string) => Promise<TaskList>
   guideTask: (sessionId: string, taskId: string, message: string, interrupt: boolean) => Promise<Guidance>
   taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition) => Promise<TranscriptPage>
-  listQueue: (sessionId: string) => Promise<QueueItem[]>
-  /** The owner's queue of a session with `queue/lanes`. */
+  /** The session's queue. */
   ownerQueue: (sessionId: string) => Promise<OwnerQueue>
   /** Changes the owner's queue as listed at `revision`. */
   changeOwnerQueue: (sessionId: string, revision: number, change: OwnerQueueChange) => Promise<QueueMutation>
@@ -164,7 +154,6 @@ export interface AcpChannel {
   changeDiff: (sessionId: string, messageId: string, path: string) => Promise<ChangeDiff>
   mcpResources: (sessionId: string) => Promise<McpResources>
   mcpRead: (sessionId: string, server: string, uri: string) => Promise<McpRead>
-  changeQueue: (sessionId: string, change: QueueChange) => Promise<unknown>
   favoriteModel: (modelId: string, favorite: boolean) => Promise<ModelCatalog | null>
   rewind: (sessionId: string, messageId: string) => Promise<ContentBlock[]>
   retry: (sessionId: string) => Promise<unknown>
@@ -319,14 +308,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       if (parsed.success) events.boundary?.(parsed.data)
     })
     .onNotification(QUEUE_CHANGED, identity, ({ params }) => {
-      const owner = ownerQueueChangedSchema.safeParse(params)
-      if (owner.success) {
-        const { sessionId, ...queue } = owner.data
-        events.ownerQueue?.(sessionId, queue)
-        return
-      }
-      const parsed = queueChangedSchema.safeParse(params)
-      if (parsed.success) events.queueChanged?.(parsed.data.sessionId, parsed.data.items)
+      const parsed = ownerQueueChangedSchema.safeParse(params)
+      if (!parsed.success) return
+      const { sessionId, ...queue } = parsed.data
+      events.ownerQueue?.(sessionId, queue)
     })
     .onNotification("_caudra/session/rewound", identity, ({ params }) => {
       const parsed = rewoundSchema.safeParse(params)
@@ -369,8 +354,6 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       taskGuideResultSchema.parse(await agent.request("_caudra/task/guide", { sessionId, taskId, message, interrupt })),
     taskTranscript: async (sessionId, taskId, cursor) =>
       taskTranscriptResultSchema.parse(await agent.request("_caudra/task/transcript", { sessionId, taskId, ...(cursor === "end" ? { from: "end" } : { cursor }) })),
-    listQueue: async (sessionId) =>
-      queueSchema.parse(await agent.request(QUEUE_LIST, { sessionId })).items,
     ownerQueue: async (sessionId) => ownerQueueSchema.parse(await agent.request(QUEUE_LIST, { sessionId })),
     changeOwnerQueue: async (sessionId, expectedRevision, { kind, ...change }) =>
       queueMutationSchema.parse(await agent.request(`_caudra/queue/${kind}`, { sessionId, expectedRevision, ...change })),
@@ -388,8 +371,6 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     mcpResources: async (sessionId) => mcpResourcesSchema.parse(await agent.request(MCP_RESOURCES, { sessionId })),
     mcpRead: async (sessionId, server, uri) =>
       mcpReadSchema.parse(await agent.request(MCP_RESOURCE_READ, { sessionId, server, uri })),
-    changeQueue: (sessionId, { kind, ...change }) =>
-      agent.request(`_caudra/queue/${kind}`, { sessionId, ...change }),
     favoriteModel: async (modelId, favorite) =>
       readCatalog(await agent.request("_caudra/models/favorite", { modelId, favorite })),
     rewind: async (sessionId, messageId) =>

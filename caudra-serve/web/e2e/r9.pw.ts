@@ -137,8 +137,8 @@ test("sender echoes deduplicate normal and queued prompts across tabs", async ({
   try {
     await send(page, queued)
     for (const tab of [page, second]) {
-      await expect(tab.getByTestId("queued-prompt")).toHaveCount(1)
-      await expect(tab.getByTestId("queued-prompt")).toContainText(queued)
+      await expect(tab.getByTestId("owner-queued-prompt")).toHaveCount(1)
+      await expect(tab.getByTestId("owner-queued-prompt")).toContainText(queued)
     }
     expect(
       requests.filter((frame) => frame.method === "session/prompt").at(-1)?.params
@@ -150,7 +150,7 @@ test("sender echoes deduplicate normal and queued prompts across tabs", async ({
   for (const tab of [page, second]) {
     await expect(tab.getByText(QUEUE_REPLY, { exact: true })).toBeVisible()
     await idle(tab)
-    await expect(tab.getByTestId("queued-prompt")).toHaveCount(0)
+    await expect(tab.getByTestId("owner-queued-prompt")).toHaveCount(0)
     await once(tab, normal)
     await once(tab, queued)
   }

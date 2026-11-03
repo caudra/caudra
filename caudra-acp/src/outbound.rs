@@ -35,9 +35,8 @@ use crate::activity::{Activity, ActivitySink, session_state};
 use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{PAUSED, PAUSED_KIND, replay_changed, still_replaying, unknown_session};
 use crate::locked;
-use crate::prompt_queue::PromptQueue;
 use crate::structured::{OutputCache, OutputRequest};
-use crate::turn::{CancelSignal, OwedPrompt};
+use crate::turn::{CancelSignal, Turns};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
 const REPLAY_READ_ATTEMPTS: usize = 8;
@@ -130,20 +129,11 @@ pub(crate) struct Caller {
 #[derive(Default)]
 pub(crate) struct Pending {
     pub(crate) announced_run: Option<u64>,
-    pub(crate) prompt: Option<OwedPrompt>,
-    /// What runs once the owed prompt's turn ends.
-    pub(crate) queue: PromptQueue,
+    pub(crate) turns: Turns,
     pub(crate) asks: HashMap<i64, AskKind>,
     pub(crate) cancel_signal: CancelSignal,
     /// The agent's events stopped, so no turn will answer another prompt.
     pub(crate) agent_gone: bool,
-}
-
-impl Pending {
-    /// The `_meta` every update of the owed prompt's turn carries.
-    pub(crate) fn update_meta(&self) -> Option<Meta> {
-        self.prompt.as_ref().map(|owed| owed.identity.update_meta())
-    }
 }
 
 pub(crate) enum AskKind {

@@ -1,5 +1,6 @@
 {
-  "promptId": "then rename baz",
-  "index": 0,
-  "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3"
+  "id": 3,
+  "up": true,
+  "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+  "expectedRevision": 17
 }

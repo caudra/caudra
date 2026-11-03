@@ -30,7 +30,6 @@ use flume::{Receiver, WeakSender};
 use serde_json::json;
 use smol::Task;
 
-use crate::adopted::SharedTurns;
 use crate::errors::{control_error, invalid_request};
 use crate::locked;
 use crate::outbound::Outbound;
@@ -206,7 +205,6 @@ pub(crate) enum Owner {
         events: SessionEvents,
         resources: Box<SessionResources>,
         operations: Operations,
-        turns: SharedTurns,
         pump: Option<Task<()>>,
         fork: Option<ForkHandoff>,
     },
@@ -244,7 +242,6 @@ impl Owner {
             events,
             resources: Box::new(resources),
             operations: Operations::default(),
-            turns: SharedTurns::default(),
             pump: None,
             fork,
         }

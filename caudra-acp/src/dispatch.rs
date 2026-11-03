@@ -52,7 +52,7 @@ use crate::owner::{LiveReplay, Owner};
 use crate::policy::ConnectionPolicy;
 use crate::prompt_queue::{
     META_QUEUE, QUEUE_ADMISSION, QUEUE_DELIVERY, QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE,
-    adopted_listing,
+    queue_listing,
 };
 use crate::restore::{replay, replay_stored};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
@@ -615,20 +615,15 @@ impl Server {
         let events = self.events.clone();
         #[cfg(test)]
         let steps = self.params.start_steps.clone();
-        let listing = matches!(state.owner, Owner::Adopted { .. }).then(|| {
-            state
-                .owner
-                .command(|reply| SessionCommand::Queue(QueueRequest::List { reply }))
-        });
+        let listing = state
+            .owner
+            .command(|reply| SessionCommand::Queue(QueueRequest::List { reply }));
         state.owner.dispatch(async move {
-            let queue = match listing {
-                Some(listing) => listing
-                    .await
-                    .map(adopted_listing)
-                    .map(Some)
-                    .map_err(control_error),
-                None => Ok(None),
-            };
+            let queue = listing
+                .await
+                .map(queue_listing)
+                .map(Some)
+                .map_err(control_error);
             smol::unblock(move || {
                 let (queue, result) = match queue {
                     Err(error) => (None, Err(error)),
@@ -1320,8 +1315,11 @@ impl Server {
                 Answer::First { kind, replaced } => {
                     let by = match &state.owner {
                         Owner::Spawned { .. } => Answerer::User,
-                        Owner::Adopted { turns, .. } => Answerer::Controller {
-                            label: locked(turns).controller(from, &state.outbound).label,
+                        Owner::Adopted { .. } => Answerer::Controller {
+                            label: locked(&state.pending)
+                                .turns
+                                .controller(from, &state.outbound)
+                                .label,
                         },
                     };
                     return settle(state, kind, raw, replaced, by);
@@ -1534,10 +1532,10 @@ mod tests {
     use caudra_agent::permissions::PermissionAnswer;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::restart::{HeldNotice, InterruptedNotice};
+    use caudra_agent::session::SessionEvents;
     use caudra_agent::session::control::{
         ControlError, QueueEntrySnapshot, QueueLane, QueueListing, SessionRequest,
     };
-    use caudra_agent::session::{EnvelopeSender, SessionEvents};
     use caudra_agent::tools::PermissionScopes;
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{
@@ -1577,6 +1575,7 @@ mod tests {
         AskKind, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED, REQUEST_RESOLVED_METHOD, Rendering,
     };
     use crate::policy::{ABOVE_CAP, RemotePolicy};
+    use crate::prompt_queue::QUEUE_CHANGED;
     use crate::server::Hosting;
     use crate::session::{EventPump, LINK_OUTSIDE_TREE};
     use crate::test_support::{
@@ -1584,9 +1583,8 @@ mod tests {
         CountingGuard, FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING,
         MCP_FIELD, MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
         SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, USER_MESSAGE_CHUNK,
-        allow_once, caller, control_request, effort_model, history_items, mcp_form, no_server,
-        owed, owed_request, permission_manager, project_dir, selected_permission, settled,
-        state_dir,
+        allow_once, caller, control_request, effort_model, history_items, mcp_form, no_server, owe,
+        owed_request, permission_manager, project_dir, selected_permission, settled, state_dir,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO};
@@ -1603,7 +1601,9 @@ mod tests {
     const STEER_TEXT: &str = "rename baz too";
     const STEER_PROMPT_ID: &str = "steer-prompt";
     const TURN_RUN: u64 = 1;
+    const NEXT_RUN: u64 = 2;
     const FAR_RUN: u64 = 1000;
+    const END_TURN: &str = "end_turn";
     const MAX_TOKENS: &str = "max_tokens";
     const END_MARKER: &str = "end of events";
     const ANSWERED_ONCE: &str = "a prompt is answered exactly once";
@@ -2254,8 +2254,8 @@ mod tests {
         {
             let mut pending = locked(&test.session().pending);
             pending.announced_run = Some(TURN_RUN);
-            pending.prompt = Some(owed(PROMPT_ID));
         }
+        owe(&test.session().pending, PROMPT_ID);
         test.server.handle_message(request(
             SECOND_PROMPT_ID,
             SESSION_CANCEL_FENCED,
@@ -2270,11 +2270,7 @@ mod tests {
             stops_turn && named.is_some()
         );
         assert_eq!(
-            locked(&test.session().pending)
-                .prompt
-                .as_ref()
-                .unwrap()
-                .cancelled,
+            locked(&test.session().pending).turns.cancelled(),
             stops_turn
         );
         drop(running);
@@ -2306,13 +2302,30 @@ mod tests {
     }
 
     fn turn_event(event: AgentEvent) -> Envelope {
+        run_event(TURN_RUN, event)
+    }
+
+    fn run_event(run_id: u64, event: AgentEvent) -> Envelope {
         Envelope {
             event,
             task: None,
             subagent: None,
-            run_id: TURN_RUN,
+            run_id,
             workflow: None,
         }
+    }
+
+    /// The `_caudra/queue/changed` the client is sent next, as the lanes it
+    /// lists.
+    fn queue_changed(test: &TestServer) -> Vec<String> {
+        let changed = test.awaited_message();
+        assert_eq!(changed["method"], QUEUE_CHANGED);
+        changed["params"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["lane"].as_str().unwrap().to_owned())
+            .collect()
     }
 
     fn done(reason: DoneReason) -> AgentEvent {
@@ -2321,16 +2334,6 @@ mod tests {
             num_turns: 1,
             reason,
         }
-    }
-
-    /// The session's agent events come from the returned sender, and its
-    /// pump answers prompts the way a live session does.
-    fn pumped(test: &mut TestServer) -> EnvelopeSender {
-        let (event_tx, _, events) = SessionEvents::channel(Default::default());
-        let mut pump = test.session_mut().event_pump(no_server(), None);
-        pump.events = events;
-        pump.spawn();
-        event_tx
     }
 
     /// Replaces the stub agent's stop channel with one the test can read.
@@ -2353,15 +2356,15 @@ mod tests {
             Some(SESSION_CANCEL) => cancel(&sid),
             _ => cancelling,
         };
-        let events = pumped(&mut test);
+        let events = test.pumped();
         test.server.handle_message(prompt(PROMPT_ID, &sid));
-        inputs.next_prompt().expect("the agent took the prompt");
+        inputs.started_turn(&test, &events, TURN_RUN);
 
         test.server.handle_message(cancelling);
 
         assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
         events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
-        let answered = test.frames.recv().unwrap().message();
+        let answered = test.awaited_message();
         assert_eq!(answered["id"], PROMPT_ID);
         assert_eq!(answered["result"]["stopReason"], CANCELLED);
         assert_eq!(owed_request(&test.session().pending), None);
@@ -2370,7 +2373,7 @@ mod tests {
                 text: END_MARKER.into(),
             }))
             .unwrap();
-        let next = test.frames.recv().unwrap().message();
+        let next = test.awaited_message();
         assert_eq!(
             next["params"]["update"]["content"]["text"], END_MARKER,
             "{ANSWERED_ONCE}"
@@ -2407,20 +2410,23 @@ mod tests {
     }
 
     /// A prompt still queued for a busy agent is taken back, so it never runs
-    /// behind the client's back, and answered at once.
+    /// behind the client's back, and its removal answers it.
     #[test]
     fn a_cancel_before_the_agent_took_the_prompt_withdraws_and_answers_it() {
         let mut test = TestServer::with_session();
         let inputs = agent_inputs(&mut test);
         let sid = test.sid.clone();
+        let events = test.pumped();
+        inputs.announce_removals(events);
 
         test.server.handle_message(prompt(PROMPT_ID, &sid));
         test.server.handle_message(cancel(&sid));
 
-        let answered = test.next_message();
+        let answered = test.awaited_message();
         assert_eq!(answered["id"], PROMPT_ID);
         assert_eq!(answered["result"]["stopReason"], CANCELLED);
         assert!(answered["result"]["_meta"][META_NAMESPACE][META_PROMPT_ID].is_string());
+        assert!(queue_changed(&test).is_empty());
         assert_eq!(inputs.prompts(), 0, "the prompt never reaches the agent");
         assert_eq!(owed_request(&test.session().pending), None);
         assert!(test.frames.is_empty(), "{ANSWERED_ONCE}");
@@ -2449,17 +2455,8 @@ mod tests {
         ));
     }
 
-    fn taken_steer(inputs: &AgentQueue) -> (QueueItemId, String) {
-        let (id, input) = inputs
-            .next_steer()
-            .expect("one steer waits at the boundary");
-        (id, input.message)
-    }
-
     fn answers(test: &TestServer, count: usize) -> Vec<Value> {
-        (0..count)
-            .map(|_| test.frames.recv().unwrap().message())
-            .collect()
+        (0..count).map(|_| test.awaited_message()).collect()
     }
 
     /// The steer as its own client is shown it once a turn takes it up,
@@ -2483,20 +2480,23 @@ mod tests {
         let mut test = TestServer::with_session();
         let inputs = agent_inputs(&mut test);
         let sid = test.sid.clone();
-        let events = pumped(&mut test);
+        let events = test.pumped();
         test.server.handle_message(prompt(PROMPT_ID, &sid));
+        assert!(inputs.started_turn(&test, &events, TURN_RUN).is_empty());
 
         test.server.handle_message(steer(SECOND_PROMPT_ID, &sid));
 
-        assert!(test.frames.is_empty(), "a steer is answered with its turn");
-        assert_eq!(inputs.prompts(), 1, "a steer starts no turn of its own");
-        let (item, message) = taken_steer(&inputs);
-        assert_eq!(message, STEER_TEXT);
+        assert_eq!(queue_changed(&test), [DELIVERY_STEER]);
+        assert_eq!(inputs.prompts(), 0, "a steer starts no turn of its own");
+        let (item, input) = inputs
+            .next_steer()
+            .expect("one steer waits at the boundary");
+        assert_eq!(input.message, STEER_TEXT);
         events
             .send(turn_event(AgentEvent::QueueItemConsumed {
                 id: item,
-                message_id: None,
-                text: message,
+                message_id: input.message_id,
+                text: input.message,
                 images: Vec::new(),
             }))
             .unwrap();
@@ -2504,8 +2504,10 @@ mod tests {
             .send(turn_event(done(DoneReason::MaxTokens)))
             .unwrap();
 
-        let [echoed, prompted, steered] = answers(&test, 3).try_into().unwrap();
+        let [echoed, emptied, prompted, steered] = answers(&test, 4).try_into().unwrap();
         assert_steer_echo(&echoed);
+        assert_eq!(emptied["method"], QUEUE_CHANGED);
+        assert_eq!(emptied["params"]["items"], json!([]));
         assert_eq!(prompted["id"], PROMPT_ID);
         assert_eq!(steered["id"], SECOND_PROMPT_ID);
         for answer in [&prompted, &steered] {
@@ -2521,36 +2523,107 @@ mod tests {
         assert!(test.frames.is_empty(), "{ANSWERED_ONCE}");
     }
 
-    /// A steer the turn ended before taking starts the next turn, which owes
-    /// it the answer.
+    /// A steer the turn ended before taking waits in the queue, as the TUI's
+    /// does, and the next run takes it as a turn of its own, which owes it
+    /// the answer.
     #[test]
     fn a_steer_the_turn_never_took_starts_the_next_turn() {
         let mut test = TestServer::with_session();
         let inputs = agent_inputs(&mut test);
         let sid = test.sid.clone();
-        let events = pumped(&mut test);
+        let events = test.pumped();
         test.server.handle_message(prompt(PROMPT_ID, &sid));
+        inputs.started_turn(&test, &events, TURN_RUN);
         test.server.handle_message(steer(SECOND_PROMPT_ID, &sid));
-        assert_eq!(inputs.next_prompt().unwrap().message, PROMPT_TEXT);
+        assert_eq!(queue_changed(&test), [DELIVERY_STEER]);
 
         events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
 
         let [prompted] = answers(&test, 1).try_into().unwrap();
         assert_eq!(prompted["id"], PROMPT_ID);
-        assert_eq!(inputs.awaited_prompt().message, STEER_TEXT);
-        assert!(inputs.next_steer().is_none(), "the steer left the queue");
         assert_eq!(
             owed_request(&test.session().pending),
             Some(RequestId::Number(SECOND_PROMPT_ID))
         );
-        events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
-        let [echoed, steered] = answers(&test, 2).try_into().unwrap();
+        let [echoed, emptied] = inputs
+            .started_turn(&test, &events, NEXT_RUN)
+            .try_into()
+            .unwrap();
         assert_steer_echo(&echoed);
+        assert_eq!(emptied["method"], QUEUE_CHANGED);
+        assert!(inputs.next_steer().is_none(), "the steer left the queue");
+        events
+            .send(run_event(NEXT_RUN, done(DoneReason::EndTurn)))
+            .unwrap();
+        let steered = test.awaited_message();
         assert_eq!(steered["id"], SECOND_PROMPT_ID);
+        let steered = &steered["result"]["_meta"][META_NAMESPACE];
+        assert_eq!(steered[META_PROMPT_ID], STEER_PROMPT_ID);
+        assert!(steered.get(META_STEERED_INTO).is_none());
+    }
+
+    /// A second controller's steer racing the end of the turn is answered
+    /// once, whichever the session sees first: the turn never took it, so the
+    /// next run takes it as its own turn, as the TUI's would.
+    #[test]
+    fn a_steer_racing_the_end_of_the_turn_is_answered_once_by_the_next_turn() {
+        let mut test = TestServer::with_session();
+        let inputs = agent_inputs(&mut test);
+        let sid = test.sid.clone();
+        let events = test.pumped();
+        let (other, other_frames) = test.connect();
+        let joined = test.server.reach(other).unwrap().clone();
+        test.session().outbound.join(&joined);
+        test.server.handle_message(prompt(PROMPT_ID, &sid));
+        inputs.started_turn(&test, &events, TURN_RUN);
+
+        let ending = thread::spawn({
+            let events = events.clone();
+            move || events.send(turn_event(done(DoneReason::EndTurn))).unwrap()
+        });
+        Server::handle_message(&mut test.server, other, steer(SECOND_PROMPT_ID, &sid));
+        ending.join().unwrap();
+
+        let prompted = next_answer(&test.frames);
+        assert_eq!(prompted["id"], PROMPT_ID);
+        assert_eq!(prompted["result"]["stopReason"], END_TURN);
         assert_eq!(
-            steered["result"]["_meta"][META_NAMESPACE][META_PROMPT_ID],
-            STEER_PROMPT_ID
+            owed_request(&test.session().pending),
+            Some(RequestId::Number(SECOND_PROMPT_ID))
         );
+        inputs.start_turn(&events, NEXT_RUN);
+        events
+            .send(run_event(NEXT_RUN, done(DoneReason::EndTurn)))
+            .unwrap();
+        let steered = next_answer(&other_frames);
+        assert_eq!(steered["id"], SECOND_PROMPT_ID);
+        assert!(
+            steered["result"]["_meta"][META_NAMESPACE]
+                .get(META_STEERED_INTO)
+                .is_none()
+        );
+        assert_eq!(owed_request(&test.session().pending), None);
+        for frames in [&test.frames, &other_frames] {
+            assert!(
+                frames
+                    .drain()
+                    .all(|frame| frame.message().get("id").is_none()),
+                "{ANSWERED_ONCE}"
+            );
+        }
+    }
+
+    /// The next answer `frames` holds, past the notifications before it.
+    fn next_answer(frames: &Receiver<Frame>) -> Value {
+        loop {
+            let message = frames
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect("an answer within FRAME_TIMEOUT")
+                .message();
+            if message.get("id").is_some() {
+                return message;
+            }
+        }
     }
 
     #[test]
@@ -2735,7 +2808,7 @@ mod tests {
     fn a_prompt_the_agent_cannot_take_is_not_left_owed() {
         let mut test = TestServer::with_session();
         test.server.handle_message(prompt(PROMPT_ID, &test.sid));
-        assert_eq!(error_of(&test.next_message()).1, SESSION_ENDED);
+        assert_eq!(error_of(&test.awaited_message()).1, SESSION_ENDED);
         assert_eq!(owed_request(&test.session().pending), None);
     }
 
@@ -3526,7 +3599,7 @@ mod tests {
     fn closing_answers_the_owed_prompt_then_forgets_the_session() {
         let mut test = TestServer::with_session();
         let sid = test.sid.clone();
-        locked(&test.session().pending).prompt = Some(owed(PROMPT_ID));
+        owe(&test.session().pending, PROMPT_ID);
 
         test.server
             .handle_message(close(CLOSE_ID, SESSION_CLOSE, &sid));
@@ -3658,10 +3731,7 @@ mod tests {
         test.server.handle_message(prompt(PROMPT_ID, &test.sid));
 
         let pending = locked(&test.session().pending);
-        assert_eq!(
-            !pending.prompt.as_ref().unwrap().echo.updates.is_empty(),
-            beside
-        );
+        assert_eq!(!pending.turns.prompts[0].echo.updates.is_empty(), beside);
     }
 
     #[test]

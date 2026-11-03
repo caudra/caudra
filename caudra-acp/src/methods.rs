@@ -99,11 +99,6 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
         .chain(SESSION_CONTROLS)
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
-                "queue" | "queue/messageId" if state.owner.spawned().is_some() => {
-                    &[UnsupportedControl::Input]
-                }
-                // A native session's prompts wait in ACP's own queue, which has no lanes yet.
-                "queue/lanes" if state.owner.spawned().is_some() => return false,
                 "queue" | "queue/messageId" | "queue/lanes" => &[UnsupportedControl::Queue],
                 "session/fork" if matches!(state.owner, Owner::Adopted { fork: None, .. }) => {
                     return false;
@@ -111,9 +106,6 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
                 "session/fork" if state.owner.spawned().is_some() => &[],
                 "session/fork" => &[UnsupportedControl::Fork],
                 "session/rewind" => &[UnsupportedControl::Rewind],
-                "session/retry" if state.owner.spawned().is_some() => {
-                    &[UnsupportedControl::Rewind, UnsupportedControl::Input]
-                }
                 "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
                 "session/rename" => &[UnsupportedControl::Title],
                 "task/guide" => &[UnsupportedControl::TaskGuidance],
@@ -404,6 +396,7 @@ mod tests {
         for feature in [
             "queue",
             "queue/messageId",
+            "queue/lanes",
             "session/fork",
             "session/retry",
             "session/cancel",
@@ -413,7 +406,6 @@ mod tests {
             assert!(features.contains(&feature), "{feature}");
         }
         for feature in [
-            "queue/lanes",
             "goal",
             "autopilot",
             "session/revert",

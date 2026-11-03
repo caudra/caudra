@@ -5,8 +5,8 @@ import type { ZodType } from "zod"
 import { structuredEventNotificationSchema } from "../acp/structured"
 import {
   FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptEchoSchema,
-  promptMetaSchema, queueChangedSchema, queueEditSchema, queueListSchema, queueMoveSchema, queueRemoveSchema,
-  queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
+  promptMetaSchema, queueAdmissionSchema, queueChangedSchema, queueDeliverySchema, queueEditSchema, queueListSchema,
+  queueMoveSchema, queueMutationSchema, queueRemoveSchema, queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
   sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionMatchSchema, sessionPageSchema,
   sessionPlacementSchema, taskGuideResultSchema, taskGuideSchema, taskListResultSchema, taskListSchema,
   taskTranscriptResultSchema, taskTranscriptSavedSchema, taskTranscriptSchema,
@@ -19,10 +19,13 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/models-list.json": favoriteCatalogSchema,
   "acp/prompt-echo.json": promptEchoSchema,
   "acp/prompt-queued.json": queuedPromptSchema,
+  "acp/queue-admission.json": queueAdmissionSchema,
   "acp/queue-changed.json": queueChangedSchema,
+  "acp/queue-delivery.json": queueDeliverySchema,
   "acp/queue-edit.json": queueEditSchema,
   "acp/queue-list.json": queueListSchema,
   "acp/queue-move.json": queueMoveSchema,
+  "acp/queue-mutation.json": queueMutationSchema,
   "acp/queue-remove.json": queueRemoveSchema,
   "acp/session-fork.json": forkBeforeSchema,
   "acp/session-list-request.json": sessionListRequestSchema,
@@ -62,7 +65,8 @@ describe("Rust session payload contract", () => {
     const model = { id: "a/b", name: "b", provider: "a", contextWindow: 1, efforts: [], fast: false }
     expect(favoriteCatalogSchema.safeParse({ defaultModel: "a/b", models: [{ ...model, favorite: false }] }).success).toBe(false)
     expect(promptMetaSchema.safeParse({ caudra: { delivery: "later" } }).success).toBe(false)
-    expect(queueMoveSchema.safeParse({ sessionId: "s", promptId: "p", index: -1 }).success).toBe(false)
+    expect(queueMoveSchema.safeParse({ sessionId: "s", expectedRevision: 1, id: -1, up: true }).success).toBe(false)
+    expect(queueRemoveSchema.safeParse({ sessionId: "s", promptId: "p" }).success).toBe(false)
     expect(sessionChangeSchema.safeParse({ colour: "red" }).success).toBe(false)
     expect(sessionListRequestSchema.safeParse({ _meta: { caudra: { archived: "yes" } } }).success).toBe(false)
     expect(taskGuideResultSchema.safeParse({ taskId: "t", state: "running", guidance: "later" }).success).toBe(false)

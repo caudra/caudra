@@ -37,7 +37,6 @@ import {
 } from "@/composer/draft"
 import { OwnerQueue } from "@/composer/owner-queue"
 import { Pickers } from "@/composer/pickers"
-import { PromptQueue } from "@/composer/queue"
 import { ForkWarning } from "@/sessions/fork-button"
 import {
   commandSuggestions,
@@ -421,7 +420,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   return (
     <div ref={root} className="composer" data-testid="composer">
       <ForkWarning sessionId={session.id} />
-      {lanes ? <OwnerQueue sessionId={session.id} /> : <PromptQueue sessionId={session.id} />}
+      <OwnerQueue sessionId={session.id} />
       {trigger && (
         <div className="composer-popup">
           <div className="flex items-center justify-between px-3 py-2 text-xs text-muted-foreground">

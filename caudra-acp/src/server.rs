@@ -1469,7 +1469,7 @@ mod tests {
         AVAILABLE_COMMANDS_UPDATE, CANCELLED, Connected, CountingGuard, DISCOVERED_SPEC,
         FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
         SECOND_PROMPT_ID, SELECTED_SPEC, StopsInto, TestAccounts, TestServer, caller,
-        history_items, logged, owed, permission_manager, project_dir, settled, state_dir,
+        history_items, logged, owe, permission_manager, project_dir, settled, state_dir,
         test_params,
     };
     use crate::transport::FELL_BEHIND;
@@ -1858,7 +1858,7 @@ mod tests {
             hang_up(&mut test, page);
         }
         if busy {
-            locked(&test.session().pending).prompt = Some(owed(PROMPT_ID));
+            owe(&test.session().pending, PROMPT_ID);
         }
         hang_up(&mut test, ConnectionId::TEST);
 
@@ -2125,7 +2125,7 @@ mod tests {
         let idle = test.add_session();
         let busy = match busy {
             Busy::Turn => {
-                locked(&test.session().pending).prompt = Some(owed(PROMPT_ID));
+                owe(&test.session().pending, PROMPT_ID);
                 test.sid.clone()
             }
             Busy::Ask => test.sid.clone(),
@@ -2163,7 +2163,7 @@ mod tests {
     fn the_host_says_what_each_session_asked_about_is_doing() {
         let mut test = TestServer::with_session();
         let idle = test.add_session();
-        locked(&test.session().pending).prompt = Some(owed(PROMPT_ID));
+        owe(&test.session().pending, PROMPT_ID);
         let stopping = SessionId::from(CaudraId::generate().to_string());
         let slot = SessionSlot::Stopping {
             cwd: None,
@@ -2788,7 +2788,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let second = test.add_session();
         for (sid, prompt_id) in [(test.sid.clone(), PROMPT_ID), (second, SECOND_PROMPT_ID)] {
-            locked(&test.active(&sid).pending).prompt = Some(owed(prompt_id));
+            owe(&test.active(&sid).pending, prompt_id);
         }
 
         let failures = smol::block_on(test.server.close_all());

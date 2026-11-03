@@ -325,9 +325,11 @@ fn ask_owner(state: &SessionState, caller: Caller, ask: Ask) {
             .reply(caller, Err(invalid_params(RETAINED_THREAD)));
     }
     let controller = match &state.owner {
-        Owner::Adopted { turns, .. } => {
-            Some(locked(turns).controller(caller.connection, &state.outbound))
-        }
+        Owner::Adopted { .. } => Some(
+            locked(&state.pending)
+                .turns
+                .controller(caller.connection, &state.outbound),
+        ),
         Owner::Spawned { .. } => None,
     };
     let starting = state.owner.command(|reply| {

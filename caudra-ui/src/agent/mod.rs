@@ -23,8 +23,8 @@ use caudra_agent::restart::{self, DanglingCall, RestoredWork};
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlCapabilities, ControlError, QueueControl,
-    RunControl, RunController, SessionControl, SessionController, SessionRequest, TaskControl,
-    TaskFuture, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
+    QueueRemoval, RunControl, RunController, SessionControl, SessionController, SessionRequest,
+    TaskControl, TaskFuture, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
 };
 use caudra_agent::session::turn::RemoteRefresh;
 use caudra_agent::session::{RunCancels, SessionReadResources, SessionResourceSlot};
@@ -32,8 +32,8 @@ use caudra_agent::tools::{PathLocks, ToolContext, ToolRegistry};
 use caudra_agent::types::TodoItem;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentMode, CancelMap, CancelToken, EventSender, HistorySnapshot, McpCommand,
-    McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox, SharedHistory,
+    AgentConfig, AgentEvent, AgentMode, CancelMap, CancelToken, EventSender, HistorySnapshot,
+    McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox, SharedHistory,
     SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_automation::event::SessionView;
@@ -855,6 +855,19 @@ fn spawn_agent_internal(
         WorkflowSlot::Fresh(_) => answer_channel(),
     };
     let (queue_tx, queue_rx) = shared_queue::queue();
+    queue_tx.announce_removals({
+        let removals = agent_tx.downgrade();
+        Arc::new(move |removal: QueueRemoval| {
+            if let Some(sender) = removals.upgrade() {
+                EventSender::new(sender, crate::app::RESTORE_RUN_ID).try_send(
+                    AgentEvent::QueueItemRemoved {
+                        id: removal.id,
+                        message_id: removal.message_id,
+                    },
+                );
+            }
+        })
+    });
     events.track_queue(queue_tx.revision());
     let queue_rx = Arc::new(queue_rx);
     // Keep the incoming items visible if restore validation fails. A valid

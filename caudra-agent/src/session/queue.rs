@@ -18,7 +18,7 @@ use tracing::warn;
 
 use crate::session::control::{
     Controller, PendingPrompt, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem, QueueLane,
-    QueuedMessage,
+    QueueRemoval, QueuedMessage,
 };
 use crate::{
     AgentInput, AgentMode, EditableQueue, EditableQueueReceiver, ExtractedCommand, ImageSource,
@@ -33,6 +33,19 @@ const PAUSED_BY_CONTROLLER: u8 = 2;
 /// Whether the host holds every dispatch for a while, such as during a
 /// sandbox transfer, whatever the session's own guard says.
 pub type DispatchHold = fn() -> bool;
+
+/// Tells the session's hosts of an item that left the queue without a run
+/// taking it, so a host that owes its sender an answer gives one.
+pub type RemovalAnnouncer = Arc<dyn Fn(QueueRemoval) + Send + Sync>;
+
+type RemovalSlot = Arc<Mutex<Option<RemovalAnnouncer>>>;
+
+fn announce(slot: &RemovalSlot, removal: QueueRemoval) {
+    let announcer = lock(slot).clone();
+    if let Some(announcer) = announcer {
+        announcer(removal);
+    }
+}
 
 #[derive(PartialEq, Eq)]
 enum MovementLane {
@@ -165,6 +178,7 @@ pub struct QueueSender {
     processing: Arc<AtomicBool>,
     adoption: AdoptionSlot,
     run_finished: Receiver<()>,
+    removals: RemovalSlot,
 }
 
 pub struct QueueReceiver {
@@ -183,6 +197,7 @@ pub struct QueueReceiver {
     /// `processing`, so readiness the owner asserts on seeing it is refused.
     /// Finishing the run wakes the owner to assert it again.
     run_finished: Sender<()>,
+    removals: RemovalSlot,
 }
 
 type SharedDispatchGuard = Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>;
@@ -213,6 +228,7 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
     let next_ready = Arc::new(AtomicBool::new(true));
     let adoption = AdoptionSlot::default();
     let (run_finished_tx, run_finished_rx) = flume::bounded(1);
+    let removals = RemovalSlot::default();
     (
         QueueSender {
             dispatch_guard: dispatch_guard.clone(),
@@ -226,6 +242,7 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
             processing: Arc::clone(&processing),
             adoption: Arc::clone(&adoption),
             run_finished: run_finished_rx,
+            removals: Arc::clone(&removals),
         },
         QueueReceiver {
             dispatch_guard,
@@ -240,6 +257,7 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
             processing,
             adoption,
             run_finished: run_finished_tx,
+            removals,
         },
     )
 }
@@ -336,7 +354,7 @@ impl QueueControl for QueueSender {
             }
         ) {
             let run_id = entry.run_id();
-            self.queue.retain_mut_and_push(entry, |item| {
+            self.queue.retain_mut_and_push(entry, |_, item| {
                 if item.run_id() < run_id {
                     item.set_run_id(run_id);
                 }
@@ -465,8 +483,13 @@ impl QueueControl for QueueSender {
         let active = self.active.load(Ordering::Acquire)
             && self.active_run_id.load(Ordering::Relaxed) == cancelled_run_id;
         replacement.set_run_id(run_id);
-        let id = self.queue.retain_mut_and_push(replacement, |item| {
+        let mut superseded = Vec::new();
+        let id = self.queue.retain_mut_and_push(replacement, |id, item| {
             if item.admission() == PromptAdmission::Interrupt {
+                superseded.push(QueueRemoval {
+                    id,
+                    message_id: item.message_id(),
+                });
                 return false;
             }
             if matches!(
@@ -482,6 +505,9 @@ impl QueueControl for QueueSender {
             item.set_run_id(run_id);
             true
         });
+        superseded
+            .into_iter()
+            .for_each(|removal| self.announce_removal(removal));
         (id, active)
     }
 
@@ -497,13 +523,22 @@ impl QueueControl for QueueSender {
         {
             return Err(Box::new(replacement));
         }
-        Ok(self.queue.retain_mut_and_push(replacement, |item| {
+        let mut superseded = Vec::new();
+        let id = self.queue.retain_mut_and_push(replacement, |id, item| {
             if item.admission() == PromptAdmission::Interrupt {
+                superseded.push(QueueRemoval {
+                    id,
+                    message_id: item.message_id(),
+                });
                 return false;
             }
             item.set_run_id(run_id);
             true
-        }))
+        });
+        superseded
+            .into_iter()
+            .for_each(|removal| self.announce_removal(removal));
+        Ok(id)
     }
 
     fn resume(&self) {
@@ -628,6 +663,30 @@ impl QueueSender {
 
     pub fn revision(&self) -> QueueRevision {
         self.queue.revision()
+    }
+
+    pub fn announce_removals(&self, announcer: RemovalAnnouncer) {
+        *lock(&self.removals) = Some(announcer);
+    }
+
+    pub fn announce_removal(&self, removal: QueueRemoval) {
+        announce(&self.removals, removal);
+    }
+
+    /// Drops at once, announcing each, what a claim would drop for waiting
+    /// under a run older than `min_run_id`.
+    pub fn drop_below(&self, min_run_id: u64) {
+        let stale = self
+            .queue
+            .entries(|id, item, _| (item.run_id() < min_run_id).then_some(id));
+        for id in stale.into_iter().flatten() {
+            if let Some(item) = self.queue.remove(id) {
+                self.announce_removal(QueueRemoval {
+                    id,
+                    message_id: item.message_id(),
+                });
+            }
+        }
     }
 
     pub fn controller_paused(&self) -> bool {
@@ -818,10 +877,18 @@ impl QueueReceiver {
                 self.processing.store(false, Ordering::Release);
                 return claimed;
             }
-            let claimed = claimed
+            let (claimed, dropped): (Vec<_>, Vec<_>) = claimed
                 .into_iter()
-                .filter(|(_, item)| item.run_id() >= min_run_id)
-                .collect::<Vec<_>>();
+                .partition(|(_, item)| item.run_id() >= min_run_id);
+            for (id, item) in dropped {
+                announce(
+                    &self.removals,
+                    QueueRemoval {
+                        id,
+                        message_id: item.message_id(),
+                    },
+                );
+            }
             if claimed.is_empty() {
                 continue;
             }

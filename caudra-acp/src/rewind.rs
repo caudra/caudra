@@ -2,22 +2,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{ContentBlock, Error as AcpError, Meta, SessionId};
-use caudra_agent::AgentInput;
 use caudra_agent::headless::RewindError;
+use caudra_agent::session::control::{
+    ControlError, ControlReply, QueuePrompt, QueueRequest, SessionCommand,
+};
 use caudra_agent::session_fork::BeforePrompt;
+use caudra_agent::{AgentInput, PromptAdmission};
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::dispatch::ext_response;
-use crate::errors::{internal, invalid_params, invalid_request, parse_params, session_ended};
+use crate::errors::{
+    control_error, internal, invalid_params, invalid_request, parse_params, session_ended,
+};
 use crate::locked;
 use crate::outbound::{Caller, Outbound, PendingState};
 use crate::server::Server;
-use crate::session::{PumpSource, SessionState, Submission, TurnOutput, mentions_in};
+use crate::session::{PumpSource, SessionState, Submission, mentions_in};
 use crate::translate::{prompt_blocks, prompt_echo, user_blocks};
-use crate::turn::{Echo, OwedPrompt, PromptDirective, TurnEnd};
+use crate::turn::{Echo, Prompt, PromptDirective};
 
 /// Takes a running session back to before one of its prompts, as the TUI's
 /// rewind does.
@@ -152,7 +157,7 @@ impl SessionState {
         meta: Option<&Meta>,
     ) -> Result<(), AcpError> {
         let directive = PromptDirective::of(meta)?;
-        let rerun = match edited {
+        let mut rerun = match edited {
             None => Rerun::Same(Box::new(self.input(
                 String::new(),
                 Vec::new(),
@@ -167,15 +172,19 @@ impl SessionState {
         if pending.agent_gone {
             return Err(session_ended());
         }
-        if pending.prompt.is_some() || !pending.asks.is_empty() {
+        if pending.turns.busy() || !pending.asks.is_empty() {
             return Err(invalid_request(RETRY_BUSY));
         }
         self.outbound
             .turn_started(&self.id(), &caller, &directive.identity.id);
-        pending.prompt = Some(OwedPrompt::new(
+        let controller = pending.turns.controller(caller.connection, &self.outbound);
+        pending.turns.wait_for_rewind(Prompt::new(
+            rerun.message_id(),
             caller.clone(),
-            directive.identity,
+            directive,
+            controller,
             Echo::default(),
+            false,
         ));
         drop(pending);
         let retry = Retry {
@@ -201,6 +210,14 @@ enum Rerun {
     Edited(Box<AgentInput>),
 }
 
+impl Rerun {
+    /// The id the rerun prompt is stored under.
+    fn message_id(&mut self) -> CaudraId {
+        let (Self::Same(input) | Self::Edited(input)) = self;
+        *input.message_id.get_or_insert_with(CaudraId::generate)
+    }
+}
+
 /// What a retry holds while the agent rewinds.
 struct Retry {
     caller: Caller,
@@ -221,15 +238,15 @@ impl Retry {
         rewinding: impl Future<Output = Result<BeforePrompt, AcpError>>,
         rerun: Rerun,
     ) {
-        let turn = TurnOutput {
-            outbound: &self.outbound,
-            sid: &self.sid,
-            pending: &self.pending,
-            source: &self.source,
-        };
         let before = match rewinding.await {
             Ok(before) => before,
-            Err(error) => return turn.answer_owed(&self.caller, TurnEnd::Failed(error)),
+            Err(error) => {
+                return locked(&self.pending).turns.end_retry(
+                    |retry| *retry == self.caller,
+                    &self.outbound,
+                    &Err(error),
+                );
+            }
         };
         let rewound = RewindTarget {
             session_id: self.sid.clone(),
@@ -263,7 +280,50 @@ impl Retry {
             updates,
             skips: None,
         };
-        turn.start_owed(&self.caller, input, echo);
+        let Some((group, controller)) = locked(&self.pending).turns.rewound(&self.caller, echo)
+        else {
+            return;
+        };
+        let admitting = match &self.source {
+            PumpSource::Spawned { queue, .. } => {
+                let queued = queue.submit(input, PromptAdmission::Queue, Some(controller));
+                let mut pending = locked(&self.pending);
+                match queued {
+                    Ok(item) => {
+                        pending.turns.queued(group, item);
+                    }
+                    Err(error) => {
+                        let error = control_error(error);
+                        self.outbound.turn_ended(&Err(error.clone()));
+                        pending.turns.refuse(group, error, &self.outbound);
+                    }
+                }
+                return;
+            }
+            PumpSource::Adopted { control, .. } => {
+                let (reply, response) = ControlReply::channel();
+                let sent = control.request(
+                    SessionCommand::Queue(QueueRequest::Submit {
+                        prompt: QueuePrompt::Prepared(Box::new(input)),
+                        admission: PromptAdmission::Queue,
+                        controller: Some(controller),
+                        reply,
+                    })
+                    .into(),
+                );
+                async move {
+                    sent?;
+                    response
+                        .recv_async()
+                        .await
+                        .unwrap_or(Err(ControlError::Closed))
+                }
+            }
+        };
+        let outcome = admitting.await.map_err(control_error);
+        locked(&self.pending)
+            .turns
+            .receipt(group, outcome, &self.outbound);
     }
 }
 

@@ -169,12 +169,20 @@ impl SessionQueue {
             .map_or(0, |index| index + 1)
     }
 
+    /// Calls off everything queued behind the running run, and drops it now.
+    pub fn call_off(&self) {
+        self.generations.call_off();
+        self.sender.drop_below(self.generations.current());
+    }
+
     pub fn remove(&self, id: QueueItemId) -> Option<QueueRemoval> {
         if let Some(item) = self.sender.remove_id(id) {
-            return Some(QueueRemoval {
+            let removal = QueueRemoval {
                 id,
                 message_id: item.message_id(),
-            });
+            };
+            self.sender.announce_removal(removal.clone());
+            return Some(removal);
         }
         let mut held = lock(&self.held);
         let index = held.iter().position(|held| held.id == id)?;
@@ -202,7 +210,7 @@ impl SessionQueue {
             })
             .into_iter()
             .flatten()
-            .filter(|id| self.sender.remove_id(*id).is_some())
+            .filter(|id| self.remove(*id).is_some())
             .count()
     }
 
@@ -316,5 +324,101 @@ impl SessionQueue {
         } else {
             QueueDelivery::Separate
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use super::*;
+    use crate::session::queue::{QueueReceiver, queue};
+
+    const CONTENDERS: usize = 2;
+
+    fn input() -> AgentInput {
+        AgentInput {
+            message: String::new(),
+            message_id: Some(CaudraId::generate()),
+            mode: AgentMode::Build,
+            plan: None,
+            images: Vec::new(),
+            documents: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking: Default::default(),
+            fast: false,
+            prompt: None,
+            resume: false,
+        }
+    }
+
+    /// A queue that records every removal it announces.
+    fn announcing() -> (SessionQueue, QueueReceiver, Arc<Mutex<Vec<QueueItemId>>>) {
+        let (sender, receiver) = queue();
+        let announced = Arc::<Mutex<Vec<QueueItemId>>>::default();
+        sender.announce_removals({
+            let announced = Arc::clone(&announced);
+            Arc::new(move |removal: QueueRemoval| lock(&announced).push(removal.id))
+        });
+        let queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
+        (queue, receiver, announced)
+    }
+
+    fn claimed_ids(receiver: &QueueReceiver) -> Vec<QueueItemId> {
+        receiver
+            .claim_idle(0)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    #[test]
+    fn a_cancel_announces_what_waited_behind_the_run_and_keeps_what_came_after() {
+        let (queue, receiver, announced) = announcing();
+        queue.generations().run_started();
+        let behind = queue.prompt(input()).unwrap();
+        let compact = queue.compact(None, None).unwrap();
+
+        queue.call_off();
+        let after = queue.prompt(input()).unwrap();
+
+        assert_eq!(*lock(&announced), [behind, compact]);
+        assert_eq!(claimed_ids(&receiver), [after]);
+    }
+
+    #[test]
+    fn a_removal_racing_a_claim_leaves_the_item_to_exactly_one() {
+        let (queue, receiver, announced) = announcing();
+        let id = queue.prompt(input()).unwrap();
+        let start = Barrier::new(CONTENDERS);
+
+        let (removed, claimed) = thread::scope(|scope| {
+            let remover = scope.spawn(|| {
+                start.wait();
+                queue.remove(id).is_some()
+            });
+            start.wait();
+            let claimed = claimed_ids(&receiver);
+            (remover.join().unwrap(), claimed)
+        });
+
+        assert_ne!(removed, claimed == [id]);
+        assert_eq!(*lock(&announced) == [id], removed);
+    }
+
+    #[test]
+    fn a_second_interrupt_announces_the_first_and_runs_ahead_of_the_queue() {
+        let (queue, receiver, announced) = announcing();
+        let queued = queue.prompt(input()).unwrap();
+        let first = queue.interrupt(input(), None).unwrap();
+
+        let second = queue.interrupt(input(), None).unwrap();
+
+        assert_eq!(*lock(&announced), [first]);
+        assert_eq!(claimed_ids(&receiver), [second]);
+        assert_eq!(claimed_ids(&receiver), [queued]);
     }
 }

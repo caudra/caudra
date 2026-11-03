@@ -265,8 +265,6 @@ class ScriptedAgent {
         return { sessionId: `s${++this.opened}` }
       case "session/load":
         return { configOptions: this.loadedOptions, _meta: this.loadedMeta }
-      case "_caudra/queue/list":
-        return { items: [] }
       case SESSION_CLOSE:
         return {}
       case "session/list": {
@@ -726,7 +724,7 @@ test("a dropped socket backs off, reconnects, and loads the session again", asyn
 
   expect(retries).toEqual([RETRY_FIRST_MS])
   expect(store.getState().chatConnection).toBe("open")
-  expect(agent.methods()).toEqual(["initialize", "session/new", "initialize", "session/load", "_caudra/queue/list"])
+  expect(agent.methods()).toEqual(["initialize", "session/new", "initialize", "session/load"])
 })
 
 test("a session whose load closed the socket as too big shows why and loads again only once opened again", async () => {
@@ -1419,7 +1417,7 @@ test("opening a held session again loads it, and it takes prompts once its holde
   store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
   await until(() => heldSession(store).readiness === "ready")
 
-  expect(agent.methods()).toEqual(["initialize", "session/load", "session/load", "_caudra/queue/list"])
+  expect(agent.methods()).toEqual(["initialize", "session/load", "session/load"])
   expect(agent.loads().length).toBe(2)
   expect(heldSession(store).blockedBy).toBeNull()
   expect(heldTranscript(store)).toEqual([
@@ -1462,7 +1460,7 @@ test("taking over a held session asks its terminal to let go as asked, then load
 
   expect(asked).toEqual([["POST", { when: "now" }]])
   expect(agent.loads().length).toBe(2)
-  expect(agent.methods()).toEqual(["initialize", "session/load", "session/load", "_caudra/queue/list"])
+  expect(agent.methods()).toEqual(["initialize", "session/load", "session/load"])
   expect(heldSession(store).blockedBy).toBeNull()
   expect(heldTranscript(store)).toEqual([
     ["user", SAID],

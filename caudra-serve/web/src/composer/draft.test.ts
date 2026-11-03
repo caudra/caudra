@@ -36,8 +36,6 @@ import {
   PDF_FEATURE,
   RETRY_FEATURE,
   messageId,
-  queueSchema,
-  changeQueue,
   serverFeatures
 } from "@/acp/composer"
 import {
@@ -231,27 +229,6 @@ test("PDF gates and size limits refuse before reading file bytes", async () => {
       agentCapabilities: { _meta: { caudra: { features: [RETRY_FEATURE, PDF_FEATURE] } } }
     })
   ).toEqual([RETRY_FEATURE, PDF_FEATURE])
-})
-
-test("queue validation keeps resource metadata and move preserves prompt identity", () => {
-  const prompt = [
-    {
-      type: "image" as const,
-      data: "",
-      mimeType: "image/png",
-      _meta: { caudra: { media: { sha256: "hash" } } }
-    }
-  ]
-  const items = queueSchema.parse({
-    items: [
-      { promptId: "one", messageId: "message", prompt },
-      { promptId: "two", prompt: [{ type: "text", text: TEXT }] }
-    ]
-  }).items
-  const moved = changeQueue(items, { kind: "move", promptId: "one", index: 1 })
-  expect(moved.map((item) => item.promptId)).toEqual(["two", "one"])
-  expect(moved[1]).toEqual(items[0])
-  expect(moved[1].prompt).toEqual(prompt)
 })
 
 test("message ids use the server's base58 encoding of sixteen bytes", () => {

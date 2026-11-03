@@ -5,7 +5,7 @@ import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/a
 import { interrupted, interruptionOpen, omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
-import { messageId, RETRY_FEATURE, NEWER_SERVER, type QueueChange } from "@/acp/composer"
+import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { answeredText, CANCEL_FEATURE, controllerOf, QUEUE_LANES_FEATURE, questionReply, type QueuedDelivery } from "@/acp/controls"
 import { draftFromBlocks } from "@/composer/draft"
 import { rewoundSession } from "@/composer/rewind"
@@ -141,7 +141,6 @@ export interface ChatState {
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   queuePrompt: (sessionId: string, content: ContentBlock[], delivery?: QueuedDelivery) => boolean
   refreshQueue: (sessionId: string) => Promise<void>
-  changeServerQueue: (sessionId: string, change: QueueChange) => Promise<void>
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
   retryPrompt: (sessionId: string) => Promise<void>
@@ -496,7 +495,6 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       const scoped = (requestId: RequestId): RequestId =>
         node === SELF_NODE ? requestId : `${instanceKey(node, instance)}:${String(requestId)}`
       return {
-        queueChanged: (sessionId, items) => get().receiveQueue(sessionId, items),
         features: (features) => (node === SELF_NODE ? set({ serverFeatures: features }) : changeNodeChat(target, { features })),
         rewound: (sessionId, messageId) => {
           flush()
@@ -1087,24 +1085,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       refreshQueue: async (sessionId) => {
         const through = channelOf(sessionId)
-        const previous = get().queuedPrompts[sessionId]
-        if (!through) return
+        if (!through || !supports(sessionId, QUEUE_LANES_FEATURE)) return
         try {
-          if (supports(sessionId, QUEUE_LANES_FEATURE)) {
-            const queue = await through.ownerQueue(sessionId)
-            if (live(through)) get().receiveOwnerQueue(sessionId, queue)
-            return
-          }
-          const items = await through.listQueue(sessionId)
-          if (live(through) && get().queuedPrompts[sessionId] === previous) get().receiveQueue(sessionId, items)
+          const queue = await through.ownerQueue(sessionId)
+          if (live(through)) get().receiveOwnerQueue(sessionId, queue)
         } catch (error) {
           if (live(through)) set({ chatError: shown(error) })
         }
-      },
-      changeServerQueue: async (sessionId, change) => {
-        const through = channelOf(sessionId)
-        if (!through || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
-        await through.changeQueue(sessionId, change)
       },
       favoriteModel: async (modelId, favorite, node = SELF_NODE, instance) => {
         const target = selectTarget(get(), node, { instance })

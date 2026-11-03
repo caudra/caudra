@@ -4,7 +4,6 @@ import { toast } from "sonner"
 import { z } from "zod"
 
 import type { ModelCatalog } from "@/composer/catalog"
-import { changeQueue, type QueueItem, type QueueChange } from "@/acp/composer"
 import { COMPACT_FEATURE, COMPACT_PROMPT, QUEUE_LANES_FEATURE } from "@/acp/controls"
 import {
   EMPTY_DRAFT,
@@ -53,12 +52,10 @@ const savedSchema = z
   )
   .refine((value) => Object.keys(value).length <= DRAFT_SESSION_LIMIT)
 type SavedDrafts = z.infer<typeof savedSchema>
-export type QueuedPrompt = QueueItem
 
 export interface ComposerState {
   drafts: Record<string, Draft>
   promptHistory: Record<string, string[]>
-  queuedPrompts: Record<string, QueuedPrompt[]>
   serverFeatures: string[]
   commands: Record<string, AvailableCommand[]>
   modelCatalog: ModelCatalog | null
@@ -68,8 +65,6 @@ export interface ComposerState {
   setDraft: (sessionId: string, draft: Draft) => void
   addContext: (sessionId: string, context: Context) => boolean
   submitDraft: (sessionId: string, draft: Draft, delivery: Delivery) => boolean
-  receiveQueue: (sessionId: string, items: QueueItem[]) => void
-  mutateQueue: (sessionId: string, change: QueueChange) => Promise<void>
   setDelivery: (delivery: Delivery) => void
 }
 
@@ -144,7 +139,6 @@ export function createComposerSlice(
         ])
       ),
       promptHistory: Object.fromEntries(Object.entries(saved).map(([id, entry]) => [id, entry.history])),
-      queuedPrompts: {},
       serverFeatures: [],
       commands: {},
       modelCatalog: null,
@@ -203,20 +197,6 @@ export function createComposerSlice(
         })
         get().setDraft(sessionId, EMPTY_DRAFT)
         return true
-      },
-      receiveQueue: (sessionId, items) =>
-        set({ queuedPrompts: { ...get().queuedPrompts, [sessionId]: items } }),
-      mutateQueue: async (sessionId, change) => {
-        const previous = get().queuedPrompts[sessionId] ?? []
-        const optimistic = changeQueue(previous, change)
-        get().receiveQueue(sessionId, optimistic)
-        try {
-          await get().changeServerQueue(sessionId, change)
-        } catch (error) {
-          if (get().queuedPrompts[sessionId] === optimistic) get().receiveQueue(sessionId, previous)
-          void get().refreshQueue(sessionId)
-          throw error
-        }
       },
       setDelivery: (delivery) => set({ delivery })
     }

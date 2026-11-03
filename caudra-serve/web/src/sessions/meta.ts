@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import { ADMISSIONS, DELIVERIES, QUEUE_LANES } from "../acp/controls"
 import { taskCardSchema, workflowRunSchema } from "../acp/structured"
 import { documentSchema } from "../media/schema"
 
@@ -140,16 +141,32 @@ export const promptMetaSchema = z.strictObject({
 })
 export const queuedPromptSchema = z.strictObject({ sessionId: z.string(), prompt, _meta: promptMetaSchema })
 
-/** A queued prompt; `messageId` is what its message is stored under once it
+/** A queue entry; `messageId` is what its message is stored under once it
  * runs, the one its client named or one the server picked, and the id the
  * `user_message_chunk` echoing it to every connection carries. */
-export const queueEntrySchema = z.strictObject({ promptId: z.string(), messageId: z.string(), prompt })
-export type QueueEntry = z.infer<typeof queueEntrySchema>
-export const queueListSchema = z.strictObject({ items: z.array(queueEntrySchema) })
-export const queueChangedSchema = z.strictObject({ sessionId: z.string(), items: z.array(queueEntrySchema) })
-export const queueEditSchema = z.strictObject({ sessionId: z.string(), promptId: z.string(), prompt })
-export const queueMoveSchema = z.strictObject({ sessionId: z.string(), promptId: z.string(), index: count })
-export const queueRemoveSchema = z.strictObject({ sessionId: z.string(), promptId: z.string() })
+export const queueEntrySchema = z.strictObject({
+  id: count, messageId: z.string().nullable(), lane: z.enum(QUEUE_LANES),
+  controller: z.strictObject({ id: z.string(), label: z.string() }).nullable(), summary: z.string(), editing: z.boolean(),
+})
+export const queueListSchema = z.strictObject({
+  revision: count, delivery: z.enum(DELIVERIES), items: z.array(queueEntrySchema),
+})
+export const queueChangedSchema = queueListSchema.extend({ sessionId: z.string() })
+/** What every change names: the session, and the revision it was listed at. */
+const listed = { sessionId: z.string(), expectedRevision: count }
+export const queueEditSchema = z.strictObject({ ...listed, id: count, prompt })
+export const queueMoveSchema = z.strictObject({ ...listed, id: count, up: z.boolean() })
+export const queueRemoveSchema = z.strictObject({ ...listed, id: count })
+export const queueAdmissionSchema = z.strictObject({ ...listed, id: count, admission: z.enum(ADMISSIONS) })
+export const queueDeliverySchema = z.strictObject({ ...listed, delivery: z.enum(DELIVERIES) })
+export const queueMutationSchema = z.strictObject({
+  outcome: z.discriminatedUnion("status", [
+    z.strictObject({ status: z.literal("applied") }),
+    z.strictObject({ status: z.literal("notApplied"), reason: z.literal("beingEdited").optional(), id: count.optional() }),
+    z.strictObject({ status: z.literal("stale"), expectedRevision: count, actualRevision: count }),
+  ]),
+  queue: queueListSchema,
+})
 
 /** `_caudra/session/rename` of an open session as sent, and as
  * `_caudra/session/renamed` tells every connection, its title as stored:

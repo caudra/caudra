@@ -298,7 +298,7 @@ pub(crate) struct ChildContext<'a> {
 
 impl ChildContext<'_> {
     fn parent_update(&self, sid: &SessionId, info: &SubagentInfo, update: SessionUpdate) {
-        let meta = locked(self.pending).update_meta();
+        let meta = locked(self.pending).turns.meta();
         self.outbound
             .subagent_update(&info.task_id, sid, update, meta);
     }
@@ -311,7 +311,7 @@ impl ChildContext<'_> {
         frame: ChildFrame,
         update: SubagentUpdate,
     ) {
-        let meta = locked(self.pending).update_meta();
+        let meta = locked(self.pending).turns.meta();
         let update = SessionUpdate::SubagentUpdate(update);
         self.outbound
             .child_update(sid, &info.task_id, frame, update, meta);
@@ -537,10 +537,7 @@ impl Route {
                 ctx.show_child(&self.parent, info, ChildFrame::Announced, update);
             }
             ChildTier::Vendor => {
-                let parent_prompt = locked(ctx.pending)
-                    .prompt
-                    .as_ref()
-                    .map(|owed| owed.identity.id.clone());
+                let parent_prompt = locked(ctx.pending).turns.prompt_id();
                 let params = json!({
                     "sessionId": self.parent,
                     "subagentId": info.task_id,
@@ -938,7 +935,7 @@ mod tests {
     use crate::outbound::{AskKind, ConnectionId, Frame, KEPT_CHILDREN};
     use crate::server::Server;
     use crate::test_support::{
-        CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owed, permission_manager, permission_request,
+        CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owe, permission_manager, permission_request,
     };
 
     const PARENT: &str = "parent-session";
@@ -1373,14 +1370,8 @@ mod tests {
     #[test]
     fn vendor_notifications_carry_the_documented_fields() {
         let mut harness = Harness::new(ChildTier::Vendor);
-        locked(&harness.pending).prompt = Some(owed(PROMPT_ID));
-        let prompt_id = locked(&harness.pending)
-            .prompt
-            .as_ref()
-            .unwrap()
-            .identity
-            .id
-            .clone();
+        owe(&harness.pending, PROMPT_ID);
+        let prompt_id = locked(&harness.pending).turns.prompt_id().unwrap();
         harness.feed(progress(1), Duration::ZERO);
         harness.feed(turn(), PROGRESS_INTERVAL);
         harness.feed(finished(completed()), PROGRESS_INTERVAL * 2);

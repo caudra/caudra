@@ -15,17 +15,8 @@ const blockSchema = z.discriminatedUnion("type", [
   })
 ])
 export const promptSchema = z.array(z.custom<ContentBlock>((value) => blockSchema.safeParse(value).success))
-export const queueSchema = z.object({
-  items: z.array(z.object({ promptId: z.string(), messageId: z.string().optional(), prompt: promptSchema }))
-})
-export const queueChangedSchema = queueSchema.extend({ sessionId: z.string() })
 export const rewoundSchema = z.object({ sessionId: z.string(), messageId: z.string() })
 export const rewindSchema = z.object({ prompt: promptSchema })
-export type QueueItem = z.infer<typeof queueSchema>["items"][number]
-export type QueueChange =
-  | { kind: "edit"; promptId: string; prompt: ContentBlock[] }
-  | { kind: "remove"; promptId: string }
-  | { kind: "move"; promptId: string; index: number }
 
 export const PDF_FEATURE = "prompt/pdf"
 export const RETRY_FEATURE = "session/retry"
@@ -55,15 +46,4 @@ export function messageId(bytes = crypto.getRandomValues(new Uint8Array(MESSAGE_
     encoded = BASE58[0] + encoded
   }
   return encoded
-}
-
-export function changeQueue(items: QueueItem[], change: QueueChange): QueueItem[] {
-  if (change.kind === "edit")
-    return items.map((item) =>
-      item.promptId === change.promptId ? { ...item, prompt: change.prompt } : item
-    )
-  const remaining = items.filter((item) => item.promptId !== change.promptId)
-  const moved = items.find((item) => item.promptId === change.promptId)
-  if (change.kind === "move" && moved) remaining.splice(Math.max(0, change.index), 0, moved)
-  return remaining
 }

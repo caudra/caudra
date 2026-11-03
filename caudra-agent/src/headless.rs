@@ -120,7 +120,7 @@ use crate::session::control::{
 };
 use crate::session::control::{
     QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
-    QueueRequest, QueuedMessage,
+    QueueRemoval, QueueRequest, QueuedMessage,
 };
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
@@ -4036,7 +4036,7 @@ impl InteractiveHandle {
         self.cancels.bump_epoch();
         let _admission = self.mode_route.admission.lock().await;
         if self.cancels.current().is_some() {
-            self.queue.generations().call_off();
+            self.queue.call_off();
         }
         self.cancels.cancel_running();
         let _turn = self.mode_route.turn.lock().await;
@@ -4054,7 +4054,7 @@ impl InteractiveHandle {
             CancelTarget::Current => true,
             CancelTarget::Run(run_id) => run_id == running,
         }) {
-            self.queue.generations().call_off();
+            self.queue.call_off();
         }
         let outcome = self.cancels.cancel(target);
         if outcome == CancelOutcome::Idle {
@@ -4735,6 +4735,18 @@ async fn spawn_prepared_session(
     let session_queue = SessionQueue::new(queue_tx, Arc::clone(&generations), {
         let route = Arc::clone(&mode_route);
         Arc::new(move || route.mode.load_full().map(|mode| (*mode).clone()))
+    });
+    session_queue.sender().announce_removals({
+        let removals = host_events.clone();
+        Arc::new(move |removal: QueueRemoval| {
+            announce_host(
+                &removals,
+                AgentEvent::QueueItemRemoved {
+                    id: removal.id,
+                    message_id: removal.message_id,
+                },
+            );
+        })
     });
     session_queue.restore(&store.session.meta);
     store.queue = Some(session_queue.clone());

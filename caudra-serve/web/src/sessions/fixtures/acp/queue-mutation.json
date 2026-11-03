@@ -1,0 +1,33 @@
+{
+  "outcome": {
+    "status": "applied"
+  },
+  "queue": {
+    "revision": 17,
+    "delivery": "separate",
+    "items": [
+      {
+        "id": 3,
+        "messageId": "CUhBfhm2csHNXtpwnyEjF",
+        "lane": "steer",
+        "controller": {
+          "id": "7YzQx1rB4mLkPq2sVt9wHn",
+          "label": "Browser on this computer"
+        },
+        "summary": "then rename qux",
+        "editing": false
+      },
+      {
+        "id": 4,
+        "messageId": "CUhBfhm2csHNXtpwnyEjF",
+        "lane": "queue",
+        "controller": {
+          "id": "7YzQx1rB4mLkPq2sVt9wHn",
+          "label": "Browser on this computer"
+        },
+        "summary": "then rename baz",
+        "editing": false
+      }
+    ]
+  }
+}

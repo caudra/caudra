@@ -315,11 +315,13 @@ impl<T> EditableQueue<T> {
     pub fn retain_mut_and_push(
         &self,
         value: T,
-        mut retain: impl FnMut(&mut T) -> bool,
+        mut retain: impl FnMut(QueueItemId, &mut T) -> bool,
     ) -> QueueItemId {
         let id = QueueItemId::new();
         let mut state = lock(&self.state);
-        state.items.retain_mut(|item| retain(&mut item.value));
+        state
+            .items
+            .retain_mut(|item| retain(item.id, &mut item.value));
         state.items.push_back(Item {
             id,
             value,

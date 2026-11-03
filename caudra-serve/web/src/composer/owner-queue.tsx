@@ -150,10 +150,9 @@ function OwnerQueueRow({
   )
 }
 
-/** The queue of a session another process owns, as its TUI shows it: every
- * lane, who queued each prompt, and the delivery mode. Each change names the
- * revision it was made against, so one that crossed another shows the latest
- * and says so. */
+/** The session's queue, as the TUI shows it: every lane, who queued each
+ * prompt, and the delivery mode. Each change names the revision it was made
+ * against, so one that crossed another shows the latest and says so. */
 export function OwnerQueue({ sessionId }: { sessionId: string }) {
   const queue = useApp((state) => controlsOf(state, sessionId).queue)
   const notice = useApp((state) => controlsOf(state, sessionId).queueNotice)
@@ -171,7 +170,7 @@ export function OwnerQueue({ sessionId }: { sessionId: string }) {
   return (
     <section className="space-y-1 px-3 pt-2 pb-2" aria-label="Prompt queue">
       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>{queue.items.length} queued · Shared with the TUI</span>
+        <span>{queue.items.length} queued</span>
         <Button
           type="button"
           variant="ghost"

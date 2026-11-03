@@ -1,16 +1,20 @@
+use std::collections::HashMap;
+use std::mem;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
-    AgentResponse, Error as AcpError, Meta, PromptResponse, SessionId, SessionUpdate, StopReason,
+    AgentResponse, Error as AcpError, Meta, PromptResponse, SessionUpdate, StopReason,
 };
-use caudra_agent::session::control::{QueueControl, QueueItem};
-use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::{AgentInput, QueueItemId};
+use caudra_agent::QueueItemId;
+use caudra_agent::session::control::{
+    ControlError, Controller, QueueAdmission, QueueOutcome, QueueRefusal,
+};
+use caudra_agent::types::CompactOutcome;
 use caudra_storage::id::CaudraId;
 use flume::{Receiver, Sender};
 use serde_json::{Map, Value, json};
 
-use crate::errors::{invalid_target, session_ended};
+use crate::errors::{PROMPT_ACTIVE, control_error, invalid_request, invalid_target, session_ended};
 use crate::outbound::{Caller, ConnectionId, Outbound};
 use crate::translate::{META_NAMESPACE, TurnSpend};
 
@@ -28,6 +32,8 @@ pub(crate) const DELIVERY_QUEUE: &str = "queue";
 pub(crate) const DELIVERY_INTERRUPT: &str = "interrupt";
 pub(crate) const META_MESSAGE_ID: &str = "messageId";
 const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes 16 bytes in base58";
+const DUPLICATE_MESSAGE: &str = "a prompt with this message id is already pending";
+const ADMISSION_REFUSED: &str = "the session did not accept the prompt";
 /// The longest `_meta.promptId` a client may give a prompt, which every
 /// update of its turn carries.
 pub(crate) const MAX_PROMPT_ID_BYTES: usize = 128;
@@ -143,72 +149,90 @@ impl Delivery {
     }
 }
 
-/// A prompt that joined a running turn through the agent's steering queue.
-pub(crate) struct Steer {
-    pub(crate) request: Caller,
-    pub(crate) identity: PromptIdentity,
-    pub(crate) item: QueueItemId,
-    /// Whether the turn took it in, as the agent reported.
-    pub(crate) consumed: bool,
-    /// What the connections are shown once the turn takes it in.
-    pub(crate) echo: Echo,
-}
-
-impl Steer {
-    fn answer(self, outbound: &Outbound, end: &Result<StopReason, AcpError>, turn: &str) {
-        let result = end.clone().map(|stop| {
-            let mut caudra = self.identity.answer_meta();
-            caudra.insert(META_STEERED_INTO.to_owned(), Value::from(turn));
-            let meta = Meta::from_iter([(META_NAMESPACE.to_owned(), Value::Object(caudra))]);
-            AgentResponse::PromptResponse(PromptResponse::new(stop).meta(meta))
-        });
-        outbound.reply(self.request, result);
-    }
-}
-
-/// A prompt no turn took: a steer withdrawn from the queue, or a prompt sent
-/// after its session's turn was cancelled. Either starts the next turn.
-pub(crate) struct Leftover {
-    request: Caller,
+/// A prompt a session owes an answer. It waits in the session's queue under
+/// its message id, and the turn that takes it in answers it.
+pub(crate) struct Prompt {
+    pub(crate) group: CaudraId,
+    pub(crate) caller: Caller,
     identity: PromptIdentity,
-    run: LeftoverRun,
-    echo: Echo,
+    controller: Controller,
+    delivery: Delivery,
+    /// What shows it to the connections once a run takes it in. An adopted
+    /// session's carries no updates, since its owner's history shows it.
+    pub(crate) echo: Echo,
+    /// Where it waits in the session's queue, once the queue took it.
+    item: Option<QueueItemId>,
+    run: Option<u64>,
+    /// `_caudra/turn/started` went out for it.
+    started: bool,
+    compact: bool,
+    admission_sequence: Option<u64>,
 }
 
-enum LeftoverRun {
-    Waiting(Box<AgentInput>),
-    /// A steer the session took up on its own once the turn it was sent to
-    /// ended without it.
-    Started(QueueItemId),
-}
-
-impl Leftover {
+impl Prompt {
     pub(crate) fn new(
-        request: Caller,
-        identity: PromptIdentity,
-        input: AgentInput,
+        group: CaudraId,
+        caller: Caller,
+        directive: PromptDirective,
+        controller: Controller,
         echo: Echo,
+        compact: bool,
     ) -> Self {
         Self {
-            request,
-            identity,
-            run: LeftoverRun::Waiting(Box::new(input)),
+            group,
+            caller,
+            identity: directive.identity,
+            controller,
+            delivery: directive.delivery,
             echo,
+            item: None,
+            run: None,
+            started: false,
+            compact,
+            admission_sequence: None,
         }
     }
 
-    pub(crate) fn request(&self) -> &Caller {
-        &self.request
+    /// Starts a turn of its own, as a prompt sent with no turn running does.
+    fn leads(&self) -> bool {
+        matches!(self.delivery, Delivery::Start | Delivery::Interrupt)
     }
 
-    /// Answers it the way the turn ahead of it ended, since no turn ran it.
-    pub(crate) fn answer(self, outbound: &Outbound, end: &Result<StopReason, AcpError>) {
-        let result = end.clone().map(|stop| {
-            let response = TurnSpend::default().into_response(stop, &self.identity);
-            AgentResponse::PromptResponse(response)
-        });
-        outbound.reply(self.request, result);
+    fn meta(&self, adopted: bool) -> Meta {
+        let mut meta = self.identity.update_meta();
+        if adopted
+            && let Some(caudra) = meta
+                .get_mut(META_NAMESPACE)
+                .and_then(|value| value.as_object_mut())
+        {
+            caudra.insert(
+                "controller".into(),
+                json!({"id": self.controller.id, "label": self.controller.label}),
+            );
+            caudra.insert("runId".into(), json!(self.run));
+        }
+        meta
     }
+
+    /// Answers it as `end`, with nothing spent, since no turn ran it.
+    fn answer(self, outbound: &Outbound, end: &Result<StopReason, AcpError>) {
+        let result = end.clone().map(|stop| {
+            AgentResponse::PromptResponse(TurnSpend::default().into_response(stop, &self.identity))
+        });
+        outbound.reply(self.caller, result);
+    }
+}
+
+/// What the connections are shown once a run takes a prompt in.
+pub(crate) struct Admission {
+    pub(crate) caller: Caller,
+    pub(crate) prompt_id: String,
+    /// It starts its turn, which no `_caudra/turn/started` announced yet.
+    pub(crate) starts: bool,
+    /// It was sent to wait in the queue rather than to start a turn.
+    pub(crate) waited: bool,
+    pub(crate) echo: Echo,
+    pub(crate) meta: Meta,
 }
 
 /// How a turn ended, as its prompt is answered.
@@ -217,193 +241,385 @@ pub(crate) enum TurnEnd {
     Failed(AcpError),
 }
 
-impl TurnEnd {
-    pub(crate) fn cancelled() -> Self {
-        Self::Stopped {
-            stop: StopReason::Cancelled,
-            spend: TurnSpend::default(),
-        }
-    }
+/// The prompts a session owes answers, whichever connection sent them and
+/// however they were delivered: each is answered when the turn that took it
+/// in ends, or when it leaves the queue untaken.
+#[derive(Default)]
+pub(crate) struct Turns {
+    /// Its owner runs it, whose controllers every update names.
+    adopted: bool,
+    controllers: HashMap<ConnectionId, Controller>,
+    pub(crate) prompts: Vec<Prompt>,
+    /// A retry waiting on its rewind, before its prompt reaches the queue.
+    retry: Option<Prompt>,
+    boundary: Option<u64>,
+    /// The client cancelled the running turn, so it ends `cancelled` however
+    /// it stops.
+    cancelled: bool,
 }
 
-/// The prompt a session's turn owes an answer, and the steers that joined it.
-pub(crate) struct OwedPrompt {
-    pub(crate) request: Caller,
-    pub(crate) identity: PromptIdentity,
-    /// The client cancelled, so the turn ends `cancelled` however it stops.
-    pub(crate) cancelled: bool,
-    pub(crate) steers: Vec<Steer>,
-    /// A prompt sent after the cancel, which starts the next turn once this one ends.
-    pub(crate) next: Option<Leftover>,
-    /// The prompt as a replay shows it, which the connections are shown once
-    /// a run takes it up.
-    pub(crate) echo: Echo,
-}
-
-impl OwedPrompt {
-    pub(crate) fn new(request: Caller, identity: PromptIdentity, echo: Echo) -> Self {
+impl Turns {
+    pub(crate) fn adopted() -> Self {
         Self {
-            request,
-            identity,
-            cancelled: false,
-            steers: Vec::new(),
-            next: None,
-            echo,
+            adopted: true,
+            ..Self::default()
         }
     }
 
-    /// Answers the prompt and everything waiting behind it, starting nothing.
-    pub(crate) fn abandon(self, outbound: &Outbound, queue: &SessionQueue, end: TurnEnd) {
-        let (end, leftovers) = self.finish(outbound, queue, end);
-        for leftover in leftovers {
-            leftover.answer(outbound, &end);
-        }
-    }
-
-    /// Answers the prompt and every steer its turn took with how the turn
-    /// ended, and hands back that end and what starts the next turn: the
-    /// prompt sent after a cancel, or the steers a turn that stopped
-    /// uncancelled never took, the one the session already started first.
-    /// Any other steer leaves the queue and is answered with this turn.
-    pub(crate) fn finish(
-        self,
+    /// Who holds `connection`, as `outbound`, the session's, names it.
+    pub(crate) fn controller(
+        &mut self,
+        connection: ConnectionId,
         outbound: &Outbound,
-        queue: &SessionQueue,
-        end: TurnEnd,
-    ) -> (Result<StopReason, AcpError>, Vec<Leftover>) {
-        self.finish_with_queue(outbound, Some(queue), end)
+    ) -> Controller {
+        self.controllers
+            .entry(connection)
+            .or_insert_with(|| outbound.controller(connection))
+            .clone()
     }
 
-    pub(crate) fn detach(self, outbound: &Outbound, end: TurnEnd) {
-        let (end, leftovers) = self.finish_with_queue(outbound, None, end);
-        for leftover in leftovers {
-            leftover.answer(outbound, &end);
+    /// The controller id `connection` holds while a prompt it sent waits for
+    /// a run.
+    pub(crate) fn waiting_controller(&self, connection: ConnectionId) -> Option<CaudraId> {
+        self.prompts
+            .iter()
+            .any(|prompt| prompt.caller.connection == connection && prompt.run.is_none())
+            .then(|| self.controllers.get(&connection))
+            .flatten()
+            .map(|controller| controller.id)
+    }
+
+    pub(crate) fn forget_controller(&mut self, connection: ConnectionId) {
+        self.controllers.remove(&connection);
+    }
+
+    pub(crate) fn take_controllers(&mut self) -> Vec<Controller> {
+        mem::take(&mut self.controllers).into_values().collect()
+    }
+
+    /// A run took in one of its prompts.
+    pub(crate) fn active(&self) -> bool {
+        self.prompts.iter().any(|prompt| prompt.run.is_some())
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        !self.prompts.is_empty() || self.retry.is_some()
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    pub(crate) fn owes(&self, caller: &Caller) -> bool {
+        self.retry
+            .iter()
+            .chain(&self.prompts)
+            .any(|prompt| &prompt.caller == caller)
+    }
+
+    /// Refuses a prompt sent `delivery` while a retry waits on its rewind,
+    /// and in a session Caudra runs itself, as a turn running refuses it:
+    /// one sent to start a turn while one is owed, unless the client
+    /// cancelled it and nothing waits behind it yet, and a steer once the
+    /// turn it would join was cancelled.
+    pub(crate) fn admits(&self, delivery: Delivery) -> Result<(), AcpError> {
+        let refused = self.retry.is_some()
+            || (!self.adopted
+                && match delivery {
+                    Delivery::Start => {
+                        (self.active() && !self.cancelled)
+                            || self
+                                .prompts
+                                .iter()
+                                .any(|prompt| prompt.leads() && prompt.run.is_none())
+                    }
+                    Delivery::Steer => self.cancelled,
+                    Delivery::Queue | Delivery::Interrupt => false,
+                });
+        if refused {
+            return Err(invalid_request(PROMPT_ACTIVE));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push(&mut self, prompt: Prompt) -> Result<(), AcpError> {
+        if self.prompts.iter().any(|owed| owed.group == prompt.group) {
+            return Err(invalid_target(DUPLICATE_MESSAGE));
+        }
+        self.prompts.push(prompt);
+        Ok(())
+    }
+
+    /// Holds `retry`, whose `_caudra/turn/started` went out, until its
+    /// rewind lets it reach the queue.
+    pub(crate) fn wait_for_rewind(&mut self, mut retry: Prompt) {
+        retry.started = true;
+        self.retry = Some(retry);
+    }
+
+    /// Moves the retry `caller` sent, its rewind done, among the prompts
+    /// waiting on the queue, shown by `echo` once a run takes it in. Its
+    /// message id and controller, or `None` once it was answered meanwhile.
+    pub(crate) fn rewound(
+        &mut self,
+        caller: &Caller,
+        echo: Echo,
+    ) -> Option<(CaudraId, Controller)> {
+        let mut retry = self.retry.take_if(|retry| retry.caller == *caller)?;
+        retry.echo = echo;
+        let queued = (retry.group, retry.controller.clone());
+        self.prompts.push(retry);
+        Some(queued)
+    }
+
+    /// Answers the retry waiting on its rewind as `end`, when `sent_by`
+    /// says who sent it, and closes its turn.
+    pub(crate) fn end_retry(
+        &mut self,
+        sent_by: impl Fn(&Caller) -> bool,
+        outbound: &Outbound,
+        end: &Result<StopReason, AcpError>,
+    ) {
+        if let Some(retry) = self.retry.take_if(|retry| sent_by(&retry.caller)) {
+            retry.answer(outbound, end);
+            outbound.turn_ended(end);
         }
     }
 
-    fn finish_with_queue(
-        self,
-        outbound: &Outbound,
-        queue: Option<&SessionQueue>,
-        end: TurnEnd,
-    ) -> (Result<StopReason, AcpError>, Vec<Leftover>) {
-        let end = match end {
-            TurnEnd::Stopped { stop, spend } => {
-                let stop = if self.cancelled {
+    /// The queue item of the prompt `caller` sent, while it waits there.
+    pub(crate) fn queued_item(&self, caller: &Caller) -> Option<QueueItemId> {
+        self.prompts
+            .iter()
+            .find(|prompt| prompt.caller == *caller && prompt.run.is_none())
+            .and_then(|prompt| prompt.item)
+    }
+
+    /// The `_meta` every update of the turn carries: the prompt its run took
+    /// in, or else, in a session Caudra runs itself, the one waiting to
+    /// start it.
+    pub(crate) fn meta(&self) -> Option<Meta> {
+        self.turn_prompt().map(|prompt| prompt.meta(self.adopted))
+    }
+
+    /// The id of the prompt [`Self::meta`] names.
+    pub(crate) fn prompt_id(&self) -> Option<String> {
+        self.turn_prompt().map(|prompt| prompt.identity.id.clone())
+    }
+
+    fn turn_prompt(&self) -> Option<&Prompt> {
+        let running = self.prompts.iter().find(|prompt| prompt.run.is_some());
+        if self.adopted {
+            return running;
+        }
+        running
+            .or_else(|| self.prompts.iter().find(|prompt| prompt.leads()))
+            .or(self.retry.as_ref())
+    }
+
+    /// Marks the prompt stored under `group` taken in by `run`, and hands
+    /// back what shows it. Its echo goes out once, and its turn starts once,
+    /// unless a prompt `run` took in earlier leads that turn.
+    pub(crate) fn admitted(&mut self, group: CaudraId, run: u64) -> Option<Admission> {
+        let leads = !self
+            .prompts
+            .iter()
+            .any(|prompt| prompt.run == Some(run) && prompt.group != group);
+        let adopted = self.adopted;
+        let prompt = self
+            .prompts
+            .iter_mut()
+            .find(|prompt| prompt.group == group)?;
+        prompt.run = Some(run);
+        let starts = adopted || (leads && !mem::replace(&mut prompt.started, true));
+        Some(Admission {
+            caller: prompt.caller.clone(),
+            prompt_id: prompt.identity.id.clone(),
+            starts,
+            waited: prompt.delivery != Delivery::Start,
+            echo: mem::take(&mut prompt.echo),
+            meta: prompt.meta(adopted),
+        })
+    }
+
+    /// Answers every prompt the ended turn took in, the first with what the
+    /// turn spent, and each steer with the prompt id of the turn it joined.
+    /// A prompt no run took in yet waits on: the next run takes it, as the
+    /// TUI's does.
+    pub(crate) fn finish(&mut self, outbound: &Outbound, end: TurnEnd) {
+        let cancelled = mem::take(&mut self.cancelled);
+        let (result, mut spend) = match end {
+            TurnEnd::Stopped { stop, spend } => (
+                Ok(if cancelled {
                     StopReason::Cancelled
                 } else {
                     stop
-                };
-                let response = spend.into_response(stop, &self.identity);
-                outbound.reply(self.request, Ok(AgentResponse::PromptResponse(response)));
-                Ok(stop)
-            }
-            TurnEnd::Failed(error) => {
-                outbound.reply(self.request, Err(error.clone()));
-                Err(error)
-            }
-        };
-        let resumable = resumes(&end);
-        let cancelled = matches!(end, Ok(StopReason::Cancelled));
-        let mut started = Vec::new();
-        let mut leftovers: Vec<Leftover> = self.next.into_iter().collect();
-        for steer in self.steers {
-            let untaken = match queue {
-                Some(queue) if !steer.consumed => Some(withdraw(queue, steer.item)),
-                _ => None,
-            };
-            match untaken {
-                Some(Some(input)) if resumable => {
-                    leftovers.push(Leftover::new(
-                        steer.request,
-                        steer.identity,
-                        input,
-                        steer.echo,
-                    ));
-                }
-                // Gone from the queue untaken: the session started it on its own.
-                Some(None) if !cancelled => started.push(Leftover {
-                    request: steer.request,
-                    identity: steer.identity,
-                    run: LeftoverRun::Started(steer.item),
-                    echo: steer.echo,
                 }),
-                _ => steer.answer(outbound, &end, &self.identity.id),
-            }
-        }
-        started.extend(leftovers);
-        outbound.turn_ended(&end);
-        (end, started)
-    }
-}
-
-/// Takes a steer back from the queue, `None` once something took it.
-fn withdraw(queue: &SessionQueue, item: QueueItemId) -> Option<AgentInput> {
-    match queue.sender().remove_id(item)? {
-        QueueItem::Message { input, .. } => Some(*input),
-        QueueItem::Compact { .. } => None,
-    }
-}
-
-/// Whether a turn that ended so lets what waits behind it run: one the client
-/// cancelled, or that failed, does not.
-pub(crate) fn resumes(end: &Result<StopReason, AcpError>) -> bool {
-    matches!(end, Ok(stop) if *stop != StopReason::Cancelled)
-}
-
-/// Starts the next turn with the first prompt the last one never took; the
-/// rest steer that turn. `None` when there was none, or the agent is gone.
-pub(crate) fn resubmit(
-    leftovers: Vec<Leftover>,
-    sid: &SessionId,
-    outbound: &Outbound,
-    queue: &SessionQueue,
-) -> Option<OwedPrompt> {
-    let mut leftovers = leftovers.into_iter();
-    let Leftover {
-        request,
-        identity,
-        run,
-        echo,
-    } = leftovers.next()?;
-    let rest: Vec<_> = leftovers.collect();
-    let started = match run {
-        LeftoverRun::Started(_) => true,
-        LeftoverRun::Waiting(input) if rest.is_empty() => queue.prompt(*input).is_ok(),
-        // A steer waits ahead of any prompt, so the steers behind it join
-        // the turn it starts only when it waits as one too.
-        LeftoverRun::Waiting(input) => queue.steer(*input).is_ok(),
-    };
-    let mut steers = Vec::new();
-    for leftover in rest {
-        let item = match leftover.run {
-            LeftoverRun::Started(item) => item,
-            LeftoverRun::Waiting(input) => match queue.steer(*input) {
-                Ok(item) => item,
-                Err(_) => {
-                    outbound.reply(leftover.request, Err(session_ended()));
-                    continue;
-                }
-            },
+                Some(spend),
+            ),
+            TurnEnd::Failed(error) => (Err(error), None),
         };
-        steers.push(Steer {
-            request: leftover.request,
-            identity: leftover.identity,
-            item,
-            consumed: false,
-            echo: leftover.echo,
-        });
+        let mut lead: Option<String> = None;
+        for prompt in self
+            .prompts
+            .extract_if(.., |prompt| prompt.run.is_some() && !prompt.compact)
+        {
+            let response = result.clone().map(|stop| {
+                AgentResponse::PromptResponse(match lead.as_deref() {
+                    Some(turn) if prompt.delivery == Delivery::Steer => {
+                        steered(stop, &prompt.identity, turn)
+                    }
+                    _ => spend
+                        .take()
+                        .unwrap_or_default()
+                        .into_response(stop, &prompt.identity),
+                })
+            });
+            lead.get_or_insert_with(|| prompt.identity.id.clone());
+            outbound.reply(prompt.caller, response);
+        }
+        outbound.turn_ended(&result);
     }
-    let owed = OwedPrompt {
-        steers,
-        ..OwedPrompt::new(request, identity, echo)
+
+    pub(crate) fn compact_finished(
+        &mut self,
+        message_id: CaudraId,
+        outcome: CompactOutcome,
+        outbound: &Outbound,
+    ) {
+        let Some(index) = self
+            .prompts
+            .iter()
+            .position(|prompt| prompt.group == message_id && prompt.compact)
+        else {
+            return;
+        };
+        let result = match outcome {
+            CompactOutcome::Done => Ok(StopReason::EndTurn),
+            CompactOutcome::Cancelled => Ok(StopReason::Cancelled),
+            CompactOutcome::Failed { reason } => Err(control_error(ControlError::Failed(reason))),
+        };
+        self.prompts.remove(index).answer(outbound, &result);
+    }
+
+    /// Answers every prompt, the retry too, as `end`, and closes the turn.
+    pub(crate) fn close(&mut self, outbound: &Outbound, end: &Result<StopReason, AcpError>) {
+        self.cancelled = false;
+        for prompt in self.retry.take().into_iter().chain(self.prompts.drain(..)) {
+            prompt.answer(outbound, end);
+        }
+        outbound.turn_ended(end);
+    }
+
+    /// Answers the retry waiting on its rewind `cancelled`, and marks the
+    /// running turn cancelled. Whether a turn was running.
+    pub(crate) fn cancel(&mut self, outbound: &Outbound) -> bool {
+        self.end_retry(|_| true, outbound, &Ok(StopReason::Cancelled));
+        self.cancelled = self.active();
+        self.cancelled
+    }
+
+    pub(crate) fn boundary(&mut self, sequence: u64, outbound: &Outbound) {
+        self.boundary = Some(sequence);
+        for prompt in self.prompts.extract_if(.., |prompt| {
+            prompt
+                .admission_sequence
+                .is_some_and(|admitted| admitted < sequence)
+        }) {
+            outbound.reply(prompt.caller, Err(session_ended()));
+        }
+    }
+
+    /// Answers `cancelled` the prompt that left the queue untaken under
+    /// `message_id`, whatever took it out: a client, a cancel, or a
+    /// controller leaving.
+    pub(crate) fn withdrawn(&mut self, message_id: CaudraId, outbound: &Outbound) {
+        if let Some(index) = self
+            .prompts
+            .iter()
+            .position(|prompt| prompt.run.is_none() && prompt.group == message_id)
+        {
+            self.prompts
+                .remove(index)
+                .answer(outbound, &Ok(StopReason::Cancelled));
+        }
+    }
+
+    /// Records where the queue took the prompt stored under `group`, or
+    /// answers it with why the queue refused it. Whether the queue took it.
+    pub(crate) fn receipt(
+        &mut self,
+        group: CaudraId,
+        outcome: Result<QueueAdmission, AcpError>,
+        outbound: &Outbound,
+    ) -> bool {
+        let (item, sequence) = match outcome {
+            Ok(QueueAdmission {
+                outcome: QueueOutcome::Queued(receipt) | QueueOutcome::Steered(receipt),
+                sequence,
+            }) => (receipt.id, sequence),
+            Ok(QueueAdmission {
+                outcome: QueueOutcome::Started { id, .. } | QueueOutcome::Replaced { id, .. },
+                sequence,
+            }) => (id, sequence),
+            Ok(QueueAdmission {
+                outcome: QueueOutcome::Refused(reason),
+                ..
+            }) => {
+                self.refuse(group, refused(reason), outbound);
+                return false;
+            }
+            Err(error) => {
+                self.refuse(group, error, outbound);
+                return false;
+            }
+        };
+        if let Some(prompt) = self.queued(group, item) {
+            prompt.admission_sequence = Some(sequence);
+        }
+        if self.boundary.is_some_and(|boundary| sequence < boundary) {
+            self.refuse(group, session_ended(), outbound);
+            return false;
+        }
+        true
+    }
+
+    /// Records that the queue took the prompt stored under `group` as `item`.
+    pub(crate) fn queued(&mut self, group: CaudraId, item: QueueItemId) -> Option<&mut Prompt> {
+        let prompt = self
+            .prompts
+            .iter_mut()
+            .find(|prompt| prompt.group == group)?;
+        prompt.item = Some(item);
+        Some(prompt)
+    }
+
+    /// Answers the prompt stored under `group` with `error`.
+    pub(crate) fn refuse(&mut self, group: CaudraId, error: AcpError, outbound: &Outbound) {
+        if let Some(index) = self.prompts.iter().position(|prompt| prompt.group == group) {
+            outbound.reply(self.prompts.remove(index).caller, Err(error));
+        }
+    }
+}
+
+/// The answer of a steer the turn led by prompt `turn` took in.
+fn steered(stop: StopReason, identity: &PromptIdentity, turn: &str) -> PromptResponse {
+    let mut caudra = identity.answer_meta();
+    caudra.insert(META_STEERED_INTO.to_owned(), Value::from(turn));
+    PromptResponse::new(stop).meta(Meta::from_iter([(
+        META_NAMESPACE.to_owned(),
+        Value::Object(caudra),
+    )]))
+}
+
+fn refused(reason: QueueRefusal) -> AcpError {
+    let detail = match reason {
+        QueueRefusal::PlanChoice => "a plan choice is pending",
+        QueueRefusal::Closed => return session_ended(),
+        QueueRefusal::Held => "the prompt is held",
+        QueueRefusal::Busy => return invalid_request(PROMPT_ACTIVE),
+        QueueRefusal::AdmissionBlocked(detail) => return invalid_request(&detail),
     };
-    if started {
-        outbound.turn_started(sid, &owed.request, &owed.identity.id);
-        return Some(owed);
-    }
-    owed.abandon(outbound, queue, TurnEnd::Failed(session_ended()));
-    None
+    invalid_request(&format!("{ADMISSION_REFUSED}: {detail}"))
 }
 
 /// Wakes the event pump when the client cancels a turn, so it starts
