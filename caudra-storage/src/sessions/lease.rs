@@ -32,7 +32,7 @@ const OWNER_SUFFIX: &str = ".owner";
 const LEASE_OWNER_VERSION: u32 = 1;
 const MAX_OWNER_BYTES: u64 = 256;
 const UNKNOWN_OWNER_VERSION: &str = "unsupported session lease owner version";
-const PRIVACY_LOCK_WITHIN: Duration = Duration::from_secs(2);
+const READER_LOCK_WITHIN: Duration = Duration::from_secs(2);
 
 type LeaseKey = (PathBuf, CaudraId);
 type TryLock = fn(&Path, u32) -> Result<Option<File>, StorageError>;
@@ -342,7 +342,7 @@ fn held_lease(id: CaudraId, path: &Path) -> HeldSession {
 /// The sessions hidden by a currently held lease. An unlocked crash record hides nothing.
 /// Read once per request, before filtering, paging or counting session results.
 pub fn private_sessions(state_dir: &StateDir) -> Result<HashSet<CaudraId>, SessionError> {
-    private_sessions_within(state_dir, PRIVACY_LOCK_WITHIN)
+    private_sessions_within(state_dir, READER_LOCK_WITHIN)
 }
 
 /// [`private_sessions`] with the caller's catalog-lock budget.
@@ -523,11 +523,26 @@ fn process_leases() -> std::sync::MutexGuard<'static, HashSet<LeaseKey>> {
 
 /// Sessions whose lease is held right now, by this process or any other.
 ///
-/// A lease file that still accepts an exclusive lock was left by a process that
-/// has since gone, so it names nothing that is open. Best effort throughout:
-/// this only ever explains a failure that already happened, and must not
-/// replace it with one of its own.
+/// A lease file that still accepts a lock was left by a process that has
+/// since gone, so it names nothing that is open. Leases are probed with shared
+/// locks under the lock every [`SessionLease::acquire`] takes, so no acquire
+/// racing the probe fails because of it. Best effort throughout: this only
+/// ever explains a failure that already happened, and must not replace it
+/// with one of its own.
 pub(crate) fn held_sessions(state_dir: &StateDir) -> Vec<HeldSession> {
+    probe_leases(state_dir, |_| {})
+}
+
+/// [`held_sessions`], calling `probed` with each lease it finds while that
+/// lease's probe is still held.
+fn probe_leases(state_dir: &StateDir, mut probed: impl FnMut(CaudraId)) -> Vec<HeldSession> {
+    if !state_dir.path().exists() {
+        return Vec::new();
+    }
+    let Ok(_catalog) = catalog_within(state_dir.path(), READER_LOCK_WITHIN, try_shared_state_lock)
+    else {
+        return Vec::new();
+    };
     let Ok(entries) = fs::read_dir(state_dir.path()) else {
         return Vec::new();
     };
@@ -538,7 +553,9 @@ pub(crate) fn held_sessions(state_dir: &StateDir) -> Vec<HeldSession> {
             continue;
         };
         let path = entry.path();
-        if let Ok(None) = try_exclusive_state_lock(&path, OWNER_FILE_MODE) {
+        let probe = try_shared_existing_state_lock(&path);
+        probed(id);
+        if let Ok(None) = probe {
             held.push(held_lease(id, &path));
         }
     }
@@ -609,6 +626,7 @@ mod tests {
     const CHILD_READY: &str = "session-lease-ready";
     const PROBE_WITHIN: Duration = Duration::from_millis(100);
     const PROBE_SLACK: Duration = Duration::from_millis(500);
+    const WAITS_FOR_PROBE: &str = "an acquire racing a probe must wait for it, not fail as in use";
 
     #[test]
     fn single_and_listed_holders_read_the_atomic_owner_record() {
@@ -961,6 +979,30 @@ mod tests {
         assert_eq!(SessionLease::acquire(&state_dir, id).unwrap().id(), id);
     }
 
+    /// An acquire that comes while a probe holds a lease file must wait for
+    /// the probe, never refuse an unheld session as in use.
+    #[test]
+    fn an_acquire_racing_a_probe_waits_instead_of_finding_the_session_in_use() {
+        let (_temp, state_dir) = state_dir();
+        let id = CaudraId::generate();
+        let stale = state_dir
+            .path()
+            .join(format!("{ACTIVE_LEASE_PREFIX}{id}{ACTIVE_LEASE_SUFFIX}"));
+        drop(try_exclusive_state_lock(&stale, OWNER_FILE_MODE).unwrap());
+        let mut raced = None;
+
+        let held = probe_leases(&state_dir, |_| {
+            raced = Some(SessionLease::acquire_within(&state_dir, id, Duration::ZERO));
+        });
+
+        assert!(held.is_empty());
+        assert!(
+            matches!(raced, Some(Err(SessionError::LeaseLockBusy { .. }))),
+            "{WAITS_FOR_PROBE}: {raced:?}"
+        );
+        assert_eq!(SessionLease::acquire(&state_dir, id).unwrap().id(), id);
+    }
+
     #[test]
     fn privacy_tracks_only_the_live_lease_and_public_restores_visibility() {
         let (_temp, storage) = state_dir();
@@ -1013,8 +1055,8 @@ mod tests {
     /// taken nearly all the time, with a holder always queued in the kernel
     /// for the next hand-off. A bounded waiter still takes it within the
     /// budget the TUI and browsers use, because the churn queues behind it.
-    #[test_case(|state| private_sessions_within(state, PRIVACY_LOCK_WITHIN).map(drop) ; "privacy_snapshot")]
-    #[test_case(|state| SessionLease::acquire_within(state, CaudraId::generate(), PRIVACY_LOCK_WITHIN).map(drop) ; "lease_acquire")]
+    #[test_case(|state| private_sessions_within(state, READER_LOCK_WITHIN).map(drop) ; "privacy_snapshot")]
+    #[test_case(|state| SessionLease::acquire_within(state, CaudraId::generate(), READER_LOCK_WITHIN).map(drop) ; "lease_acquire")]
     fn a_bounded_waiter_is_not_starved_by_back_to_back_holders(
         wait: fn(&StateDir) -> Result<(), SessionError>,
     ) {
