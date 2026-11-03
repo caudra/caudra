@@ -912,7 +912,7 @@ impl App {
         prompt_profiles: Arc<PromptProfileCatalog>,
         workspace_session: Option<caudra_workspace::WorkspaceSession>,
         features: FeatureFlags,
-    ) -> Self {
+    ) -> Box<Self> {
         scrollbar::set_enabled(ui_config.scrollbar);
         inline_image::set_media_store(MediaStore::new(&storage));
         let state = SessionState::from_session(
@@ -933,7 +933,7 @@ impl App {
         let mut mention_popup = MentionPopup::new();
         mention_popup.set_mcp_reader(mcp_reader.clone());
         let subagent_input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
-        let mut app = Self {
+        let mut app = Box::new(Self {
             chats: vec![Chat::new(
                 "Main".into(),
                 Path::new(&state.session.cwd),
@@ -1198,7 +1198,7 @@ impl App {
             parent_task_ids: HashMap::new(),
             pending_delegations: HashSet::new(),
             view,
-        };
+        });
         let recents = app.allowed_models(caudra_storage::model::read_recents(&app.storage));
         app.model_picker.set_recents(recents);
         let favorites = app.allowed_models(caudra_storage::model::read_favorites(&app.storage));

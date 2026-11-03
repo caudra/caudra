@@ -5,6 +5,7 @@
 //! fresh, because a session's store resolves from the process's own.
 
 mod tui;
+mod tui_stack;
 
 use std::env;
 use std::fs::{self, DirBuilder, Permissions};

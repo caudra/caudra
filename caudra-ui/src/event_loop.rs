@@ -672,7 +672,9 @@ struct SessionRuntime {
     peer: Option<PeerRegistration>,
     /// What other processes of this user are told the session does.
     presence: Option<PeerPresence>,
-    app: App,
+    /// Boxed so opening a tab moves a pointer, not about 100 KiB: inline, the
+    /// copies on the way here overflowed a 1 MiB (Windows) main thread.
+    app: Box<App>,
     lease: Arc<SessionLease>,
     handles: AgentHandles,
     handling_control: bool,
@@ -3055,7 +3057,7 @@ impl<'t> EventLoop<'t> {
             && self.sandbox_control.is_none()
             && SessionTransition::release_settled(
                 &mut self.sandbox_workflows,
-                self.sessions.iter().map(|runtime| &runtime.app),
+                self.sessions.iter().map(|runtime| &*runtime.app),
             )
         {
             for runtime in &self.sessions {
@@ -6253,7 +6255,7 @@ mod tests {
 
     fn relocation_app(storage: StateDir, cwd: &Path, writer: Arc<StorageWriter>) -> App {
         let session = AppSession::new(RELOCATION_MODEL, cwd.to_str().unwrap());
-        App::new(
+        *App::new(
             &test_model(),
             session,
             storage,

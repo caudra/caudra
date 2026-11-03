@@ -511,7 +511,7 @@ fn build_app_with_lua(
         .unwrap();
     }
     session.set_cwd(workspace.to_string_lossy().into_owned());
-    App::new(
+    *App::new(
         &model,
         session,
         dir,

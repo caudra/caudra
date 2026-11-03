@@ -599,7 +599,9 @@ fn index_history(storage: &StateDir) -> Result<usize, SessionError> {
 }
 
 /// One generation of the app: everything torn down and rebuilt on `/reload`.
-/// Dropping it joins the Lua thread via `PluginHost::drop`.
+/// Dropping it joins the Lua thread via `PluginHost::drop`. `build_stack`
+/// boxes it, so `run` holds a pointer rather than a copy per move of its
+/// 10 KiB, which together nearly filled a 1 MiB (Windows) main thread.
 struct Stack {
     plugin_host: PluginHost,
     config: Config,
@@ -696,7 +698,7 @@ fn build_stack(
     storage: &StateDir,
     fallback: Option<StackFallback>,
     remote: bool,
-) -> Result<(Stack, Vec<String>)> {
+) -> Result<(Box<Stack>, Vec<String>)> {
     let mut warnings = Vec::new();
 
     let plugin_host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
@@ -770,7 +772,7 @@ fn build_stack(
     };
 
     Ok((
-        Stack {
+        Box::new(Stack {
             plugin_host,
             config,
             commands,
@@ -779,7 +781,7 @@ fn build_stack(
             prompt_profiles,
             default_prompt_profile,
             lua_layers,
-        },
+        }),
         warnings,
     ))
 }
