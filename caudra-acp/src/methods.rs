@@ -436,6 +436,8 @@ mod tests {
             "session/fork",
             "session/retry",
             "session/cancel",
+            "session/liveSwitch",
+            "session/retryNow",
         ] {
             assert!(features.contains(&feature), "{feature}");
         }
@@ -445,8 +447,6 @@ mod tests {
             "autopilot",
             "session/revert",
             "session/unrevert",
-            "session/liveSwitch",
-            "session/retryNow",
             "btw",
             "btw/tasks",
             "workflow",

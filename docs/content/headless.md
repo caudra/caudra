@@ -148,6 +148,8 @@ A parent `result` ends that run, not the session's background work. Keep stdin o
 
 The `interrupt` control stops the parent and all session tasks, shell jobs, and workflows and suppresses late automatic continuations. A new user prompt re-enables them. It also [pauses the session's automations](#pause-and-resume) until the next prompt or `automation_resume`, even on an idle session. `automation_pause` pauses them and lets the run go on. Closing stdin cancels and drains owned work. It does not leave a daemon running.
 
+A `set_permission_mode` request does not cancel the running turn. The turn finishes in the mode it started in. When it ends, Caudra stops the session's tasks and workflows and switches to the new mode, and the next run starts in it. On an idle session the switch happens before the response.
+
 ### Goals
 
 A stream-json session can pursue a [completion goal](/docs/commands/#completion-goals), checked by the same evaluator as `/goal` in the TUI. A `/goal` user message reaches the model as plain text, so the client sets and watches the goal through controls. Every stream-json session answers them, and `init` lists them:

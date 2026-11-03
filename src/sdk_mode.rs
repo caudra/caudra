@@ -6386,6 +6386,9 @@ mod tests {
     const AUTOMATION_PROMPT: &str = "check CI";
     const CONTROL_ID: &str = "req_automation";
     const INTERRUPT: &str = "interrupt";
+    const SET_PERMISSION_MODE: &str = "set_permission_mode";
+    const BYPASS_PERMISSIONS: &str = "bypassPermissions";
+    const RUNNING_RUN: u64 = 1;
     const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
     const WIRE_IDS: [&str; 2] = ["session_id", "uuid"];
     const PUMP_ROUNDS: usize = 3;
@@ -6613,6 +6616,38 @@ mod tests {
             reply["response"]["response"],
             serde_json::json!({"automation_error": {"kind": "unavailable"}})
         );
+    }
+
+    /// A permission mode change answers at once and never cancels the running
+    /// turn, which finishes in its mode. Idle, the change applies before the answer.
+    #[test_case(true; "mid_run")]
+    #[test_case(false; "idle")]
+    fn set_permission_mode_never_cancels_the_running_turn(running: bool) {
+        let state = TempDir::new().unwrap();
+        let session = control_session(
+            &StateDir::from_path(state.path().to_path_buf()),
+            SessionRef::generate().id(),
+            None,
+        );
+        let run = running.then(|| session.cancels.arm(RUNNING_RUN));
+        let before = session.permissions.mode();
+        let (writer, out_rx) = sdk_writer();
+
+        send_control(
+            &writer,
+            &session,
+            SET_PERMISSION_MODE,
+            serde_json::json!({"mode": BYPASS_PERMISSIONS}),
+        );
+
+        assert_eq!(next_message(&out_rx)["response"]["subtype"], "success");
+        assert!(run.is_none_or(|run| !run.token().is_cancelled()));
+        let expected = if running {
+            before
+        } else {
+            StoredPermissionMode::Yolo
+        };
+        assert_eq!(session.permissions.mode(), expected);
     }
 
     #[test_case(true => (true, serde_json::json!([

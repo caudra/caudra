@@ -1,5 +1,6 @@
 use crate::AnswerBroker;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -51,6 +52,7 @@ use caudra_storage::sessions::{
     SessionError, SessionLease, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSubagent,
     StoredSubagentOutcome, add_cost,
 };
+use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -111,7 +113,7 @@ use crate::restart::{
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, GoalRequest,
-    LearnerControl, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
+    LearnerControl, LiveControl, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
     SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
     TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
@@ -134,11 +136,12 @@ use crate::types::{
 };
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime, WorkspaceRebind};
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, DoneReason, Envelope,
-    EventSender, ExtractedCommand, GoalHandle, HistorySnapshot, ImageSource, InterruptSource,
-    McpHandle, McpSession, PermissionsConfig, SessionMailbox, SharedHistory, SteeringQueue,
-    SteeringQueueReceiver, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, TaskCard,
-    ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session, steering_queue,
+    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, ConversationControl,
+    DoneReason, Envelope, EventSender, ExtractedCommand, GoalHandle, HistorySnapshot, ImageSource,
+    InterruptSource, McpHandle, McpSession, PermissionsConfig, SessionMailbox, SettingsChange,
+    SharedHistory, SteeringQueue, SteeringQueueReceiver, StoredSession, SubagentHistorySnapshot,
+    SubagentHistoryStore, TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines,
+    open_stored_session, steering_queue,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -157,6 +160,9 @@ const DECISIONS_STARTUP_FAILED: &str = "Decision engine initialization failed; c
 const STALE_WORKFLOW_CONTROL: &str =
     "Workflow control was superseded by a session stop or mode change";
 const PERSIST_FAILED: &str = "Failed to persist session";
+const TASK_NOT_RUNNING: &str = "No running task conversation";
+const MODEL_NOT_ALLOWED: &str = "Model is not allowed by policy";
+const INVALID_MODEL: &str = "Invalid model";
 const PERSIST_UNAVAILABLE: &str = "Session persistence unavailable";
 /// Automation events the host has not taken yet; past this the oldest is dropped, as the
 /// runtime drops its own.
@@ -2012,6 +2018,8 @@ pub struct InteractiveHandle {
     pub answers: Arc<AnswerBroker>,
     /// The session's runs, each armed under its id before it is announced.
     pub cancels: Arc<RunCancels>,
+    task_conversations: Arc<TaskConversations>,
+    selection: ModelSelection,
     /// Tells the session's loop to stop its deferred work, as every cancel
     /// that was not stale does.
     pub cancel_tx: flume::Sender<()>,
@@ -2131,6 +2139,35 @@ struct InteractiveModeRoute {
     mode: ArcSwapOption<AgentMode>,
     admission: Mutex<()>,
     turn: Mutex<()>,
+    /// The permission mode of a mode change a run is still finishing under,
+    /// adopted once it ends.
+    adoption: StdMutex<Option<PermissionMode>>,
+}
+
+impl InteractiveModeRoute {
+    fn adoption(&self) -> MutexGuard<'_, Option<PermissionMode>> {
+        self.adoption.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adopts a pending mode change between runs, with both locks held: the
+    /// plan transition calls off the work the old mode admitted, then the new
+    /// permission mode takes over.
+    async fn adopt(
+        &self,
+        cancels: &RunCancels,
+        permissions: &PermissionManager,
+        background: Option<&BackgroundTasks>,
+        workflow: Option<&WorkflowHandle>,
+    ) -> Result<(), String> {
+        let Some(permission_mode) = self.adoption().take() else {
+            return Ok(());
+        };
+        cancels.bump_epoch();
+        let _transition = background.map(BackgroundTasks::suspend).transpose()?;
+        drain_session_work(background, workflow).await?;
+        permissions.set_session_mode(Some(permission_mode));
+        Ok(())
+    }
 }
 
 struct BackgroundDelivery {
@@ -2246,6 +2283,76 @@ struct HandoffState {
     written: Option<PlanWriteResult>,
     /// The main run whose review chose to implement it, and the decision's seq.
     chosen: Option<(u64, u32)>,
+}
+
+/// What a model or thinking level picked for a running conversation resolves
+/// against, so a pick that cannot run is refused before the conversation sees it.
+#[derive(Clone, Default)]
+struct ModelSelection {
+    policy: Arc<ModelPolicy>,
+    timeouts: Timeouts,
+}
+
+impl ModelSelection {
+    async fn change(
+        &self,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) -> Result<SettingsChange, String> {
+        let route = match model {
+            Some(spec) if !self.policy.allows(&spec) => {
+                return Err(format!("{MODEL_NOT_ALLOWED}: {spec}"));
+            }
+            Some(spec) => {
+                let mut model =
+                    Model::from_spec(&spec).map_err(|error| format!("{INVALID_MODEL}: {error}"))?;
+                let provider = provider::from_model_async(&mut model, self.timeouts)
+                    .await
+                    .map_err(|error| error.user_message())?;
+                Some((Arc::from(provider), model))
+            }
+            None => None,
+        };
+        let thinking = thinking
+            .map(|thinking| {
+                StoredThinking::parse_setting(&thinking)
+                    .map(ThinkingConfig::from)
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()?;
+        Ok(SettingsChange { route, thinking })
+    }
+}
+
+/// The controls of the task conversations running now, as their events
+/// announce them, so a retry-now or a live switch can reach one.
+#[derive(Default)]
+struct TaskConversations(StdMutex<HashMap<String, ConversationControl>>);
+
+impl TaskConversations {
+    fn observe(&self, envelope: &Envelope) {
+        let Some(task) = &envelope.subagent else {
+            return;
+        };
+        let mut controls = self.lock();
+        match (&envelope.event, &task.control) {
+            (AgentEvent::Done { .. }, _) => {
+                controls.remove(&task.task_id);
+            }
+            (_, Some(control)) if !controls.contains_key(&task.task_id) => {
+                controls.insert(task.task_id.clone(), control.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn get(&self, task_id: &str) -> Option<ConversationControl> {
+        self.lock().get(task_id).cloned()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, ConversationControl>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl PlanHandoff {
@@ -3366,6 +3473,36 @@ impl InteractiveHandle {
             }
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
             SessionCommand::CancelRun { target, reply } => reply.send(Ok(self.cancel_run(target))),
+            SessionCommand::Conversation {
+                task_id,
+                command,
+                reply,
+            } => reply.send(
+                self.conversation(task_id)
+                    .map(|control| control.live_command(command)),
+            ),
+            SessionCommand::SwitchConversation {
+                task_id,
+                model,
+                thinking,
+                reply,
+            } => {
+                let conversation = self.conversation(task_id);
+                let selection = self.selection.clone();
+                smol::spawn(async move {
+                    let switched = async {
+                        let control = conversation?;
+                        let change = selection
+                            .change(model, thinking)
+                            .await
+                            .map_err(ControlError::Failed)?;
+                        control.live.request(change);
+                        Ok(())
+                    };
+                    reply.send(switched.await);
+                })
+                .detach();
+            }
             SessionCommand::SetTitle { title, reply } => {
                 let future = self.set_title(title);
                 smol::spawn(async move {
@@ -3390,8 +3527,6 @@ impl InteractiveHandle {
             | SessionCommand::Fork { .. }
             | SessionCommand::Aside(_)
             | SessionCommand::Queue(_)
-            | SessionCommand::Conversation { .. }
-            | SessionCommand::SwitchConversation { .. }
             | SessionCommand::ResetHistory { .. }
             | SessionCommand::SwitchProfile { .. }
             | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
@@ -3400,9 +3535,7 @@ impl InteractiveHandle {
 
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
         let supported = match capability {
-            UnsupportedControl::RetryNow
-            | UnsupportedControl::LiveSwitch
-            | UnsupportedControl::Queue
+            UnsupportedControl::Queue
             | UnsupportedControl::TaskAttachments
             | UnsupportedControl::GoalAdmission
             | UnsupportedControl::AsideThreads
@@ -3426,6 +3559,8 @@ impl InteractiveHandle {
             | UnsupportedControl::Answer
             | UnsupportedControl::Rewind
             | UnsupportedControl::CancelRun
+            | UnsupportedControl::RetryNow
+            | UnsupportedControl::LiveSwitch
             | UnsupportedControl::CancelAll
             | UnsupportedControl::CancelSubagent
             | UnsupportedControl::CacheWarming
@@ -3461,6 +3596,8 @@ impl InteractiveHandle {
             settings: LiveSettings::default(),
             answers,
             cancels: Arc::default(),
+            task_conversations: Arc::default(),
+            selection: ModelSelection::default(),
             cancel_tx: flume::unbounded().0,
             subagent_cancels: Arc::default(),
             model_tx: flume::unbounded().0,
@@ -3533,24 +3670,30 @@ impl InteractiveHandle {
         Ok(model)
     }
 
+    /// Selects the mode the next run starts in. It never cancels a run: one
+    /// running finishes in the mode it started in, and the change is adopted
+    /// once it ends. Idle, it is adopted before this returns.
     pub async fn set_mode(
         &self,
         mode: AgentMode,
         permission_mode: PermissionMode,
     ) -> Result<(), String> {
-        self.cancels.bump_epoch();
-        let _admission = self.mode_route.admission.lock().await;
-        self.mode_route.mode.store(Some(Arc::new(mode)));
-        self.cancels.cancel_running();
-        let _turn = self.mode_route.turn.lock().await;
-        let _background_transition = self
-            .background
-            .as_ref()
-            .map(BackgroundTasks::suspend)
-            .transpose()?;
-        drain_session_work(self.background.as_ref(), self.workflow.as_ref()).await?;
-        self.permissions.set_session_mode(Some(permission_mode));
-        Ok(())
+        let route = &self.mode_route;
+        let _admission = route.admission.lock().await;
+        route.mode.store(Some(Arc::new(mode)));
+        *route.adoption() = Some(permission_mode);
+        if self.cancels.current().is_some() {
+            return Ok(());
+        }
+        let _turn = route.turn.lock().await;
+        route
+            .adopt(
+                &self.cancels,
+                &self.permissions,
+                self.background.as_ref(),
+                self.workflow.as_ref(),
+            )
+            .await
     }
 
     /// The host's only explicit stop: it holds every automation of the session until the next
@@ -3578,6 +3721,17 @@ impl InteractiveHandle {
             let _ = self.stop_work();
         }
         outcome
+    }
+
+    /// The main conversation, or the running task `task_id` names.
+    fn conversation(&self, task_id: Option<String>) -> Result<ConversationControl, ControlError> {
+        match task_id {
+            None => Ok(self.cancels.control().clone()),
+            Some(task_id) => self
+                .task_conversations
+                .get(&task_id)
+                .ok_or_else(|| ControlError::Failed(format!("{TASK_NOT_RUNNING}: {task_id}"))),
+        }
     }
 
     /// A stop already waiting covers this one.
@@ -4106,6 +4260,11 @@ async fn spawn_prepared_session(
     let answer_rx = Arc::clone(&answers);
     let (cancel_tx, cancel_rx) = flume::bounded::<()>(1);
     let cancels = Arc::new(RunCancels::default());
+    let task_conversations = Arc::new(TaskConversations::default());
+    let selection = ModelSelection {
+        policy: Arc::clone(&params.model_policy),
+        timeouts: params.timeouts,
+    };
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (workspace_change_tx, workspace_change_rx) = flume::unbounded::<WorkspaceChangeRequest>();
     let (rewind_tx, rewind_rx) = flume::unbounded::<RewindRequest>();
@@ -4488,6 +4647,7 @@ async fn spawn_prepared_session(
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
         let cancels = Arc::clone(&cancels);
+        let task_conversations = Arc::clone(&task_conversations);
         let subagent_cancels = Arc::clone(&subagent_cancels);
         let events = events.clone();
         let permissions = Arc::clone(&permissions);
@@ -4518,6 +4678,7 @@ async fn spawn_prepared_session(
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
+                let task_conversations = Arc::clone(&task_conversations);
                 async move {
                     while let Ok(mut envelope) = agent_rx.recv_async().await {
                         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
@@ -4533,6 +4694,7 @@ async fn spawn_prepared_session(
                         }
                         // Before the deferral wakes the implement watch, so it sees the choice.
                         plan_handoff.observe(&envelope);
+                        task_conversations.observe(&envelope);
                         // Before the deferral wakes the settle watch, so it sees the run's end.
                         if let Some(automations) = &automations {
                             automations.forwarded(&envelope, &goal);
@@ -4599,6 +4761,11 @@ async fn spawn_prepared_session(
 
             loop {
                 cancels.retire_below(run_id);
+                if mode_route.adoption().is_some() {
+                    let _admission = mode_route.admission.lock().await;
+                    let _turn = mode_route.turn.lock().await;
+                    adopt_mode(&mode_route, &cancels, &permissions, &background, &workflow).await;
+                }
                 if background_enabled && input_rx.is_disconnected() {
                     break;
                 }
@@ -4813,6 +4980,7 @@ async fn spawn_prepared_session(
                 let armed = next.starts_run().then(|| cancels.arm(run_id));
                 let admission = mode_route.admission.lock().await;
                 let _turn = mode_route.turn.lock().await;
+                adopt_mode(&mode_route, &cancels, &permissions, &background, &workflow).await;
                 let automatic = next.is_automatic();
                 let keeps_route = next.keeps_route();
                 let autopilots_run = match next {
@@ -5379,8 +5547,8 @@ async fn spawn_prepared_session(
                     code: code.clone(),
                     cache_warmer: sidecars.cache_warmer(),
                     autopilot: autopilot.clone(),
-                    retry_now: None,
-                    live: None,
+                    retry_now: Some(cancels.control().retry_now.clone()),
+                    live: Some(cancels.control().live.clone()),
                     peer_checkpoint: false,
                 };
 
@@ -5525,6 +5693,8 @@ async fn spawn_prepared_session(
         settings,
         answers,
         cancels,
+        task_conversations,
+        selection,
         cancel_tx,
         subagent_cancels,
         model_tx,
@@ -5562,6 +5732,23 @@ async fn session_title(store: &Mutex<Option<SessionStore>>) -> String {
         .as_ref()
         .map(|store| store.session.title.clone())
         .unwrap_or_default()
+}
+
+/// The loop's side of [`InteractiveModeRoute::adopt`]: nobody waits on the
+/// outcome, so a failure is logged.
+async fn adopt_mode(
+    route: &InteractiveModeRoute,
+    cancels: &RunCancels,
+    permissions: &PermissionManager,
+    background: &Option<BackgroundTasks>,
+    workflow: &Option<WorkflowHandle>,
+) {
+    if let Err(error) = route
+        .adopt(cancels, permissions, background.as_ref(), workflow.as_ref())
+        .await
+    {
+        warn!(%error, "mode change could not be adopted");
+    }
 }
 
 /// Puts the session's stop signal on `run` until the returned task is
@@ -5851,6 +6038,14 @@ mod tests {
     const CHANGE_PROMPT: &str = "change the files";
     const CONTROL_RUN_ID: u64 = 42;
     const FIRST_RUN: u64 = 0;
+    const THINKING_OFF: &str = "off";
+    const UNKNOWN_THINKING: &str = "ludicrous";
+    const RATE_LIMITED: u16 = 429;
+    const RATE_LIMIT_BODY: &str =
+        r#"{"error":{"type":"rate_limit_error","message":"input tokens per minute exceeded"}}"#;
+    const LONG_BACKOFF: Duration = Duration::from_secs(13 * 60 * 60);
+    const PLAN_FILE_NAME: &str = "plan.md";
+    const MODE_WAITS_FOR_THE_RUN: &str = "a mode change must wait for the running turn to end";
     const CONTROL_TASK_ID: &str = "control-task";
     const OTHER_CONTROL_TASK_ID: &str = "other-control-task";
     const CONTROL_ANSWER: &str = "controller answer";
@@ -6190,24 +6385,113 @@ mod tests {
         );
     }
 
-    #[test_case(AgentCommand::RetryNow, UnsupportedControl::RetryNow; "retry_now")]
-    fn unsupported_run_control_has_no_side_effects(
-        command: AgentCommand,
-        unsupported: UnsupportedControl,
-    ) {
+    /// A retry-now or a live switch reaches the conversation it names, and
+    /// cancels nothing.
+    #[test_case(None, true; "main_switch")]
+    #[test_case(None, false; "main_retry_now")]
+    #[test_case(Some(CHILD_TASK), true; "task_switch")]
+    #[test_case(Some(CHILD_TASK), false; "task_retry_now")]
+    fn conversation_control_reaches_the_conversation_it_names(task: Option<&str>, switch: bool) {
         let (_temp, handle, cancel) = control_handle();
-        let (trigger, token) = CancelToken::new();
+        let running = handle.cancels.arm(CONTROL_RUN_ID);
+        let task_control = ConversationControl::default();
+        handle.task_conversations.observe(&Envelope {
+            event: AgentEvent::TextDelta {
+                text: ANSWER.into(),
+            },
+            subagent: Some(SubagentInfo {
+                control: Some(task_control.clone()),
+                ..child()
+            }),
+            run_id: CONTROL_RUN_ID,
+            task: None,
+            workflow: None,
+        });
+        let (reached, spared) = match task {
+            Some(_) => (&task_control, handle.cancels.control()),
+            None => (handle.cancels.control(), &task_control),
+        };
+        let retried = reached.retry_now.listen();
+        let command = if switch {
+            LiveCommand::Switch(Box::new(SettingsChange::thinking(ThinkingConfig::Off)))
+        } else {
+            LiveCommand::RetryNow
+        };
+        let (reply, response) = ControlReply::channel();
+
         handle
-            .subagent_cancels
-            .insert(CONTROL_TASK_ID.into(), trigger);
-        let control: &dyn RunControl = &handle;
+            .request(
+                SessionCommand::Conversation {
+                    task_id: task.map(Into::into),
+                    command,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+
+        response.try_recv().unwrap().unwrap();
+        if switch {
+            assert!(reached.live.is_pending());
+        } else {
+            assert!(smol::block_on(future::poll_once(retried)).is_some());
+        }
+        assert!(!spared.live.is_pending());
+        assert!(!running.token().is_cancelled());
+        assert!(cancel.is_empty());
+    }
+
+    /// A switch named by spec and setting is resolved before the conversation
+    /// sees it; one that does not resolve never reaches it.
+    #[test_case(THINKING_OFF, true; "a_known_level")]
+    #[test_case(UNKNOWN_THINKING, false; "an_unknown_level")]
+    fn a_switch_by_name_reaches_the_main_conversation_once_resolved(
+        thinking: &str,
+        resolves: bool,
+    ) {
+        let (_temp, handle, _cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+
+        handle
+            .request(
+                SessionCommand::SwitchConversation {
+                    task_id: None,
+                    model: None,
+                    thinking: Some(thinking.into()),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+
+        assert_eq!(await_control(response).is_ok(), resolves);
+        let pending = handle.cancels.control().live.take_pending();
+        assert_eq!(
+            pending.and_then(|change| change.thinking),
+            resolves.then_some(ThinkingConfig::Off)
+        );
+    }
+
+    #[test]
+    fn conversation_control_refuses_a_task_that_is_not_running() {
+        let (_temp, handle, _cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+
+        handle
+            .request(
+                SessionCommand::Conversation {
+                    task_id: Some(CHILD_TASK.into()),
+                    command: LiveCommand::RetryNow,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
 
         assert!(matches!(
-            control.run_command(command),
-            Err(ControlError::Unsupported(actual)) if actual == unsupported
+            response.try_recv().unwrap(),
+            Err(ControlError::Failed(message)) if message.starts_with(TASK_NOT_RUNNING)
         ));
-        assert!(!token.is_cancelled());
-        assert!(cancel.is_empty());
     }
 
     #[test]
@@ -6229,8 +6513,6 @@ mod tests {
     #[test_case(|reply| SessionCommand::SwitchProfile { name: CONTROL_LABEL.into(), reply }, UnsupportedControl::SwitchProfile; "switch_profile")]
     #[test_case(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }, UnsupportedControl::Mcp; "mcp")]
     #[test_case(|reply| SessionCommand::SetFast { fast: true, reply }, UnsupportedControl::SelectSettings; "host_managed_settings")]
-    #[test_case(|reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::Switch(Box::new(SettingsChange::thinking(ThinkingConfig::Off))), reply }, UnsupportedControl::LiveSwitch; "live_switch")]
-    #[test_case(|reply| SessionCommand::Conversation { task_id: Some(CONTROL_TASK_ID.into()), command: LiveCommand::RetryNow, reply }, UnsupportedControl::RetryNow; "retry_task")]
     #[test_case(|reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply }), UnsupportedControl::Queue; "queue_pause")]
     #[test_case(|reply| SessionCommand::RebindWorkspace { target: Box::new(WorkspaceRebindTarget::Local { cwd: PathBuf::from(CONTROL_LABEL), permissions: PermissionsConfig::default() }), reply }, UnsupportedControl::LocalWorkspace; "local_workspace")]
     fn session_control_reports_unsupported_in_its_reply(
@@ -7920,6 +8202,8 @@ return { report: first.output };
         requests: std::sync::Mutex<Vec<Vec<Message>>>,
         models: std::sync::Mutex<Vec<String>>,
         systems: std::sync::Mutex<Vec<String>>,
+        /// Answered before any response, last first.
+        errors: StdMutex<Vec<AgentError>>,
         /// Taken by the first title request, which sends on it once and then
         /// never answers, so the sender lives exactly as long as the request.
         title_hold: StdMutex<Option<flume::Sender<()>>>,
@@ -7979,6 +8263,9 @@ return { report: first.output };
                 self.models.lock().unwrap().push(model.id.clone());
                 self.systems.lock().unwrap().push(system.to_owned());
                 let _ = self.started.send(());
+                if let Some(error) = self.errors.lock().unwrap().pop() {
+                    return Err(error);
+                }
                 if self.hang {
                     futures_lite::future::pending().await
                 }
@@ -8052,6 +8339,7 @@ return { report: first.output };
                     requests: std::sync::Mutex::new(Vec::new()),
                     models: std::sync::Mutex::new(Vec::new()),
                     systems: std::sync::Mutex::new(Vec::new()),
+                    errors: StdMutex::new(Vec::new()),
                     title_hold: StdMutex::new(None),
                 }),
                 started,
@@ -9090,7 +9378,7 @@ return { report: first.output };
         const PLAN_FILE: &str = "plan.md";
         smol::block_on(async {
             let session = WorkflowSession::new(false);
-            let (_responses, rx) = flume::unbounded();
+            let (responses, rx) = flume::unbounded();
             if active {
                 *session.provider.responses.lock().unwrap() = Some(rx);
             }
@@ -9109,29 +9397,21 @@ return { report: first.output };
                 .set_mode(plan.clone(), permission_mode.clone())
                 .await
                 .unwrap();
-            assert_eq!(handle.permissions.mode(), permission_mode);
             if active {
+                assert_eq!(tasks.active_count(), 1, "{MODE_WAITS_FOR_THE_RUN}");
+                responses.send(text_answer()).unwrap();
                 wait_for_turn(&handle.event_rx).await;
+                adopted(&handle).await;
             }
+            assert_eq!(handle.permissions.mode(), permission_mode);
             assert_eq!(tasks.active_count(), 0);
             assert!(!tasks.has_pending());
-            let answer = || StreamResponse {
-                message: Message {
-                    role: Role::Assistant,
-                    content: vec![ContentBlock::Text {
-                        text: ANSWER.into(),
-                    }],
-                    ..Default::default()
-                },
-                stop_reason: Some(StopReason::EndTurn),
-                ..Default::default()
-            };
-            assert!(child.send(answer()).is_err());
+            assert!(child.send(text_answer()).is_err());
             *session.provider.responses.lock().unwrap() = None;
             handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let (child, _, _) = background_child_in(tasks, PLAN_CHILD, plan).await;
-            child.send(answer()).unwrap();
+            child.send(text_answer()).unwrap();
             wait_for_turn(&handle.event_rx).await;
             {
                 let requests = session.provider.requests.lock().unwrap();
@@ -9724,6 +10004,14 @@ return { report: first.output };
         }
     }
 
+    /// Returns once the mode change `set_mode` left pending was adopted.
+    async fn adopted(handle: &InteractiveHandle) {
+        while handle.mode_route.adoption().is_some() {
+            smol::future::yield_now().await;
+        }
+        drop(handle.mode_route.turn.lock().await);
+    }
+
     /// Holds the session between admitting `prompt` as run `run_id` and
     /// starting it, until the returned guard drops.
     async fn admitted<'a>(
@@ -9781,6 +10069,104 @@ return { report: first.output };
             handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
 
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::Cancelled);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    fn rate_limited() -> AgentError {
+        AgentError::Api {
+            status: RATE_LIMITED,
+            message: RATE_LIMIT_BODY.into(),
+            retry_after: Some(LONG_BACKOFF),
+        }
+    }
+
+    async fn retry_announced(events: &NativeSubscription) {
+        loop {
+            let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
+            if matches!(envelope.event, AgentEvent::Retry { .. }) {
+                return;
+            }
+        }
+    }
+
+    /// The backoff outlasts the test runner, so reaching the second request
+    /// at all is the proof the command cut it short.
+    #[test_case(|reply| SessionCommand::Run { command: AgentCommand::RetryNow, reply }, false; "retry_now")]
+    #[test_case(|reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::RetryNow, reply }, false; "conversation_retry_now")]
+    #[test_case(|reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::Switch(Box::new(SettingsChange::thinking(ThinkingConfig::Off))), reply }, true; "live_switch")]
+    fn a_waiting_retry_goes_at_once_when_the_conversation_is_steered(
+        steer: fn(ControlReply<()>) -> SessionCommand,
+        switch: bool,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            session.provider.errors.lock().unwrap().push(rate_limited());
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            retry_announced(&handle.event_rx).await;
+
+            let (reply, response) = ControlReply::channel();
+            handle.request(steer(reply).into()).unwrap();
+            response.try_recv().unwrap().unwrap();
+
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+            assert_eq!(session.provider.requests.lock().unwrap().len(), 2);
+            let applied = handle.cancels.control().live.take_applied();
+            assert_eq!(
+                applied.and_then(|change| change.thinking),
+                switch.then_some(ThinkingConfig::Off)
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// A mode change while a run runs lets it finish in the mode it started
+    /// in, and the next run starts in the new one.
+    #[test]
+    fn a_mode_change_mid_run_applies_at_the_next_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            let before = handle.permissions.mode();
+
+            handle
+                .set_mode(
+                    AgentMode::Plan(session.project.join(PLAN_FILE_NAME)),
+                    PermissionMode::Ask,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                handle.permissions.mode(),
+                before,
+                "{MODE_WAITS_FOR_THE_RUN}"
+            );
+            responses.send(text_answer()).unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+            responses.send(text_answer()).unwrap();
+            handle.input_tx.send(prompt(SECOND_PROMPT)).unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+            assert_eq!(handle.permissions.mode(), PermissionMode::Ask);
+            let planned: Vec<bool> = session
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    request
+                        .iter()
+                        .filter_map(Message::first_text_content)
+                        .any(|text| text.contains(crate::prompt::PLAN_MODE_MARKER))
+                })
+                .collect();
+            assert_eq!(planned, [false, true]);
             shutdown_interactive(handle).await;
         });
     }
