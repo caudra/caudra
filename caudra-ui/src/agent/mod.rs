@@ -240,6 +240,8 @@ pub(crate) struct AgentHandles {
     /// workflow agents that outlive it may still be writing, so every
     /// generation queues on the same per-file locks.
     path_locks: Arc<PathLocks>,
+    /// Tab-lifetime: the one registry every generation's turns resolve tools from.
+    registry: Arc<ToolRegistry>,
     workspace_session: Option<WorkspaceSession>,
     remote_project_context: Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
     /// The directory Caudra itself runs in. Set only in a sandbox session,
@@ -385,6 +387,7 @@ impl AgentHandles {
             background_enabled,
             Arc::default(),
             PathLocks::fresh(),
+            Arc::clone(ToolRegistry::global_arc()),
             change_recorder,
             workspace_session,
             remote_project_context,
@@ -756,6 +759,7 @@ impl AgentHandles {
                 Arc::default()
             },
             Arc::clone(&self.path_locks),
+            Arc::clone(&self.registry),
             Arc::clone(&app.change_recorder),
             self.workspace_session.clone(),
             self.remote_project_context.clone(),
@@ -884,6 +888,7 @@ fn spawn_agent_internal(
     background_enabled: bool,
     delivery_fence: Arc<DeliveryFence>,
     path_locks: Arc<PathLocks>,
+    registry: Arc<ToolRegistry>,
     change_recorder: RecorderSlot,
     workspace_session: Option<WorkspaceSession>,
     remote_project_context: Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
@@ -980,7 +985,7 @@ fn spawn_agent_internal(
     };
     let settings = LiveSettings::default();
     let agent_loop = AgentLoop::new(
-        Arc::clone(ToolRegistry::global_arc()),
+        Arc::clone(&registry),
         Arc::clone(model_slot),
         Arc::clone(&effective_model_slot),
         config,
@@ -1101,6 +1106,7 @@ fn spawn_agent_internal(
         background_wake_rx,
         _background_notifier: background_notifier,
         path_locks,
+        registry,
         workspace_session,
         remote_project_context,
         host_cwd,
@@ -1277,7 +1283,8 @@ mod tests {
     };
     use caudra_agent::session::SessionEvent;
     use caudra_agent::session::control::Controller;
-    use caudra_agent::tools::TODOWRITE_TOOL_NAME;
+    use caudra_agent::tools::test_support::NamedMock;
+    use caudra_agent::tools::{TODOWRITE_TOOL_NAME, ToolAudience};
     use caudra_agent::types::CompactOutcome;
     use caudra_agent::{AgentEvent, AgentInput, McpPromptRef, PromptAdmission, QueueDelivery};
     use caudra_automation::host::{Failure, FailureKind};
@@ -1900,6 +1907,39 @@ mod tests {
                 .conversation
                 .contains(CONFIGURATION_RESTORED_PROMPT.trim())
         );
+        smol::block_on(handles.into_task().cancel());
+    }
+
+    #[test]
+    fn a_respawned_loop_declares_the_tools_of_the_injected_registry() {
+        const SESSION_TOOL: &str = "session_scoped";
+        const INJECTED_IGNORED: &str = "the turn declared tools from another registry";
+        let (requests, received) = flume::unbounded();
+        let (mut handles, model_slot, permissions) = spawn_with_provider(
+            Arc::new(PrefixRecorder(requests)),
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        let registry = Arc::new(ToolRegistry::new());
+        registry
+            .register(
+                Arc::new(NamedMock::new(SESSION_TOOL, ToolAudience::MAIN)),
+                NamedMock::source(),
+            )
+            .unwrap();
+        handles.registry = registry;
+        let mut app = test_app();
+        respawn(&mut handles, &model_slot, &permissions, &mut app);
+
+        let request = ask(&handles, &received, app.run_id);
+        assert_eq!(
+            tool_names(&request.tools),
+            [SESSION_TOOL],
+            "{INJECTED_IGNORED}"
+        );
+        assert!(!ToolRegistry::global().has(SESSION_TOOL));
         smol::block_on(handles.into_task().cancel());
     }
 

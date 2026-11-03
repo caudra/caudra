@@ -4016,6 +4016,40 @@ pub async fn spawn_prepared_persistent_interactive(
     spawn_prepared_session(prepared, true).await
 }
 
+/// What the session loop handles next.
+enum NextInput {
+    Prompt(Box<Result<AgentInput, flume::RecvError>>),
+    Compact,
+    Rewind(RewindRequest),
+    Workspace(Box<Result<WorkspaceChangeRequest, flume::RecvError>>),
+    Stop,
+    Background,
+    Workflow,
+    GoalCheckin,
+    Implement,
+    Automation,
+}
+
+impl NextInput {
+    /// Whether the session starts this run on its own, with no prompt behind it.
+    fn is_automatic(&self) -> bool {
+        matches!(
+            self,
+            Self::Background
+                | Self::Workflow
+                | Self::GoalCheckin
+                | Self::Implement
+                | Self::Automation
+        )
+    }
+
+    /// Whether the run stays on the route already in force. Implementing a
+    /// plan leaves the planning route behind for a freshly selected one.
+    fn keeps_route(&self) -> bool {
+        self.is_automatic() && !matches!(self, Self::Implement)
+    }
+}
+
 async fn spawn_prepared_session(
     prepared: PreparedInteractive,
     background_enabled: bool,
@@ -4631,18 +4665,6 @@ async fn spawn_prepared_session(
                 if background_enabled && input_rx.is_disconnected() {
                     break;
                 }
-                enum NextInput {
-                    Prompt(Box<Result<AgentInput, flume::RecvError>>),
-                    Compact,
-                    Rewind(RewindRequest),
-                    Workspace(Box<Result<WorkspaceChangeRequest, flume::RecvError>>),
-                    Stop,
-                    Background,
-                    Workflow,
-                    GoalCheckin,
-                    Implement,
-                    Automation,
-                }
                 // The TUI's check-in rule: the last run deferred its goal
                 // evaluation, a resumed engagement owes one, or the goal's
                 // wait on an outside change is over, the goal is still active,
@@ -4850,16 +4872,8 @@ async fn spawn_prepared_session(
                 .await;
                 let admission = mode_route.admission.lock().await;
                 let _turn = mode_route.turn.lock().await;
-                let automatic = matches!(
-                    next,
-                    NextInput::Background
-                        | NextInput::Workflow
-                        | NextInput::GoalCheckin
-                        | NextInput::Implement
-                        | NextInput::Automation
-                );
-                // Implementing a plan leaves the planning route behind.
-                let keeps_route = automatic && !matches!(next, NextInput::Implement);
+                let automatic = next.is_automatic();
+                let keeps_route = next.keeps_route();
                 let autopilots_run = match next {
                     NextInput::GoalCheckin => resumed_checkin,
                     NextInput::Implement => true,
@@ -5790,6 +5804,8 @@ mod tests {
     use std::fs::Permissions;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
 
     use caudra_automation::event::{
         ArmedReason, Event as FiredEvent, EventDetail, GoalVerdict as FinishedVerdict,
@@ -5797,10 +5813,12 @@ mod tests {
     use caudra_automation::limits::ROLLING_WINDOW_MS;
     use caudra_automation::request::{AutomationRequest, AutomationResponse, GoalClaim};
     use caudra_automation::snapshot::{ArmOrigin, FiringStatus, FiringSummary, WaitReason};
+    #[cfg(unix)]
+    use caudra_config::CODE_TOOL_NAME;
     use caudra_config::decisions::FeatureMode;
     use caudra_providers::{
         AgentError, HistoryItemKind, ProviderEvent, RequestOptions, StandingReminderKind,
-        StopReason, StreamResponse, TaskEventOrigin,
+        StopReason, StreamResponse, TaskEventOrigin, expand_message,
     };
     use caudra_storage::autopilot::{AutopilotBudget, StoredAutopilot};
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
@@ -5815,6 +5833,8 @@ mod tests {
     use caudra_workflow::{RunStatus, WorkflowError, WorkflowEvent};
     use caudra_workspace::PlanRef;
     use futures_lite::future;
+    #[cfg(unix)]
+    use serde_json::Map;
     use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -5827,16 +5847,28 @@ mod tests {
     use crate::automation::testing::AutomationFixture;
     use crate::autopilot::{ActionName, AutopilotDecision, DecisionKind, StoodDown};
     use crate::background::TaskDelivery;
+    #[cfg(unix)]
+    use crate::code::names::WORKFLOW_MODULE;
+    #[cfg(unix)]
+    use crate::code::runner::{
+        RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptReply, ScriptRun,
+        ScriptRunner, install,
+    };
     use crate::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use crate::permissions::{
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
+    use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::remote_project_context::tests::AssetService;
+    #[cfg(unix)]
+    use crate::session::control::SessionSettings;
     use crate::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LiveCommand,
         QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
     };
     use crate::session::turn::refreshed_environment;
+    #[cfg(unix)]
+    use crate::tools::WORKFLOW_TOOL_NAME;
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
     use crate::tools::test_support::stub_ctx_with;
@@ -7954,6 +7986,11 @@ return { report: first.output };
         host_cwd: Option<PathBuf>,
         registry: Arc<ToolRegistry>,
         titles: bool,
+        slots: Arc<dyn PromptSlotSource>,
+        system_override: Option<String>,
+        append_system: Option<String>,
+        /// The conversation the session resumes.
+        history: Vec<Message>,
     }
 
     impl WorkflowSession {
@@ -7986,7 +8023,21 @@ return { report: first.output };
                 host_cwd: None,
                 registry: Arc::new(ToolRegistry::default()),
                 titles: false,
+                slots: Arc::new(ResolvedSlots::default()),
+                system_override: None,
+                append_system: None,
+                history: Vec::new(),
                 _temp: temp,
+            }
+        }
+
+        fn config(&self) -> AgentConfig {
+            AgentConfig {
+                generate_titles: self.titles,
+                summarize_memory: false,
+                compaction_requirements: false,
+                features: self.features,
+                ..AgentConfig::default()
             }
         }
 
@@ -8056,18 +8107,12 @@ return { report: first.output };
             .unwrap();
             let params = InteractiveParams {
                 model: Model::from_spec(MODEL_SPEC).unwrap(),
-                config: AgentConfig {
-                    generate_titles: self.titles,
-                    summarize_memory: false,
-                    compaction_requirements: false,
-                    features: self.features,
-                    ..AgentConfig::default()
-                },
+                config: self.config(),
                 permissions_config: PermissionsConfig::default(),
                 decisions_config: DecisionsConfig::default(),
                 snapshots: SnapshotsConfig::default(),
                 timeouts: Timeouts::default(),
-                prompt_slots: Arc::new(ResolvedSlots::default()),
+                prompt_slots: Arc::clone(&self.slots),
                 thinking: crate::ThinkingConfig::default(),
                 system_prompt_profile: None,
                 system_prompt_profile_name: None,
@@ -8083,8 +8128,8 @@ return { report: first.output };
                 seed_permission_mode: Some(PermissionMode::Yolo),
                 structured_permission_rules: store.session.meta.structured_permission_rules.clone(),
                 session_permission_mode: store.session.meta.permission_mode.clone(),
-                system_prompt_override: None,
-                append_system_prompt: None,
+                system_prompt_override: self.system_override.clone(),
+                append_system_prompt: self.append_system.clone(),
                 model_policy: Arc::new(ModelPolicy::default()),
                 plugin_rules: Arc::default(),
                 local_tools: LocalTools::default(),
@@ -8105,7 +8150,11 @@ return { report: first.output };
             spawn_prepared_session(
                 PreparedInteractive {
                     params,
-                    items: Vec::new(),
+                    items: self.history.iter().fold(Vec::new(), |mut items, message| {
+                        let parent = items.last().map(|item: &HistoryItem| item.id);
+                        items.extend(expand_message(message, parent));
+                        items
+                    }),
                     model: Model::from_spec(MODEL_SPEC).unwrap(),
                     provider: Arc::clone(&self.provider) as Arc<dyn Provider>,
                     store,
@@ -9177,6 +9226,305 @@ return { report: first.output };
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
             assert!(!ToolRegistry::global().has(SESSION_TOOL));
+        });
+    }
+
+    fn rewind_request() -> RewindRequest {
+        RewindRequest {
+            message: None,
+            response: flume::unbounded().0,
+        }
+    }
+
+    #[test_case(NextInput::Background, true, true ; "background_work_keeps_the_route")]
+    #[test_case(NextInput::Workflow, true, true ; "a_workflow_keeps_the_route")]
+    #[test_case(NextInput::GoalCheckin, true, true ; "a_goal_checkin_keeps_the_route")]
+    #[test_case(NextInput::Automation, true, true ; "an_automation_keeps_the_route")]
+    #[test_case(NextInput::Implement, true, false ; "implementing_a_plan_picks_a_fresh_route")]
+    #[test_case(NextInput::Prompt(Box::new(Ok(prompt(PROMPT)))), false, false ; "a_prompt_picks_a_fresh_route")]
+    #[test_case(NextInput::Compact, false, false ; "a_compaction_is_not_a_continuation")]
+    #[test_case(NextInput::Rewind(rewind_request()), false, false ; "a_rewind_is_not_a_continuation")]
+    #[test_case(NextInput::Workspace(Box::new(Err(flume::RecvError::Disconnected))), false, false ; "a_workspace_change_is_not_a_continuation")]
+    #[test_case(NextInput::Stop, false, false ; "a_stop_is_not_a_continuation")]
+    fn only_automatic_continuations_keep_the_route_in_force(
+        next: NextInput,
+        automatic: bool,
+        keeps_route: bool,
+    ) {
+        assert_eq!(next.is_automatic(), automatic);
+        assert_eq!(next.keeps_route(), keeps_route);
+    }
+
+    /// Prompt slots whose conventions name how many times they were collected.
+    #[derive(Default)]
+    struct CountingSlots(AtomicUsize);
+
+    impl CountingSlots {
+        const PLUGIN: &str = "counting";
+
+        fn text(collected: usize) -> String {
+            format!("slot collection #{collected}.")
+        }
+
+        fn latest(&self) -> String {
+            Self::text(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    impl PromptSlotSource for CountingSlots {
+        fn collect<'a>(
+            &'a self,
+            _: &'a AgentConfig,
+        ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>> {
+            let collected = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                let mut slots = ResolvedSlots::default();
+                slots.insert(
+                    PromptId::System,
+                    Slot::Conventions,
+                    SlotEntry {
+                        plugin: Arc::from(Self::PLUGIN),
+                        content: Self::text(collected),
+                    },
+                );
+                slots
+            })
+        }
+    }
+
+    #[test]
+    fn collected_slots_reach_the_system_prompt_only_on_a_rebuild() {
+        const RECOLLECTED: &str = "every turn collects the slots again";
+        const PREFIX_KEPT: &str = "a turn that keeps the prefix keeps its system prompt";
+        const REBUILT: &str = "a rebuild takes the slots collected for it";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            let slots = Arc::new(CountingSlots::default());
+            session.slots = Arc::clone(&slots) as Arc<dyn PromptSlotSource>;
+            let handle = session.spawn(false).await;
+            let mut turns = Vec::new();
+            for mode in [AgentMode::Build, AgentMode::Build, AgentMode::ReadOnly] {
+                let mut input = prompt(PROMPT);
+                input.mode = mode;
+                handle.input_tx.send(input).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+                let system = session.provider.systems.lock().unwrap().last().cloned();
+                turns.push((system.unwrap(), slots.latest()));
+            }
+            shutdown_interactive(handle).await;
+
+            let [
+                (first, first_slots),
+                (kept, kept_slots),
+                (rebuilt, rebuilt_slots),
+            ] = &turns[..]
+            else {
+                panic!("{RECOLLECTED}: {turns:?}");
+            };
+            assert!(first.contains(first_slots.as_str()), "{REBUILT}");
+            assert_ne!(kept_slots, first_slots, "{RECOLLECTED}");
+            assert_eq!(kept, first, "{PREFIX_KEPT}");
+            assert!(rebuilt.contains(rebuilt_slots.as_str()), "{REBUILT}");
+        });
+    }
+
+    /// Runs every snippet as one `workflow.list()`, asking again when the first call raises with
+    /// the module's reference, and hands the test what the call answered.
+    #[cfg(unix)]
+    struct WorkflowListRunner(flume::Sender<Result<Value, String>>);
+
+    #[cfg(unix)]
+    impl WorkflowListRunner {
+        const ACTION: &str = "list";
+
+        async fn list(run: &ScriptRun) -> ScriptReply {
+            let call = run.host.call(ScriptCall {
+                namespace: Some(WORKFLOW_MODULE.to_owned()),
+                name: Self::ACTION.to_owned(),
+                args: Vec::new(),
+                kwargs: Map::new(),
+            });
+            match call {
+                ScriptInvocation::Ready(reply) => reply,
+                ScriptInvocation::Deferred(reply) => reply.await,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl ScriptRunner for WorkflowListRunner {
+        fn run(&self, run: ScriptRun) -> RunFuture {
+            let replies = self.0.clone();
+            Box::pin(async move {
+                let reply = match Self::list(&run).await {
+                    Ok(listed) => Ok(listed),
+                    Err(_) => Self::list(&run).await,
+                };
+                let _ = replies.send(reply.map_err(|error| error.message));
+                ScriptOutcome::default()
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_code_hosted_tool_stays_callable_without_a_declaration() {
+        const CODE_CALL: &str = "code-call";
+        const SNIPPET: &str = "await workflow.list()";
+        const HOSTED_REFUSED: &str = "the turn's filter refused the hosted tool";
+        smol::block_on(async {
+            let (replies, listed) = flume::unbounded();
+            install(Arc::new(WorkflowListRunner(replies)));
+            let session = WorkflowSession::new(false);
+            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            let handle = session.spawn(true).await;
+            assert!(handle.tool_names.iter().any(|name| name == CODE_TOOL_NAME));
+            assert!(
+                !handle
+                    .tool_names
+                    .iter()
+                    .any(|name| name == WORKFLOW_TOOL_NAME)
+            );
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses
+                .send(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::tool_use(
+                            CODE_CALL,
+                            CODE_TOOL_NAME,
+                            serde_json::json!({ "code": SNIPPET }),
+                        )],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                })
+                .unwrap();
+            responses.send(text_answer()).unwrap();
+
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            tool_done(&handle.event_rx, CODE_CALL).await;
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+            let reply = listed.recv_async().await.unwrap();
+            assert!(reply.is_ok(), "{HOSTED_REFUSED}: {reply:?}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test_case(false; "the_tool_runs_without_a_reload")]
+    #[test_case(true; "a_reloaded_setting_applies_at_the_next_turn")]
+    fn reloaded_settings_apply_from_the_next_turn(reload: bool) {
+        const SESSION_TOOL: &str = "session_scoped";
+        const SESSION_CALL: &str = "session-call";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            session
+                .registry
+                .register(
+                    Arc::new(NamedMock::new(SESSION_TOOL, ToolAudience::MAIN)),
+                    NamedMock::source(),
+                )
+                .unwrap();
+            let handle = session.spawn(false).await;
+            if reload {
+                let (reply, response) = ControlReply::channel();
+                let settings = SessionSettings {
+                    config: AgentConfig {
+                        disabled_tools: vec![SESSION_TOOL.into()],
+                        ..session.config()
+                    },
+                    prompt_profiles: Arc::new(PromptProfileCatalog::default()),
+                    mcp: None,
+                };
+                handle
+                    .request(
+                        SessionCommand::ReloadSettings {
+                            settings: Box::new(settings),
+                            reply,
+                        }
+                        .into(),
+                    )
+                    .unwrap();
+                response.recv_async().await.unwrap().unwrap();
+            }
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses
+                .send(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::tool_use(
+                            SESSION_CALL,
+                            SESSION_TOOL,
+                            serde_json::json!({}),
+                        )],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                })
+                .unwrap();
+            responses.send(text_answer()).unwrap();
+
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            let done = tool_done(&handle.event_rx, SESSION_CALL).await;
+            assert_eq!(done.is_error, reload, "{:?}", done.output);
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_compaction_keeps_the_system_override_and_its_notices() {
+        const SYSTEM_OVERRIDE: &str = "You answer in haiku.";
+        const SYSTEM_APPEND: &str = "Sign every answer.";
+        const STALE_NOTICE: &str = "announced before the session took a custom prompt";
+        const FRAMING_KEPT: &str = "the refreshed prefix must keep the session's own system prompt";
+        const NOTICE_MISSING: &str = "the refresh must withdraw notices the custom prompt replaced";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.system_override = Some(SYSTEM_OVERRIDE.into());
+            session.append_system = Some(SYSTEM_APPEND.into());
+            session.history = vec![
+                Message::user(PROMPT.into()),
+                Message::observation(format!(
+                    "{}\n{STALE_NOTICE}",
+                    crate::prompt::INSTRUCTIONS_CHANGED_MARKER
+                )),
+                Message::observation(format!(
+                    "{}\n{STALE_NOTICE}",
+                    crate::prompt::MEMORY_UPDATED_MARKER
+                )),
+            ];
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.compact_tx.send(()).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let framed = format!("{SYSTEM_OVERRIDE}\n{SYSTEM_APPEND}");
+            let systems = session.provider.systems.lock().unwrap().clone();
+            assert_eq!(systems.first(), Some(&framed));
+            assert_eq!(systems.last(), Some(&framed), "{FRAMING_KEPT}");
+            let last = session.provider.requests.lock().unwrap().last().cloned();
+            let texts: Vec<String> = last
+                .unwrap()
+                .iter()
+                .filter_map(Message::first_text_content)
+                .map(str::to_owned)
+                .collect();
+            for notice in [
+                crate::prompt::INSTRUCTIONS_CUSTOM_PROMPT,
+                crate::prompt::MEMORY_UNAVAILABLE_PROMPT,
+            ] {
+                assert!(texts.iter().any(|text| text == notice), "{NOTICE_MISSING}");
+            }
         });
     }
 
@@ -10566,10 +10914,12 @@ return { report: first.output };
 
     #[test]
     fn session_control_automation_signals_and_requests_reach_the_live_runtime() {
+        let session = AutomatedSession::new();
+        // The process's first session start pays the cold model-data load, so it stays outside
+        // the deadline, which bounds the control round trips alone.
+        let handle = smol::block_on(session.spawn(AutomationsConfig::default()));
         smol::block_on(future::race(
-            async {
-                let session = AutomatedSession::new();
-                let handle = session.spawn(AutomationsConfig::default()).await;
+            async move {
                 let control: &dyn SessionControl = &handle;
                 let runtime = handle.automations.as_ref().expect(NO_AUTOMATIONS);
 
