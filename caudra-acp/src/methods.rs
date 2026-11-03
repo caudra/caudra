@@ -123,6 +123,7 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
                     UnsupportedControl::GoalState,
                     UnsupportedControl::GoalAdmission,
                 ],
+                "autopilot" if state.owner.spawned().is_some() => &[UnsupportedControl::Autopilot],
                 "autopilot" => &[
                     UnsupportedControl::Autopilot,
                     UnsupportedControl::GoalAdmission,

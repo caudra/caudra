@@ -1099,7 +1099,7 @@ impl Server {
                         }
                         SelectedSetting::Mode(mode) => {
                             state.plan = mode.plan_target();
-                            state.current_mode = mode;
+                            state.current_mode.set(mode);
                             state.outbound.session_update(
                                 &state.id(),
                                 SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(

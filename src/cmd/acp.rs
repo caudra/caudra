@@ -20,6 +20,7 @@ use caudra_providers::provider::available_model_specs;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
+use caudra_workcell::automation_http_client;
 
 use super::workcell_runtime::WorkcellRuntime;
 use crate::cli::{Cli, WorkcellSelectorArgs};
@@ -187,6 +188,9 @@ fn runtime_resolver(
                     workspace_session: runtime.workspace_session().cloned(),
                     remote_project_context: runtime.remote_project_context().cloned(),
                     local_documents: runtime.local_documents().cloned(),
+                    automations: config.automations,
+                    autopilot: config.autopilot,
+                    automation_http: automation_http_client(),
                     remote_environment: runtime.is_remote().then(|| {
                         caudra_agent::headless::RemoteEnvironment {
                             cwd: runtime.display().cwd.clone(),

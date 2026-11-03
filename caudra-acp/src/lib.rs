@@ -49,13 +49,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(test)]
 use agent_client_protocol_schema::v1::SessionId;
+use caudra_agent::automation::http::HttpClient;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{AgentConfig, PermissionsConfig};
 use caudra_config::decisions::DecisionsConfig;
-use caudra_config::{ModelPolicy, SnapshotsConfig};
+use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
 #[cfg(any(test, feature = "test-support"))]
 use caudra_providers::provider::Provider;
@@ -132,6 +133,13 @@ pub struct AcpRuntime {
     pub remote_project_context:
         Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
     pub local_documents: Option<Arc<LocalDocumentStore>>,
+    /// The `[automations]` settings of the session's project, used when its features turn
+    /// automations on.
+    pub automations: AutomationsConfig,
+    /// The limits every autopilot engagement of the session runs under.
+    pub autopilot: AutopilotConfig,
+    /// Sends an automation's `http()`; without one every `http()` fails as unavailable.
+    pub automation_http: Option<Arc<dyn HttpClient>>,
     /// Answers in place of the provider the session's model names.
     #[cfg(any(test, feature = "test-support"))]
     pub provider: Option<Arc<dyn Provider>>,

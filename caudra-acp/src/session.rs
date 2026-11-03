@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
@@ -10,6 +10,7 @@ use agent_client_protocol_schema::v1::{
     Meta, PromptRequest, SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeId,
     SessionUpdate, StopReason, TextContent,
 };
+use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::render::RenderHost;
 #[cfg(test)]
@@ -19,8 +20,8 @@ use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::control::{
-    AgentCommand, CancelOutcome, CancelTarget, ControlError, ControlReply, SessionCommand,
-    SessionControl, UnsupportedControl,
+    AgentCommand, AutomationControl, CancelOutcome, CancelTarget, ControlError, ControlReply,
+    SessionCommand, SessionControl, UnsupportedControl,
 };
 use caudra_agent::session::{
     NativeSubscription, SessionEvent, SessionResourceSlot, SessionSnapshot,
@@ -29,19 +30,22 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
 use caudra_agent::types::{
-    AgentEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID, LEARNING_EVENT_RUN_ID,
+    AgentEvent, Answerer, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID, LEARNING_EVENT_RUN_ID,
     MEMORY_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID,
 };
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
     QueueItemId, SteeringQueue,
 };
+use caudra_automation::request::SessionSignal;
+use caudra_automation::snapshot::{AutomationEvent, PauseSource};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::pdf::{MAX_PROMPT_PDF_BASE64, pdf_pages_over_budget, pdfs_too_large};
 use caudra_providers::{
     DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig, Timeouts, add_cost, provider,
 };
+use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
@@ -86,6 +90,10 @@ const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
 pub(crate) const LINK_OUTSIDE_TREE: &str =
     "a file resource link must name a file in the session's directory";
 const FILE_SCHEME: &str = "file";
+const EVENT_TYPE: &str = "type";
+pub(crate) const AUTOMATION_FIRED: &str = "automation_fired";
+pub(crate) const AUTOMATION_NOTICE: &str = "automation_notice";
+const ABSORBED: &str = "absorbed";
 /// The agent reads a prompt's text, images and PDFs and would drop any other
 /// binary unread, so a prompt carrying one is refused instead.
 pub(crate) const BINARY_RESOURCE: &str = "Caudra cannot pass a binary resource to the model";
@@ -106,12 +114,37 @@ pub(crate) enum Submission {
     Compact,
 }
 
+/// The session's mode as its client last set it, which workflow agents,
+/// automation runs and autopilot's check-ins start in until a prompt sets
+/// the agent's own.
+#[derive(Clone, Default)]
+pub(crate) struct LiveMode(Arc<Mutex<AgentMode>>);
+
+impl LiveMode {
+    pub(crate) fn new(mode: AgentMode) -> Self {
+        Self(Arc::new(Mutex::new(mode)))
+    }
+
+    pub(crate) fn get(&self) -> AgentMode {
+        locked(&self.0).clone()
+    }
+
+    pub(crate) fn set(&self, mode: AgentMode) {
+        *locked(&self.0) = mode;
+    }
+
+    pub(crate) fn resolver(&self) -> ModeResolver {
+        let mode = self.clone();
+        Arc::new(move || mode.get())
+    }
+}
+
 /// One live session: its agent, the MCP servers it started, and the runtime
 /// it was resolved against.
 pub(crate) struct SessionState {
     pub(crate) owner: Owner,
     pub(crate) mcp: Option<McpHandle>,
-    pub(crate) current_mode: AgentMode,
+    pub(crate) current_mode: LiveMode,
     /// Outlives mode switches, so each return to Plan revises the same plan.
     pub(crate) plan: Option<PlanTarget>,
     pub(crate) model: Model,
@@ -150,7 +183,7 @@ impl SessionState {
                 session.fork,
             ),
             mcp: session.mcp,
-            current_mode: session.mode,
+            current_mode: LiveMode::new(session.mode),
             plan: None,
             model: session.model,
             thinking: session.thinking,
@@ -191,7 +224,7 @@ impl SessionState {
     }
 
     pub(crate) fn mode_id(&self) -> &'static str {
-        if self.current_mode.is_planning() {
+        if self.current_mode.get().is_planning() {
             methods::MODE_PLAN
         } else {
             methods::MODE_BUILD
@@ -281,7 +314,7 @@ impl SessionState {
         if let Some(plan) = mode.plan_target() {
             self.plan = Some(plan);
         }
-        self.current_mode = mode;
+        self.current_mode.set(mode);
         Ok(())
     }
 
@@ -434,7 +467,7 @@ impl SessionState {
             mentions: mentions_in(&message, &self.cwd, self.remote),
             message,
             message_id: Some(message_id.unwrap_or_else(CaudraId::generate)),
-            mode: self.current_mode.clone(),
+            mode: self.current_mode.get(),
             plan: self.plan.clone(),
             images,
             documents: Vec::new(),
@@ -478,7 +511,9 @@ impl SessionState {
     /// answers are dropped on arrival, and stops the agent. A prompt no run
     /// took yet is withdrawn too and answered at once; otherwise the event
     /// pump answers it `cancelled` once the turn drains. The queue empties,
-    /// as the TUI's does, each prompt in it answered `cancelled`.
+    /// as the TUI's does, each prompt in it answered `cancelled`. As a stop
+    /// in the TUI does, it ends autopilot and holds the session's automations
+    /// until the next prompt.
     pub(crate) fn cancel(&self) {
         let handle = match &self.owner {
             Owner::Spawned { handle, .. } => handle,
@@ -506,6 +541,10 @@ impl SessionState {
             .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         drop(pending);
         let _ = handle.cancel_tx.try_send(());
+        handle.end_autopilot(AutopilotStopper::Interrupt);
+        handle.automation_signal(SessionSignal::Pause {
+            by: PauseSource::User,
+        });
     }
 
     pub(crate) fn cancel_from(
@@ -628,8 +667,17 @@ impl SessionState {
 
     pub(crate) fn start_pump(&mut self, server: WeakSender<Incoming>, initial_cost: Option<f64>) {
         let task = smol::spawn(self.event_pump(server, initial_cost).run());
+        let sid = self.id();
         match &mut self.owner {
-            Owner::Spawned { .. } => task.detach(),
+            Owner::Spawned { handle, .. } => {
+                task.detach();
+                smol::spawn(tell_automation_events(
+                    handle.automation_events.clone(),
+                    self.outbound.clone(),
+                    sid,
+                ))
+                .detach();
+            }
             Owner::Adopted { pump, .. } => *pump = Some(task),
         }
     }
@@ -690,6 +738,47 @@ impl SessionState {
                 media: MediaStore::new(&resources.storage),
             },
         }
+    }
+}
+
+/// Tells the session's clients each firing once it has ended and each notice
+/// as its script sent it, as `_caudra/event`s, until the session's automation
+/// runtime stops.
+async fn tell_automation_events(
+    events: Receiver<AutomationEvent>,
+    outbound: Outbound,
+    sid: SessionId,
+) {
+    while let Ok(event) = events.recv_async().await {
+        let event = match event {
+            AutomationEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
+                let mut event = json!(firing);
+                event[EVENT_TYPE] = json!(AUTOMATION_FIRED);
+                if let Some(absorbed) = absorbed {
+                    event[ABSORBED] = json!(absorbed);
+                }
+                event
+            }
+            AutomationEvent::Notice {
+                automation,
+                fire_id,
+                text,
+            } => json!({
+                EVENT_TYPE: AUTOMATION_NOTICE,
+                "automation": automation,
+                "fire_id": fire_id,
+                "text": text,
+            }),
+            AutomationEvent::Firing { .. }
+            | AutomationEvent::Session(_)
+            | AutomationEvent::Automation(_)
+            | AutomationEvent::Outbox(_)
+            | AutomationEvent::SaveSession => continue,
+        };
+        outbound.notify_ext(
+            structured::EVENT_METHOD,
+            json!({ "sessionId": sid, "runId": null, "event": event }),
+        );
     }
 }
 
@@ -1246,8 +1335,15 @@ impl EventPump {
                     present_permission_update(&outbound, &pending, &sid, &request, None);
                     continue;
                 }
-                AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
                     resolve_presented_permission(&outbound, &pending, &request_id);
+                    // The client answered every other prompt itself.
+                    if by == Some(Answerer::Autopilot) {
+                        outbound.notify_ext(
+                            NATIVE_PERMISSION_RESOLVED,
+                            json!({"sessionId": sid, "requestId": request_id, "by": by}),
+                        );
+                    }
                     continue;
                 }
                 AgentEvent::SessionTitle {
@@ -2743,7 +2839,7 @@ mod tests {
             (methods::MODE_PLAN, AgentMode::planning(plan.clone())),
         ] {
             session.switch_mode(mode_id).unwrap();
-            assert_eq!(session.current_mode, expected);
+            assert_eq!(session.current_mode.get(), expected);
             assert_eq!(session.plan.as_ref(), Some(&plan));
         }
     }
@@ -2765,11 +2861,13 @@ mod tests {
         assert_eq!(plan, Some(PlanTarget::Local(path.clone())));
         let mut test = TestServer::with_session();
         let session = test.session_mut();
-        session.current_mode = restored_mode(stored, plan.as_ref());
+        session
+            .current_mode
+            .set(restored_mode(stored, plan.as_ref()));
         session.plan = plan;
-        assert_eq!(session.current_mode.is_planning(), planning);
+        assert_eq!(session.current_mode.get().is_planning(), planning);
         session.switch_mode(methods::MODE_PLAN).unwrap();
-        assert_eq!(session.current_mode, AgentMode::Plan(path));
+        assert_eq!(session.current_mode.get(), AgentMode::Plan(path));
     }
 
     #[test]

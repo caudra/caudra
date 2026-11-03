@@ -17,7 +17,7 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::session::control::{ControlCapabilities, SessionController, SessionRequest};
 use caudra_agent::session::{SessionReadResources, SessionResourceSlot};
-use caudra_agent::{AgentEvent, AgentMode, AnswerBroker, EventSender};
+use caudra_agent::{AgentEvent, AnswerBroker, EventSender};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
@@ -43,7 +43,7 @@ use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
 use crate::outbound::{AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState};
 use crate::owner::{Owner, SessionResources};
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
-use crate::session::SessionState;
+use crate::session::{LiveMode, SessionState};
 use crate::turn::{Echo, OwedPrompt, PromptIdentity};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
@@ -700,7 +700,7 @@ impl TestServer {
                 guard: None,
             },
             mcp: None,
-            current_mode: AgentMode::Build,
+            current_mode: LiveMode::default(),
             plan: None,
             model: Model::from_spec(SELECTED_SPEC).unwrap(),
             thinking: ThinkingConfig::Off,

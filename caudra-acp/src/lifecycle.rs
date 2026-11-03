@@ -12,13 +12,18 @@ use agent_client_protocol_schema::v1::{
     ForkSessionRequest, ForkSessionResponse, McpServer, Meta, NewSessionRequest, RequestId,
     ResumeSessionResponse, SessionId, SessionInfoUpdate, SessionUpdate,
 };
-use caudra_agent::headless::{self, InteractiveHandle, InteractiveParams, PreparedInteractive};
+use caudra_agent::automation::clock::SystemClock;
+use caudra_agent::headless::{
+    self, AutomationParams, AutopilotParams, InteractiveHandle, InteractiveParams,
+    PreparedInteractive,
+};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
 };
-use caudra_agent::{AgentMode, History, StoredSession, open_stored_session};
+use caudra_agent::{History, StoredSession, open_stored_session};
+use caudra_config::Feature;
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
@@ -50,7 +55,7 @@ use crate::restore::{
     restored_usage, stored_bytes, stored_model,
 };
 use crate::server::Incoming;
-use crate::session::SessionState;
+use crate::session::{LiveMode, SessionState};
 use crate::translate::META_NAMESPACE;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, methods};
 
@@ -663,6 +668,8 @@ struct SessionStart {
     lease: Arc<SessionLease>,
     model: Model,
     thinking: ThinkingConfig,
+    fast: bool,
+    mode: LiveMode,
     expected_write_version: Option<i64>,
     history: Vec<HistoryItem>,
     permissions: (Vec<PermissionRuleRecord>, Option<PermissionMode>),
@@ -956,7 +963,9 @@ impl Starter<'_> {
             &state.runtime,
             session,
         );
-        state.current_mode = restored_mode(restored.mode, state.plan.as_ref());
+        state
+            .current_mode
+            .set(restored_mode(restored.mode, state.plan.as_ref()));
         Ok(Started {
             response: response(&mut state, &ctx.model_specs),
             initial_cost,
@@ -981,6 +990,7 @@ impl Starter<'_> {
         let pending = PendingState::default();
         let outbound = self.ctx.connection.session();
         let model = launch.model.clone();
+        let mode = LiveMode::default();
         let interactive = interactive_params(
             self.ctx,
             &runtime,
@@ -992,6 +1002,8 @@ impl Starter<'_> {
                 lease: launch.lease,
                 model: launch.model,
                 thinking: launch.thinking.clone(),
+                fast: launch.fast,
+                mode: mode.clone(),
                 expected_write_version: launch.expected_write_version,
                 history: launch.history,
                 permissions: launch.permissions,
@@ -1016,7 +1028,7 @@ impl Starter<'_> {
                 guard: None,
             },
             mcp,
-            current_mode: AgentMode::Build,
+            current_mode: mode,
             plan: None,
             model,
             thinking: launch.thinking,
@@ -1150,6 +1162,8 @@ fn interactive_params(
     let (excluded_tools, local_tools) = ctx.client.question_tools(outbound, pending);
     let (structured_permission_rules, session_permission_mode) = start.permissions;
     let (system_prompt_profile_name, system_prompt_profile) = start.profile;
+    let fast = start.fast && start.model.supports_fast();
+    let mode = start.mode.resolver();
     InteractiveParams {
         model: start.model,
         config: runtime.config.clone(),
@@ -1179,7 +1193,6 @@ fn interactive_params(
         plugin_rules: Arc::clone(&runtime.plugin_rules),
         local_tools,
         mcp_elicitors: ctx.client.mcp_elicitors(outbound, pending),
-        workflow_mode: None,
         workspace_binding: runtime.workspace_binding.clone(),
         remote_environment: runtime.remote_environment.clone(),
         workspace_session: runtime.workspace_session.clone(),
@@ -1188,9 +1201,25 @@ fn interactive_params(
         // the sandbox holds, so a host overlay here would be a guess.
         host_cwd: None,
         local_documents: runtime.local_documents.clone(),
-        automations: None,
-        // The client owns the permission prompts, so no delegate answers them.
-        autopilot: None,
+        automations: runtime
+            .config
+            .features
+            .enabled(Feature::Automations)
+            .then(|| AutomationParams {
+                mode: Arc::clone(&mode),
+                fast,
+                config: runtime.automations.clone(),
+                clock: Arc::new(SystemClock::new()),
+                http: runtime.automation_http.clone(),
+                user_config_dir: None,
+            }),
+        // Engaged only when a client asks; until then the client answers every prompt.
+        autopilot: Some(AutopilotParams {
+            limits: runtime.autopilot.clone(),
+            mode: Arc::clone(&mode),
+            fast,
+        }),
+        workflow_mode: Some(mode),
     }
 }
 
