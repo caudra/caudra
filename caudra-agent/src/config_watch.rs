@@ -159,7 +159,7 @@ impl ConfigSource {
 }
 
 /// The directories configuration is read under.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct WatchRoots {
     /// The global config directory.
     pub global: Option<PathBuf>,
@@ -176,6 +176,15 @@ impl WatchRoots {
             global: paths::config_dir().ok(),
             home: paths::home(),
             project: find_project_ancestor_dirs(cwd).collect(),
+        }
+    }
+
+    /// The project directories of `cwd` alone, for a directory whose global
+    /// files another watch already covers.
+    pub fn project_only(cwd: &Path) -> Self {
+        Self {
+            project: find_project_ancestor_dirs(cwd).collect(),
+            ..Self::default()
         }
     }
 

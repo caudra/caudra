@@ -1312,6 +1312,7 @@ impl CommandPalette {
                     arglead: self.input[lead].to_owned(),
                     cmdline: self.input.clone(),
                     cursorpos: self.caret,
+                    session_dir: self.working_directory.clone(),
                 }))
             }
             (Source::Directories | Source::Files, _) => Some(PaletteAsk::Paths {

@@ -17,7 +17,6 @@ use caudra_agent::headless::{
     self, AutomationParams, AutopilotParams, InteractiveHandle, InteractiveParams,
     PreparedInteractive,
 };
-use caudra_agent::mcp::McpHandle;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
@@ -838,7 +837,7 @@ impl Starter<'_> {
             cwd,
             mcp_servers,
         };
-        self.restore(session, restore, restoring).await
+        Box::pin(self.restore(session, restore, restoring)).await
     }
 
     /// Forks into `session` on the request's cwd, then resumes the fork.
@@ -890,7 +889,7 @@ impl Starter<'_> {
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
         };
-        self.restore(session, restore, Restoring::Fork).await
+        Box::pin(self.restore(session, restore, Restoring::Fork)).await
     }
 
     /// A load holds its replay, counted as what it sends, while its agent
@@ -1030,7 +1029,8 @@ impl Starter<'_> {
             }
             prepared
         });
-        let (handle, mcp) = spawn_agent(prepared?, &cwd, &launch.mcp_servers, remote).await?;
+        let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, remote).await?;
+        let mcp = handle.mcp.clone();
         let mut state = SessionState {
             cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
             owner: Owner::Spawned {
@@ -1145,20 +1145,27 @@ fn fork_response(state: &mut SessionState, model_specs: &[String]) -> AgentRespo
     )
 }
 
-/// Starts the prepared agent and its MCP servers. Every runtime value it
-/// needs was copied into `prepared`, so nothing borrowed is held across the awaits.
+/// Starts the prepared agent and its MCP servers, and has a local cd start the servers of where
+/// it moves to. Every runtime value it needs was copied into `prepared`, so nothing borrowed is
+/// held across the awaits.
 async fn spawn_agent(
     mut prepared: PreparedInteractive,
     cwd: &Path,
-    mcp_servers: &[McpServer],
+    mcp_servers: Vec<McpServer>,
     remote: bool,
-) -> Result<(InteractiveHandle, Option<McpHandle>), AcpError> {
-    let mcp = start_mcp(cwd, mcp_servers, remote).await;
-    prepared.set_mcp_handle(mcp.clone());
-    let handle = headless::spawn_prepared_persistent_interactive(prepared)
+) -> Result<InteractiveHandle, AcpError> {
+    let mcp = start_mcp(cwd, &mcp_servers, remote).await;
+    let mcp_servers = Arc::new(mcp_servers);
+    prepared.set_mcp(
+        mcp,
+        Arc::new(move |cwd| {
+            let mcp_servers = Arc::clone(&mcp_servers);
+            Box::pin(async move { start_mcp(&cwd, &mcp_servers, remote).await })
+        }),
+    );
+    headless::spawn_prepared_persistent_interactive(prepared)
         .await
-        .map_err(|e| agent_failure(&e.to_string()))?;
-    Ok((handle, mcp))
+        .map_err(|e| agent_failure(&e.to_string()))
 }
 
 fn interactive_params(
@@ -1191,6 +1198,7 @@ fn interactive_params(
         excluded_tools,
         registry: Arc::clone(&runtime.registry),
         mcp_handle: None,
+        mcp_start: None,
         initial_wd: start.cwd,
         session_id: start.session,
         session_lease: start.lease,

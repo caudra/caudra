@@ -1793,6 +1793,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         excluded_tools: vec![QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME],
         registry: Arc::clone(ToolRegistry::global_arc()),
         mcp_handle,
+        mcp_start: None,
         initial_wd: cwd.clone(),
         session_id,
         session_lease,
@@ -1905,7 +1906,7 @@ pub fn run(params: SdkParams) -> Result<()> {
                 "output_style": "default",
             }),
             handle.workflow().is_some(),
-            handle.automations.is_some(),
+            handle.automations.current().is_some(),
             handle.autopilot.as_ref(),
             &config,
             handle.background.is_some(),
@@ -2511,7 +2512,7 @@ fn handle_control_request(
                     writer,
                     &cr.request_id,
                     request,
-                    handle.automations.as_ref(),
+                    handle.automations.current().as_ref(),
                 );
             }
             match workflow_request(other, &cr.request.extra) {
@@ -6539,7 +6540,7 @@ mod tests {
             permission_manager(),
             Arc::default(),
         );
-        session.automations = automations;
+        session.automations = automations.into();
         session
     }
 

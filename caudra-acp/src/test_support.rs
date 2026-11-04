@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{RequestId, SessionId};
 use caudra_agent::answers::PendingAnswer;
-use caudra_agent::headless::InteractiveHandle;
+use caudra_agent::headless::{InteractiveHandle, Live};
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
@@ -746,7 +746,7 @@ impl TestServer {
                 handle: Box::new(handle),
                 guard: None,
             },
-            mcp: None,
+            mcp: Live::default(),
             current_mode: LiveMode::default(),
             plan: None,
             model: Model::from_spec(SELECTED_SPEC).unwrap(),

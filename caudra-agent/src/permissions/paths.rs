@@ -109,13 +109,13 @@ pub fn scope_matches(pattern: &str, value: &str) -> bool {
     pattern == value
 }
 
-/// Lexical normalization for scope paths. Resolves `..` and `.` without
-/// hitting the filesystem and without producing `\\?\` prefixes on Windows.
+/// Lexical normalization for scope paths, a relative one under `cwd`. Resolves `..` and `.`
+/// without hitting the filesystem and without producing `\\?\` prefixes on Windows.
 /// Use this for display, logging, and scope matching.
 ///
 /// For symlink-aware security checks, use [`physical_boundary_check`].
-pub fn normalize_scope_path(path: &str) -> String {
-    let resolved = crate::tools::resolve_path(path).unwrap_or_else(|_| path.to_string());
+pub fn normalize_scope_path(path: &str, cwd: &Path) -> String {
+    let resolved = crate::tools::resolve_path_in(path, cwd).unwrap_or_else(|_| path.to_string());
     caudra_storage::paths::normalize_path(Path::new(&resolved))
         .to_string_lossy()
         .into_owned()
@@ -151,10 +151,24 @@ mod tests {
     use crate::permissions::{
         NORMALIZED_COMMAND_ATTRIBUTE, PermissionRequest, PermissionResourceKind,
         StructuredPermissionDecision, configured_selector, normalize_configured_selector,
-        permission_rule_intersects_request, resource_constraint_matches, scope_matches,
+        normalize_scope_path, permission_rule_intersects_request, resource_constraint_matches,
+        scope_matches,
     };
     use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
     use std::path::{Path, PathBuf};
+
+    const SESSION_ROOT: &str = "/work/tab";
+    const RELATIVE_PLAN: &str = "plans/../plan.md";
+
+    /// A relative path resolves under the session's root, whatever directory the process is in.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_scope_path_resolves_under_the_session_root() {
+        assert_eq!(
+            normalize_scope_path(RELATIVE_PLAN, Path::new(SESSION_ROOT)),
+            Path::new(SESSION_ROOT).join("plan.md").to_string_lossy()
+        );
+    }
     /// `cmd *` is a command pattern, not a text prefix: it has always covered
     /// the bare invocation as well as the one with arguments, and it stops at a
     /// token boundary so it cannot reach a longer executable name.

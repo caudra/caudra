@@ -1191,7 +1191,7 @@ impl Server {
         for update in updates {
             state.outbound.session_update(session, update);
         }
-        if let Some(mcp) = state.mcp.clone() {
+        if let Some(mcp) = state.mcp.current() {
             announce_when_ready(mcp, session.clone(), self.events.clone());
         }
         state.start_pump(self.events.clone(), initial_cost);

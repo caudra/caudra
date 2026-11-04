@@ -12,7 +12,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::render::RenderHost;
-use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
+use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
@@ -138,7 +138,7 @@ impl LiveMode {
 /// it was resolved against.
 pub(crate) struct SessionState {
     pub(crate) owner: Owner,
-    pub(crate) mcp: Option<McpHandle>,
+    pub(crate) mcp: Live<McpHandle>,
     pub(crate) current_mode: LiveMode,
     /// Outlives mode switches, so each return to Plan revises the same plan.
     pub(crate) plan: Option<PlanTarget>,
@@ -177,7 +177,7 @@ impl SessionState {
                 session.resources,
                 session.fork,
             ),
-            mcp: session.mcp,
+            mcp: Live::from(session.mcp),
             current_mode: LiveMode::new(session.mode),
             plan: None,
             model: session.model,
@@ -283,7 +283,7 @@ impl SessionState {
     }
 
     fn catalog(&self) -> CommandCatalog {
-        CommandCatalog::of(&self.runtime.registry, self.mcp.as_ref())
+        CommandCatalog::of(&self.runtime.registry, self.mcp.current().as_ref())
     }
 
     pub(crate) fn offers_fast(&self) -> bool {
@@ -566,7 +566,7 @@ impl SessionState {
         };
         locked(&self.pending).turns.close(&self.outbound, &end);
         let stopped = self.owner.stop().await?;
-        if let Some(mcp) = self.mcp {
+        if let Some(mcp) = self.mcp.current() {
             mcp.shutdown().await;
         }
         Some(stopped)

@@ -117,6 +117,8 @@ headers = { authorization = "Bearer {file:~/.secrets/otel-token}" }
 
 While the terminal UI runs, Caudra watches its config files, skill and command directories, and [system prompt profiles](/docs/system-prompts/). It applies an edit shortly after you save it. One line in the footer then says what reloaded, what still needs `/reload` or a restart, and which file failed to load. For `caudra.toml` it names the tables whose values changed. It names files and keys and never shows a value from them. A save that changed nothing says nothing, and so do Caudra's own writes, such as turning a server off in `/mcp`. Headless runs and ACP read configuration once, at startup.
 
+A tab that works in another directory, such as one a linked hub opened, has its own project files watched too. An edit to that directory's `permissions.toml`, `mcp.toml`, or command directories applies to the tabs there and leaves the others alone. Its `caudra.toml` does not apply to those tabs: settings come from the global file and the project the TUI runs in.
+
 | What changed | When it applies |
 |--------------|-----------------|
 | `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` and [`[images]`](#images) settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |

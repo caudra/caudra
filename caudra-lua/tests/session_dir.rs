@@ -1,11 +1,13 @@
 //! A plugin tool call in a session whose directory is not the process's, as in
 //! `caudra serve` or `caudra acp`, acts on the session's files and asks about
 //! the same path it acts on. Plugin code outside a call acts in the directory
-//! of the session its host serves, or in the process's when it serves none.
+//! of the session its host serves, or in the process's when it serves none. An
+//! event, command or keymap of one session acts in that session's directory.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_agent::agent::tool_dispatch::{self, Emit};
 use caudra_agent::permissions::{PermissionAnswer, PermissionManager, PermissionRequest};
@@ -13,7 +15,7 @@ use caudra_agent::tools::test_support::{stub_ctx, stub_ctx_asking};
 use caudra_agent::tools::{ToolContext, ToolRegistry};
 use caudra_agent::{AgentEvent, AgentMode, Envelope, EventSender};
 use caudra_config::PermissionsConfig;
-use caudra_lua::PluginHost;
+use caudra_lua::{PluginHost, UiAction};
 use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -28,6 +30,9 @@ const STRAY_WRITE: &str = "the plugin wrote into the process directory";
 const PROBE: &str = "session_dir_resolved";
 const EVENT: &str = "SessionStatusChanged";
 const OUTSIDE_PROCESS_DIR: &str = "the session must run outside the process directory";
+const COMMAND: &str = "/where";
+const NO_ACTION: &str = "the handler never reported its directory";
+const ACTION_DEADLINE: Duration = Duration::from_secs(5);
 
 fn plugin(writer: &str) -> String {
     format!(
@@ -292,6 +297,77 @@ fn a_plugin_load_writes_into_its_hosts_session() {
         CONTENT
     );
     assert!(!Path::new(FILE).exists(), "{STRAY_WRITE}");
+}
+
+/// One host serves every tab of a TUI, so an event about a session resolves paths in that
+/// session's directory, and a global UI event in the process's.
+#[test_case(true ; "session_event")]
+#[test_case(false ; "global_event")]
+fn an_event_resolves_paths_in_the_session_it_is_about(about_a_session: bool) {
+    let session = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    host.load_source(
+        PLUGIN,
+        &recorder(&format!(
+            r#"caudra.api.create_autocmd("{EVENT}", {{ callback = record }})"#
+        )),
+    )
+    .unwrap();
+
+    let events = host.event_handle();
+    if about_a_session {
+        events.fire_session_autocmd(EVENT, json!({}), Some(session.path().to_path_buf()));
+    } else {
+        events.fire_autocmd(EVENT, json!({}));
+    }
+
+    let expected = if about_a_session {
+        session.path().to_path_buf()
+    } else {
+        std::env::current_dir().unwrap()
+    };
+    assert_eq!(probe(&registry), expected.join(FILE));
+}
+
+/// A command and a keymap run for the tab they were used in, so `caudra.uv.cwd()` is that
+/// tab's directory.
+#[test_case(true ; "command")]
+#[test_case(false ; "keymap")]
+fn a_command_or_keymap_sees_its_sessions_directory(command: bool) {
+    let session = TempDir::new().unwrap();
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(
+        PLUGIN,
+        &format!(
+            r#"
+local function report() caudra.ui.flash(caudra.uv.cwd()) end
+caudra.api.register_command({{ name = "{COMMAND}", handler = report }})
+caudra.keymap.set("n", "<C-g>", report, {{ desc = "report the directory" }})
+"#
+        ),
+    )
+    .unwrap();
+    let actions = host.ui_action_rx();
+    let dir = Some(session.path().to_path_buf());
+
+    if command {
+        host.event_handle().run_command(
+            Arc::from(PLUGIN),
+            Arc::from(COMMAND),
+            String::new(),
+            0,
+            dir,
+        );
+    } else {
+        let id = host.keymap_reader().load().entries[0].id;
+        assert!(host.event_handle().run_keybind_callback(id, dir));
+    }
+
+    let UiAction::Flash(cwd) = actions.recv_timeout(ACTION_DEADLINE).expect(NO_ACTION) else {
+        panic!("{NO_ACTION}");
+    };
+    assert_eq!(Path::new(&cwd), session.path());
 }
 
 #[test]

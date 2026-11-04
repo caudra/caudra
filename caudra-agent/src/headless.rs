@@ -79,11 +79,11 @@ use crate::agent::{self, History};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::automation::frontend::{
-    autopilot_view, launch_armings, mode_name, set_claimed_goal, wake_origin,
+    autopilot_view, launch_armings, mode_name, saved_controls, set_claimed_goal, wake_origin,
 };
 use crate::automation::handle::AutomationHandle;
 use crate::automation::http::HttpClient;
-use crate::automation::manager::RuntimeDeps as AutomationDeps;
+use crate::automation::manager::{LaunchArming, RuntimeDeps as AutomationDeps};
 use crate::automation::outbox::claim_message;
 use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopilot_caveats};
 use crate::background::{
@@ -96,6 +96,7 @@ use crate::commits;
 use crate::context::{ContextKey, ContextStore};
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
+use crate::mcp::transport::BoxFuture;
 use crate::memory::compactor::Ledger;
 use crate::mentions;
 use crate::peers::{PeerDescriptor, PeerHost, PeerSession, bound_label};
@@ -191,8 +192,6 @@ const IMPLEMENT_PLAN_PREFIX: &str = "Implement the plan";
 const LOCAL_CD_BUSY: &str =
     "cd: wait for queued prompts, subagents and workflow runs to finish first";
 const LOCAL_CD_REVERT_PENDING: &str = "cd: resolve the pending revert first";
-const LOCAL_CD_AUTOMATIONS: &str =
-    "cd: this session runs automations, which stay in the directory it started in";
 
 struct SessionPermissionPublication {
     database: Arc<StdMutex<SessionDatabase>>,
@@ -2117,6 +2116,8 @@ pub struct InteractiveParams {
     /// running one session per process passes the global registry.
     pub registry: Arc<ToolRegistry>,
     pub mcp_handle: Option<McpHandle>,
+    /// Starts the servers a local cd moves the session to; without one, it keeps the ones it has.
+    pub mcp_start: Option<McpStart>,
     pub initial_wd: PathBuf,
     pub session_id: SessionRef,
     pub session_lease: Arc<SessionLease>,
@@ -2167,6 +2168,7 @@ pub struct AutopilotParams {
 }
 
 /// What a session's automation runtime needs from its host.
+#[derive(Clone)]
 pub struct AutomationParams {
     /// The mode an automation run starts in while no prompt has set the session's mode,
     /// thinking and speed. The session's facts name it too.
@@ -2230,7 +2232,9 @@ pub struct InteractiveHandle {
     /// The session's goal, the one every run of it pursues.
     pub goal: GoalHandle,
     /// The session's automation runtime, when `automations` asked for one and it started.
-    pub automations: Option<AutomationHandle>,
+    pub automations: Live<AutomationHandle>,
+    /// The session's MCP servers.
+    pub mcp: Live<McpHandle>,
     /// What the runtime fired and what its scripts asked the host to show. Past its capacity
     /// the oldest event is dropped; disconnected once no runtime serves the session.
     pub automation_events: Receiver<AutomationEvent>,
@@ -3175,6 +3179,45 @@ impl HostEvents {
     }
 }
 
+/// What serves a session now, such as its automation runtime or its MCP servers. A local cd
+/// stops it and starts another where the session moved to.
+pub struct Live<T>(Arc<StdMutex<Option<T>>>);
+
+impl<T: Clone> Live<T> {
+    pub fn current(&self) -> Option<T> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn replace(&self, value: Option<T>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = value;
+    }
+}
+
+impl<T> Clone for Live<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for Live<T> {
+    fn default() -> Self {
+        Self::from(None)
+    }
+}
+
+impl<T> From<Option<T>> for Live<T> {
+    fn from(value: Option<T>) -> Self {
+        Self(Arc::new(StdMutex::new(value)))
+    }
+}
+
+/// Starts the MCP servers a session working in a directory has: the global ones, the ones the
+/// directory configures, and the ones its client added.
+pub type McpStart = Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Option<McpHandle>> + Send + Sync>;
+
 /// A session's automation runtime as the SDK serves it: the session's tally, and what its facts
 /// and its automation runs read.
 struct SdkAutomations {
@@ -3189,6 +3232,12 @@ struct SdkAutomations {
 impl SdkAutomations {
     fn handle(&self) -> &AutomationHandle {
         self.shared.handle()
+    }
+
+    /// Lets the scripts message other sessions through `peer`, and wakes them for its messages.
+    fn attach_peer(&self, peer: &PeerSession) {
+        self.handle().attach_messaging(Some(peer.clone()));
+        peer.set_observer(Some(self.handle().message_observer()));
     }
 
     /// Tells the runtime what the session looks like now: its facts, then what keeps it from
@@ -3288,6 +3337,31 @@ async fn serve_host_events(
     }
 }
 
+/// What every automation runtime of a session starts from, whichever directory it serves.
+#[derive(Clone)]
+struct AutomationLaunch {
+    params: AutomationParams,
+    features: FeatureFlags,
+    /// The armings the session's profile asks for.
+    armings: Vec<LaunchArming>,
+    remote: bool,
+}
+
+impl AutomationLaunch {
+    fn new(automation: AutomationParams, params: &InteractiveParams) -> Self {
+        Self {
+            params: automation,
+            features: params.config.features,
+            armings: launch_armings(params.system_prompt_profile.as_deref(), Vec::new()),
+            remote: params.workspace_session.is_some()
+                || params
+                    .workspace_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.sandbox_record().is_some()),
+        }
+    }
+}
+
 /// A session's automation runtime, ready to start beside its workflow runtime.
 struct PendingAutomations {
     deps: AutomationDeps,
@@ -3296,15 +3370,22 @@ struct PendingAutomations {
 }
 
 impl PendingAutomations {
-    /// What the runtime starts from: the session as its record has it on opening.
+    /// What the runtime starts from: the session as its record has it, working in `cwd`,
+    /// having spent `cost`.
     fn new(
-        automation: AutomationParams,
-        params: &InteractiveParams,
+        launch: AutomationLaunch,
+        cwd: PathBuf,
         store: &SessionStore,
         mode_route: &Arc<InteractiveModeRoute>,
-        model: &Model,
+        cost: Option<f64>,
         autopilot: Option<&AutopilotHandle>,
     ) -> Self {
+        let AutomationLaunch {
+            params: automation,
+            features,
+            armings,
+            remote,
+        } = launch;
         let session_id = store.session.id;
         let mode = routed_mode(mode_route, automation.mode);
         let facts = session_view(
@@ -3313,26 +3394,22 @@ impl PendingAutomations {
             &mode(),
             &store.goal,
             autopilot,
-            restored_cost(&store.session, model),
+            cost,
             SessionStatus::Idle,
             automation.clock.now_ms() / MILLIS_PER_SECOND,
         );
         let deps = AutomationDeps {
             state_dir: store.dir.clone(),
             session_id,
-            cwd: params.initial_wd.clone(),
+            cwd,
             user_config_dir: automation.user_config_dir,
             bundled: None,
-            remote: params.workspace_session.is_some()
-                || params
-                    .workspace_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.sandbox_record().is_some()),
-            features: params.config.features,
+            remote,
+            features,
             frontend: Frontend::Sdk,
             config: automation.config,
             controls: store.session.meta.automations.clone(),
-            launch: launch_armings(params.system_prompt_profile.as_deref(), Vec::new()),
+            launch: armings,
             facts,
             clock: automation.clock,
             http: automation.http,
@@ -3547,14 +3624,14 @@ impl WorkflowControl for InteractiveHandle {
 
 impl AutomationControl for InteractiveHandle {
     fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-        let Some(handle) = &self.automations else {
+        let Some(handle) = self.automations.current() else {
             return Box::pin(async { Err(AutomationError::Unavailable) });
         };
         handle.automation_control(request)
     }
 
     fn automation_signal(&self, signal: SessionSignal) {
-        if let Some(handle) = &self.automations {
+        if let Some(handle) = self.automations.current() {
             handle.automation_signal(signal);
         }
     }
@@ -3852,7 +3929,7 @@ impl InteractiveHandle {
             UnsupportedControl::LocalWorkspace => self.remote_workspace.is_none(),
             UnsupportedControl::RemoteWorkspace => self.remote_workspace.is_some(),
             UnsupportedControl::Workflow => self.workflow().is_some(),
-            UnsupportedControl::Automation => self.automations.is_some(),
+            UnsupportedControl::Automation => self.automations.current().is_some(),
             UnsupportedControl::Queue
             | UnsupportedControl::ReloadSettings
             | UnsupportedControl::Input
@@ -4073,7 +4150,8 @@ impl InteractiveHandle {
             saved_run: SavedRun::default(),
             work,
             goal: GoalHandle::default(),
-            automations: None,
+            automations: Live::default(),
+            mcp: Live::default(),
             automation_events: flume::unbounded().1,
             autopilot: None,
             aside: None,
@@ -4241,7 +4319,7 @@ impl InteractiveHandle {
     /// The host's only explicit stop: it holds every automation of the session until the next
     /// prompt, idle or not, before it stops the session's work.
     pub async fn interrupt(&self) -> Result<(), String> {
-        if let Some(automations) = &self.automations {
+        if let Some(automations) = self.automations.current() {
             automations.signal(SessionSignal::Pause {
                 by: PauseSource::Sdk,
             });
@@ -4562,8 +4640,10 @@ pub struct PreparedInteractive {
 }
 
 impl PreparedInteractive {
-    pub fn set_mcp_handle(&mut self, mcp_handle: Option<McpHandle>) {
+    /// The session's MCP servers, and how a local cd starts the ones of where it moved to.
+    pub fn set_mcp(&mut self, mcp_handle: Option<McpHandle>, start: McpStart) {
         self.params.mcp_handle = mcp_handle;
+        self.params.mcp_start = Some(start);
     }
 
     /// Replaces the provider the model resolved to, so a frontend's tests can
@@ -5074,20 +5154,21 @@ async fn spawn_prepared_session(
                 .clone()
                 .map(|mode| (routed_mode(&mode_route, mode), false))
         });
-    let pending_automations = params
+    let automation_launch = params
         .automations
         .take()
         .filter(|_| params.config.features.enabled(Feature::Automations))
-        .map(|automation| {
-            PendingAutomations::new(
-                automation,
-                &params,
-                &store,
-                &mode_route,
-                &model,
-                autopilot.as_ref(),
-            )
-        });
+        .map(|automation| AutomationLaunch::new(automation, &params));
+    let pending_automations = automation_launch.clone().map(|launch| {
+        PendingAutomations::new(
+            launch,
+            params.initial_wd.clone(),
+            &store,
+            &mode_route,
+            restored_cost(&store.session, &model),
+            autopilot.as_ref(),
+        )
+    });
     let remote_workspace = params
         .workspace_session
         .clone()
@@ -5361,9 +5442,14 @@ async fn spawn_prepared_session(
         _ => None,
     };
     if let (Some(peer), Some(automations)) = (&peer, &automations) {
-        automations.handle().attach_messaging(Some(peer.clone()));
-        peer.set_observer(Some(automations.handle().message_observer()));
+        automations.attach_peer(peer);
     }
+    let live_automations = Live::from(
+        automations
+            .as_ref()
+            .map(|automations| automations.handle().clone()),
+    );
+    let live_mcp = Live::from(params.mcp_handle.clone());
     let (automation_wake_tx, automation_wake_rx) = flume::bounded::<()>(1);
     if background_enabled
         && workflow
@@ -5485,7 +5571,9 @@ async fn spawn_prepared_session(
         let live_model = Arc::clone(&live_model);
         let remote_workspace = remote_workspace.clone();
         let goal = goal.clone();
-        let automations = automations.clone();
+        let mut automations = automations.clone();
+        let live_automations = live_automations.clone();
+        let live_mcp = live_mcp.clone();
         let autopilot = autopilot.clone();
         let host_events = host_events.clone();
         let run_notice = interrupted.clone();
@@ -5500,7 +5588,7 @@ async fn spawn_prepared_session(
                 let goal = goal.clone();
                 let goal_deferral = Arc::clone(&goal_deferral);
                 let run_end = Arc::clone(&run_end);
-                let automations = automations.clone();
+                let work = work.clone();
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
@@ -5522,8 +5610,8 @@ async fn spawn_prepared_session(
                         plan_handoff.observe(&envelope);
                         task_conversations.observe(&envelope);
                         // Before the deferral wakes the settle watch, so it sees the run's end.
-                        if let Some(automations) = &automations {
-                            automations.shared.forwarded(&envelope, &goal);
+                        if let Some(automations) = work.automations() {
+                            automations.forwarded(&envelope, &goal);
                         }
                         goal_deferral.observe(&envelope);
                         let persistence_error = if let Some(store) = &mut *store.lock().await {
@@ -6384,12 +6472,6 @@ async fn spawn_prepared_session(
                                             )));
                                             continue;
                                         }
-                                        if automations.is_some() {
-                                            reply.send(Err(ControlError::Failed(
-                                                LOCAL_CD_AUTOMATIONS.into(),
-                                            )));
-                                            continue;
-                                        }
                                         if !queue_rx.is_empty()
                                             || subagent_cancels.active_count() > 0
                                             || workflow
@@ -6435,17 +6517,34 @@ async fn spawn_prepared_session(
                                             changes = moved;
                                             permissions.set_project_with_config(&cwd, config);
                                             params.initial_wd.clone_from(&cwd);
+                                            if let Some(peer) = &peer {
+                                                let mut descriptor = peer.descriptor();
+                                                descriptor.cwd.clone_from(&cwd);
+                                                if let Err(error) = peer.update(descriptor) {
+                                                    warn!(%error, session = %peer.session_id(), "peer session update failed");
+                                                }
+                                            }
                                             live.assembler.base_mut().changes = changes.recorder.clone();
                                             work.retire_workflow().await;
+                                            let mcp = match &params.mcp_start {
+                                                Some(start) => Some(start(cwd.clone()).await),
+                                                None => None,
+                                            };
                                             let receipt = live
                                                 .transition(Swap::Local {
                                                     cwd: cwd.clone(),
-                                                    mcp: None,
+                                                    mcp: mcp.clone(),
                                                 })
                                                 .await;
+                                            if let Some(mcp) = mcp {
+                                                live_mcp.replace(mcp.clone());
+                                                if let Some(previous) = std::mem::replace(&mut params.mcp_handle, mcp) {
+                                                    previous.shutdown().await;
+                                                }
+                                            }
                                             if let Err(error) = work
                                                 .start(WorkStart {
-                                                    workflow: workflow_start_at(live.assembler, cwd),
+                                                    workflow: workflow_start_at(live.assembler, cwd.clone()),
                                                     background: background.clone(),
                                                     automations: None,
                                                 })
@@ -6455,6 +6554,32 @@ async fn spawn_prepared_session(
                                             }
                                             workflow = work.workflow();
                                             live.assembler.base_mut().workflow = workflow.clone();
+                                            if let Some(previous) = automations.take() {
+                                                automations = match (&automation_launch, &mut *store.lock().await) {
+                                                    (Some(launch), Some(store)) => {
+                                                        store.session.meta.automations =
+                                                            Some(saved_controls(previous.handle()));
+                                                        PendingAutomations::new(
+                                                            launch.clone(),
+                                                            cwd,
+                                                            store,
+                                                            &mode_route,
+                                                            previous.shared.cost(),
+                                                            autopilot.as_ref(),
+                                                        )
+                                                        .start(&work, store, autopilot.clone())
+                                                        .await
+                                                        .map(Arc::new)
+                                                    }
+                                                    _ => None,
+                                                };
+                                                if let (Some(peer), Some(automations)) = (&peer, &automations) {
+                                                    automations.attach_peer(peer);
+                                                }
+                                                live_automations.replace(
+                                                    automations.as_ref().map(|automations| automations.handle().clone()),
+                                                );
+                                            }
                                             Ok(receipt)
                                         })
                                         .await;
@@ -7007,7 +7132,8 @@ async fn spawn_prepared_session(
         permissions,
         saved_run,
         goal,
-        automations: automations.map(|automations| automations.handle().clone()),
+        automations: live_automations,
+        mcp: live_mcp,
         automation_events,
         work,
         autopilot,
@@ -7354,6 +7480,8 @@ mod tests {
     use crate::context::ContextReadiness;
     use crate::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use crate::learning::LearnerStep;
+    use crate::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
+    use crate::mcp::start_with_config;
     use crate::permissions::{
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
@@ -7384,6 +7512,7 @@ mod tests {
         GoalResult, GoalVerdict, McpCommand, QueueDelivery, SettingsChange, TurnCompleteEvent,
         open_stored_session,
     };
+    use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_providers::ImageMediaType;
     use caudra_providers::model::ThinkingSupport;
 
@@ -10066,6 +10195,7 @@ return { report: first.output };
         resume_interrupted: ResumeInterrupted,
         messaging: MessagingConfig,
         peer_host: Option<Arc<PeerHost>>,
+        mcp_start: Option<McpStart>,
     }
 
     impl WorkflowSession {
@@ -10108,6 +10238,7 @@ return { report: first.output };
                 resume_interrupted: ResumeInterrupted::Auto,
                 messaging: MessagingConfig::default(),
                 peer_host: None,
+                mcp_start: None,
                 _temp: temp,
             }
         }
@@ -10205,6 +10336,7 @@ return { report: first.output };
                 excluded_tools: Vec::new(),
                 registry: Arc::clone(&self.registry),
                 mcp_handle: None,
+                mcp_start: self.mcp_start.clone(),
                 initial_wd: cwd.clone(),
                 session_id: SessionRef::from(session_id()),
                 session_lease: lease,
@@ -11204,6 +11336,121 @@ return { report: first.output };
                 "{PEER_WOKEN_ONCE}"
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_cd_moves_the_sessions_peer_entry() {
+        smol::block_on(async {
+            let directory = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
+                .tempdir()
+                .unwrap();
+            let cwd = directory.path().canonicalize().unwrap();
+            let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
+            let session = WorkflowSession {
+                peer_host: Some(Arc::clone(&host)),
+                ..WorkflowSession::new(false)
+            };
+            let other = session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(false).await;
+            let sender = host
+                .register(PeerDescriptor {
+                    session_id: CaudraId::generate(),
+                    name: PEER_REQUEST.into(),
+                    cwd,
+                    mode: AgentMode::Build,
+                    permission_mode: PermissionMode::Ask,
+                    inbound: caudra_config::InboundPolicy::Auto,
+                    blocked: false,
+                    busy: false,
+                })
+                .unwrap();
+
+            transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other.clone(),
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await
+            .unwrap();
+            let listed: Vec<_> = sender
+                .list_named()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|peer| peer.cwd)
+                .filter(|listed| *listed == other || *listed == session.project)
+                .collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(listed, [other]);
+        });
+    }
+
+    /// The servers a session moved to: the ones its host starts for the new directory.
+    #[test]
+    fn a_local_cd_starts_the_mcp_servers_of_the_new_directory() {
+        smol::block_on(async {
+            let (started_tx, started) = flume::unbounded();
+            let session = WorkflowSession {
+                mcp_start: Some(Arc::new(move |cwd: PathBuf| {
+                    started_tx.send(cwd.clone()).unwrap();
+                    Box::pin(async move { start_with_config(server_config(&cwd)) })
+                })),
+                ..WorkflowSession::new(false)
+            };
+            let other = session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(false).await;
+
+            transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other.clone(),
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await
+            .unwrap();
+            let servers: Vec<String> = handle
+                .mcp
+                .current()
+                .expect(NO_MCP)
+                .reader()
+                .load()
+                .infos
+                .iter()
+                .map(|info| info.name.clone())
+                .collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(started.try_iter().collect::<Vec<_>>(), vec![other.clone()]);
+            assert_eq!(servers, [server_name(&other)]);
+        });
+    }
+
+    /// One disabled server named after `cwd`, so nothing spawns.
+    fn server_config(cwd: &Path) -> McpConfig {
+        let server = RawServerConfig {
+            enabled: false,
+            timeout: DEFAULT_TIMEOUT_MS,
+            transport: RawTransport::Stdio(RawStdioFields {
+                command: Vec::new(),
+                environment: HashMap::new(),
+            }),
+        };
+        McpConfig {
+            mcp: HashMap::from([(server_name(cwd), server)]),
+            ..McpConfig::default()
+        }
+    }
+
+    fn server_name(cwd: &Path) -> String {
+        cwd.file_name().unwrap().to_string_lossy().into_owned()
     }
 
     /// One controller cancels the run a mailbox wake started while another's prompt waits
@@ -14057,6 +14304,7 @@ return { report: first.output };
     const TURN_WINDOW: Duration = Duration::from_millis(ROLLING_WINDOW_MS.unsigned_abs());
 
     const NO_AUTOMATIONS: &str = "the session must start its automation runtime";
+    const NO_MCP: &str = "a cd must leave the session on the servers of where it moved to";
     const NO_CONTROLS: &str = "every save must keep the runtime's controls";
     const NO_CLAIM: &str = "a settled session must claim the queued message";
     const NOT_A_TRACE: &str = "a firing request must answer with its trace";
@@ -14423,7 +14671,7 @@ return { report: first.output };
         smol::block_on(future::race(
             async move {
                 let control: &dyn SessionControl = &handle;
-                let runtime = handle.automations.as_ref().expect(NO_AUTOMATIONS);
+                let runtime = &handle.automations.current().expect(NO_AUTOMATIONS);
 
                 control.automation_signal(SessionSignal::Pause {
                     by: PauseSource::User,
@@ -14516,7 +14764,7 @@ return { report: first.output };
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
             if mid_run {
                 handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -14563,7 +14811,7 @@ return { report: first.output };
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
@@ -14616,6 +14864,47 @@ return { report: first.output };
         });
     }
 
+    /// The runtime that served the old directory stops, and one where the session moved to
+    /// takes its controls and fires to the same host.
+    #[test]
+    fn a_local_cd_restarts_the_sessions_automations_in_the_new_directory() {
+        smol::block_on(async {
+            let session = AutomatedSession::new();
+            session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
+            let other = session.session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let before = handle.automations.current().expect(NO_AUTOMATIONS);
+            before.request(arm(GREETER)).await.unwrap();
+            firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+
+            transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other,
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await
+            .unwrap();
+            let after = handle.automations.current().expect(NO_AUTOMATIONS);
+            let refired = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            let refired = fired_on(&after, &refired.fire_id).await;
+            let stopped = before.request(AutomationRequest::List).await;
+            let armed = saved_controls(&after).armed;
+            eof(handle).await;
+
+            assert_eq!(stopped.err(), Some(AutomationError::Unavailable));
+            assert_eq!(armed, [GREETER], "{NO_CONTROLS}");
+            assert_eq!(
+                refired,
+                EventDetail::Armed {
+                    reason: ArmedReason::Resume
+                }
+            );
+        });
+    }
+
     #[test]
     fn no_automation_run_starts_after_eof() {
         smol::block_on(async {
@@ -14624,7 +14913,7 @@ return { report: first.output };
             let (_responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
             automations.request(arm(COURIER)).await.unwrap();
@@ -14648,7 +14937,7 @@ return { report: first.output };
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
             automations.request(arm(GUIDE)).await.unwrap();
@@ -14680,7 +14969,7 @@ return { report: first.output };
             let session = AutomatedSession::new();
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
             let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
             let workflow = handle.workflow().expect(NO_RUNTIME);
             let finished = trust_and_start(&workflow).await;
             wait_for_run(&handle.event_rx, &finished.run_id, RunStatus::Completed).await;
@@ -14718,7 +15007,7 @@ return { report: first.output };
                 session.script(COURIER, &[ARMED_TRIGGER], &[ARM_ALWAYS], &message_body());
             }
             let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
             let started_by = if automated {
                 let courier =
                     firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
@@ -14781,7 +15070,7 @@ return { report: first.output };
                     ..AutomationsConfig::default()
                 })
                 .await;
-            let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
             let claimed = firing(&handle.automation_events, GOALS, FiringStatus::Completed).await;
             barrier(&automations).await;
             let waits: Vec<_> = automations

@@ -528,6 +528,7 @@ impl TurnAssembler {
                 McpSession::new(handle)
                     .with_elicitors(self.elicitors.clone())
                     .with_disabled_tools(&self.base.config.disabled_tools)
+                    .with_actor_policy(Arc::clone(&self.base.profile_tool_policy))
             });
         }
     }

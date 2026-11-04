@@ -211,7 +211,7 @@ impl Server {
     pub(crate) fn list_mcp_resources(&self, caller: Caller, raw: &Value) {
         let result = parse_params::<Target>(raw).and_then(|target| {
             let state = self.attached(&target.session_id, caller.connection)?;
-            let Some(mcp) = &state.mcp else {
+            let Some(mcp) = state.mcp.current() else {
                 return ext_response(&listing(&[], false));
             };
             ext_response(&listing(&mcp.reader().load().resources, mcp.connecting()))
@@ -228,7 +228,7 @@ impl Server {
             Ok(state) => state,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        let Some(mcp) = state.mcp.clone() else {
+        let Some(mcp) = state.mcp.current() else {
             return self.respond(caller, Err(invalid_request(NO_MCP)));
         };
         if !mcp

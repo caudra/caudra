@@ -5,9 +5,9 @@ use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::working_dir;
 
 /// Return the working directory as an absolute path. Like `vim.uv.cwd`.
-/// This is the session's directory, or the process's for code that runs for no
-/// session, such as the `init.lua` run that `caudra serve` and `caudra acp`
-/// make at startup.
+/// This is the session's directory: in a tool call, and in a command, keymap
+/// or session event of one tab. Code that runs for no session, such as
+/// `init.lua` and global UI events, sees the process's.
 ///
 /// @return (string?) Working directory, or nil if it cannot be determined.
 /// @example

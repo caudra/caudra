@@ -28,7 +28,7 @@ mod peers;
 mod root_mcp;
 
 pub use config_reload::SettingsReloader;
-use config_reload::{ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
+use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{TabLink, TabRequest};
@@ -2067,7 +2067,7 @@ enum Wake {
     Warn(String),
     Title(GeneratedTitle),
     Caveats(AutopilotCaveats),
-    Config(BTreeSet<ConfigSource>),
+    Config(ConfigChange),
     Release(ReleaseRequest),
 }
 
@@ -2825,7 +2825,7 @@ impl<'t> EventLoop<'t> {
                     }
                 }
             }
-            Wake::Config(sources) => self.apply_config_changes(sources),
+            Wake::Config(change) => self.apply_config_change(change),
             Wake::Release(request) => self.hear_release(request),
         }
         Ok(())
@@ -3366,6 +3366,7 @@ impl<'t> EventLoop<'t> {
         dirty |= self.start_interrupted_resumes();
         dirty |= self.start_goal_checkins();
         dirty |= self.sync_automations();
+        self.sync_config_watches();
         self.emit_status_changes();
         self.publish_live_sessions();
         dirty |= self.emit_task_changes();
@@ -3521,7 +3522,7 @@ impl<'t> EventLoop<'t> {
             if !focused {
                 background.push((rt.app.state.session.title.clone(), previous, status));
             }
-            handle.fire_autocmd(
+            handle.fire_session_autocmd(
                 "SessionStatusChanged",
                 json!({
                     "session_id": rt.id(),
@@ -3529,6 +3530,7 @@ impl<'t> EventLoop<'t> {
                     "status": status.as_str(),
                     "focused": focused,
                 }),
+                rt.app.local_directory(),
             );
         }
         // A session you cannot see has no other way to say it wants you, so
@@ -3550,8 +3552,9 @@ impl<'t> EventLoop<'t> {
         for rt in &mut self.sessions {
             dirty |= rt.app.reconcile_tasks();
             let session_id = rt.app.state.session.id;
+            let directory = rt.app.local_directory();
             diff_task_states(&mut rt.last_tasks, rt.app.task_states(), |task| {
-                handle.fire_autocmd(
+                handle.fire_session_autocmd(
                     "TaskStatusChanged",
                     json!({
                         "session_id": session_id,
@@ -3559,6 +3562,7 @@ impl<'t> EventLoop<'t> {
                         "name": task.name,
                         "status": task.status,
                     }),
+                    directory.clone(),
                 );
             });
         }
@@ -3826,10 +3830,9 @@ impl<'t> EventLoop<'t> {
             return;
         }
         match req {
-            SessionRequest::List => {
+            SessionRequest::List { cwd } => {
                 let storage = self.ctx.storage.clone();
                 smol::unblock(move || {
-                    let cwd = std::env::current_dir().unwrap_or_default();
                     let reply = AppSession::list(&cwd.to_string_lossy(), &storage)
                         .map_err(|e| e.to_string())
                         .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
@@ -3882,8 +3885,7 @@ impl<'t> EventLoop<'t> {
             SessionRequest::Current => {
                 let _ = reply_tx.send(Ok(json!(self.sessions[self.focused].id())));
             }
-            SessionRequest::New { prompt, focus } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+            SessionRequest::New { prompt, focus, cwd } => {
                 if let Err(error) = self.admit_new_session(&cwd) {
                     let _ = reply_tx.send(Err(error));
                     return;

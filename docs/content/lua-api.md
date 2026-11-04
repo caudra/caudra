@@ -2851,7 +2851,7 @@ directly, so it also works under ACP and SDK frontends.
 caudra.session.list()
 ```
 
-Lists sessions stored for the current project. Answered from a
+Lists sessions stored for the project in `caudra.uv.cwd()`. Answered from a
 background scan, so a slow disk never blocks the UI.
 
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, title, updated_at}`, or nil and an error.
@@ -2953,7 +2953,7 @@ local _, err = caudra.session.delete(id)
 caudra.session.new({opts?})
 ```
 
-Starts a new session in the current project.
+Starts a new session in `caudra.uv.cwd()`.
 
 **Parameters:**
 
@@ -5161,9 +5161,9 @@ caudra.uv.cwd()
 ```
 
 Return the working directory as an absolute path. Like `vim.uv.cwd`.
-This is the session's directory, or the process's for code that runs for no
-session, such as the `init.lua` run that `caudra serve` and `caudra acp`
-make at startup.
+This is the session's directory: in a tool call, and in a command, keymap
+or session event of one tab. Code that runs for no session, such as
+`init.lua` and global UI events, sees the process's.
 
 Requires the `env` [plugin permission](#plugin-permissions).
 

@@ -466,12 +466,21 @@ impl EventHandle {
         }
     }
 
-    pub fn run_command(&self, plugin: Arc<str>, command: Arc<str>, args: String, depth: u8) {
+    /// Runs a slash command a session in `session_dir` ran.
+    pub fn run_command(
+        &self,
+        plugin: Arc<str>,
+        command: Arc<str>,
+        args: String,
+        depth: u8,
+        session_dir: Option<PathBuf>,
+    ) {
         let _ = self.prio_tx.try_send(Request::RunCommand {
             plugin,
             command,
             args,
             depth,
+            session_dir,
         });
     }
 
@@ -608,16 +617,33 @@ impl EventHandle {
         }
     }
 
+    /// Fires a global UI event, whose callbacks resolve paths in the process directory.
     pub fn fire_autocmd(&self, event: &str, data: serde_json::Value) {
+        self.send_autocmd(event, data, None);
+    }
+
+    /// Fires an event about the session in `session_dir`, whose callbacks resolve paths there.
+    pub fn fire_session_autocmd(
+        &self,
+        event: &str,
+        data: serde_json::Value,
+        session_dir: Option<PathBuf>,
+    ) {
+        self.send_autocmd(event, data, session_dir);
+    }
+
+    fn send_autocmd(&self, event: &str, data: serde_json::Value, session_dir: Option<PathBuf>) {
         let _ = self.tx.try_send(Request::FireAutocmd {
             event: event.to_owned(),
             data,
+            session_dir,
         });
     }
 
-    pub fn run_keybind_callback(&self, id: u64) -> bool {
+    /// Runs the callback of a key pressed in the session in `session_dir`.
+    pub fn run_keybind_callback(&self, id: u64, session_dir: Option<PathBuf>) -> bool {
         self.prio_tx
-            .try_send(Request::RunKeybindCallback { id })
+            .try_send(Request::RunKeybindCallback { id, session_dir })
             .is_ok()
     }
 }
@@ -973,6 +999,7 @@ mod tests {
             arglead: "al".into(),
             cursorpos: cmdline.len(),
             cmdline: cmdline.clone(),
+            session_dir: None,
         }));
         assert_eq!(values, vec![format!("al|{cmdline}|{}", cmdline.len())]);
     }
@@ -987,6 +1014,7 @@ mod tests {
             Arc::from("/greet"),
             "world".into(),
             2,
+            None,
         );
         let req = prio_rx.try_recv().unwrap();
         match req {
@@ -995,6 +1023,7 @@ mod tests {
                 command,
                 args,
                 depth,
+                ..
             } => {
                 assert_eq!(plugin.as_ref(), "myplugin");
                 assert_eq!(command.as_ref(), "/greet");
@@ -1100,7 +1129,7 @@ mod tests {
         );
 
         let handle = host.event_handle();
-        handle.run_keybind_callback(entry.id);
+        handle.run_keybind_callback(entry.id, None);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1163,7 +1192,7 @@ mod tests {
         assert!(handle.is_disconnected());
         let slots = handle.collect_prompt_slots(&AgentConfig::default());
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
-        assert!(!handle.run_keybind_callback(1));
+        assert!(!handle.run_keybind_callback(1, None));
         let restoring = Arc::new(AtomicBool::new(true));
         handle.send_restore_complete(Arc::clone(&restoring));
         assert!(!restoring.load(Ordering::Relaxed));

@@ -3246,7 +3246,7 @@ fn command_handler_receives_args_and_fargs(args: &str, expected_flash: &str) {
     .unwrap();
     let rx = host.ui_action_rx();
     host.event_handle()
-        .run_command(Arc::from("p"), Arc::from("/echo"), args.into(), 0);
+        .run_command(Arc::from("p"), Arc::from("/echo"), args.into(), 0, None);
 
     let action = rx
         .recv_timeout(Duration::from_secs(5))
@@ -3279,7 +3279,7 @@ fn run_command_round_trips_through_ui(reply: Result<(), String>, expected_flash:
     .unwrap();
     let rx = host.ui_action_rx();
     host.event_handle()
-        .run_command(Arc::from("p"), Arc::from("/go"), String::new(), 0);
+        .run_command(Arc::from("p"), Arc::from("/go"), String::new(), 0, None);
 
     let caudra_lua::UiAction::RunCommand {
         cmdline,
@@ -4671,7 +4671,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
     .unwrap();
     let rx = host.ui_action_rx();
     let handle = host.event_handle();
-    handle.run_command(Arc::from("p"), Arc::from("/park"), String::new(), 0);
+    handle.run_command(Arc::from("p"), Arc::from("/park"), String::new(), 0, None);
 
     let action = rx
         .recv_timeout(Duration::from_secs(5))
@@ -4702,7 +4702,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
     .unwrap();
     let rx = host.ui_action_rx();
     let handle = host.event_handle();
-    handle.run_command(Arc::from("p"), Arc::from("/stream"), String::new(), 0);
+    handle.run_command(Arc::from("p"), Arc::from("/stream"), String::new(), 0, None);
 
     let action = rx
         .recv_timeout(Duration::from_secs(5))

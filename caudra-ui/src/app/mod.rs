@@ -1942,7 +1942,17 @@ impl App {
                 serde_json::Value::String(self.state.session.id.to_string()),
             );
         }
-        self.lua_event_handle.fire_autocmd(event, data);
+        self.lua_event_handle
+            .fire_session_autocmd(event, data, self.local_directory());
+    }
+
+    /// The session's directory on this machine: what its command palette completes paths in
+    /// and its Lua hooks, commands and keymaps resolve against. `None` for a remote workspace,
+    /// whose paths mean nothing here.
+    pub(crate) fn local_directory(&self) -> Option<PathBuf> {
+        self.workspace_session
+            .is_none()
+            .then(|| self.permissions.project_cwd())
     }
 
     pub fn tick_error_expiry(&mut self) -> Dirty {
@@ -4942,7 +4952,9 @@ impl App {
             if entry.leader == leader
                 && entry.key == key.code
                 && entry.modifiers == key.modifiers
-                && self.lua_event_handle.run_keybind_callback(entry.id)
+                && self
+                    .lua_event_handle
+                    .run_keybind_callback(entry.id, self.local_directory())
             {
                 return true;
             }
@@ -6878,6 +6890,7 @@ impl App {
             Arc::clone(&lua_cmd.name),
             args,
             depth,
+            self.local_directory(),
         );
     }
 

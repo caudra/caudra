@@ -116,14 +116,15 @@ pub(super) fn exact_local_plan_write(
     tool: &ToolKey,
     resources: &[PermissionResource],
     plan_path: Option<&Path>,
+    cwd: &Path,
 ) -> bool {
     plan_path.is_some_and(|plan_path| {
         matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
             && !resources.is_empty()
             && resources.iter().all(|resource| {
                 resource.access == Some(PermissionResourceAccess::Write)
-                    && normalize_scope_path(&resource.value)
-                        == normalize_scope_path(&plan_path.display().to_string())
+                    && normalize_scope_path(&resource.value, cwd)
+                        == normalize_scope_path(&plan_path.display().to_string(), cwd)
             })
     })
 }
@@ -786,8 +787,13 @@ impl PermissionManager {
         };
         let initial_request = make_request(tool.clone(), scopes.scopes.clone(), unreviewed);
         let exact_plan = verified_plan.or_else(|| {
-            exact_local_plan_write(tool, &initial_request.resources, plan_path)
-                .then_some(PlanAccess::Write)
+            exact_local_plan_write(
+                tool,
+                &initial_request.resources,
+                plan_path,
+                &self.project_cwd(),
+            )
+            .then_some(PlanAccess::Write)
         });
         let force_prompt = unreviewed
             || (exact_plan.is_none()
@@ -3296,7 +3302,7 @@ pub(super) mod tests {
 
     #[test]
     fn path_traversal_prompts() {
-        let path = normalize_scope_path("/tmp/../etc/passwd");
+        let path = normalize_scope_path("/tmp/../etc/passwd", Path::new("/"));
         let manager = default_mgr();
         let request = legacy_request(&manager, ToolKey::native("write"), &[&path]);
         assert!(!denied_by_rule(&manager, &request));

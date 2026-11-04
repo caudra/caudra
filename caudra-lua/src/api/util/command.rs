@@ -61,6 +61,8 @@ pub struct CompletionRequest {
     pub cmdline: String,
     /// The caret, in bytes into `cmdline`.
     pub cursorpos: usize,
+    /// The directory of the session the command line is typed in.
+    pub session_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -451,12 +453,16 @@ pub enum WinCommand {
 }
 
 pub enum SessionRequest {
-    List,
+    /// The sessions stored for the project in `cwd`.
+    List {
+        cwd: PathBuf,
+    },
     Live,
     Current,
     New {
         prompt: Option<String>,
         focus: bool,
+        cwd: PathBuf,
     },
     Prompt {
         id: Option<String>,
