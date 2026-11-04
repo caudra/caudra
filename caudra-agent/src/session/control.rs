@@ -22,8 +22,9 @@ use crate::agent::aside::AsideReply;
 use crate::automation::handle::AutomationHandle;
 use crate::background::BackgroundTasks;
 use crate::headless::{GuideError, RewindError, TitleError};
-use crate::prompt::profile::PromptProfileCatalog;
+use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
+use crate::session::turn::ModelSlot;
 use crate::session_fork::BeforePrompt;
 use crate::types::Answerer;
 use crate::workflow::WorkflowHandle;
@@ -468,6 +469,44 @@ pub enum WorkspaceRebindTarget {
     },
 }
 
+/// What a live session moves to in place, at its next admission boundary:
+/// the run that ran stays below the boundary, and the queue, the questions
+/// waiting and every host's link carry over.
+pub enum Transition {
+    /// Takes up `history`, and the model it was saved on when one is given.
+    Restore {
+        history: Vec<HistoryItem>,
+        rewrite_generation: u64,
+        model: Option<Arc<ModelSlot>>,
+    },
+    Rebind(Box<WorkspaceRebindTarget>),
+    Profile {
+        name: String,
+        profile: Option<Arc<SystemPromptProfile>>,
+    },
+}
+
+impl Transition {
+    pub fn capability(&self) -> UnsupportedControl {
+        match self {
+            Self::Restore { .. } => UnsupportedControl::ResetHistory,
+            Self::Rebind(target) => match target.as_ref() {
+                WorkspaceRebindTarget::Local { .. } => UnsupportedControl::LocalWorkspace,
+                WorkspaceRebindTarget::Remote { .. } => UnsupportedControl::RemoteWorkspace,
+            },
+            Self::Profile { .. } => UnsupportedControl::SwitchProfile,
+        }
+    }
+}
+
+/// Where a transition left the session: every run from `boundary_run_id` on
+/// belongs to it, over history in `rewrite_generation`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TransitionReceipt {
+    pub boundary_run_id: u64,
+    pub rewrite_generation: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreMode {
     Conversation,
@@ -539,9 +578,9 @@ pub enum SessionCommand {
         item_id: Option<CaudraId>,
         reply: ControlReply<ForkedSession>,
     },
-    RebindWorkspace {
-        target: Box<WorkspaceRebindTarget>,
-        reply: ControlReply<()>,
+    Transition {
+        transition: Transition,
+        reply: ControlReply<TransitionReceipt>,
     },
     Aside(AsideRequest),
     Goal(GoalRequest),
@@ -594,14 +633,6 @@ pub enum SessionCommand {
         payload: String,
         by: Answerer,
         reply: ControlReply<bool>,
-    },
-    ResetHistory {
-        history: Vec<HistoryItem>,
-        reply: ControlReply<()>,
-    },
-    SwitchProfile {
-        name: String,
-        reply: ControlReply<()>,
     },
     ReloadSettings {
         settings: Box<SessionSettings>,
@@ -685,10 +716,7 @@ impl SessionCommand {
             Self::Revert { .. } => UnsupportedControl::Revert,
             Self::Unrevert { .. } => UnsupportedControl::Unrevert,
             Self::Fork { .. } => UnsupportedControl::Fork,
-            Self::RebindWorkspace { target, .. } => match target.as_ref() {
-                WorkspaceRebindTarget::Local { .. } => UnsupportedControl::LocalWorkspace,
-                WorkspaceRebindTarget::Remote { .. } => UnsupportedControl::RemoteWorkspace,
-            },
+            Self::Transition { transition, .. } => transition.capability(),
             Self::Aside(_) => UnsupportedControl::AsideThreads,
             Self::Goal(GoalRequest::Set { .. })
             | Self::Autopilot {
@@ -722,8 +750,6 @@ impl SessionCommand {
             Self::CancelRun { .. } => UnsupportedControl::CancelRun,
             Self::SetTitle { .. } => UnsupportedControl::Title,
             Self::Answer { .. } => UnsupportedControl::Answer,
-            Self::ResetHistory { .. } => UnsupportedControl::ResetHistory,
-            Self::SwitchProfile { .. } => UnsupportedControl::SwitchProfile,
             Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
@@ -740,7 +766,7 @@ impl SessionCommand {
                 reply.send(Err(error))
             }
             Self::Fork { reply, .. } => reply.send(Err(error)),
-            Self::RebindWorkspace { reply, .. } => reply.send(Err(error)),
+            Self::Transition { reply, .. } => reply.send(Err(error)),
             Self::Aside(request) => request.reject(error),
             Self::Goal(request) => request.reject(error),
             Self::Autopilot { reply, .. } => reply.send(Err(error)),
@@ -753,8 +779,6 @@ impl SessionCommand {
             | Self::Run { reply, .. }
             | Self::SetTitle { reply, .. }
             | Self::SetFast { reply, .. }
-            | Self::ResetHistory { reply, .. }
-            | Self::SwitchProfile { reply, .. }
             | Self::ReloadSettings { reply, .. }
             | Self::Mcp { reply, .. }
             | Self::AutomationSignal { reply, .. } => reply.send(Err(error)),

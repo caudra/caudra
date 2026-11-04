@@ -12,6 +12,7 @@ pub mod session_queue;
 mod settings;
 pub mod sidecars;
 pub mod snapshot;
+pub mod transition;
 pub mod turn;
 pub mod work;
 

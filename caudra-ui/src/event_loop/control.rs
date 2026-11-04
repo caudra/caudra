@@ -4,13 +4,15 @@ use std::slice;
 use std::sync::Arc;
 
 use caudra_agent::headless::TitleError;
+use caudra_agent::prompt::profile::SystemPromptProfile;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, GoalAdmission,
     GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
     QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
     RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
-    TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
+    TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
@@ -408,8 +410,8 @@ impl SessionRuntime {
             SessionCommand::Fork { item_id, reply } => {
                 reply.send(self.app.control_fork(item_id).map_err(ControlError::Failed));
             }
-            SessionCommand::RebindWorkspace { target, reply } => {
-                reply.send(self.rebind_workspace(*target, ctx));
+            SessionCommand::Transition { transition, reply } => {
+                reply.send(self.transition(transition, ctx));
             }
             SessionCommand::Aside(request) => self.app.control_aside(request),
             SessionCommand::Goal(request) => self.apply_goal_request(request),
@@ -533,13 +535,6 @@ impl SessionRuntime {
                 reply,
             } => {
                 reply.send(Ok(self.handles.answers.answer_as(&request_id, payload, by)));
-            }
-            SessionCommand::ResetHistory { history, reply } => {
-                self.reset_history(history, ctx);
-                reply.send(Ok(()));
-            }
-            SessionCommand::SwitchProfile { name, reply } => {
-                reply.send(self.switch_profile(&name, ctx));
             }
             SessionCommand::ReloadSettings { settings, reply } => {
                 self.handles.publish_settings(*settings);
@@ -947,14 +942,40 @@ impl SessionRuntime {
         &mut self,
         target: WorkspaceRebindTarget,
         ctx: &SpawnCtx,
-    ) -> Result<(), ControlError> {
+    ) -> Result<TransitionReceipt, ControlError> {
         self.apply_prepared_command(
-            |reply| SessionCommand::RebindWorkspace {
-                target: Box::new(target),
+            |reply| SessionCommand::Transition {
+                transition: Transition::Rebind(Box::new(target)),
                 reply,
             },
             ctx,
         )
+    }
+
+    fn transition(
+        &mut self,
+        transition: Transition,
+        ctx: &SpawnCtx,
+    ) -> Result<TransitionReceipt, ControlError> {
+        match transition {
+            Transition::Restore { history, model, .. } => {
+                if let Some(slot) = model {
+                    self.app.usage_slot.store(None);
+                    ctx.model_slot.store(slot);
+                }
+                self.reset_history(history, ctx);
+            }
+            Transition::Rebind(target) => self.rebind_workspace(*target, ctx)?,
+            Transition::Profile { name, profile } => self.switch_profile(&name, profile, ctx)?,
+        }
+        Ok(TransitionReceipt {
+            boundary_run_id: self.app.run_id,
+            rewrite_generation: self
+                .app
+                .shared_history
+                .as_ref()
+                .map_or(0, |history| history.load().rewrite_generation),
+        })
     }
 
     fn rebind_workspace(
@@ -1035,7 +1056,12 @@ impl SessionRuntime {
         self.install_peer(ctx);
     }
 
-    fn switch_profile(&mut self, name: &str, ctx: &SpawnCtx) -> Result<(), ControlError> {
+    fn switch_profile(
+        &mut self,
+        name: &str,
+        profile: Option<Arc<SystemPromptProfile>>,
+        ctx: &SpawnCtx,
+    ) -> Result<(), ControlError> {
         if self.app.state.system_prompt_profile_name == name {
             return Ok(());
         }
@@ -1045,9 +1071,6 @@ impl SessionRuntime {
         if !self.quiescent() {
             return Err(ControlError::Failed(PROFILE_BUSY.into()));
         }
-        let profile = ctx
-            .resolve_bound_profile(Some(name))
-            .map_err(ControlError::Failed)?;
         let history = self
             .app
             .shared_history
@@ -1084,7 +1107,7 @@ mod tests {
         GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueItem, QueueLane, QueueOutcome,
         QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
         RemoteDirectoryChange, RestoreMode, RestoreOutcome, SessionCommand, SessionControl,
-        SessionRequest, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
+        SessionRequest, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, Transition,
         WorkspaceRebindTarget,
     };
     use caudra_agent::{
@@ -1786,8 +1809,8 @@ mod tests {
         }
         let before = runtime.app.run_id;
         let result = runtime.control(
-            |reply| SessionCommand::RebindWorkspace {
-                target: Box::new(target),
+            |reply| SessionCommand::Transition {
+                transition: Transition::Rebind(Box::new(target)),
                 reply,
             },
             &ctx,
@@ -1931,11 +1954,11 @@ mod tests {
         let epoch = runtime.handles.events.snapshot().epoch;
         assert!(matches!(
             runtime.control(
-                |reply| SessionCommand::RebindWorkspace {
-                    target: Box::new(WorkspaceRebindTarget::Local {
+                |reply| SessionCommand::Transition {
+                    transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
                         cwd: destination.path().to_path_buf(),
                         permissions: PermissionsConfig::default()
-                    }),
+                    })),
                     reply
                 },
                 &ctx
@@ -2379,7 +2402,7 @@ mod tests {
         use caudra_agent::permissions::PermissionAnswer;
         use caudra_agent::session::control::{
             AsideRequest, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
-            ForkedSession, QueueControl, QueueRequest, SessionCommand,
+            ForkedSession, QueueControl, QueueRequest, SessionCommand, Transition,
         };
         use caudra_agent::tools::PermissionScopes;
         use caudra_agent::types::{Answerer, AskedQuestion, QuestionEvent};
@@ -3205,7 +3228,14 @@ mod tests {
                 let history = crate::history_items(&[Message::user(LOCAL_PROMPT.into())]);
                 runtime
                     .control(
-                        |reply| SessionCommand::ResetHistory { history, reply },
+                        |reply| SessionCommand::Transition {
+                            transition: Transition::Restore {
+                                history,
+                                rewrite_generation: 0,
+                                model: None,
+                            },
+                            reply,
+                        },
                         &ctx,
                     )
                     .unwrap();
@@ -3255,8 +3285,12 @@ mod tests {
             runtime.app.status = Status::Idle;
             runtime
                 .control(
-                    |reply| SessionCommand::ResetHistory {
-                        history: Vec::new(),
+                    |reply| SessionCommand::Transition {
+                        transition: Transition::Restore {
+                            history: Vec::new(),
+                            rewrite_generation: 0,
+                            model: None,
+                        },
                         reply,
                     },
                     ctx,
@@ -5225,8 +5259,12 @@ mod tests {
         let (reply, reset) = ControlReply::channel();
         controller
             .request(
-                SessionCommand::ResetHistory {
-                    history: Vec::new(),
+                SessionCommand::Transition {
+                    transition: Transition::Restore {
+                        history: Vec::new(),
+                        rewrite_generation: 0,
+                        model: None,
+                    },
                     reply,
                 }
                 .into(),
@@ -5243,7 +5281,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(matches!(reset.try_recv(), Ok(Ok(()))));
+        assert!(matches!(reset.try_recv(), Ok(Ok(_))));
         assert_eq!(runtime.app.run_id, run_id + 1);
         assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
         assert!(!runtime.handling_control);
@@ -5348,8 +5386,11 @@ mod tests {
         };
 
         let result = runtime.control(
-            |reply| SessionCommand::SwitchProfile {
-                name: PREVIOUS_PROFILE.into(),
+            |reply| SessionCommand::Transition {
+                transition: Transition::Profile {
+                    name: PREVIOUS_PROFILE.into(),
+                    profile: None,
+                },
                 reply,
             },
             &ctx,
@@ -5376,8 +5417,11 @@ mod tests {
 
         runtime
             .control(
-                |reply| SessionCommand::SwitchProfile {
-                    name: BUILTIN_PROFILE_NAME.into(),
+                |reply| SessionCommand::Transition {
+                    transition: Transition::Profile {
+                        name: BUILTIN_PROFILE_NAME.into(),
+                        profile: None,
+                    },
                     reply,
                 },
                 &ctx,

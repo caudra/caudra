@@ -62,11 +62,11 @@ use caudra_workflow::{
 };
 use caudra_workspace::{
     CommandText, DirectoryNavigation, ExecRequest, LocalDocumentRef, OperationProgressKind,
-    OperationState, OperationStatus, RecordHolder, UNREVEALED_ROOT, WorkspaceCursor,
-    WorkspaceError, WorkspaceSession,
+    OperationState, OperationStatus, RecordHolder, UNREVEALED_ROOT, WorkspaceError,
+    WorkspaceSession,
 };
 use event_listener::Event;
-use flume::{Receiver, TrySendError};
+use flume::{Receiver, SendError, TrySendError};
 use serde::Deserialize;
 use serde_json::Value;
 use smol::Timer;
@@ -114,8 +114,8 @@ use crate::session::control::{
     CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, GoalRequest,
     LearnerControl, LiveControl, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
     SessionControl, SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
@@ -131,6 +131,7 @@ use crate::session::scheduler::{
     WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression, suppression_after_done,
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
+use crate::session::transition::{LiveSession, Swap, WorkspaceReservation};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
     TurnWiring, run_inputs, spawn_mcp_oauth, tool_names,
@@ -857,14 +858,14 @@ impl SessionStore {
     }
 
     /// Takes the conversation back to before the prompt committed as
-    /// `message`, as the TUI's rewind does: `history` starts again from
-    /// there, and what came after stays stored, so the TUI can still undo
-    /// the rewind until the next turn.
+    /// `message`, as the TUI's rewind does: the history returned starts
+    /// again from there, and what came after stays stored, so the TUI can
+    /// still undo the rewind until the next turn.
     async fn rewind_before(
         &mut self,
-        history: &mut History,
+        history: &History,
         message: Option<CaudraId>,
-    ) -> Result<BeforePrompt, RewindError> {
+    ) -> Result<(BeforePrompt, History), RewindError> {
         let message = message
             .or_else(|| last_prompt(history.active_items()))
             .ok_or(RewindError::NoPrompt)?;
@@ -889,12 +890,49 @@ impl SessionStore {
             self.session.set_conversation_state(kept_head, kept_revert);
             return Err(error.into());
         }
-        history.install(
-            rewound
-                .with_todos(self.todos())
-                .with_rewrite_generation(self.session.meta.rewrite_generation),
+        let rewound = rewound
+            .with_todos(self.todos())
+            .with_rewrite_generation(self.session.meta.rewrite_generation);
+        Ok((before, rewound))
+    }
+
+    /// Makes `history` the stored conversation, in `rewrite_generation`,
+    /// and returns it with the todo list it last committed. On failure the
+    /// record stays as it was.
+    async fn restore(
+        &mut self,
+        history: History,
+        rewrite_generation: u64,
+        model_spec: String,
+        permissions: &PermissionManager,
+    ) -> Result<History, SessionError> {
+        let history = history.with_rewrite_generation(rewrite_generation);
+        let previous = (
+            self.session.clone(),
+            self.persisted_subagent_history.clone(),
         );
-        Ok(before)
+        self.session.meta.rewrite_generation = rewrite_generation;
+        let saved = match self.stage_turn(&history, model_spec, permissions) {
+            Ok(barrier) => barrier.acked().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = saved {
+            (self.session, self.persisted_subagent_history) = previous;
+            return Err(error);
+        }
+        Ok(history.with_todos(self.todos()))
+    }
+
+    /// Saves `name` as the session's system prompt profile. On failure the
+    /// record stays as it was.
+    async fn save_profile(&mut self, name: &str) -> Result<(), SessionError> {
+        let previous = self.session.meta.system_prompt_profile.clone();
+        self.set_system_prompt_profile(Some(name));
+        let saved = self.barrier().acked().await;
+        if saved.is_err() {
+            self.session.meta.system_prompt_profile = previous;
+        }
+        saved
     }
 
     /// A cancelled turn never delivers the `ToolDone` that resolves a running
@@ -2154,8 +2192,7 @@ pub struct InteractiveHandle {
     /// The writer the session's record queues to; see [`Self::written`].
     writer: Weak<SessionWriter>,
     mode_route: Arc<InteractiveModeRoute>,
-    workspace_change_tx: flume::Sender<WorkspaceChangeRequest>,
-    rewind_tx: flume::Sender<RewindRequest>,
+    transition_tx: flume::Sender<TransitionRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
     pub task: smol::Task<()>,
 }
@@ -3279,15 +3316,6 @@ struct RemoteWorkspaceState {
     features: FeatureFlags,
 }
 
-struct WorkspaceChangeRequest {
-    previous: WorkspaceCursor,
-    session: WorkspaceSession,
-    binding: StoredWorkspaceBinding,
-    context: Arc<crate::remote_project_context::RemoteProjectContext>,
-    cwd: String,
-    response: flume::Sender<Result<(), String>>,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum TitleError {
     #[error("the session is no longer running")]
@@ -3331,9 +3359,17 @@ pub enum RewindError {
     Save(#[from] SessionError),
 }
 
-struct RewindRequest {
-    message: Option<CaudraId>,
-    response: flume::Sender<Result<BeforePrompt, RewindError>>,
+/// What the session's loop applies between its runs, through
+/// [`LiveSession::transition`].
+enum TransitionRequest {
+    Rewind {
+        message: Option<CaudraId>,
+        response: flume::Sender<Result<BeforePrompt, RewindError>>,
+    },
+    Apply {
+        transition: Transition,
+        reply: ControlReply<TransitionReceipt>,
+    },
 }
 
 type LiveModel = (Arc<dyn Provider>, Arc<Model>);
@@ -3495,16 +3531,20 @@ impl InteractiveHandle {
                 })
                 .detach();
             }
-            SessionCommand::RebindWorkspace { target, reply } => match *target {
-                WorkspaceRebindTarget::Local { .. } => {
+            SessionCommand::Transition { transition, reply } => match transition {
+                Transition::Rebind(target)
+                    if matches!(*target, WorkspaceRebindTarget::Local { .. }) =>
+                {
                     reply.send(Err(ControlError::Unsupported(capability)));
                 }
-                WorkspaceRebindTarget::Remote { previous, change } => {
-                    let future = self.rebind_remote_directory(previous, *change);
-                    smol::spawn(async move {
-                        reply.send(future.await.map_err(ControlError::Failed));
-                    })
-                    .detach();
+                transition => {
+                    if let Err(SendError(request)) = self
+                        .transition_tx
+                        .send(TransitionRequest::Apply { transition, reply })
+                        && let TransitionRequest::Apply { reply, .. } = request
+                    {
+                        reply.send(Err(ControlError::Closed));
+                    }
                 }
             },
             SessionCommand::Goal(request) => match request {
@@ -3657,8 +3697,6 @@ impl InteractiveHandle {
             | SessionCommand::Unrevert { .. }
             | SessionCommand::Fork { .. }
             | SessionCommand::Aside(_)
-            | SessionCommand::ResetHistory { .. }
-            | SessionCommand::SwitchProfile { .. }
             | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
         }
     }
@@ -3672,8 +3710,6 @@ impl InteractiveHandle {
             | UnsupportedControl::Revert
             | UnsupportedControl::Unrevert
             | UnsupportedControl::Fork
-            | UnsupportedControl::ResetHistory
-            | UnsupportedControl::SwitchProfile
             | UnsupportedControl::Mcp => false,
             UnsupportedControl::Autopilot => self.autopilot.is_some(),
             UnsupportedControl::Tasks => self.background.is_some(),
@@ -3687,6 +3723,8 @@ impl InteractiveHandle {
             | UnsupportedControl::Title
             | UnsupportedControl::Answer
             | UnsupportedControl::Rewind
+            | UnsupportedControl::ResetHistory
+            | UnsupportedControl::SwitchProfile
             | UnsupportedControl::CancelRun
             | UnsupportedControl::RetryNow
             | UnsupportedControl::LiveSwitch
@@ -3905,8 +3943,7 @@ impl InteractiveHandle {
             store: Weak::new(),
             writer: Weak::new(),
             mode_route: Arc::default(),
-            workspace_change_tx: flume::unbounded().0,
-            rewind_tx: flume::unbounded().0,
+            transition_tx: flume::unbounded().0,
             remote_workspace: None,
             task: smol::spawn(async {}),
         }
@@ -4282,8 +4319,8 @@ impl InteractiveHandle {
             };
         let (reply, response) = ControlReply::channel();
         self.request(
-            SessionCommand::RebindWorkspace {
-                target: Box::new(WorkspaceRebindTarget::Remote {
+            SessionCommand::Transition {
+                transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Remote {
                     previous: stored_binding
                         .cursor()
                         .ok_or("cd: remote cursor is unavailable")?
@@ -4294,7 +4331,7 @@ impl InteractiveHandle {
                         context,
                         display_path: cwd.clone(),
                     }),
-                }),
+                })),
                 reply,
             }
             .into(),
@@ -4308,32 +4345,6 @@ impl InteractiveHandle {
         Ok(cwd)
     }
 
-    fn rebind_remote_directory(
-        &self,
-        previous: WorkspaceCursor,
-        change: RemoteDirectoryChange,
-    ) -> impl Future<Output = Result<(), String>> + Send + use<> {
-        let requests = self.workspace_change_tx.clone();
-        async move {
-            let (response, received) = flume::bounded(1);
-            requests
-                .send_async(WorkspaceChangeRequest {
-                    previous,
-                    session: change.workspace,
-                    binding: change.binding,
-                    context: change.context,
-                    cwd: change.display_path,
-                    response,
-                })
-                .await
-                .map_err(|_| "cd: session is no longer running".to_owned())?;
-            received
-                .recv_async()
-                .await
-                .map_err(|_| "cd: session is no longer running".to_owned())?
-        }
-    }
-
     /// Takes the conversation back to before the prompt committed as
     /// `message`, or the last one the user wrote when it is `None`, once no
     /// run is going, handing that prompt back. Refused while prompts wait to
@@ -4342,11 +4353,11 @@ impl InteractiveHandle {
         &self,
         message: Option<CaudraId>,
     ) -> impl Future<Output = Result<BeforePrompt, RewindError>> + Send + 'static + use<> {
-        let rewind_tx = self.rewind_tx.clone();
+        let transitions = self.transition_tx.clone();
         async move {
             let (response, received) = flume::bounded(1);
-            rewind_tx
-                .send_async(RewindRequest { message, response })
+            transitions
+                .send_async(TransitionRequest::Rewind { message, response })
                 .await
                 .map_err(|_| RewindError::Ended)?;
             received
@@ -4578,8 +4589,7 @@ enum NextInput {
     },
     /// Every host let go of the session, and nothing it can claim waits.
     Closed,
-    Rewind(RewindRequest),
-    Workspace(Box<Result<WorkspaceChangeRequest, flume::RecvError>>),
+    Transition(TransitionRequest),
     Stop,
     /// A controller lifted its pause, so what waits on it is weighed again.
     PauseLifted,
@@ -4624,12 +4634,7 @@ impl NextInput {
     fn starts_run(&self) -> bool {
         !matches!(
             self,
-            Self::Stop
-                | Self::Closed
-                | Self::Rewind(_)
-                | Self::Workspace(_)
-                | Self::RetrySave
-                | Self::PauseLifted
+            Self::Stop | Self::Closed | Self::Transition(_) | Self::RetrySave | Self::PauseLifted
         )
     }
 
@@ -4846,8 +4851,7 @@ async fn spawn_prepared_session(
     let task_conversations = Arc::new(TaskConversations::default());
     let choices = SessionChoices::new(&params, &model);
     let (model_tx, model_rx) = flume::unbounded::<Model>();
-    let (workspace_change_tx, workspace_change_rx) = flume::unbounded::<WorkspaceChangeRequest>();
-    let (rewind_tx, rewind_rx) = flume::unbounded::<RewindRequest>();
+    let (transition_tx, transition_rx) = flume::unbounded::<TransitionRequest>();
     let (workflow_wake_tx, workflow_wake_rx) = flume::bounded::<()>(1);
     let mode_route = Arc::new(InteractiveModeRoute::default());
     let (queue_tx, queue_rx) = queue();
@@ -5392,6 +5396,7 @@ async fn spawn_prepared_session(
             let mut owed_save: Option<(u64, Vec<Message>)> = None;
 
             loop {
+                run_id = run_id.max(cancels.min_run_id());
                 cancels.retire_below(run_id);
                 if mode_route.adoption().is_some() {
                     let _admission = mode_route.admission.lock().await;
@@ -5689,19 +5694,12 @@ async fn spawn_prepared_session(
                             }),
                             futures_lite::future::or(
                                 async {
-                                    match rewind_rx.recv_async().await {
-                                        Ok(request) => NextInput::Rewind(request),
+                                    match transition_rx.recv_async().await {
+                                        Ok(request) => NextInput::Transition(request),
                                         Err(_) => futures_lite::future::pending().await,
                                     }
                                 },
-                                futures_lite::future::or(
-                                    async {
-                                        NextInput::Workspace(Box::new(
-                                            workspace_change_rx.recv_async().await,
-                                        ))
-                                    },
-                                    automatic_inputs,
-                                ),
+                                automatic_inputs,
                             ),
                         )
                         .await
@@ -6032,139 +6030,216 @@ async fn spawn_prepared_session(
                             }
                         }
                     }
-                    NextInput::Rewind(request) => {
-                        let rewound = if !queue_rx.is_empty() {
-                            Err(RewindError::PromptsWaiting)
-                        } else if let Some(store) = &mut *store.lock().await {
-                            store.rewind_before(&mut history, request.message).await
-                        } else {
-                            Err(RewindError::Unstored)
+                    NextInput::Transition(request) => {
+                        let mut live = LiveSession {
+                            session_id: Some(params.session_id.id()),
+                            assembler: &mut assembler,
+                            sidecars: &mut sidecars,
+                            history: &mut history,
+                            code: &mut code,
+                            cancels: &cancels,
+                            events: &events,
+                            errors: agent_tx.clone().into(),
                         };
-                        if rewound.is_ok() {
-                            code = CodeSession::new(history.as_slice());
-                            events.reset(
-                                Some(params.session_id.id()),
-                                run_id,
-                                history.rewrite_generation(),
-                            );
-                        }
-                        let _ = request.response.send(rewound);
-                        continue;
-                    }
-                    NextInput::Workspace(change) => {
-                        let Ok(change) = *change else {
-                            continue;
-                        };
-                        if !queue_rx.is_empty()
-                            || background.as_ref().is_some_and(|tasks| {
-                                tasks.active_count() > 0 || tasks.has_pending()
-                            })
-                            || assembler
-                                .base()
-                                .workspace_session
-                                .as_ref()
-                                .is_none_or(|workspace| workspace.cursor() != &change.previous)
-                        {
-                            let _ = change.response.send(Err(
-                                "cd: session has queued work or its cursor changed".into(),
-                            ));
-                            continue;
-                        }
-                        let _background_transition =
-                            match prepare_background_transition(background.as_ref()).await {
-                                Ok(transition) => transition,
-                                Err(error) => {
-                                    let _ = change.response.send(Err(error));
-                                    continue;
-                                }
-                            };
-                        let transition = match crate::workflow::prepare_workspace_transition(
-                            workflow.as_ref(),
-                            subagent_cancels.active_count(),
-                            WorkspaceRebind {
-                                workspace: change.session.clone(),
-                                context: Arc::clone(&change.context),
-                                cwd: change.cwd.clone(),
-                            },
-                        )
-                        .await
-                        {
-                            Ok(transition) => transition,
-                            Err(error) => {
-                                let _ = change.response.send(Err(error));
-                                continue;
-                            }
-                        };
-                        let result = if permissions
-                            .replace_remote_permission_asset(change.context.permissions())
-                            .is_err()
-                        {
-                            Err("cd: remote permission policy could not be refreshed".to_owned())
-                        } else {
-                            let persisted = if let Some(store) = &mut *store.lock().await {
-                                let previous = store.session.clone();
-                                let result = match store
-                                    .session
-                                    .replace_workspace_cursor(change.binding.clone())
-                                {
-                                    Ok(()) => {
-                                        store.session.set_cwd(change.cwd.clone());
-                                        store.barrier().acked().await
+                        let (transition, reply) = match request {
+                            TransitionRequest::Rewind { message, response } => {
+                                let rewound = if !queue_rx.is_empty() {
+                                    Err(RewindError::PromptsWaiting)
+                                } else if let Some(store) = &mut *store.lock().await {
+                                    store.rewind_before(live.history, message).await
+                                } else {
+                                    Err(RewindError::Unstored)
+                                };
+                                let rewound = match rewound {
+                                    Ok((before, history)) => {
+                                        live.transition(Swap::History {
+                                            history,
+                                            model: None,
+                                        })
+                                        .await;
+                                        Ok(before)
                                     }
                                     Err(error) => Err(error),
                                 };
-                                if result.is_err() {
-                                    store.session = previous;
-                                }
-                                result.map_err(|_| {
-                                    "cd: remote workspace cursor could not be persisted".to_owned()
-                                })
-                            } else {
-                                Err("cd: session persistence is unavailable".to_owned())
-                            };
-                            if persisted.is_ok() {
-                                assembler.rebind_remote(
-                                    change.session.clone(),
-                                    change.context,
-                                    change.cwd.clone(),
+                                let _ = response.send(rewound);
+                                continue;
+                            }
+                            TransitionRequest::Apply { transition, reply } => (transition, reply),
+                        };
+                        match transition {
+                            Transition::Restore {
+                                history: items,
+                                rewrite_generation,
+                                model,
+                            } => {
+                                let model_spec = model.as_ref().map_or_else(
+                                    || live.assembler.model_slot().load().model.spec(),
+                                    |slot| slot.model.spec(),
                                 );
-                                if let Some(environment) = &mut params.remote_environment {
-                                    environment.cwd = change.cwd.clone();
+                                let restored = match History::restored(items) {
+                                    Ok(restored) => match &mut *store.lock().await {
+                                        Some(store) => store
+                                            .restore(
+                                                restored,
+                                                rewrite_generation,
+                                                model_spec,
+                                                &permissions,
+                                            )
+                                            .await
+                                            .map_err(|error| {
+                                                ControlError::Failed(format!(
+                                                    "{PERSIST_FAILED}: {error}"
+                                                ))
+                                            }),
+                                        None => Err(ControlError::Failed(
+                                            SESSION_DATABASE_UNAVAILABLE.to_owned(),
+                                        )),
+                                    },
+                                    Err(error) => Err(ControlError::Failed(error.to_string())),
+                                };
+                                let receipt = match restored {
+                                    Ok(history) => {
+                                        if let Some(slot) = &model {
+                                            live_model.store(Arc::new((
+                                                Arc::clone(&slot.provider),
+                                                Arc::new(slot.model.clone()),
+                                            )));
+                                        }
+                                        Ok(live.transition(Swap::History { history, model }).await)
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                reply.send(receipt);
+                            }
+                            Transition::Profile { name, profile } => {
+                                let saved = match &mut *store.lock().await {
+                                    Some(store) => {
+                                        store.save_profile(&name).await.map_err(|error| {
+                                            ControlError::Failed(format!(
+                                                "{PERSIST_FAILED}: {error}"
+                                            ))
+                                        })
+                                    }
+                                    None => Err(ControlError::Failed(
+                                        SESSION_DATABASE_UNAVAILABLE.to_owned(),
+                                    )),
+                                };
+                                let receipt = match saved {
+                                    Ok(()) => Ok(live.transition(Swap::Profile(profile)).await),
+                                    Err(error) => Err(error),
+                                };
+                                reply.send(receipt);
+                            }
+                            Transition::Rebind(target) => {
+                                let WorkspaceRebindTarget::Remote { previous, change } = *target
+                                else {
+                                    reply.send(Err(ControlError::Unsupported(
+                                        UnsupportedControl::LocalWorkspace,
+                                    )));
+                                    continue;
+                                };
+                                let RemoteDirectoryChange {
+                                    workspace,
+                                    binding,
+                                    context,
+                                    display_path: cwd,
+                                } = *change;
+                                if !queue_rx.is_empty()
+                                    || background.as_ref().is_some_and(|tasks| {
+                                        tasks.active_count() > 0 || tasks.has_pending()
+                                    })
+                                    || live
+                                        .assembler
+                                        .base()
+                                        .workspace_session
+                                        .as_ref()
+                                        .is_none_or(|current| current.cursor() != &previous)
+                                {
+                                    reply.send(Err(ControlError::Failed(
+                                        "cd: session has queued work or its cursor changed".into(),
+                                    )));
+                                    continue;
+                                }
+                                let rebind = || WorkspaceRebind {
+                                    workspace: workspace.clone(),
+                                    context: Arc::clone(&context),
+                                    cwd: cwd.clone(),
+                                };
+                                let reservation = match WorkspaceReservation::hold(
+                                    background.as_ref(),
+                                    workflow.as_ref(),
+                                    subagent_cancels.active_count(),
+                                    rebind(),
+                                )
+                                .await
+                                {
+                                    Ok(reservation) => reservation,
+                                    Err(error) => {
+                                        reply.send(Err(ControlError::Failed(error)));
+                                        continue;
+                                    }
+                                };
+                                let persisted = if permissions
+                                    .replace_remote_permission_asset(context.permissions())
+                                    .is_err()
+                                {
+                                    Err("cd: remote permission policy could not be refreshed"
+                                        .to_owned())
+                                } else if let Some(store) = &mut *store.lock().await {
+                                    let previous = store.session.clone();
+                                    let result = match store
+                                        .session
+                                        .replace_workspace_cursor(binding.clone())
+                                    {
+                                        Ok(()) => {
+                                            store.session.set_cwd(cwd.clone());
+                                            store.barrier().acked().await
+                                        }
+                                        Err(error) => Err(error),
+                                    };
+                                    if result.is_err() {
+                                        store.session = previous;
+                                    }
+                                    result.map_err(|_| {
+                                        "cd: remote workspace cursor could not be persisted"
+                                            .to_owned()
+                                    })
+                                } else {
+                                    Err("cd: session persistence is unavailable".to_owned())
+                                };
+                                let fatal = persisted.is_ok();
+                                let receipt = match persisted {
+                                    Ok(()) => {
+                                        if let Some(environment) = &mut params.remote_environment {
+                                            environment.cwd = cwd.clone();
+                                        }
+                                        let receipt = live.transition(Swap::Remote(rebind())).await;
+                                        reservation.commit().await.map(|()| receipt)
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                if receipt.is_ok() {
+                                    if let Some(state) = &remote_workspace {
+                                        let Ok(mut state) = state.lock() else {
+                                            permissions.invalidate_remote_permission_asset();
+                                            reply.send(Err(ControlError::Failed(
+                                                "remote workspace state is unavailable".into(),
+                                            )));
+                                            break;
+                                        };
+                                        state.session = workspace;
+                                        state.binding = binding;
+                                        state.cwd = cwd;
+                                    }
+                                } else {
+                                    permissions.invalidate_remote_permission_asset();
+                                }
+                                let fatal = fatal && receipt.is_err();
+                                reply.send(receipt.map_err(ControlError::Failed));
+                                if fatal {
+                                    break;
                                 }
                             }
-                            persisted
-                        };
-                        let persisted = result.is_ok();
-                        let result = match (result, transition) {
-                            (Ok(()), Some(transition)) => {
-                                transition.commit().await.map_err(|error| error.to_string())
-                            }
-                            (result, _) => result,
-                        };
-                        if result.is_ok() {
-                            if let Some(state) = &remote_workspace {
-                                match state.lock() {
-                                    Ok(mut state) => {
-                                        state.session = change.session;
-                                        state.binding = change.binding;
-                                        state.cwd = change.cwd;
-                                    }
-                                    Err(_) => {
-                                        permissions.invalidate_remote_permission_asset();
-                                        let _ = change.response.send(Err(
-                                            "remote workspace state is unavailable".into(),
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
-                        } else {
-                            permissions.invalidate_remote_permission_asset();
-                        }
-                        let fatal = persisted && result.is_err();
-                        let _ = change.response.send(result);
-                        if fatal {
-                            break;
                         }
                         continue;
                     }
@@ -6608,8 +6683,7 @@ async fn spawn_prepared_session(
         store: host_store,
         writer: host_writer,
         mode_route,
-        workspace_change_tx,
-        rewind_tx,
+        transition_tx,
         remote_workspace,
         task,
     })
@@ -7477,24 +7551,36 @@ mod tests {
         assert!(token.is_cancelled());
     }
 
-    #[test_case(|reply| SessionCommand::ResetHistory { history: Vec::new(), reply }, UnsupportedControl::ResetHistory; "reset_history")]
-    #[test_case(|reply| SessionCommand::SwitchProfile { name: CONTROL_LABEL.into(), reply }, UnsupportedControl::SwitchProfile; "switch_profile")]
-    #[test_case(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }, UnsupportedControl::Mcp; "mcp")]
-    #[test_case(|reply| SessionCommand::RebindWorkspace { target: Box::new(WorkspaceRebindTarget::Local { cwd: PathBuf::from(CONTROL_LABEL), permissions: PermissionsConfig::default() }), reply }, UnsupportedControl::LocalWorkspace; "local_workspace")]
+    /// What a command's reply refused it with.
+    type Refusal = Box<dyn FnOnce() -> Option<ControlError>>;
+
+    /// `request`'s command, and what its reply refused it with.
+    fn refusal<T: 'static>(
+        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
+    ) -> (SessionCommand, Refusal) {
+        let (reply, response) = ControlReply::channel();
+        (
+            request(reply),
+            Box::new(move || response.try_recv().ok()?.err()),
+        )
+    }
+
+    #[test_case(|| refusal(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }), UnsupportedControl::Mcp; "mcp")]
+    #[test_case(|| refusal(|reply| SessionCommand::Transition { transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local { cwd: PathBuf::from(CONTROL_LABEL), permissions: PermissionsConfig::default() })), reply }), UnsupportedControl::LocalWorkspace; "local_workspace")]
     fn session_control_reports_unsupported_in_its_reply(
-        request: fn(ControlReply<()>) -> SessionCommand,
+        request: fn() -> (SessionCommand, Refusal),
         unsupported: UnsupportedControl,
     ) {
         let (_temp, handle, cancel) = control_handle();
-        let (reply, response) = ControlReply::channel();
+        let (command, refused) = request();
         let control: &dyn SessionControl = &handle;
 
         assert!(!control.capabilities().supports(&unsupported));
-        control.request(request(reply).into()).unwrap();
+        control.request(command.into()).unwrap();
 
         assert!(matches!(
-            response.try_recv(),
-            Ok(Err(ControlError::Unsupported(actual))) if actual == unsupported
+            refused(),
+            Some(ControlError::Unsupported(actual)) if actual == unsupported
         ));
         assert!(cancel.is_empty());
     }
@@ -11585,8 +11671,8 @@ return { report: first.output };
         });
     }
 
-    fn rewind_request() -> RewindRequest {
-        RewindRequest {
+    fn rewind_request() -> TransitionRequest {
+        TransitionRequest::Rewind {
             message: None,
             response: flume::unbounded().0,
         }
@@ -11603,8 +11689,8 @@ return { report: first.output };
     #[test_case(NextInput::Implement, true, false ; "implementing_a_plan_picks_a_fresh_route")]
     #[test_case(NextInput::Prompt(QueuedPrompts::default()), false, false ; "a_prompt_picks_a_fresh_route")]
     #[test_case(NextInput::Compact { id: QueueItemId::new(), message_id: None }, false, false ; "a_compaction_is_not_a_continuation")]
-    #[test_case(NextInput::Rewind(rewind_request()), false, false ; "a_rewind_is_not_a_continuation")]
-    #[test_case(NextInput::Workspace(Box::new(Err(flume::RecvError::Disconnected))), false, false ; "a_workspace_change_is_not_a_continuation")]
+    #[test_case(NextInput::Transition(rewind_request()), false, false ; "a_rewind_is_not_a_continuation")]
+    #[test_case(NextInput::Transition(TransitionRequest::Apply { transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local { cwd: PathBuf::new(), permissions: PermissionsConfig::default() })), reply: ControlReply::ignored() }), false, false ; "a_workspace_change_is_not_a_continuation")]
     #[test_case(NextInput::Stop, false, false ; "a_stop_is_not_a_continuation")]
     #[test_case(NextInput::PauseLifted, false, false ; "a_lifted_pause_is_not_a_continuation")]
     fn only_automatic_continuations_keep_the_route_in_force(
@@ -12741,6 +12827,109 @@ return { report: first.output };
             let refused = handle.rewind(None).await;
 
             assert!(matches!(refused, Err(RewindError::NoPrompt)), "{refused:?}");
+        });
+    }
+
+    async fn transition(
+        handle: &InteractiveHandle,
+        transition: Transition,
+    ) -> Result<TransitionReceipt, ControlError> {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(SessionCommand::Transition { transition, reply }.into())
+            .unwrap();
+        within(NO_CONTROL_REPLY, response.recv_async())
+            .await
+            .unwrap()
+    }
+
+    /// The run id the next main turn ends under.
+    async fn turn_run_id(events: &NativeSubscription) -> u64 {
+        loop {
+            let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
+            match &envelope.event {
+                AgentEvent::Done { .. } if envelope.subagent.is_none() => return envelope.run_id,
+                AgentEvent::Error { message } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    fn last_request_texts(session: &WorkflowSession) -> Vec<String> {
+        let requests = session.provider.requests.lock().unwrap();
+        requests
+            .last()
+            .unwrap()
+            .iter()
+            .filter_map(Message::first_text_content)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_restore_takes_up_its_history_in_place_and_saves_it() {
+        const RESTORED_GENERATION: u64 = 7;
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let first_run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
+
+            let receipt = transition(
+                &handle,
+                Transition::Restore {
+                    history: Vec::new(),
+                    rewrite_generation: RESTORED_GENERATION,
+                    model: None,
+                },
+            )
+            .await
+            .unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            let next_run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
+
+            assert!(receipt.boundary_run_id > first_run);
+            assert_eq!(next_run, receipt.boundary_run_id);
+            assert_eq!(receipt.rewrite_generation, RESTORED_GENERATION);
+            let said = last_request_texts(&session);
+            assert!(!said.iter().any(|text| text == PROMPT), "{said:?}");
+            assert!(said.iter().any(|text| text == SECOND_PROMPT), "{said:?}");
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(stored.meta.rewrite_generation, RESTORED_GENERATION);
+        });
+    }
+
+    #[test]
+    fn a_profile_switch_saves_the_profile_and_builds_the_next_turn_from_it() {
+        const PROFILE: &str = "review";
+        const PROFILE_BODY: &str = "Review every change twice.";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let profile =
+                SystemPromptProfile::builtin(PROFILE, CONTROL_LABEL, PROFILE_BODY.into(), PROFILE);
+
+            let receipt = transition(
+                &handle,
+                Transition::Profile {
+                    name: PROFILE.into(),
+                    profile: Some(Arc::new(profile)),
+                },
+            )
+            .await
+            .unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            let next_run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
+
+            assert_eq!(next_run, receipt.boundary_run_id);
+            let system = session.provider.systems.lock().unwrap().last().cloned();
+            assert!(system.is_some_and(|system| system.contains(PROFILE_BODY)));
+            let said = last_request_texts(&session);
+            assert!(said.iter().any(|text| text == PROMPT), "{said:?}");
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(stored.meta.system_prompt_profile.as_deref(), Some(PROFILE));
         });
     }
 

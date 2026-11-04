@@ -162,6 +162,21 @@ impl RunCancels {
         self.runs.forget_pending(|pending| *pending < min_run_id);
     }
 
+    /// Hands out the first id after every id handed out so far, and ends
+    /// every run below it: the running one is cancelled, and a cancel naming
+    /// one of them is stale from now on.
+    pub fn open_boundary(&self) -> u64 {
+        let mut state = self.lock();
+        let boundary = state.last_issued() + 1;
+        state.issued = boundary;
+        state.min_run_id = boundary;
+        if let Some(run_id) = state.current {
+            self.runs.cancel_or_precancel(run_id);
+        }
+        self.runs.forget_pending(|pending| *pending < boundary);
+        boundary
+    }
+
     fn lock(&self) -> MutexGuard<'_, RunState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -390,6 +405,33 @@ mod tests {
         assert!(!cancels.automatic(RUN + 1));
         drop(running);
         assert!(!cancels.automatic(RUN));
+    }
+
+    #[test_case(None ; "while_idle")]
+    #[test_case(Some(RUN) ; "while_a_run_runs")]
+    fn a_boundary_follows_every_issued_id_and_ends_the_runs_below_it(running: Option<u64>) {
+        let cancels = cancels();
+        let running = running.map(|run_id| cancels.arm(run_id));
+        cancels.issue(FAR_RUN);
+        cancels.cancel(CancelTarget::Run(FAR_RUN));
+
+        let boundary = cancels.open_boundary();
+
+        assert_eq!(boundary, FAR_RUN + 1);
+        assert!(
+            running
+                .as_ref()
+                .is_none_or(|run| run.token().is_cancelled())
+        );
+        assert_eq!(
+            cancels.cancel(CancelTarget::Run(FAR_RUN)),
+            CancelOutcome::Stale {
+                current: running.as_ref().map(ArmedRun::run_id)
+            }
+        );
+        drop(running);
+        assert!(!cancels.arm(FAR_RUN).token().is_cancelled());
+        assert!(cancels.open_boundary() > boundary);
     }
 
     #[test]

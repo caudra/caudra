@@ -46,7 +46,8 @@ use crate::template::{self, Vars};
 use crate::tools::execution::{configure_declared, execution_slots};
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{
-    DescriptionContext, LocalTools, ToolAudience, ToolDefinitions, ToolFilter, ToolRegistry,
+    DescriptionContext, FileReadTracker, LocalTools, ToolAudience, ToolDefinitions, ToolFilter,
+    ToolRegistry,
 };
 use crate::workflow::{WorkflowHandle, WorkspaceRebind, prepare_workspace_transition};
 use crate::{
@@ -510,6 +511,35 @@ impl TurnAssembler {
         self.base.workspace_session = Some(workspace);
         self.base.remote_project_context = Some(context);
         self.set_cwd(cwd);
+    }
+
+    /// Builds the session's turns from `profile` from now on.
+    pub fn set_profile(&mut self, profile: Option<Arc<SystemPromptProfile>>) {
+        self.base.prompt_profiles =
+            Arc::clone(&self.base.prompt_profiles).keeping(profile.as_ref());
+        self.bound_profile.clone_from(&profile);
+        self.profile = profile;
+        let name: Arc<str> = Arc::from(self.profile_name());
+        self.base.profile_tool_policy = Arc::new(self.profile_tool_policy());
+        self.base.default_task_prompt_profile_name = Arc::clone(&name);
+        self.base.active_prompt_profile_name = Some(name);
+        let policy = &self.base.profile_tool_policy;
+        self.mcp = self
+            .mcp
+            .take()
+            .map(|mcp| mcp.with_actor_policy(Arc::clone(policy)));
+    }
+
+    /// Starts the turns over on `history` as a new assembler would: the
+    /// instructions, memory and shared prefix are read again, the files read
+    /// are forgotten, and the tools and system prompt are rebuilt.
+    pub async fn restart(&mut self, history: &mut History) -> Result<(), AgentError> {
+        self.surface = SurfaceBaseline::default();
+        self.plan = None;
+        self.base.file_tracker = FileReadTracker::fresh();
+        self.initialize(history).await?;
+        self.prime();
+        Ok(())
     }
 
     /// Reads where the session works, its instructions and memory, and the

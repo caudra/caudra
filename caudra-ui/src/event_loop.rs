@@ -56,8 +56,9 @@ use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
 use caudra_agent::session::control::{
-    AsidePrompt, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
-    SessionCommand as ControlRequest, SessionRequest as RuntimeRequest, WorkspaceRebindTarget,
+    AsidePrompt, ControlError, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest,
+    RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest, Transition,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
@@ -753,9 +754,18 @@ impl SessionRuntime {
 
     /// Restarts the agent on `history` under the session's lease.
     fn respawn_agent(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
-        if let Err(error) = self
-            .apply_prepared_command(|reply| ControlRequest::ResetHistory { history, reply }, ctx)
-        {
+        let rewrite_generation = self.app.state.session.meta.rewrite_generation;
+        if let Err(error) = self.apply_prepared_command(
+            |reply| ControlRequest::Transition {
+                transition: Transition::Restore {
+                    history,
+                    rewrite_generation,
+                    model: None,
+                },
+                reply,
+            },
+            ctx,
+        ) {
             self.app.flash(error.to_string());
         }
     }
@@ -2715,11 +2725,11 @@ impl<'t> EventLoop<'t> {
             }
         };
         let display_path = change.display_path.clone();
-        if let Err(error) = self.session_control(index, |reply| ControlRequest::RebindWorkspace {
-            target: Box::new(WorkspaceRebindTarget::Remote {
+        if let Err(error) = self.session_control(index, |reply| ControlRequest::Transition {
+            transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Remote {
                 previous,
                 change: Box::new(change),
-            }),
+            })),
             reply,
         }) {
             self.sessions[index].app.flash(error.to_string());
@@ -5112,9 +5122,17 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::ChangeSystemPromptProfile(name) => {
-                if let Err(error) =
-                    self.session_control(idx, |reply| ControlRequest::SwitchProfile { name, reply })
-                {
+                let switched = self
+                    .ctx
+                    .resolve_bound_profile(Some(&name))
+                    .map_err(ControlError::Failed)
+                    .and_then(|profile| {
+                        self.session_control(idx, |reply| ControlRequest::Transition {
+                            transition: Transition::Profile { name, profile },
+                            reply,
+                        })
+                    });
+                if let Err(error) = switched {
                     self.sessions[idx].app.flash(error.to_string());
                 }
             }

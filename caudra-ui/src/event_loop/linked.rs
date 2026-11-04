@@ -564,7 +564,7 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_acp::{AcpAccounts, AcpHost, AcpParams, NewSession, NewSessionError};
-    use caudra_agent::session::control::SessionCommand;
+    use caudra_agent::session::control::{SessionCommand, Transition};
     use caudra_providers::{Message, Model};
     use caudra_storage::id::SessionRef;
     use caudra_storage::sessions::{
@@ -808,8 +808,12 @@ mod tests {
             let resources = runtime.handles.read_resources.clone();
             runtime
                 .control(
-                    |reply| SessionCommand::ResetHistory {
-                        history: Vec::new(),
+                    |reply| SessionCommand::Transition {
+                        transition: Transition::Restore {
+                            history: Vec::new(),
+                            rewrite_generation: 0,
+                            model: None,
+                        },
                         reply,
                     },
                     &ctx,
@@ -854,8 +858,12 @@ mod tests {
             assert!(host.sessions().await.is_empty());
             runtime
                 .control(
-                    |reply| SessionCommand::ResetHistory {
-                        history: Vec::new(),
+                    |reply| SessionCommand::Transition {
+                        transition: Transition::Restore {
+                            history: Vec::new(),
+                            rewrite_generation: 0,
+                            model: None,
+                        },
                         reply,
                     },
                     &ctx,
