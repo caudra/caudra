@@ -722,7 +722,11 @@ impl Gateway {
             );
         }
         let hosted = HostedCall::new(tool, prompt_action(&name, &row.input, None));
-        row.title = Some(self.0.ctx.registry.resolve_header(tool, &input));
+        row.title = Some(self.0.ctx.registry.resolve_header(
+            tool,
+            &input,
+            &self.0.ctx.permissions.project_cwd(),
+        ));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
         let index = self.begin(row);
         let mut child = self.child(index);
@@ -2425,7 +2429,7 @@ mod tests {
     struct FakeEnvironmentCall;
 
     impl ToolInvocation for FakeEnvironmentCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(HOSTED_HEADER.to_owned()))
         }
 

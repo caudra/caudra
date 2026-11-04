@@ -115,7 +115,7 @@ pub fn scope_matches(pattern: &str, value: &str) -> bool {
 ///
 /// For symlink-aware security checks, use [`physical_boundary_check`].
 pub fn normalize_scope_path(path: &str, cwd: &Path) -> String {
-    let resolved = crate::tools::resolve_path_in(path, cwd).unwrap_or_else(|_| path.to_string());
+    let resolved = crate::tools::resolve_path(path, cwd).unwrap_or_else(|_| path.to_string());
     caudra_storage::paths::normalize_path(Path::new(&resolved))
         .to_string_lossy()
         .into_owned()

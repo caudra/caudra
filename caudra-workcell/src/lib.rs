@@ -2195,7 +2195,7 @@ impl ToolInvocation for RemoteWorkcellInvocation {
         true
     }
 
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(input_header(&self.input)))
     }
 
@@ -2471,7 +2471,7 @@ fn remote_result(
             let Input::FileWrite(input) = input else {
                 unreachable!("tool kind and parsed input are paired")
             };
-            file_write_result(output, input.content.clone())
+            file_write_result(output, input.content.clone(), None)
         }),
         ToolKind::FileEdit => deserialize_remote(&structured_content).map(file_edit_result),
         ToolKind::FileApplyPatch => deserialize_remote(&structured_content).map(file_patch_result),
@@ -2887,7 +2887,7 @@ impl ToolInvocation for WorkcellInvocation {
         }
     }
 
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(input_header(&self.input)))
     }
 
@@ -3079,7 +3079,7 @@ impl WorkcellInvocation {
                         if output.applied {
                             ctx.file_tracker.record_read(Path::new(&output.path));
                         }
-                        file_write_result(output, content)
+                        file_write_result(output, content, Some(&ctx.permissions.project_cwd()))
                     }
                     Ok(Err(error)) => failed(filesystem_error(error)),
                     Err(error) => failed(error),
@@ -4147,7 +4147,15 @@ fn directory_listing_with_truncation(listing: &str, truncated: bool, max_bytes: 
 /// overwrite is a change, and is shown as one whenever Workcell could carry the
 /// content it replaced within `maxPreviousBytes`. Above that bound, and when
 /// nothing was written at all, the patch is the whole report.
-fn file_write_result(output: FileWriteOutput, content: String) -> ToolExecResult {
+///
+/// A local write names its file to the model from `root`, the session's
+/// directory, so a session working outside the launch directory reads a path
+/// it can hand back. A remote write's path is the host's, named as it came.
+fn file_write_result(
+    output: FileWriteOutput,
+    content: String,
+    root: Option<&Path>,
+) -> ToolExecResult {
     let FileWriteOutput {
         path,
         existed,
@@ -4176,7 +4184,8 @@ fn file_write_result(output: FileWriteOutput, content: String) -> ToolExecResult
             files: vec![patched_file(&diff)],
         },
     };
-    let result = ToolExecResult::from(Ok::<_, String>(result));
+    let model_output = root.and_then(|root| result.rooted_text(root));
+    let result = ToolExecResult::from(Ok::<_, String>(result)).with_model_output(model_output);
     let result = if applied {
         result
     } else {
@@ -9692,6 +9701,7 @@ mod tests {
                 previous: None,
             },
             "fn new() {}\n".into(),
+            None,
         )
         .output
         .expect("write output");
@@ -9846,6 +9856,7 @@ mod tests {
                 previous: previous.map(str::to_owned),
             },
             NEW_CONTENT.into(),
+            None,
         )
         .output
         .expect("write output")
@@ -11041,7 +11052,10 @@ mod tests {
             .parse(&input)
             .expect("valid file_grep input");
 
-        assert_eq!(invocation.start_header().into_ready().text(), expected);
+        assert_eq!(
+            invocation.start_header(root.path()).into_ready().text(),
+            expected
+        );
     }
 
     #[test]
@@ -11298,6 +11312,65 @@ mod tests {
             smol::block_on(eventually(|| !process_running(&pid))),
             "{EXPECT_SLEEPER_TERMINATED}"
         );
+    }
+
+    const SESSION_FILE: &str = "src/session.rs";
+    const SESSION_CONTENT: &str = "fn launched() {}\n";
+    const EDITED_CONTENT: &str = "fn rooted() {}\n";
+    const WROTE_SESSION_FILE: &str = "wrote 1 line to src/session.rs";
+
+    /// One process serves sessions in many directories. A session working
+    /// outside the directory Caudra started in resolves each relative path
+    /// against its own, and every path its results hand the model is named
+    /// from there too.
+    #[test]
+    fn a_session_outside_the_launch_directory_works_in_its_own_root() {
+        let launch = TempDir::new().expect("tempdir");
+        let session = TempDir::new().expect("tempdir");
+        let root = session.path().canonicalize().unwrap();
+        let (_host, registry) = host_and_registry(launch.path());
+        let ctx = context(&root, Arc::clone(&registry), CancelToken::none());
+        let model_text = |tool: &str, input: Value| {
+            let done = smol::block_on(tool_dispatch::run(
+                &registry,
+                None,
+                tool.into(),
+                tool,
+                &input,
+                &ctx,
+                Emit::Silent,
+            ));
+            assert!(!done.is_error, "{tool} failed");
+            let message = caudra_agent::types::tool_results(vec![done]);
+            let Some(ContentBlock::ToolResult { content, .. }) = message.content.first() else {
+                panic!("{tool} left no result");
+            };
+            content.clone()
+        };
+
+        let wrote = model_text(
+            "file_write",
+            json!({"filePath": SESSION_FILE, "content": SESSION_CONTENT}),
+        );
+        let read = model_text("file_read", json!({"filePath": SESSION_FILE}));
+        let edited = model_text(
+            "file_edit",
+            json!({"filePath": SESSION_FILE, "oldString": "launched", "newString": "rooted"}),
+        );
+        let found = model_text("file_grep", json!({"pattern": "rooted"}));
+
+        let absolute = root.to_string_lossy();
+        assert_eq!(wrote, WROTE_SESSION_FILE);
+        assert!(read.contains("launched"), "{read}");
+        for text in [&edited, &found] {
+            assert!(text.contains(SESSION_FILE), "{text}");
+            assert!(!text.contains(&*absolute), "{text}");
+        }
+        assert_eq!(
+            fs::read_to_string(root.join(SESSION_FILE)).unwrap(),
+            EDITED_CONTENT
+        );
+        assert!(!launch.path().join(SESSION_FILE).exists());
     }
 
     #[test]

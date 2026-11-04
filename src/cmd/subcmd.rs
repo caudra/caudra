@@ -1835,6 +1835,7 @@ pub fn skills(cli: &Cli, name: Option<&str>, names: bool, json: bool, dirs: bool
         let serve = SkillServe {
             model_policy: Arc::new(config.provider.model_policy.clone()),
             task_model_choice: config.agent.task_model_choice,
+            root: cwd,
         };
         match skill::load(reg, name, &serve) {
             Ok(body) => println!("{body}"),

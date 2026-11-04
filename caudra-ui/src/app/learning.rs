@@ -211,6 +211,7 @@ impl App {
             &HashMap::new(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Path::new(&self.state.session.cwd),
         );
         let mut chat = self.learner_chat();
         chat.load_messages(display);

@@ -483,7 +483,7 @@ impl MemoryCall {
 }
 
 impl ToolInvocation for MemoryCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(match self.subject() {
             Some(subject) => format!("{} {subject}", self.command.as_str()),
             None => self.command.as_str().to_owned(),
@@ -1036,6 +1036,7 @@ mod tests {
     use crate::permissions::{
         PERMISSION_DENIED_PREFIX, PermissionExecutorKind, PermissionManager, PermissionSubject,
     };
+    use crate::tools::TEST_ROOT;
     use crate::tools::native::OWNER;
     use crate::tools::native::tests::{tempdir, workspace_for_principal};
     use crate::tools::test_support::stub_ctx;
@@ -1334,7 +1335,9 @@ mod tests {
     #[test_case(json!({ "command": "search", "query": "flaky tests" }), "search flaky tests" ; "search")]
     #[test_case(json!({ "command": "read", "path": NOTE }), "read a.md" ; "read")]
     fn the_header_describes_the_call(input: Value, expected: &str) {
-        let HeaderResult::Plain(header) = smol::block_on(call(input).start_header()) else {
+        let HeaderResult::Plain(header) =
+            smol::block_on(call(input).start_header(Path::new(TEST_ROOT)))
+        else {
             panic!("memory headers are plain");
         };
         assert_eq!(header, expected);

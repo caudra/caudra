@@ -335,6 +335,7 @@ impl SessionState {
                 let serve = SkillServe {
                     model_policy: Arc::clone(&self.model_policy),
                     task_model_choice: self.runtime.config.task_model_choice,
+                    root: self.cwd.clone(),
                 };
                 let body = skill::load(&self.runtime.registry, name, &serve)
                     .map_err(|error| invalid_params(&error))?;

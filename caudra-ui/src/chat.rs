@@ -1340,11 +1340,16 @@ fn is_stall_prompt(steering: &Option<SteeringOrigin>) -> bool {
     })
 }
 
+/// The directory a test session works in.
+#[cfg(test)]
+pub(crate) const TEST_ROOT: &str = "/project";
+
 pub fn history_to_display(
     items: &[HistoryItem],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
     show_reminders: bool,
+    root: &Path,
 ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
     interleaved_history_to_display(
         items,
@@ -1353,6 +1358,7 @@ pub fn history_to_display(
         show_reminders,
         Vec::new(),
         Vec::new(),
+        root,
     )
 }
 
@@ -1490,6 +1496,7 @@ pub fn interleaved_history_to_display(
     show_reminders: bool,
     mut inserts: Vec<(usize, DisplayMessage)>,
     mut decisions: Vec<(usize, CardDecision)>,
+    root: &Path,
 ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
     inserts.sort_by_key(|(position, _)| *position);
     let mut inserts = inserts.into_iter().peekable();
@@ -1642,7 +1649,7 @@ pub fn interleaved_history_to_display(
                         .as_deref()
                         .map_or(entry.effect, |call| entry.effect_for(call))
                 });
-                let summary = reg.resolve_header(name, input);
+                let summary = reg.resolve_header(name, input, root);
                 let result = results.get(call_id.as_str());
                 let (status, result_text) = result
                     .map(|result| {
@@ -2155,6 +2162,7 @@ mod tests {
             outputs,
             &ToolOutputLines::default(),
             true,
+            Path::new(TEST_ROOT),
         )
     }
 
@@ -2656,8 +2664,14 @@ mod tests {
         ];
         let items = crate::history_items(&messages);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         assert_eq!(display[0].source, Some(DisplaySource::User(items[0].id)));
         assert_eq!(
@@ -3153,7 +3167,7 @@ mod tests {
         }
 
         impl ToolInvocation for Call {
-            fn start_header(&self) -> HeaderFuture {
+            fn start_header(&self, _root: &Path) -> HeaderFuture {
                 HeaderFuture::Ready(HeaderResult::plain(String::new()))
             }
             fn start_input(&self) -> Option<caudra_agent::ToolInput> {
@@ -3272,8 +3286,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         let rows: Vec<(&DisplayRole, &str)> = display
             .iter()
@@ -3344,8 +3364,14 @@ mod tests {
         items.insert(1, unrelated);
         items.insert(0, assistant);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
         let users: Vec<_> = display
             .iter()
             .filter(|message| message.role == DisplayRole::User)
@@ -3390,6 +3416,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         )
         .0;
         assert_eq!(display[0].source, source);
@@ -3420,6 +3447,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         )
         .0;
         assert!(
@@ -3466,6 +3494,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         );
         assert!(restore.is_empty());
         assert_eq!(display.len(), usize::from(show_reminders));
@@ -3502,6 +3531,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         )
         .0;
         let mut live = chat();
@@ -3566,6 +3596,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         );
         assert!(restore.is_empty());
         assert_eq!(display.len(), 1);
@@ -3691,6 +3722,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Path::new(TEST_ROOT),
         );
         assert_eq!(display.len(), 1);
         assert_eq!(display[0].role, DisplayRole::TaskDelivery(Box::new(origin)));
@@ -3806,6 +3838,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Path::new(TEST_ROOT),
         );
         assert_eq!(display.len(), 1);
         assert_eq!(
@@ -3840,8 +3873,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[0].text, USER_TEXT);
@@ -3867,8 +3906,14 @@ mod tests {
             items[0].stands_for = Some(original);
         }
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         let expected = if copied {
             id_time(original)
@@ -3892,8 +3937,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         let rows: Vec<(&DisplayRole, &str)> = display
             .iter()
@@ -3926,8 +3977,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[1].role, DisplayRole::Injected);
@@ -3952,6 +4009,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Path::new(TEST_ROOT),
         )
         .0;
         assert_eq!(display.len(), 1);
@@ -3973,8 +4031,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), false).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         assert_eq!(display.len(), 1);
         assert_eq!(display[0].role, DisplayRole::Assistant);
@@ -4485,6 +4549,7 @@ mod tests {
             false,
             rows,
             Vec::new(),
+            Path::new(TEST_ROOT),
         );
 
         let shown: Vec<(&DisplayRole, &str)> = display
@@ -5308,6 +5373,7 @@ mod tests {
             false,
             restored.rows,
             restored.turns,
+            Path::new(TEST_ROOT),
         );
         attach_card_decisions(&mut display, restored.cards);
 
@@ -5382,6 +5448,7 @@ mod tests {
             false,
             restored.rows,
             restored.turns,
+            Path::new(TEST_ROOT),
         );
         display
             .iter()
@@ -5629,6 +5696,7 @@ mod tests {
             true,
             inserts,
             Vec::new(),
+            Path::new(TEST_ROOT),
         )
         .0;
 

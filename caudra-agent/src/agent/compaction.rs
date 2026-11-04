@@ -334,6 +334,7 @@ pub async fn prepare_compaction(
                 CallIds::default(),
                 &mut StreamRetry::default(),
                 None,
+                None,
             )
             .await
             {

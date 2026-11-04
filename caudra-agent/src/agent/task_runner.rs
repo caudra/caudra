@@ -977,6 +977,7 @@ impl TaskRunner for SubagentTaskRunner {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::path::Path;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -1138,7 +1139,7 @@ mod tests {
     }
 
     impl ToolInvocation for CursorProbe {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(CURSOR_PROBE.into()))
         }
         fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -1871,7 +1872,7 @@ mod tests {
     }
 
     impl ToolInvocation for EagerProbe {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(EAGER_PROBE.into()))
         }
 

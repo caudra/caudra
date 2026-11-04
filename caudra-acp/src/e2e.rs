@@ -448,7 +448,7 @@ struct WritingMock;
 struct WritingInvocation(String);
 
 impl ToolInvocation for WritingInvocation {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(self.0.clone()))
     }
 

@@ -286,7 +286,7 @@ fn declined(name: &str) -> String {
 }
 
 impl ToolInvocation for SecretRequest {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(format!("${}", self.name)))
     }
 

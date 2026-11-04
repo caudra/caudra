@@ -615,7 +615,7 @@ pub mod test_support {
     }
 
     impl ToolInvocation for TextReadCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(READ_TOOL.into()))
         }
         fn read_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {

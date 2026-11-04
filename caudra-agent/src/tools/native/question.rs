@@ -7,6 +7,7 @@
 //! own way.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_storage::background::{JobOwner, QuestionJobMetadata};
@@ -347,7 +348,7 @@ enum Woken {
 }
 
 impl ToolInvocation for QuestionCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         let n = self.questions.len();
         let plural = if n == 1 { "" } else { "s" };
         HeaderFuture::Ready(HeaderResult::plain(format!("{n} question{plural}")))
@@ -842,6 +843,7 @@ mod tests {
     };
     use crate::background::BackgroundTasks;
     use crate::permissions::PermissionManager;
+    use crate::tools::TEST_ROOT;
     use crate::tools::test_support::{stub_ctx, stub_ctx_with_permissions};
     use crate::types::AutopilotEvent;
     use crate::{AgentMode, Envelope, EventSender, StoredSession};
@@ -1372,7 +1374,10 @@ mod tests {
     #[test]
     fn the_header_counts_the_questions() {
         let two = json!([one_question()[0].clone(), one_question()[0].clone()]);
-        let HeaderFuture::Ready(header) = parsed(input(two)).unwrap().start_header() else {
+        let HeaderFuture::Ready(header) = parsed(input(two))
+            .unwrap()
+            .start_header(Path::new(TEST_ROOT))
+        else {
             panic!("the header needs no context");
         };
         assert_eq!(header.text(), "2 questions");
@@ -1380,7 +1385,9 @@ mod tests {
 
     #[test]
     fn one_question_is_not_pluralised() {
-        let HeaderFuture::Ready(header) = parsed(input(one_question())).unwrap().start_header()
+        let HeaderFuture::Ready(header) = parsed(input(one_question()))
+            .unwrap()
+            .start_header(Path::new(TEST_ROOT))
         else {
             panic!("the header needs no context");
         };

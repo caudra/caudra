@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::path::Path;
 
 use caudra_storage::background::{BackgroundCursor, JobOwner, MAX_HISTORY_PAGE};
 use serde_json::{Value, json};
@@ -155,7 +156,7 @@ impl Tool for TaskControl {
 }
 
 impl ToolInvocation for ControlCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         let verb = match self.interrupt {
             true => REPLACE,
             false => &self.action,

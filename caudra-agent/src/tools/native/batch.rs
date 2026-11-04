@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::mem;
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Map, Value};
@@ -189,7 +190,7 @@ struct BatchCall {
 }
 
 impl ToolInvocation for BatchCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(roster_header(self.children.len())))
     }
 
@@ -241,7 +242,9 @@ impl Child {
     /// nothing the reader can act on.
     fn pending_header(&self, ctx: &ToolContext) -> String {
         let name = ctx.resolve_tool_name_alias(&self.tool);
-        let header = ctx.registry.resolve_header(name, &self.params);
+        let header =
+            ctx.registry
+                .resolve_header(name, &self.params, &ctx.permissions.project_cwd());
         match header == name {
             true => String::new(),
             false => header,
@@ -723,7 +726,7 @@ mod tests {
     }
 
     impl ToolInvocation for ReceiptTool {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(READ.into()))
         }
 
@@ -817,7 +820,7 @@ mod tests {
     }
 
     impl ToolInvocation for DocumentTool {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(READ.into()))
         }
 
@@ -1448,7 +1451,7 @@ mod tests {
     struct BarrierCall(Arc<async_lock::Barrier>);
 
     impl ToolInvocation for BarrierCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(String::new()))
         }
         fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -1486,7 +1489,7 @@ mod tests {
     struct HeaderCall(String);
 
     impl ToolInvocation for HeaderCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(self.0.clone()))
         }
         fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -1954,7 +1957,7 @@ mod tests {
     }
 
     impl ToolInvocation for MutatorCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(self.mark.clone()))
         }
         fn mutation_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
@@ -2094,7 +2097,7 @@ mod tests {
     }
 
     impl ToolInvocation for PreparingCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(PREPARING.to_owned()))
         }
         fn preflight_write_keys(&self, _ctx: &ToolContext) -> Vec<LockKey> {

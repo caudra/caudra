@@ -129,7 +129,7 @@ pub fn available(ctx: &ToolContext) -> bool {
 }
 
 impl ToolInvocation for RenderCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(
             self.title.as_deref().unwrap_or(DEFAULT_TITLE).to_owned(),
         ))
@@ -257,7 +257,7 @@ fn screenshot_name(hash: &MediaHash, frame: &Frame) -> String {
 }
 
 impl ToolInvocation for ScreenshotCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(SCREENSHOT_HEADER.to_owned()))
     }
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {

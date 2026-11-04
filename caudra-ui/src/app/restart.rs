@@ -3,6 +3,7 @@
 //! tasks it started back up, at once or on `/continue`.
 
 use std::mem;
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_agent::CancelToken;
@@ -239,6 +240,7 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Path::new(&self.state.session.cwd),
         );
         for ((subagent, _), (display, items)) in restorable.into_iter().zip(rendered) {
             self.push_restored_subagent(

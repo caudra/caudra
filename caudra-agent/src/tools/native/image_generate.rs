@@ -45,8 +45,7 @@ use crate::tools::registry::{
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
 use crate::tools::{
-    BoxFuture, DescriptionContext, ToolAudience, ToolContext, relative_path, relative_path_in,
-    resolve_path_in,
+    BoxFuture, DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path,
 };
 use crate::types::{ImageProvenance, ToolInput, ToolOutput};
 
@@ -218,8 +217,8 @@ struct RemoteGeneratePlan {
 }
 
 impl ToolInvocation for ImageGenerateCall {
-    fn start_header(&self) -> HeaderFuture {
-        HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.raw_out)))
+    fn start_header(&self, root: &Path) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.raw_out, root)))
     }
 
     /// The same value the stream drew, so the prompt the reader was watching
@@ -298,7 +297,7 @@ impl ImageGenerateCall {
         }
         let cwd = ctx.permissions.project_cwd();
         let resolve = |path: &str| {
-            resolve_path_in(path, &cwd)
+            resolve_path(path, &cwd)
                 .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))
         };
         let local = LocalPaths {
@@ -721,14 +720,11 @@ fn save(
     let saved = non_overwriting_path(requested)?;
     std::fs::write(&saved, bytes).map_err(|e| format!("cannot write {saved}: {e}"))?;
 
-    let mut message = format!(
-        "{SAVED} {}. {note} {VIEW_HINT}",
-        relative_path_in(&saved, cwd)
-    );
+    let mut message = format!("{SAVED} {}. {note} {VIEW_HINT}", relative_path(&saved, cwd));
     if saved != requested {
         message.push_str(&format!(
             " The requested path {} already existed, so the new image was versioned rather than overwriting it.",
-            relative_path_in(requested, cwd)
+            relative_path(requested, cwd)
         ));
     }
     Ok(ToolOutput::SavedImage {

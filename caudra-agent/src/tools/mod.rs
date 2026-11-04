@@ -708,49 +708,38 @@ pub fn expand_tilde(path: &str) -> Result<String, String> {
     }
 }
 
-pub fn resolve_path(path: &str) -> Result<String, String> {
-    let expanded = expand_tilde(path)?;
-
-    if Path::new(&expanded).is_relative() {
-        let cwd = env::current_dir().map_err(|e| format!("cwd error: {e}"))?;
-        Ok(cwd.join(&expanded).to_string_lossy().into_owned())
-    } else {
-        Ok(expanded)
-    }
-}
-
-/// [`resolve_path`] against `cwd`, the session's directory, which one process
-/// serving sessions in many directories cannot take from its own.
-pub fn resolve_path_in(path: &str, cwd: &Path) -> Result<String, String> {
+/// `path` as a session reads it: `~` expanded, a relative one under `cwd`, the
+/// session's directory, which one process serving sessions in many
+/// directories cannot take from its own.
+pub fn resolve_path(path: &str, cwd: &Path) -> Result<String, String> {
     Ok(cwd.join(expand_tilde(path)?).to_string_lossy().into_owned())
 }
 
-pub fn resolve_search_path(path: Option<&str>) -> Result<String, String> {
-    match path {
-        Some(p) => resolve_path(p),
-        None => env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(|e| format!("cwd error: {e}")),
-    }
-}
-
-static CWD: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok());
 static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(caudra_storage::paths::home);
+/// The directory Caudra started in. Only the display text of a stored output
+/// names a path from it, because nothing there says which session it ran in.
+/// Everything a model reads names its paths from the session's own directory.
+static LAUNCH_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok());
 
-pub(crate) fn relative_path(path: &str) -> String {
-    relative_to(path, CWD.as_deref())
+/// The directory a test session works in, for calls that name no path.
+#[cfg(test)]
+pub(crate) const TEST_ROOT: &str = "/project";
+
+/// `path` as a session's tool output names it: relative under `root`, the
+/// session's directory, then under `~`, else absolute.
+pub fn relative_path(path: &str, root: &Path) -> String {
+    relative_to(path, Some(root))
 }
 
-/// [`relative_path`] against `cwd`, the session's directory, for a path the
-/// model reads and may hand back to a tool.
-pub(crate) fn relative_path_in(path: &str, cwd: &Path) -> String {
-    relative_to(path, Some(cwd))
+/// [`relative_path`] from [`LAUNCH_DIR`], for display text only.
+pub(crate) fn launch_relative_path(path: &str) -> String {
+    relative_to(path, LAUNCH_DIR.as_deref())
 }
 
-fn relative_to(path: &str, cwd: Option<&Path>) -> String {
+fn relative_to(path: &str, root: Option<&Path>) -> String {
     let p = Path::new(path);
-    if let Some(cwd) = cwd
-        && let Ok(rel) = p.strip_prefix(cwd)
+    if let Some(root) = root
+        && let Ok(rel) = p.strip_prefix(root)
     {
         return format_rel("", ".", rel);
     }
@@ -1002,7 +991,7 @@ pub mod test_support {
     struct GuardedInvocation;
 
     impl registry::ToolInvocation for GuardedInvocation {
-        fn start_header(&self) -> registry::HeaderFuture {
+        fn start_header(&self, _root: &Path) -> registry::HeaderFuture {
             registry::HeaderFuture::Ready(registry::HeaderResult::plain("mock".into()))
         }
         fn permission_scopes<'a>(
@@ -1047,7 +1036,7 @@ pub mod test_support {
     struct NamedInvocation;
 
     impl registry::ToolInvocation for NamedInvocation {
-        fn start_header(&self) -> registry::HeaderFuture {
+        fn start_header(&self, _root: &Path) -> registry::HeaderFuture {
             registry::HeaderFuture::Ready(registry::HeaderResult::plain(MOCK_TOOL_OUTPUT.into()))
         }
         fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> registry::ExecFuture<'a> {
@@ -1422,23 +1411,20 @@ mod tests {
         fs::write(dir.path().join("bin.dat"), b"hello \x00 binary").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
 
-        let mut params = grep::GrepParams::new("hello".into());
-        params.path = Some(dir_str.clone());
+        let params = grep::GrepParams::new("hello".into(), dir_str.clone());
         let (_, entries) = grep::grep_search(params).unwrap();
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"a.txt"));
         assert!(paths.contains(&"b.rs"));
         assert!(!paths.contains(&"bin.dat"));
 
-        let mut params = grep::GrepParams::new("hello".into());
-        params.path = Some(dir_str.clone());
+        let mut params = grep::GrepParams::new("hello".into(), dir_str.clone());
         params.include = Some("*.rs".into());
         let (_, entries) = grep::grep_search(params).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "b.rs");
 
-        let mut params = grep::GrepParams::new("zzzznotfound".into());
-        params.path = Some(dir_str);
+        let params = grep::GrepParams::new("zzzznotfound".into(), dir_str);
         let (_, entries) = grep::grep_search(params).unwrap();
         assert!(entries.is_empty());
     }
@@ -1449,8 +1435,7 @@ mod tests {
         let file = dir.path().join("demo.rs");
         fs::write(&file, "fn main() {}\n").unwrap();
 
-        let mut params = grep::GrepParams::new("fn main".into());
-        params.path = Some(file.to_string_lossy().into());
+        let params = grep::GrepParams::new("fn main".into(), file.to_string_lossy().into());
         let (_, entries) = grep::grep_search(params).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "demo.rs");
@@ -1459,8 +1444,7 @@ mod tests {
     #[test]
     fn grep_search_invalid_regex_returns_error() {
         let dir = TempDir::new().unwrap();
-        let mut params = grep::GrepParams::new("[invalid".into());
-        params.path = Some(dir.path().to_string_lossy().into());
+        let params = grep::GrepParams::new("[invalid".into(), dir.path().to_string_lossy().into());
         let err = grep::grep_search(params).unwrap_err();
         assert!(err.contains(grep::INVALID_REGEX), "got: {err}");
     }
@@ -1470,8 +1454,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("span.rs"), "fn foo() {\n    bar\n}\n").unwrap();
 
-        let mut params = grep::GrepParams::new("(?s)foo.*\\n}".into());
-        params.path = Some(dir.path().to_string_lossy().into());
+        let params =
+            grep::GrepParams::new("(?s)foo.*\\n}".into(), dir.path().to_string_lossy().into());
         let (_, entries) = grep::grep_search(params).unwrap();
         assert_eq!(entries.len(), 1);
         let lines = &entries[0].groups[0].lines;
@@ -1487,8 +1471,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut params = grep::GrepParams::new("A|B".into());
-        params.path = Some(dir.path().to_string_lossy().into());
+        let mut params = grep::GrepParams::new("A|B".into(), dir.path().to_string_lossy().into());
         params.context_before = 1;
         params.context_after = 1;
         let (_, entries) = grep::grep_search(params).unwrap();
@@ -1518,8 +1501,7 @@ mod tests {
 
         let mut reference: Option<Vec<(String, usize, bool)>> = None;
         for _ in 0..20 {
-            let mut params = grep::GrepParams::new("needle".into());
-            params.path = Some(path_str.clone());
+            let mut params = grep::GrepParams::new("needle".into(), path_str.clone());
             params.limit = 1000;
             let (_, entries) = grep::grep_search(params).unwrap();
 
@@ -1548,8 +1530,7 @@ mod tests {
             fs::write(root.join(format!("m_{i}.rs")), "hit\n").unwrap();
         }
 
-        let mut params = grep::GrepParams::new("hit".into());
-        params.path = Some(root.to_string_lossy().into());
+        let mut params = grep::GrepParams::new("hit".into(), root.to_string_lossy().into());
         params.limit = 3;
         let (_, entries) = grep::grep_search(params).unwrap();
 
@@ -1615,11 +1596,11 @@ mod tests {
             ("/etc/hosts", "/etc/hosts"),
         ];
         for (input, expected) in cases {
-            assert_eq!(relative_path(input), *expected, "input: {input}");
+            assert_eq!(relative_path(input, &cwd), *expected, "input: {input}");
         }
 
         let no_partial = format!("{}sibling/file.txt", home.display());
-        assert_eq!(relative_path(&no_partial), no_partial);
+        assert_eq!(relative_path(&no_partial, &cwd), no_partial);
     }
 
     #[test]
@@ -1628,14 +1609,14 @@ mod tests {
         let home = caudra_storage::paths::home().unwrap();
 
         assert_eq!(
-            resolve_path("~/foo/bar").unwrap(),
+            resolve_path("~/foo/bar", &cwd).unwrap(),
             home.join("foo/bar").to_string_lossy()
         );
-        assert_eq!(resolve_path("~").unwrap(), home.to_string_lossy());
+        assert_eq!(resolve_path("~", &cwd).unwrap(), home.to_string_lossy());
         assert_eq!(expand_tilde("src/main.rs").unwrap(), "src/main.rs");
         assert_eq!(expand_tilde("~other/file.rs").unwrap(), "~other/file.rs");
         assert_eq!(
-            resolve_path("src/main.rs").unwrap(),
+            resolve_path("src/main.rs", &cwd).unwrap(),
             cwd.join("src/main.rs").to_string_lossy()
         );
 
@@ -1647,12 +1628,12 @@ mod tests {
             #[allow(clippy::join_absolute_paths)]
             let expected = cwd.join("/etc/hosts");
             assert_eq!(
-                resolve_path("/etc/hosts").unwrap(),
+                resolve_path("/etc/hosts", &cwd).unwrap(),
                 expected.to_string_lossy()
             );
         }
         #[cfg(not(windows))]
-        assert_eq!(resolve_path("/etc/hosts").unwrap(), "/etc/hosts");
+        assert_eq!(resolve_path("/etc/hosts", &cwd).unwrap(), "/etc/hosts");
     }
 
     #[test]

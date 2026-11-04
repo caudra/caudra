@@ -12695,8 +12695,13 @@ fn clicking_task_delivery_opens_chat_named_by_typed_origin(restored: bool) {
     if restored {
         let history =
             crate::history_items(&[Message::task_observation(DELIVERY_TEXT.into(), origin)]);
-        let (display, _) =
-            crate::chat::history_to_display(&history, &HashMap::new(), &Default::default(), false);
+        let (display, _) = crate::chat::history_to_display(
+            &history,
+            &HashMap::new(),
+            &Default::default(),
+            false,
+            Path::new(crate::chat::TEST_ROOT),
+        );
         app.chats[0].load_messages(display);
     } else {
         app.chats[0].handle_event(
@@ -21288,7 +21293,7 @@ impl Tool for BtwRead {
 }
 
 impl ToolInvocation for BtwRead {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(MOCK_TOOL_OUTPUT.into()))
     }
 

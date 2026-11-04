@@ -3,6 +3,7 @@
 //! reconnecting or reconfiguring a server never changes the request's tool array.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -159,7 +160,7 @@ struct CodeRun {
 }
 
 impl ToolInvocation for CodeRun {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         let header = match self.code.lines().count() {
             1 => ONE_LINE.to_owned(),
             count => format!("{count} {LINES}"),

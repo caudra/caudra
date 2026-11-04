@@ -319,7 +319,7 @@ impl ToolInvocation for AutomationCall {
         })
     }
 
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(header(&self.request)))
     }
 

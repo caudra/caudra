@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -105,14 +106,16 @@ struct PendingInput {
     /// The call's own id, so a delegation can name the chat its subagent will
     /// publish under.
     id: String,
+    /// The session's directory, which a previewed path is named from.
+    root: Option<Arc<Path>>,
 }
 
 impl PendingInput {
-    fn new(id: String, name: String, dispatching: bool) -> Self {
+    fn new(id: String, name: String, dispatching: bool, root: Option<Arc<Path>>) -> Self {
         Self {
             execution: InputFrame::default(),
             body: BodyStream::new(&name),
-            roster: RosterStream::new(&name, dispatching),
+            roster: RosterStream::new(&name, dispatching, root.clone()),
             todos: TodoStream::new(&name),
             delegation: DelegationStream::new(&name),
             name,
@@ -121,6 +124,7 @@ impl PendingInput {
             preview: None,
             settled: false,
             size: None,
+            root,
         }
     }
 
@@ -210,7 +214,8 @@ impl PendingInput {
             return None;
         }
         self.json.push_str(delta);
-        let Some(preview) = tool_preview::preview_for(&self.name, &self.json) else {
+        let Some(preview) = tool_preview::preview_for(&self.name, &self.json, self.root.as_deref())
+        else {
             self.settled = tool_preview::past_scan_cap(self.json.len());
             return None;
         };
@@ -316,6 +321,7 @@ async fn forward_provider_events(
     progress_only: bool,
     speculative: Option<Arc<SpeculativeRuns>>,
     mut call_ids: CallIds,
+    root: Option<Arc<Path>>,
 ) -> ForwardedStream {
     let mut streamed = String::new();
     let mut reasoning = Vec::new();
@@ -391,7 +397,8 @@ async fn forward_provider_events(
                         }
                         forwarded = true;
                     }
-                    let mut pending = PendingInput::new(id.clone(), name.clone(), false);
+                    let mut pending =
+                        PendingInput::new(id.clone(), name.clone(), false, root.clone());
                     let delta = input.to_string();
                     let changed = pending.absorb(&delta);
                     if forward
@@ -450,7 +457,12 @@ async fn forward_provider_events(
                 }
                 pending_inputs.insert(
                     id.clone(),
-                    PendingInput::new(id.clone(), name.clone(), speculative.is_some()),
+                    PendingInput::new(
+                        id.clone(),
+                        name.clone(),
+                        speculative.is_some(),
+                        root.clone(),
+                    ),
                 );
                 AgentEvent::ToolPending { id, name }
             }
@@ -778,6 +790,7 @@ pub(crate) async fn stream_with_retry(
     call_ids: CallIds,
     retry: &mut StreamRetry,
     live: Option<&LiveSwitch>,
+    root: Option<&Path>,
 ) -> Result<StreamResponse, StreamError> {
     stream_with_retry_inner(
         provider,
@@ -795,6 +808,7 @@ pub(crate) async fn stream_with_retry(
         call_ids,
         retry,
         live,
+        root,
     )
     .await
 }
@@ -827,6 +841,7 @@ pub(crate) async fn stream_silent_with_retry(
         CallIds::default(),
         &mut StreamRetry::default(),
         None,
+        None,
     )
     .await
 }
@@ -848,8 +863,10 @@ async fn stream_with_retry_inner(
     mut call_ids: CallIds,
     retry: &mut StreamRetry,
     live: Option<&LiveSwitch>,
+    root: Option<&Path>,
 ) -> Result<StreamResponse, StreamError> {
     let opts = opts.clamped(model);
+    let root: Option<Arc<Path>> = root.map(Arc::from);
     let messages = caudra_providers::adapt_attachments_for_model(model, messages);
     let messages = &*messages;
     retry.first_attempt_at.get_or_insert_with(Instant::now);
@@ -863,6 +880,7 @@ async fn stream_with_retry_inner(
         let forwarder = smol::spawn({
             let event_tx = event_tx.cloned();
             let speculative = speculative.cloned();
+            let root = root.clone();
             async move {
                 forward_provider_events(
                     prx,
@@ -870,6 +888,7 @@ async fn stream_with_retry_inner(
                     progress_only,
                     speculative,
                     call_ids,
+                    root,
                 )
                 .await
             }
@@ -1216,6 +1235,7 @@ mod tests {
                 CallIds::default(),
                 &mut retry,
                 None,
+                None,
             )
             .await;
             let expected_attempts = if recover { 2 } else { MAX_RETRIES };
@@ -1342,6 +1362,7 @@ mod tests {
                 CallIds::default(),
                 &mut retry,
                 None,
+                None,
             );
             let (result, ()) = futures_lite::future::zip(request, async {
                 loop {
@@ -1408,7 +1429,8 @@ mod tests {
             let forwarding = smol::spawn({
                 let runs = Arc::clone(&runs);
                 async move {
-                    forward_provider_events(rx, None, false, Some(runs), CallIds::default()).await
+                    forward_provider_events(rx, None, false, Some(runs), CallIds::default(), None)
+                        .await
                 }
             });
             tx.send(ProviderEvent::ToolUseStart {
@@ -1550,8 +1572,15 @@ mod tests {
                 tx.send(event).unwrap();
             }
             drop(tx);
-            forward_provider_events(rx, None, false, Some(Arc::clone(&runs)), CallIds::default())
-                .await;
+            forward_provider_events(
+                rx,
+                None,
+                false,
+                Some(Arc::clone(&runs)),
+                CallIds::default(),
+                None,
+            )
+            .await;
             assert!(!runs.has_admitted());
             assert!(effects.is_empty());
             assert!(ctx.json_repair.invalid_input(TOOL_ID).is_none());
@@ -1730,6 +1759,7 @@ mod tests {
                 CallIds::default(),
                 &mut retry,
                 None,
+                None,
             );
             let result = futures_lite::future::race(request, async {
                 if cancelled {
@@ -1811,6 +1841,7 @@ mod tests {
                         false,
                         Some(runs),
                         CallIds::default(),
+                        None,
                     )
                     .await
                 }
@@ -1965,6 +1996,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
         ));
         drop(sender);
         erx.drain()
@@ -2031,6 +2063,7 @@ mod tests {
                 false,
                 Some(Arc::clone(&runs)),
                 CallIds::default(),
+                None,
             )
             .await;
             runs.settled().await;
@@ -2084,6 +2117,7 @@ mod tests {
             true,
             None,
             CallIds::default(),
+            None,
         ));
         drop(sender);
         let events: Vec<_> = erx.drain().map(|envelope| envelope.event).collect();
@@ -2288,6 +2322,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
         ));
         drop(sender);
         assert_eq!(erx.drain().count(), 0);
@@ -2346,6 +2381,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
         ));
         drop(sender);
         let events = erx.drain().map(|envelope| envelope.event).collect();
@@ -2478,7 +2514,7 @@ mod tests {
     /// buffer feeding it is given up on the way one that never appears is.
     #[test]
     fn a_composite_preview_stops_buffering_past_the_scan_cap() {
-        let mut pending = PendingInput::new(TOOL_ID.into(), MEMORY.into(), false);
+        let mut pending = PendingInput::new(TOOL_ID.into(), MEMORY.into(), false, None);
         pending.absorb(r#"{"command": "write", "content": ""#);
         pending.absorb(&"x".repeat(tool_preview::PREVIEW_SCAN_CAP));
         assert!(pending.settled);
@@ -2634,6 +2670,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
         ));
         assert_eq!(forwarded.streamed, "x");
         assert_eq!(forwarded.reasoning.len(), 2);
@@ -2663,6 +2700,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
         ));
         assert_eq!(forwarded.reasoning.len(), 2);
         assert_eq!(forwarded.reasoning[0].text, "first");
@@ -2698,6 +2736,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
         ));
 
         assert_eq!(forwarded.reasoning.len(), 1);
@@ -2717,6 +2756,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
         ));
         assert!(forwarded.reasoning.is_empty());
     }

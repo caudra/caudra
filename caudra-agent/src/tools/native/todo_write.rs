@@ -6,6 +6,7 @@
 //! output is the whole truth, so a restored session needs no replay.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -142,7 +143,7 @@ struct TodoCall {
 }
 
 impl ToolInvocation for TodoCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(header(self.todos.len())))
     }
 
@@ -155,6 +156,7 @@ impl ToolInvocation for TodoCall {
 mod tests {
     use super::*;
     use crate::AgentMode;
+    use crate::tools::TEST_ROOT;
     use crate::tools::test_support::stub_ctx;
     use serde_json::json;
     use test_case::test_case;
@@ -231,7 +233,8 @@ mod tests {
         let call = TodoWrite
             .parse(&json!({ "todos": [item("a", "pending")] }))
             .unwrap();
-        let HeaderResult::Plain(text) = smol::block_on(call.start_header()) else {
+        let HeaderResult::Plain(text) = smol::block_on(call.start_header(Path::new(TEST_ROOT)))
+        else {
             panic!("todo headers are plain text");
         };
         assert_eq!(text, "1 todos");

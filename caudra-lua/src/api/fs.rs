@@ -628,8 +628,8 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
 /// end
 #[lua_fn(guard = FsRead)]
 async fn grep(lua: Lua, pattern: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
-    let mut params = caudra_agent::tools::grep::GrepParams::new(pattern);
-    params.path = Some(search_root(&lua, opts.as_ref())?);
+    let mut params =
+        caudra_agent::tools::grep::GrepParams::new(pattern, search_root(&lua, opts.as_ref())?);
     if let Some(ref opts) = opts {
         if let Ok(v) = opts.get::<String>("include") {
             params.include = Some(v);

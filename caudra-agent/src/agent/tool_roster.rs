@@ -21,6 +21,9 @@
 //! gap, so an index always means the child it looks like, and `ToolStart`
 //! replaces the whole thing with the roster the batch actually dispatched.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use super::tool_delegation::{Delegated, DelegationStream};
 use super::tool_preview::{
     candidates, literal_member, object_member, past_scan_cap, preview_for, same_key, script_arg,
@@ -236,16 +239,19 @@ pub(super) struct RosterStream {
     dispatching: bool,
     /// The elements that closed since the last publication.
     ready: Vec<(usize, String)>,
+    /// The session's directory, which a child's previewed path is named from.
+    root: Option<Arc<Path>>,
 }
 
 impl RosterStream {
     /// `None` for every tool that is not `batch`. Names are matched the way
     /// [`super::tool_preview`] matches them, so `mcp_Batch` resolves too.
-    pub(super) fn new(tool: &str, dispatching: bool) -> Option<Self> {
+    pub(super) fn new(tool: &str, dispatching: bool, root: Option<Arc<Path>>) -> Option<Self> {
         candidates(tool)
             .any(|rest| same_key(BATCH_TOOL_NAME, rest))
             .then(|| Self {
                 dispatching,
+                root,
                 ..Self::default()
             })
     }
@@ -306,7 +312,7 @@ impl RosterStream {
             let params = object_member(&child.text, PARAMETERS_KEY).unwrap_or(&child.text);
             let arg = script_arg(&tool);
             let carried = arg.and_then(|arg| literal_member(params, arg.key));
-            let preview = preview_for(&tool, params);
+            let preview = preview_for(&tool, params, self.root.as_deref());
             let names_row = arg.is_some_and(|arg| arg.names_row);
             // A command's row is its own first line, which is what the settled
             // header reports too, so neither the row nor the body under it
@@ -500,7 +506,7 @@ mod tests {
 
     /// Every brief the fragments revealed, folded per child index.
     fn delegated(fragments: &[&str]) -> Vec<(usize, String, String)> {
-        let mut stream = RosterStream::new(BATCH, false).unwrap();
+        let mut stream = RosterStream::new(BATCH, false, None).unwrap();
         let mut folded: Vec<(usize, String, String)> = Vec::new();
         for fragment in fragments {
             for (index, revealed) in stream.absorb(fragment).delegated {
@@ -540,7 +546,7 @@ mod tests {
 
     /// Every roster published, in order, so the growth itself can be asserted.
     fn published(fragments: &[&str]) -> Vec<Vec<(String, String)>> {
-        let mut stream = RosterStream::new(BATCH, false).unwrap();
+        let mut stream = RosterStream::new(BATCH, false, None).unwrap();
         fragments
             .iter()
             .filter_map(|fragment| stream.absorb(fragment).entries)
@@ -551,7 +557,7 @@ mod tests {
     /// The last roster the fragments produced, whole, for the rows whose body
     /// matters as much as their header.
     fn entries(fragments: &[&str]) -> Vec<BatchToolEntry> {
-        let mut stream = RosterStream::new(BATCH, false).unwrap();
+        let mut stream = RosterStream::new(BATCH, false, None).unwrap();
         fragments
             .iter()
             .filter_map(|fragment| stream.absorb(fragment).entries)
@@ -693,7 +699,7 @@ mod tests {
     #[test_case(SHELL, false ; "any_other_tool")]
     #[test_case("rebatch", false ; "a_name_merely_ending_in_batch")]
     fn only_a_batch_has_a_roster(tool: &str, expected: bool) {
-        assert_eq!(RosterStream::new(tool, false).is_some(), expected);
+        assert_eq!(RosterStream::new(tool, false, None).is_some(), expected);
     }
 
     #[test]
@@ -790,7 +796,7 @@ mod tests {
 
     #[test]
     fn a_fragment_that_changes_no_row_publishes_nothing() {
-        let mut stream = RosterStream::new(BATCH, false).unwrap();
+        let mut stream = RosterStream::new(BATCH, false, None).unwrap();
         assert!(stream.absorb(r#"{"tool_calls": [{"too"#).entries.is_none());
         let named = stream
             .absorb(r#"l": "shell", "parameters": {"command": "ls"}}"#)
@@ -807,7 +813,7 @@ mod tests {
     /// streamed child is drawn by the same path a dispatched one is.
     #[test]
     fn a_streamed_child_is_a_pending_roster_row() {
-        let mut stream = RosterStream::new(BATCH, false).unwrap();
+        let mut stream = RosterStream::new(BATCH, false, None).unwrap();
         let entries = stream
             .absorb(r#"{"tool_calls": [{"tool": "shell", "parameters": {"command": "ls"}}"#)
             .entries
@@ -822,7 +828,7 @@ mod tests {
 
     /// Every roster published, in order, as the status of each row.
     fn statuses(fragments: &[&str]) -> Vec<Vec<BatchToolStatus>> {
-        let mut stream = RosterStream::new(BATCH, false).unwrap();
+        let mut stream = RosterStream::new(BATCH, false, None).unwrap();
         fragments
             .iter()
             .filter_map(|fragment| stream.absorb(fragment).entries)
@@ -980,7 +986,7 @@ mod tests {
     /// Every element the fragments closed, whole, by index. What a reader
     /// built to dispatch has to be handed, and in the fragment that closed it.
     fn ready(fragments: &[&str]) -> Vec<Vec<(usize, String)>> {
-        let mut stream = RosterStream::new(BATCH, true).unwrap();
+        let mut stream = RosterStream::new(BATCH, true, None).unwrap();
         fragments
             .iter()
             .map(|fragment| stream.absorb(fragment).ready)
@@ -1026,7 +1032,7 @@ mod tests {
             child.to_owned()
         };
         for valid_prefix in [false, true] {
-            let mut stream = RosterStream::new(BATCH, true).unwrap();
+            let mut stream = RosterStream::new(BATCH, true, None).unwrap();
             let first = if valid_prefix {
                 format!("{child},")
             } else {
@@ -1088,7 +1094,7 @@ mod tests {
     /// is the one cost worth avoiding when there is no call to start.
     #[test]
     fn a_reader_that_does_not_dispatch_hands_nothing_over() {
-        let mut stream = RosterStream::new(BATCH, false).unwrap();
+        let mut stream = RosterStream::new(BATCH, false, None).unwrap();
         let json = r#"{"tool_calls": [{"tool": "shell", "parameters": {"command": "ls"}}]}"#;
         assert!(stream.absorb(json).ready.is_empty());
     }

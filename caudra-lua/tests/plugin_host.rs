@@ -102,7 +102,7 @@ caudra.api.register_tool({
 struct UsageTool;
 
 impl ToolInvocation for UsageTool {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(USAGE_TOOL_NAME.into()))
     }
 

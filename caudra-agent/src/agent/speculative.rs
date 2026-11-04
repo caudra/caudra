@@ -902,7 +902,7 @@ mod tests {
                 )]))
             }));
             runs.register(BATCH_ID, parent);
-            let mut roster = RosterStream::new(parent, true).unwrap();
+            let mut roster = RosterStream::new(parent, true, None).unwrap();
             let input = format!(r#"{{"tool_calls":[{}]}}"#, element(TEST_PATH));
             for (index, entry) in roster.absorb(&input).ready {
                 runs.start(BATCH_ID, index, &entry);
@@ -962,7 +962,7 @@ mod tests {
             runs.register(BATCH_ID, crate::tools::BATCH_TOOL_NAME);
             let child: Value = serde_json::from_str(&element(TEST_PATH)).unwrap();
             let input = json!({"tool_calls": [invalid, child]});
-            let mut roster = RosterStream::new(crate::tools::BATCH_TOOL_NAME, true).unwrap();
+            let mut roster = RosterStream::new(crate::tools::BATCH_TOOL_NAME, true, None).unwrap();
             for c in input.to_string().trim_end_matches('}').chars() {
                 for (index, entry) in roster.absorb(&c.to_string()).ready {
                     runs.start(BATCH_ID, index, &entry);

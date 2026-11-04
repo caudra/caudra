@@ -2311,6 +2311,10 @@ fn lines_remaining_after(total: usize, start_line: usize, shown: usize) -> usize
 
 /// Lines are what the rest of the annotations count, so a write reports them
 /// too. Sessions written before the line split only carry the byte count.
+fn wrote(byte_count: usize, lines: &[String], path: &str) -> String {
+    format!("wrote {} to {path}", written_size(byte_count, lines))
+}
+
 fn written_size(byte_count: usize, lines: &[String]) -> String {
     match (lines.len(), byte_count) {
         (0, 0) => EMPTY_LABEL.to_owned(),
@@ -2320,6 +2324,24 @@ fn written_size(byte_count: usize, lines: &[String]) -> String {
 }
 
 impl ToolOutput {
+    /// What a model reads of an output whose text names a local path, the
+    /// path named from `root`, the session's directory. `None` for every
+    /// output whose text names no path of its own.
+    pub fn rooted_text(&self, root: &Path) -> Option<String> {
+        match self {
+            Self::WriteCode {
+                path,
+                byte_count,
+                lines,
+            } => Some(wrote(
+                *byte_count,
+                lines,
+                &crate::tools::relative_path(path, root),
+            )),
+            _ => None,
+        }
+    }
+
     /// How long the call took by its own measure, stored with the output so a restored card keeps
     /// its clock: a command's own time, a `code` run's wall time, or a
     /// background command's time once its job settles. An agent task's card
@@ -2738,7 +2760,7 @@ impl ToolOutput {
                 before,
                 after,
                 summary,
-                &crate::tools::relative_path(path),
+                &crate::tools::launch_relative_path(path),
             ),
             Self::Patch { files } => files
                 .iter()
@@ -2778,10 +2800,11 @@ impl ToolOutput {
                 path,
                 byte_count,
                 lines,
-            } => {
-                let display = crate::tools::relative_path(path);
-                format!("wrote {} to {display}", written_size(*byte_count, lines))
-            }
+            } => wrote(
+                *byte_count,
+                lines,
+                &crate::tools::launch_relative_path(path),
+            ),
             Self::GrepResult { entries, .. } => {
                 let mut out = String::new();
                 for (i, entry) in entries.iter().enumerate() {

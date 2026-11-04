@@ -1102,7 +1102,9 @@ async fn run_inner(
             return done_error(refusal.failure, refusal.message);
         }
 
-        let header_result = invocation.start_header().await;
+        let header_result = invocation
+            .start_header(&ctx.permissions.project_cwd())
+            .await;
         let own_annotation = invocation.start_annotation();
         let mut forecast = if name == SHELL_TOOL
             && matches!(entry.source, ToolSource::Native { trusted: true, .. })
@@ -2467,7 +2469,7 @@ mod tests {
         fn shell_timeout(&self) -> Option<Duration> {
             self.tool.timeout
         }
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(CONTROLLED_SHELL.into()))
         }
         fn permission_input(&self) -> Option<&Value> {
@@ -5233,7 +5235,7 @@ mod tests {
     }
 
     impl ToolInvocation for StartProbeInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("probe".into()))
         }
         fn start<'a>(&'a self, _ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
@@ -5301,7 +5303,7 @@ mod tests {
     }
 
     impl ToolInvocation for NativeProbeInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("native probe".into()))
         }
 
@@ -5382,7 +5384,7 @@ mod tests {
     }
 
     impl ToolInvocation for EffectProbeInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("effect probe".into()))
         }
 
@@ -5726,7 +5728,7 @@ mod tests {
     }
 
     impl ToolInvocation for ReplacementTaskInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("replacement task".into()))
         }
 
@@ -6240,7 +6242,7 @@ mod tests {
     }
 
     impl ToolInvocation for RecordedCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(RECORDED_PROBE.into()))
         }
 

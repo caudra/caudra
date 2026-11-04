@@ -603,7 +603,7 @@ pub trait ToolInvocation: Send + Sync {
         None
     }
 
-    fn start_header(&self) -> HeaderFuture;
+    fn start_header(&self, root: &Path) -> HeaderFuture;
     fn shell_timeout(&self) -> Option<Duration> {
         None
     }
@@ -1129,11 +1129,12 @@ impl ToolRegistry {
     }
 
     /// Human-friendly summary of an invocation; the raw tool name when
-    /// there is nothing better.
-    pub fn resolve_header(&self, name: &str, input: &Value) -> String {
+    /// there is nothing better. `root` is the session's directory, which the
+    /// paths it names are relative to.
+    pub fn resolve_header(&self, name: &str, input: &Value, root: &Path) -> String {
         self.get(name)
             .and_then(|e| e.try_parse(input))
-            .map(|inv| inv.start_header().into_ready().text())
+            .map(|inv| inv.start_header(root).into_ready().text())
             .unwrap_or_else(|| name.to_owned())
     }
 
@@ -1383,7 +1384,7 @@ mod tests {
     struct MockInvocation;
 
     impl ToolInvocation for MockInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("mock".into()))
         }
         fn execute<'a>(self: Box<Self>, _ctx: &'a super::ToolContext) -> ExecFuture<'a> {

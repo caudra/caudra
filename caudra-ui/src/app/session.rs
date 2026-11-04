@@ -418,6 +418,7 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Path::new(&self.state.session.cwd),
         );
         self.main_chat().bind_sources(&messages);
     }
@@ -807,6 +808,7 @@ impl App {
             self.ui_config.show_reminders,
             inserts,
             restored.turns,
+            Path::new(&self.state.session.cwd),
         );
         attach_card_decisions(&mut display_msgs, restored.cards);
         let main_display_elapsed = phase_started.elapsed();
@@ -982,6 +984,7 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Path::new(&self.state.session.cwd),
         );
         for ((sa, _), (display, items)) in restorable.into_iter().zip(rendered) {
             let finished = restored_subagent_outcome(sa.outcome);
@@ -1962,6 +1965,7 @@ pub(super) fn render_subagent_displays(
     tool_outputs: &HashMap<String, Arc<caudra_agent::ToolOutput>>,
     tool_output_lines: &caudra_config::ToolOutputLines,
     show_reminders: bool,
+    root: &Path,
 ) -> Vec<(Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>)> {
     let render = |(subagent, messages): &(StoredSubagent, Arc<Vec<HistoryItem>>)| {
         let rows = decisions
@@ -1975,6 +1979,7 @@ pub(super) fn render_subagent_displays(
             show_reminders,
             restored.rows,
             restored.turns,
+            root,
         );
         attach_card_decisions(&mut display, restored.cards);
         (display, restore)

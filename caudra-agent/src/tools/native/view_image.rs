@@ -22,9 +22,7 @@ use crate::tools::registry::{
     ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{
-    BoxFuture, DescriptionContext, ToolContext, relative_path, relative_path_in, resolve_path_in,
-};
+use crate::tools::{BoxFuture, DescriptionContext, ToolContext, relative_path, resolve_path};
 use crate::types::ToolOutput;
 
 pub const DESCRIPTION: &str = "View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `file_read` for images.
@@ -85,8 +83,8 @@ struct ViewImageCall {
 }
 
 impl ToolInvocation for ViewImageCall {
-    fn start_header(&self) -> HeaderFuture {
-        HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.raw_path)))
+    fn start_header(&self, root: &Path) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.raw_path, root)))
     }
 
     fn permission_scopes<'a>(
@@ -140,7 +138,7 @@ impl ViewImageCall {
         if let Some(path) = self.local_path.get() {
             return Ok(path);
         }
-        let path = resolve_path_in(&self.raw_path, &ctx.permissions.project_cwd())
+        let path = resolve_path(&self.raw_path, &ctx.permissions.project_cwd())
             .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
         Ok(self.local_path.get_or_init(|| path))
     }
@@ -197,7 +195,7 @@ fn load(path: &str, cwd: &Path) -> Result<ToolOutput, ToolError> {
     let image = prepare(path)?;
     Ok(ToolOutput::Image {
         text: caption(
-            &relative_path_in(path, cwd),
+            &relative_path(path, cwd),
             image.bytes,
             image.width,
             image.height,

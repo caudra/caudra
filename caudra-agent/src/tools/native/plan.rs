@@ -347,7 +347,7 @@ impl PlanCall {
 }
 
 impl ToolInvocation for PlanCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(format!(
             "{} active plan",
             self.operation()
@@ -849,7 +849,7 @@ mod tests {
     }
 
     impl ToolInvocation for PlanClaim {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(CLAIM_NAME.into()))
         }
 

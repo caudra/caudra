@@ -2699,6 +2699,7 @@ impl<'h> Agent<'h> {
                 CallIds::new(self.history.call_ids()),
                 &mut stream_retry,
                 self.live.as_ref(),
+                Some(&self.permissions.project_cwd()),
             )
             .await;
             let opts = self.opts.clamped(&self.model);

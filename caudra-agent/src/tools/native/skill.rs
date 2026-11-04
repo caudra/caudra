@@ -71,6 +71,8 @@ pub type SkillResolver = Box<dyn Fn(&SkillServe) -> (String, Option<PathBuf>) + 
 pub struct SkillServe {
     pub model_policy: Arc<ModelPolicy>,
     pub task_model_choice: bool,
+    /// The session's directory, which a skill file's location is named from.
+    pub root: PathBuf,
 }
 
 impl SkillServe {
@@ -78,6 +80,7 @@ impl SkillServe {
         Self {
             model_policy: Arc::clone(&ctx.model_policy),
             task_model_choice: ctx.config.task_model_choice,
+            root: ctx.permissions.project_cwd(),
         }
     }
 
@@ -86,6 +89,7 @@ impl SkillServe {
         Self {
             model_policy: Arc::new(ModelPolicy::default()),
             task_model_choice: true,
+            root: PathBuf::new(),
         }
     }
 }
@@ -398,7 +402,7 @@ struct SkillCall {
 }
 
 impl ToolInvocation for SkillCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(self.name.clone()))
     }
 
@@ -584,7 +588,7 @@ fn read_skill(
     let content = std::fs::read_to_string(&skill.location)
         .map_err(|e| format!("cannot read {}: {e}", skill.location))?;
     let (_, body) = parse_frontmatter(&content);
-    Ok((body, relative_path(&skill.location)))
+    Ok((body, relative_path(&skill.location, &serve.root)))
 }
 
 /// The skill a terminal host prints with its own CLI, offered only inside

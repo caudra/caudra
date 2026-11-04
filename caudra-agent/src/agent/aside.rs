@@ -253,7 +253,7 @@ impl Watch {
 mod tests {
     use std::borrow::Cow;
     use std::collections::{HashSet, VecDeque};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::slice;
     use std::sync::Mutex;
 
@@ -433,7 +433,7 @@ mod tests {
     }
 
     impl ToolInvocation for MockCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(RAN.into()))
         }
 

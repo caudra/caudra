@@ -40,6 +40,7 @@ use crate::api::util::ctx::{LuaCtx, ManagedToolOutputRef};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::runtime::{
     HintContent, LiveCtx, PromptHintCallbacks, PromptHintRegistration, Request, command_depth,
+    working_dir,
 };
 
 const TOOL_NAME_MAX: usize = 64;
@@ -292,7 +293,7 @@ impl ToolInvocation for LuaToolInvocation {
         Some(&self.input)
     }
 
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         if !self.has_header_fn {
             return HeaderFuture::Ready(HeaderResult::plain(self.tool.to_string()));
         }
@@ -1083,7 +1084,8 @@ fn tool_header(lua: &Lua, name: String, input: LuaValue) -> LuaResult<String> {
         .map(|r| Arc::clone(&r))
         .ok_or_else(|| mlua::Error::runtime("tool_header: tool registry not available"))?;
     let input = lua.from_value(input).unwrap_or(Value::Null);
-    Ok(registry.resolve_header(&name, &input))
+    let root = working_dir(lua).map_err(mlua::Error::external)?;
+    Ok(registry.resolve_header(&name, &input, &root))
 }
 
 /// Look up a single tool by name. Returns its metadata table or nil if the
