@@ -29,6 +29,9 @@ use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
+use caudra_agent::session::changes::{
+    FileRevert, RevertTarget, files_pending, resolve_revert_target,
+};
 use caudra_agent::session::control::{RestoreOutcome, TransitionReceipt};
 use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{before_prompt, history_output_ids, last_prompt};
@@ -51,7 +54,7 @@ use flume::{Receiver, TryRecvError};
 
 use crate::AppSession;
 
-use super::file_revert::{self, FileRevert, SETTLE_FAILED};
+use super::file_revert::SETTLE_FAILED;
 use super::mode::PLAN_COPY_FAILED;
 use super::permission_editor::{
     ConversationPermissions, PERMISSION_WORKER_BUSY, attach_session_permissions,
@@ -159,26 +162,6 @@ fn restored_subagent_outcome(outcome: StoredSubagentOutcome) -> (TaskOutcome, &'
         StoredSubagentOutcome::Done => (TaskOutcome::Done, DONE_TEXT),
         StoredSubagentOutcome::Killed => (TaskOutcome::Killed, CANCELLED_TEXT),
         StoredSubagentOutcome::Error => (TaskOutcome::Error, ERROR_TEXT),
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct RevertTarget {
-    pub(super) head: Option<CaudraId>,
-    /// The item a file revert is measured from: the prompt itself for a user
-    /// prompt, else the kept head.
-    pub(super) boundary: Option<CaudraId>,
-    draft: Option<(String, Vec<ImageSource>)>,
-}
-
-impl RevertTarget {
-    /// A target that keeps `head` and everything before it.
-    fn kept(head: CaudraId) -> Self {
-        Self {
-            head: Some(head),
-            boundary: Some(head),
-            draft: None,
-        }
     }
 }
 
@@ -336,11 +319,8 @@ impl App {
                     }
                 };
             let actual_work_added = added && !sanitizer_only;
-            let settles_file_revert = actual_work_added
-                && meta
-                    .pending_revert
-                    .as_ref()
-                    .is_some_and(file_revert::files_pending);
+            let settles_file_revert =
+                actual_work_added && meta.pending_revert.as_ref().is_some_and(files_pending);
             if settles_file_revert && let Err(error) = self.acknowledge_reverts() {
                 self.status_bar.flash(format!("{SETTLE_FAILED}: {error}"));
                 return false;
@@ -1393,9 +1373,9 @@ impl App {
                     );
                 }
                 FileRevert::Reverted => return (RestoreOutcome::Applied, Vec::new()),
-                FileRevert::Held => {
+                FileRevert::Previewed(_) | FileRevert::Refused(_) | FileRevert::Unsettled(_) => {
                     return (
-                        if self.revert_confirmation.is_some() {
+                        if self.changes.has_preview() {
                             RestoreOutcome::Preview
                         } else {
                             RestoreOutcome::Refused
@@ -1455,7 +1435,7 @@ impl App {
                 .flash(format!("Failed to read session history: {error}"));
             return (RestoreOutcome::Refused, Vec::new());
         }
-        if file_revert::files_pending(&pending) && !self.unrevert_files() {
+        if files_pending(&pending) && !self.unrevert_files() {
             return (RestoreOutcome::Refused, Vec::new());
         }
         let current_head = crate::session_history_head(&self.state.session);
@@ -2182,99 +2162,6 @@ fn split_fork_title(title: &str) -> (&str, Option<u32>) {
         return (title, None);
     };
     (base, Some(number))
-}
-
-pub(super) fn resolve_revert_target(
-    items: &[HistoryItem],
-    current_head: Option<CaudraId>,
-    item_id: CaudraId,
-) -> Result<RevertTarget, String> {
-    let selected = items
-        .iter()
-        .find(|item| item.id == item_id)
-        .ok_or_else(|| format!("History item {item_id} is no longer available"))?;
-
-    match &selected.kind {
-        HistoryItemKind::User { .. } => {
-            let before = before_prompt(items, selected.group_id)
-                .ok_or_else(|| format!("History group {} is empty", selected.group_id))?;
-            Ok(RevertTarget {
-                head: before.head,
-                boundary: Some(before.first),
-                draft: Some((before.text, before.images)),
-            })
-        }
-        HistoryItemKind::ToolCall { call_id, .. } => {
-            let active = active_history_items(items, current_head)
-                .map_err(|error| format!("Failed to read session history: {error}"))?;
-            let result = active
-                .iter()
-                .position(|item| item.id == item_id)
-                .and_then(|position| {
-                    active[position + 1..].iter().find(|item| {
-                        matches!(
-                            &item.kind,
-                            HistoryItemKind::ToolResult {
-                                call_id: result_call_id,
-                                ..
-                            } if result_call_id == call_id
-                        )
-                    })
-                });
-            Ok(RevertTarget::kept(match result {
-                Some(result) => complete_tool_result_group_head(items, result.id)?,
-                None => complete_group_head(items, selected.id)?,
-            }))
-        }
-        HistoryItemKind::AssistantText { .. } | HistoryItemKind::Reasoning { .. } => {
-            Ok(RevertTarget::kept(selected.id))
-        }
-        HistoryItemKind::ToolResult { .. } => Ok(RevertTarget::kept(
-            complete_tool_result_group_head(items, selected.id)?,
-        )),
-    }
-}
-
-fn complete_tool_result_group_head(
-    items: &[HistoryItem],
-    result_id: CaudraId,
-) -> Result<CaudraId, String> {
-    let head_id = complete_group_head(items, result_id)?;
-    let path = active_history_items(items, Some(head_id))
-        .map_err(|error| format!("Failed to read session history: {error}"))?;
-    let mut unresolved = HashSet::new();
-    for item in &path {
-        match &item.kind {
-            HistoryItemKind::ToolCall { call_id, .. } => {
-                unresolved.insert(call_id.as_str());
-            }
-            HistoryItemKind::ToolResult { call_id, .. } => {
-                unresolved.remove(call_id.as_str());
-            }
-            _ => {}
-        }
-    }
-    if !unresolved.is_empty() {
-        return Err(format!(
-            "Tool result group is incomplete ({} unresolved tool calls)",
-            unresolved.len()
-        ));
-    }
-    Ok(head_id)
-}
-
-fn complete_group_head(items: &[HistoryItem], item_id: CaudraId) -> Result<CaudraId, String> {
-    let item = items
-        .iter()
-        .find(|item| item.id == item_id)
-        .ok_or_else(|| format!("History item {item_id} is no longer available"))?;
-    let mut head = item;
-    while let Some(next) = items.iter().find(|candidate| {
-        candidate.group_id == item.group_id && candidate.parent_id == Some(head.id)
-    }) {
-        head = next;
-    }
-    Ok(head.id)
 }
 
 fn is_sanitizer_only_unavailable_extension(

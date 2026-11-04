@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use caudra_agent::autopilot::{ActionName, AutopilotHandle};
 use caudra_agent::headless::{HeadlessHandle, HeadlessParams};
 use caudra_agent::permissions::PluginRuleStore;
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME};
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::{
@@ -334,6 +335,7 @@ pub fn run(
     decisions_config: DecisionsConfig,
     seed_permission_mode: Option<PermissionMode>,
     snapshots: SnapshotsConfig,
+    change_stores: ChangeStores,
     timeouts: caudra_providers::Timeouts,
     lua_handle: EventHandle,
     fast: bool,
@@ -399,6 +401,7 @@ pub fn run(
         decisions_config,
         seed_permission_mode,
         snapshots,
+        change_stores,
         timeouts,
         prompt,
         thinking,

@@ -32,6 +32,7 @@ use caudra_agent::permissions::{
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use caudra_agent::session::NativeSubscription;
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::PlanPlace;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session::session_queue::SessionQueue;
@@ -1527,6 +1528,7 @@ pub struct SdkParams {
     pub decisions_config: DecisionsConfig,
     pub seed_permission_mode: Option<StoredPermissionMode>,
     pub snapshots: SnapshotsConfig,
+    pub change_stores: ChangeStores,
     pub timeouts: Timeouts,
     pub prompt_slots: ResolvedSlots,
     pub prompt_profiles: Arc<PromptProfileCatalog>,
@@ -1619,6 +1621,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         decisions_config,
         seed_permission_mode,
         snapshots,
+        change_stores,
         timeouts,
         prompt_slots,
         prompt_profiles,
@@ -1779,6 +1782,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         permissions_config,
         decisions_config,
         snapshots,
+        change_stores,
         timeouts,
         prompt_slots: Arc::new(prompt_slots),
         thinking: thinking.clone(),

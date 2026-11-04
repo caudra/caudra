@@ -893,6 +893,7 @@ dependencies = [
  "caudra-providers",
  "caudra-storage",
  "caudra-terminal-host",
+ "caudra-workcell",
  "caudra-workflow",
  "caudra-workspace",
  "color-eyre",

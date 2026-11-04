@@ -34,6 +34,7 @@ use linked::{TabLink, TabRequest};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
+use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
@@ -126,7 +127,7 @@ use tracing::{info, warn};
 use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
 use crate::app::background_delivery::{DeliveryFailure, DeliveryReply};
 use crate::app::decisions::feature_saved;
-use crate::app::file_revert::{self, RecorderSlot};
+use crate::app::file_revert::RecorderSlot;
 use crate::app::permission_editor::{ConversationPermissions, attach_session_permissions};
 use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
@@ -155,8 +156,8 @@ use crate::repaint::{Dirty, FrameLimiter, IDLE_POLL};
 use crate::theme;
 use crate::update::{self, UpdateFlow, UpdateNotice};
 use crate::{
-    AppSession, ChangeServiceFactory, PatternSuggestionLoader, PermissionAuthorityFactory,
-    SessionRelocationHandoff, SessionTab,
+    AppSession, PatternSuggestionLoader, PermissionAuthorityFactory, SessionRelocationHandoff,
+    SessionTab,
 };
 use crate::{load_app_session, open_app_session_with_cursor_reporting};
 
@@ -373,7 +374,7 @@ pub struct EventLoopParams {
     pub snapshots: SnapshotsConfig,
     pub models: ModelsConfig,
     /// Opens the change records of a local session's directory.
-    pub change_factory: Option<ChangeServiceFactory>,
+    pub change_stores: ChangeStores,
     pub allow_workspace_recovery: bool,
     pub input_history_size: usize,
     pub max_log_files: u32,
@@ -1382,7 +1383,7 @@ struct SpawnCtx {
     ui_config: UiConfig,
     snapshots: SnapshotsConfig,
     models: ModelsConfig,
-    change_factory: Option<ChangeServiceFactory>,
+    change_stores: ChangeStores,
     allow_workspace_recovery: bool,
     input_history_size: usize,
     max_log_files: u32,
@@ -1593,14 +1594,14 @@ impl SpawnCtx {
                 return Err("Remote session belongs to a different workspace cursor".into());
             }
         }
-        let changes = file_revert::session_changes(
+        let changes = SessionChanges::open(
             &mut session,
             workspace_session.as_ref(),
-            self.change_factory.as_ref(),
+            &self.change_stores,
             &self.snapshots,
         );
         let change_recorder =
-            RecorderSlot::new(ArcSwapOption::from(changes.recorder.map(Arc::new)));
+            RecorderSlot::new(ArcSwapOption::from(changes.recorder.clone().map(Arc::new)));
         let prepare_ms = lap();
         progress.phase(LoadPhase::History);
         let initial_history = match crate::active_session_history(&session) {
@@ -1729,11 +1730,12 @@ impl SpawnCtx {
         let app_new_ms = lap();
         app.snapshots_config = self.snapshots;
         app.models_config = self.models.clone();
-        app.change_factory = self.change_factory.clone();
-        app.local_changes = changes.local;
+        app.change_stores = self.change_stores.clone();
+        let first = changes.first;
+        app.changes = changes;
         app.change_recorder = change_recorder;
         // Publishing already saved the coverage of a session worth saving.
-        app.reconcile_loaded_session(changes.first, false);
+        app.reconcile_loaded_session(first, false);
         app.refresh_record_index();
         app.live_sessions = Arc::clone(&self.live_sessions);
         app.update_notice = Arc::clone(&self.update_notice);
@@ -2157,7 +2159,7 @@ impl<'t> EventLoop<'t> {
             ui_config,
             snapshots,
             models,
-            change_factory,
+            change_stores,
             allow_workspace_recovery,
             input_history_size,
             max_log_files,
@@ -2262,7 +2264,7 @@ impl<'t> EventLoop<'t> {
             ui_config,
             snapshots,
             models,
-            change_factory,
+            change_stores,
             allow_workspace_recovery,
             input_history_size,
             max_log_files,
@@ -6050,7 +6052,7 @@ mod tests {
             ui_config: UiConfig::default(),
             snapshots: SnapshotsConfig::default(),
             models: ModelsConfig::default(),
-            change_factory: None,
+            change_stores: ChangeStores::default(),
             allow_workspace_recovery: false,
             input_history_size: RELOCATION_INPUT_HISTORY,
             max_log_files: caudra_storage::log::DEFAULT_MAX_FILES,

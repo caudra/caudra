@@ -51,6 +51,7 @@ mod workbench;
 pub(crate) mod workflow;
 
 use caudra_agent::AnswerBroker;
+use caudra_agent::session::changes::{ChangeStores, RecordIndex, SessionChanges};
 use caudra_agent::session::choice;
 #[cfg(test)]
 pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORTED_MSG;
@@ -238,7 +239,6 @@ use caudra_storage::tool_ledger::{ToolLedger, ToolStats};
 use caudra_storage::usage_ledger::{LedgerPurpose, LifetimeUsage, UsageLedger};
 use caudra_storage::view::ViewMode;
 use caudra_terminal_host::status::{BlockKind, PaneMetadata, PaneState, PaneStatus};
-use caudra_workspace::WorkspaceChangeService;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use flume::{Receiver, TryRecvError};
 use serde_json::Value;
@@ -797,16 +797,15 @@ pub struct App {
         Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
     pub(crate) local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
     /// Set by the event loop after construction, like `live_sessions`.
-    pub(crate) change_factory: Option<crate::ChangeServiceFactory>,
-    /// The local store's handle for this session's directory. A remote
-    /// session binds one per use instead.
-    pub(crate) local_changes: Option<Arc<dyn WorkspaceChangeService>>,
+    pub(crate) change_stores: ChangeStores,
+    /// What the session records through, and the file revert it holds
+    /// previewed.
+    pub(crate) changes: SessionChanges,
     /// Shared with this session's agents, which read it when a run starts.
     pub(crate) change_recorder: file_revert::RecorderSlot,
     /// The session's records as last read, or why there are none to revert.
-    pub(crate) record_index: Option<Result<file_revert::RecordIndex, String>>,
-    pub(crate) record_index_refresh: Option<Task<Result<file_revert::RecordIndex, String>>>,
-    revert_confirmation: Option<file_revert::RevertConfirmation>,
+    pub(crate) record_index: Option<Result<RecordIndex, String>>,
+    pub(crate) record_index_refresh: Option<Task<Result<RecordIndex, String>>>,
     /// Set by the event loop after construction, like `live_sessions`.
     pub(crate) snapshots_config: SnapshotsConfig,
     /// Set by the event loop after construction, like `snapshots_config`.
@@ -1152,12 +1151,11 @@ impl App {
             workspace_session: workspace_session.clone(),
             remote_project_context: None,
             local_documents: None,
-            change_factory: None,
-            local_changes: None,
+            change_stores: ChangeStores::default(),
+            changes: SessionChanges::default(),
             change_recorder: file_revert::RecorderSlot::default(),
             record_index: None,
             record_index_refresh: None,
-            revert_confirmation: None,
             snapshots_config: SnapshotsConfig::default(),
             models_config: ModelsConfig::default(),
             model_list_refresh: None,

@@ -1,588 +1,40 @@
-//! A file revert undoes this session's recorded changes made after a message,
-//! newest first, and nothing else. This module decides which records those
-//! are, keeps the message menu's view of them, runs the revert in two steps,
-//! and settles the session's pending revert against the store at load.
+//! The TUI's side of a file revert: the message menu's view of the session's
+//! records, and the flashes and saves around the engine the session runs
+//! them through.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use caudra_agent::agent::change_recording::{
-    ChangeRecorder, ChangeSource, RecordClient, cover_records,
+use caudra_agent::agent::change_recording::ChangeRecorder;
+use caudra_agent::session::changes::{
+    FileRevert, FileUnrevert, NO_CHANGE_RECORDS, RECORDING_OFF, RecordIndex, RevertTarget,
+    SessionChanges, boundary_item, fetch_index, holder_of, resolve_revert_target, select,
 };
-use caudra_config::SnapshotsConfig;
-use caudra_providers::HistoryItem;
 use caudra_storage::id::CaudraId;
-use caudra_storage::projects::workspace_key;
-use caudra_storage::sessions::{
-    MAX_UNRECORDED_CALLS, PendingConversationRevert, SessionMeta, UnrecordedCall,
-};
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workspace::{
-    ChangeOperationPreview, ChangeOperationResult, OperationState, PendingRevert,
-    PreparedChangeOperation, RecordHolder, RecordState, RevertConflict, RevertConflictKind,
-    RevertDirection, RevertId, RevertPreview, RevertState, RevertStatus, UNREVEALED_ROOT,
-    WorkspaceChangeService, WorkspaceSession,
-};
+use caudra_workspace::WorkspaceChangeService;
 use futures_lite::future;
 use jiff::Timestamp;
 use ratatui::text::Line;
-use serde_json::Value;
-use tracing::warn;
 
 use super::App;
-use super::session::{RevertTarget, resolve_revert_target, source_target_id};
+use super::session::source_target_id;
 use crate::components::message_actions::{
     ACTIONS_AFTER_SAVE, ACTIONS_MAIN_CHAT_ONLY, Offer, details_lines,
 };
 use crate::components::messages::MessageActionTarget;
 use crate::components::{DisplaySource, RestoreMode};
 use crate::repaint::Dirty;
-use crate::{AppSession, ChangeServiceFactory};
 
-pub(crate) const RECORDING_OFF: &str = "File revert is off because change recording is disabled";
-pub(crate) const NO_CHANGE_RECORDS: &str =
-    "File revert is unavailable: this workspace keeps no change records";
-pub(crate) const UNKNOWN_BOUNDARY: &str =
-    "Compaction rewrote this message, so it cannot be matched to file changes";
-pub(crate) const RECORDS_EVICTED: &str =
-    "Retention dropped file changes made after this message, so they cannot be reverted";
-pub(crate) const RECORDS_UNREACHABLE: &str = "File revert cannot reach this message: earlier \
-    file changes were recorded elsewhere or not at all";
-pub(crate) const NO_RECORDED_CHANGES: &str = "No recorded file changes after this message";
-pub(crate) const UNREADABLE_RECORD: &str = "a change record could not be read";
-pub(crate) const OPEN_RECORDS: &str =
-    "Tool calls of this session are still changing files; revert once they finish";
-pub(crate) const UNSETTLED_REVERT: &str = "An earlier file revert did not finish: Unrevert it, \
-    or keep working to keep the files as they are";
-pub(crate) const INTERRUPTED_RECORD: &str = "interrupted before its change record finished";
-pub(crate) const REVERT_ADOPTED: &str = "A file revert finished after Caudra stopped. The \
-    conversation was left as it was; Unrevert puts the files back";
-pub(crate) const LEGACY_RESTORE_CLEARED: &str = "A file revert saved by an older version was \
-    cleared and can no longer be unreverted; if Caudra stopped during it, files may be partly \
-    restored";
-pub(crate) const REPEAT_TO_CONFIRM: &str = "Repeat to confirm";
-pub(crate) const REVERT_CONFLICTS: &str =
-    "Files changed since they were recorded, so nothing was reverted";
-pub(crate) const UNREVERT_CONFLICTS: &str =
-    "Files changed since the revert, so nothing was unreverted";
-pub(crate) const REVERT_FAILED: &str = "File revert failed";
-pub(crate) const UNREVERT_FAILED: &str = "File unrevert failed";
 pub(crate) const SETTLE_FAILED: &str = "Failed to settle reverted files";
-const FILE_REVERT_UNAVAILABLE: &str = "File revert is unavailable";
-const NOT_A_REVERT: &str = "the store answered with something other than a revert";
-const PREPARED_EXPIRED: &str = "the prepared revert is no longer known";
-const INTERRUPTED: &str = "interrupted";
-const STILL_RUNNING: &str = "still running";
-const UNCONFIRMED: &str = "unconfirmed";
-const PARTIAL: &str = "partial";
-const INDETERMINATE: &str = "indeterminate";
-const LISTED_CONFLICTS: usize = 5;
-
-/// The holders this process has recorded for. A record of theirs left open
-/// may belong to a call still running here, so only the others' are
-/// abandoned.
-static RECORDING_HOLDERS: LazyLock<Mutex<HashSet<RecordHolder>>> = LazyLock::new(Mutex::default);
 
 /// The recorder every agent of a session reads when its run starts, swapped
 /// whenever the session or its workspace changes.
 pub(crate) type RecorderSlot = Arc<ArcSwapOption<ChangeRecorder>>;
 
-/// When one of the holder's records was made, which places it before or
-/// after a message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RecordMark {
-    pub(crate) seq: u64,
-    pub(crate) at: CaudraId,
-    pub(crate) state: RecordState,
-}
-
-/// The holder's records, as the store lists them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RecordIndex {
-    pub(crate) marks: Vec<RecordMark>,
-    /// When the newest record retention evicted was made.
-    pub(crate) evicted_through: Option<CaudraId>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Selection {
-    pub(crate) seqs: Vec<u64>,
-    pub(crate) gaps: Gaps,
-}
-
-/// The calls after the boundary that ran without a record, whose changes a
-/// revert leaves where they are.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Gaps {
-    pub(crate) count: usize,
-    /// The list dropped older gaps, which may have come after the boundary.
-    pub(crate) at_least: bool,
-}
-
-/// A file revert previewed and waiting for the same action to confirm it.
-pub(super) struct RevertConfirmation {
-    conversation_source: Option<CaudraId>,
-    target_head: Option<CaudraId>,
-    mode: RestoreMode,
-    service: Arc<dyn WorkspaceChangeService>,
-    prepared: PreparedChangeOperation,
-}
-
-/// What the file half of a revert did.
-pub(super) enum FileRevert {
-    /// It cannot run, for the reason given; the conversation half may.
-    Blocked(String),
-    /// Nothing moved and nothing else should: a preview, a conflict, or a
-    /// failure, each already flashed.
-    Held,
-    /// The files moved, and `pending_revert` says so.
-    Reverted,
-}
-
-enum Settled {
-    Done,
-    /// It may have changed files and did not finish; the text says how far.
-    Unsettled(String),
-    /// It changed nothing, for the reason given.
-    Unchanged(String),
-}
-
-/// What one session records through: the local store's handle, which a
-/// remote session binds per use instead, and the recorder its calls share.
-pub(crate) struct SessionChanges {
-    pub(crate) local: Option<Arc<dyn WorkspaceChangeService>>,
-    pub(crate) recorder: Option<ChangeRecorder>,
-    /// No call of this process could have recorded for the session yet, so a
-    /// record left open belongs to a process that stopped.
-    pub(crate) first: bool,
-}
-
-#[derive(Default)]
-pub(crate) struct Reconciled {
-    pub(crate) changed: bool,
-    pub(crate) notices: Vec<&'static str>,
-}
-
-/// The applied records made after `boundary`, or every applied record when
-/// there is none, plus the gaps a revert from there leaves in place. Refused
-/// when the session's records do not all reach back that far.
-pub(crate) fn select(
-    index: &RecordIndex,
-    boundary: Option<&HistoryItem>,
-    meta: &SessionMeta,
-) -> Result<Selection, &'static str> {
-    let after = boundary
-        .map(|item| item.happened_at().ok_or(UNKNOWN_BOUNDARY))
-        .transpose()?;
-    let reached = meta.record_coverage.as_ref().is_some_and(|coverage| {
-        coverage
-            .since
-            .is_none_or(|since| after.is_some_and(|after| since <= after))
-    });
-    if !reached {
-        return Err(RECORDS_UNREACHABLE);
-    }
-    let unrecorded = &meta.unrecorded;
-    let is_after = |at: CaudraId| after.is_none_or(|after| at > after);
-    if index.evicted_through.is_some_and(is_after) {
-        return Err(RECORDS_EVICTED);
-    }
-    let seqs: Vec<u64> = index
-        .marks
-        .iter()
-        .filter(|mark| mark.state == RecordState::Applied && is_after(mark.at))
-        .map(|mark| mark.seq)
-        .collect();
-    if seqs.is_empty() {
-        return Err(NO_RECORDED_CHANGES);
-    }
-    let gaps = Gaps {
-        count: unrecorded.iter().filter(|gap| is_after(gap.at)).count(),
-        at_least: unrecorded.len() >= MAX_UNRECORDED_CALLS
-            && unrecorded
-                .iter()
-                .map(|gap| gap.at)
-                .min()
-                .is_some_and(is_after),
-    };
-    Ok(Selection { seqs, gaps })
-}
-
-/// The item a file revert at `target` is measured from.
-pub(super) fn boundary_item<'a>(
-    items: &'a [HistoryItem],
-    target: &RevertTarget,
-) -> Result<Option<&'a HistoryItem>, &'static str> {
-    target
-        .boundary
-        .map(|id| {
-            items
-                .iter()
-                .find(|item| item.id == id)
-                .ok_or(UNKNOWN_BOUNDARY)
-        })
-        .transpose()
-}
-
-pub(crate) async fn fetch_index(
-    service: &dyn WorkspaceChangeService,
-    holder: &RecordHolder,
-) -> Result<RecordIndex, String> {
-    let mut index = RecordIndex::default();
-    let mut after_seq = None;
-    loop {
-        let page = service
-            .records(holder, after_seq, u32::MAX)
-            .await
-            .map_err(|error| format!("{FILE_REVERT_UNAVAILABLE}: {error}"))?;
-        if let Some(evicted) = page.evicted_through {
-            index.evicted_through = index.evicted_through.max(Some(made_at(evicted)?));
-        }
-        for record in page.records {
-            index.marks.push(RecordMark {
-                seq: record.seq,
-                at: made_at(record.client)?,
-                state: record.state,
-            });
-        }
-        match page.next_after_seq {
-            Some(next) => after_seq = Some(next),
-            None => return Ok(index),
-        }
-    }
-}
-
-fn made_at(client: Value) -> Result<CaudraId, String> {
-    serde_json::from_value::<RecordClient>(client)
-        .map(|client| client.at)
-        .map_err(|error| format!("{FILE_REVERT_UNAVAILABLE}: {UNREADABLE_RECORD}: {error}"))
-}
-
-pub(crate) fn holder_of(session_id: CaudraId) -> Option<RecordHolder> {
-    RecordHolder::new(session_id.to_string())
-        .inspect_err(|error| warn!(%session_id, %error, "session id is not a record holder"))
-        .ok()
-}
-
-/// Whether this is the first time this process records for `holder`.
-fn claim(holder: &RecordHolder) -> bool {
-    RECORDING_HOLDERS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(holder.clone())
-}
-
-/// Builds what `session` records through, and keeps its record coverage
-/// true to it. A local session's records live in its directory's store; a
-/// remote one's on the host, bound per call.
-pub(crate) fn session_changes(
-    session: &mut AppSession,
-    workspace: Option<&WorkspaceSession>,
-    factory: Option<&ChangeServiceFactory>,
-    config: &SnapshotsConfig,
-) -> SessionChanges {
-    let holder = holder_of(session.id);
-    let cwd = PathBuf::from(&session.cwd);
-    let local = holder
-        .as_ref()
-        .and(factory)
-        .filter(|_| workspace.is_none())
-        .and_then(|factory| factory(cwd.as_path()));
-    let (source, store, root) = match (&local, workspace) {
-        (Some(service), _) => (
-            Some(ChangeSource::Bound(Arc::clone(service))),
-            workspace_key(&cwd).ok(),
-            cwd,
-        ),
-        (None, Some(_)) => (
-            Some(ChangeSource::Remote),
-            session
-                .workspace_binding()
-                .map(StoredWorkspaceBinding::change_store_key),
-            PathBuf::from(UNREVEALED_ROOT),
-        ),
-        (None, None) => (None, None, cwd),
-    };
-    let recorder = holder
-        .clone()
-        .zip(source)
-        .and_then(|(holder, source)| ChangeRecorder::new(source, holder, root, config));
-    cover_records(session, recorder.as_ref().and(store));
-    SessionChanges {
-        recorder,
-        local,
-        first: holder.as_ref().is_some_and(claim),
-    }
-}
-
-pub(crate) fn service_for(
-    local: Option<&Arc<dyn WorkspaceChangeService>>,
-    workspace: Option<&WorkspaceSession>,
-) -> Option<Arc<dyn WorkspaceChangeService>> {
-    match workspace {
-        Some(workspace) => workspace.changes(),
-        None => local.cloned(),
-    }
-}
-
-/// Reconciles a session the moment its records can be reached. A session
-/// with nothing to reconcile is skipped, so a fresh one never opens a store.
-pub(crate) fn reconcile_session(
-    session: &mut AppSession,
-    service: Option<Arc<dyn WorkspaceChangeService>>,
-    abandon: bool,
-    config: &SnapshotsConfig,
-) -> Reconciled {
-    let files_pending = session
-        .meta
-        .pending_revert
-        .as_ref()
-        .is_some_and(|pending| pending.file_status.is_some());
-    if !files_pending && (!config.enabled || session.messages().is_empty()) {
-        return Reconciled::default();
-    }
-    let (Some(service), Some(holder)) = (service, holder_of(session.id)) else {
-        return Reconciled::default();
-    };
-    smol::block_on(reconcile_pending_revert(
-        session,
-        service.as_ref(),
-        &holder,
-        abandon,
-    ))
-}
-
-/// Settles what a stopped process left behind: records it never finished
-/// become gaps, and the session's pending revert is brought in line with the
-/// store's, which is the truth for the files. Service errors are logged and
-/// never fail the load.
-pub(crate) async fn reconcile_pending_revert(
-    session: &mut AppSession,
-    service: &dyn WorkspaceChangeService,
-    holder: &RecordHolder,
-    abandon: bool,
-) -> Reconciled {
-    let mut reconciled = Reconciled {
-        changed: abandon && gaps_from_open_records(session, service, holder).await,
-        notices: Vec::new(),
-    };
-    let head = crate::session_history_head(session);
-    let mut pending = session.meta.pending_revert.clone();
-    if let Some(stale) = pending.take_if(|pending| {
-        pending
-            .file_status
-            .as_ref()
-            .is_some_and(|status| parse_status(status).is_none())
-    }) {
-        pending = without_files(stale, head);
-        reconciled.notices.push(LEGACY_RESTORE_CLEARED);
-    }
-    match service.status(holder).await {
-        Ok(status) => {
-            let file_status = serde_json::to_value(&status).ok();
-            pending = match pending {
-                None if !status.pending.is_empty() => {
-                    reconciled.notices.push(REVERT_ADOPTED);
-                    Some(PendingConversationRevert {
-                        original_head: head,
-                        target_head: head,
-                        file_status,
-                    })
-                }
-                Some(mut pending) if !status.pending.is_empty() => {
-                    pending.file_status = file_status;
-                    Some(pending)
-                }
-                Some(pending) if pending.file_status.is_some() => without_files(pending, head),
-                unchanged => unchanged,
-            };
-        }
-        Err(error) => warn!(%error, holder = holder.as_str(), "change records unavailable at load"),
-    }
-    if pending != session.meta.pending_revert {
-        session.set_conversation_state(head, pending);
-        reconciled.changed = true;
-    }
-    reconciled
-}
-
-async fn gaps_from_open_records(
-    session: &mut AppSession,
-    service: &dyn WorkspaceChangeService,
-    holder: &RecordHolder,
-) -> bool {
-    let open = match service.open_records(holder).await {
-        Ok(open) => open,
-        Err(error) => {
-            warn!(%error, "open change records unavailable at load");
-            return false;
-        }
-    };
-    if open.is_empty() {
-        return false;
-    }
-    for record in open {
-        match serde_json::from_value::<RecordClient>(record.client) {
-            Ok(client) => session.meta.push_unrecorded(UnrecordedCall {
-                at: client.at,
-                call_id: client.call_id,
-                reason: INTERRUPTED_RECORD.to_owned(),
-            }),
-            Err(error) => warn!(%error, "{UNREADABLE_RECORD}"),
-        }
-    }
-    if let Err(error) = service.abandon_open_records(holder).await {
-        warn!(%error, "failed to abandon open change records");
-    }
-    true
-}
-
-/// `pending` once the store holds no revert for it. A revert that only moved
-/// files has nothing left to undo.
-fn without_files(
-    mut pending: PendingConversationRevert,
-    head: Option<CaudraId>,
-) -> Option<PendingConversationRevert> {
-    pending.file_status = None;
-    (pending.original_head != head).then_some(pending)
-}
-
-fn parse_status(value: &Value) -> Option<RevertStatus> {
-    serde_json::from_value(value.clone()).ok()
-}
-
-/// Whether the session's copy of the store's status holds a pending revert.
-pub(super) fn files_pending(pending: &PendingConversationRevert) -> bool {
-    pending
-        .file_status
-        .as_ref()
-        .and_then(parse_status)
-        .is_some_and(|status| !status.pending.is_empty())
-}
-
-fn is_unsettled(pending: &PendingRevert) -> bool {
-    pending.state != RevertState::Completed || pending.reconciliation_required
-}
-
-fn revert_preview(prepared: &PreparedChangeOperation) -> Option<&RevertPreview> {
-    match &prepared.preview {
-        ChangeOperationPreview::Revert(preview) => Some(preview),
-        ChangeOperationPreview::Cleanup(_) => None,
-    }
-}
-
-fn settled(
-    state: &OperationState<ChangeOperationResult>,
-    revert_id: &RevertId,
-    direction: RevertDirection,
-) -> Settled {
-    let unsettled_if = |side_effects_possible: bool, reason: &str| {
-        if side_effects_possible {
-            Settled::Unsettled(reason.to_owned())
-        } else {
-            Settled::Unchanged(reason.to_owned())
-        }
-    };
-    match state {
-        OperationState::Completed {
-            result: ChangeOperationResult::Revert(status),
-            ..
-        } => match status
-            .pending
-            .iter()
-            .find(|pending| &pending.revert_id == revert_id)
-        {
-            Some(pending) if !is_unsettled(pending) => Settled::Done,
-            Some(pending) => Settled::Unsettled(describe(pending)),
-            None if direction == RevertDirection::Unrevert => Settled::Done,
-            None => Settled::Unsettled(UNCONFIRMED.to_owned()),
-        },
-        OperationState::Completed { .. } => Settled::Unchanged(NOT_A_REVERT.to_owned()),
-        OperationState::Prepared | OperationState::Running => {
-            Settled::Unsettled(STILL_RUNNING.to_owned())
-        }
-        OperationState::Failed {
-            error,
-            side_effects_possible,
-        } => unsettled_if(*side_effects_possible, &error.message),
-        OperationState::Cancelled {
-            side_effects_possible,
-        }
-        | OperationState::Indeterminate {
-            side_effects_possible,
-        } => unsettled_if(*side_effects_possible, INTERRUPTED),
-        OperationState::NeverSeen | OperationState::Forgotten => {
-            Settled::Unchanged(PREPARED_EXPIRED.to_owned())
-        }
-    }
-}
-
-fn describe(pending: &PendingRevert) -> String {
-    let state = match pending.state {
-        RevertState::Publishing => STILL_RUNNING,
-        RevertState::Completed => UNCONFIRMED,
-        RevertState::Partial => PARTIAL,
-        RevertState::Indeterminate => INDETERMINATE,
-    };
-    match &pending.stopped_at {
-        Some(path) => format!("{state}, stopped at {path}"),
-        None => state.to_owned(),
-    }
-}
-
-/// Every conflict as "kind path", the long tail counted.
-pub(crate) fn list_conflicts(conflicts: &[RevertConflict]) -> String {
-    let mut listed: Vec<String> = conflicts
-        .iter()
-        .take(LISTED_CONFLICTS)
-        .map(|conflict| {
-            let kind = match conflict.kind {
-                RevertConflictKind::ChangedSince => "changed",
-                RevertConflictKind::Interleaved => "interleaved",
-                RevertConflictKind::Unrecorded => "unrecorded",
-            };
-            format!("{kind} {}", conflict.path)
-        })
-        .collect();
-    if let Some(more) = conflicts
-        .len()
-        .checked_sub(LISTED_CONFLICTS)
-        .filter(|more| *more > 0)
-    {
-        listed.push(format!("+{more} more"));
-    }
-    listed.join(", ")
-}
-
-fn describe_preview(preview: &RevertPreview, gaps: &Gaps) -> String {
-    let counts = &preview.counts;
-    let gaps = match (gaps.count, gaps.at_least) {
-        (0, _) => String::new(),
-        (count, true) => {
-            format!("; at least {count} calls after it ran unrecorded and keep their changes")
-        }
-        (count, false) => {
-            format!("; {count} calls after it ran unrecorded and keep their changes")
-        }
-    };
-    format!(
-        "File revert: {} created, {} replaced, {} deleted{gaps}. {REPEAT_TO_CONFIRM}",
-        counts.create, counts.replace, counts.delete
-    )
-}
-
-fn release(service: &dyn WorkspaceChangeService, prepared: &PreparedChangeOperation) {
-    if let Err(error) = smol::block_on(service.release_prepared(prepared)) {
-        warn!(%error, "failed to release a prepared file revert");
-    }
-}
-
 impl App {
     /// The change records of the session's workspace, when it keeps any.
     pub(super) fn change_service(&self) -> Option<Arc<dyn WorkspaceChangeService>> {
-        service_for(self.local_changes.as_ref(), self.workspace_session.as_ref())
+        self.changes.service(self.workspace_session.as_ref())
     }
 
     /// Points recording at the current session and its workspace: load, a
@@ -590,25 +42,28 @@ impl App {
     /// Answers whether this process records for the session for the first
     /// time.
     pub(crate) fn bind_change_recorder(&mut self) -> bool {
-        let changes = session_changes(
+        self.changes = SessionChanges::open(
             self.state.session_mut(),
             self.workspace_session.as_ref(),
-            self.change_factory.as_ref(),
+            &self.change_stores,
             &self.snapshots_config,
         );
-        self.local_changes = changes.local;
-        self.change_recorder.store(changes.recorder.map(Arc::new));
+        self.change_recorder
+            .store(self.changes.recorder.clone().map(Arc::new));
         self.record_index = None;
         self.record_index_refresh = None;
-        changes.first
+        self.changes.first
     }
 
     /// Reconciles the loaded session with its records and saves what moved,
     /// including record coverage its binding changed when `covered_anew`.
     pub(crate) fn reconcile_loaded_session(&mut self, abandon: bool, covered_anew: bool) {
-        let service = self.change_service();
-        let config = self.snapshots_config;
-        let reconciled = reconcile_session(self.state.session_mut(), service, abandon, &config);
+        let reconciled = smol::block_on(self.changes.reconcile(
+            self.state.session_mut(),
+            self.workspace_session.as_ref(),
+            abandon,
+            &self.snapshots_config,
+        ));
         if (reconciled.changed || covered_anew)
             && let Err(error) = self.save_session_barrier()
         {
@@ -714,170 +169,34 @@ impl App {
             .map(str::to_owned)
     }
 
-    /// The file half of a revert at `target`. The first call previews it and
-    /// keeps it prepared; the same action again runs it.
+    /// The file half of a revert at `target`, its outcome flashed. The first
+    /// call previews it and keeps it prepared; the same action again runs it.
     pub(super) fn revert_files(
         &mut self,
         conversation_source: Option<CaudraId>,
         target: &RevertTarget,
         mode: RestoreMode,
     ) -> FileRevert {
-        if let Some(confirmation) = self.revert_confirmation.take() {
-            if confirmation.conversation_source == conversation_source
-                && confirmation.target_head == target.head
-                && confirmation.mode == mode
-            {
-                return self.run_file_revert(confirmation);
-            }
-            release(confirmation.service.as_ref(), &confirmation.prepared);
-        }
-        if !self.snapshots_config.enabled {
-            return FileRevert::Blocked(RECORDING_OFF.to_owned());
-        }
-        let (Some(service), Some(holder)) =
-            (self.change_service(), holder_of(self.state.session.id))
-        else {
-            return FileRevert::Blocked(NO_CHANGE_RECORDS.to_owned());
-        };
-        let selection = match boundary_item(self.state.session.messages(), target) {
-            Ok(boundary) => smol::block_on(self.select_fresh(service.as_ref(), &holder, boundary)),
-            Err(reason) => Err(reason.to_owned()),
-        };
-        let selection = match selection {
-            Ok(selection) => selection,
-            Err(reason) => return FileRevert::Blocked(reason),
-        };
-        let prepared = match smol::block_on(service.prepare_revert(&holder, &selection.seqs)) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.status_bar.flash(format!("{REVERT_FAILED}: {error}"));
-                return FileRevert::Held;
-            }
-        };
-        let Some(preview) = revert_preview(&prepared) else {
-            release(service.as_ref(), &prepared);
-            self.status_bar
-                .flash(format!("{REVERT_FAILED}: {NOT_A_REVERT}"));
-            return FileRevert::Held;
-        };
-        if !preview.conflicts.is_empty() {
-            let conflicts = list_conflicts(&preview.conflicts);
-            release(service.as_ref(), &prepared);
-            self.status_bar
-                .flash(format!("{REVERT_CONFLICTS}: {conflicts}"));
-            return FileRevert::Held;
-        }
-        self.status_bar
-            .flash(describe_preview(preview, &selection.gaps));
-        self.revert_confirmation = Some(RevertConfirmation {
+        let reverted = smol::block_on(self.changes.revert(
+            self.state.session_mut(),
+            self.workspace_session.as_ref(),
             conversation_source,
-            target_head: target.head,
+            target,
             mode,
-            service,
-            prepared,
-        });
-        FileRevert::Held
-    }
-
-    /// Reads the records afresh, since the menu's copy is only a hint, and
-    /// refuses while anything of this session is still moving files.
-    async fn select_fresh(
-        &self,
-        service: &dyn WorkspaceChangeService,
-        holder: &RecordHolder,
-        boundary: Option<&HistoryItem>,
-    ) -> Result<Selection, String> {
-        let unavailable = |error| format!("{FILE_REVERT_UNAVAILABLE}: {error}");
-        if !service
-            .open_records(holder)
-            .await
-            .map_err(unavailable)?
-            .is_empty()
-        {
-            return Err(OPEN_RECORDS.to_owned());
-        }
-        let status = service.status(holder).await.map_err(unavailable)?;
-        if status.pending.iter().any(is_unsettled) {
-            return Err(UNSETTLED_REVERT.to_owned());
-        }
-        let index = fetch_index(service, holder).await?;
-        select(&index, boundary, &self.state.session.meta).map_err(str::to_owned)
-    }
-
-    fn run_file_revert(&mut self, confirmation: RevertConfirmation) -> FileRevert {
-        let RevertConfirmation {
-            conversation_source,
-            target_head,
-            mode,
-            service,
-            prepared,
-        } = confirmation;
-        let Some(holder) = holder_of(self.state.session.id) else {
-            release(service.as_ref(), &prepared);
-            return FileRevert::Blocked(NO_CHANGE_RECORDS.to_owned());
-        };
-        let Some(revert_id) = revert_preview(&prepared).map(|preview| preview.revert_id.clone())
-        else {
-            release(service.as_ref(), &prepared);
-            return FileRevert::Blocked(NOT_A_REVERT.to_owned());
-        };
-        let settled = match smol::block_on(service.execute(&prepared)) {
-            Ok(status) => settled(&status.state, &revert_id, RevertDirection::Revert),
-            Err(error) => Settled::Unchanged(error.to_string()),
-        };
-        let previous = self.state.session.meta.pending_revert.clone();
-        let original_head = previous
-            .as_ref()
-            .map_or(conversation_source, |pending| pending.original_head);
-        match settled {
-            Settled::Unchanged(reason) => {
-                self.status_bar.flash(format!("{REVERT_FAILED}: {reason}"));
-                FileRevert::Held
+            &self.snapshots_config,
+        ));
+        match &reverted {
+            FileRevert::Previewed(text) | FileRevert::Refused(text) => {
+                self.status_bar.flash(text.clone());
             }
-            Settled::Done => {
-                let pending = PendingConversationRevert {
-                    original_head,
-                    target_head,
-                    file_status: self.fresh_file_status(service.as_ref(), &holder),
-                };
-                let head = if mode.restores_conversation() {
-                    target_head
-                } else {
-                    conversation_source
-                };
-                self.state
-                    .session_mut()
-                    .set_conversation_state(head, Some(pending));
+            FileRevert::Unsettled(text) => {
                 self.save_reverted_state();
-                FileRevert::Reverted
+                self.status_bar.flash(text.clone());
             }
-            Settled::Unsettled(state) => {
-                let pending = PendingConversationRevert {
-                    original_head,
-                    target_head: conversation_source,
-                    file_status: self.fresh_file_status(service.as_ref(), &holder),
-                };
-                self.state
-                    .session_mut()
-                    .set_conversation_state(conversation_source, Some(pending));
-                self.save_reverted_state();
-                self.status_bar.flash(format!(
-                    "File revert is {state}; Unrevert puts back what it changed"
-                ));
-                FileRevert::Held
-            }
+            FileRevert::Reverted => self.save_reverted_state(),
+            FileRevert::Blocked(_) => {}
         }
-    }
-
-    fn fresh_file_status(
-        &self,
-        service: &dyn WorkspaceChangeService,
-        holder: &RecordHolder,
-    ) -> Option<Value> {
-        smol::block_on(service.status(holder))
-            .inspect_err(|error| warn!(%error, "file revert status unavailable"))
-            .ok()
-            .and_then(|status| serde_json::to_value(status).ok())
+        reverted
     }
 
     fn save_reverted_state(&mut self) {
@@ -892,67 +211,18 @@ impl App {
     /// Puts back the files the session's pending reverts changed. Answers
     /// whether the conversation may follow.
     pub(super) fn unrevert_files(&mut self) -> bool {
-        let (Some(service), Some(holder)) =
-            (self.change_service(), holder_of(self.state.session.id))
-        else {
-            self.status_bar.flash(NO_CHANGE_RECORDS.to_owned());
-            return false;
-        };
-        let pending = match smol::block_on(service.status(&holder)) {
-            Ok(status) => !status.pending.is_empty(),
-            Err(error) => {
-                self.status_bar.flash(format!("{UNREVERT_FAILED}: {error}"));
-                return false;
-            }
-        };
-        if !pending {
-            return true;
-        }
-        let prepared = match smol::block_on(service.prepare_unrevert(&holder)) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.status_bar.flash(format!("{UNREVERT_FAILED}: {error}"));
-                return false;
-            }
-        };
-        let Some(preview) = revert_preview(&prepared) else {
-            release(service.as_ref(), &prepared);
-            self.status_bar
-                .flash(format!("{UNREVERT_FAILED}: {NOT_A_REVERT}"));
-            return false;
-        };
-        if !preview.conflicts.is_empty() {
-            let conflicts = list_conflicts(&preview.conflicts);
-            release(service.as_ref(), &prepared);
-            self.status_bar
-                .flash(format!("{UNREVERT_CONFLICTS}: {conflicts}"));
-            return false;
-        }
-        let revert_id = preview.revert_id.clone();
-        let settled = match smol::block_on(service.execute(&prepared)) {
-            Ok(status) => settled(&status.state, &revert_id, RevertDirection::Unrevert),
-            Err(error) => Settled::Unchanged(error.to_string()),
-        };
-        match settled {
-            Settled::Done => true,
-            Settled::Unchanged(reason) => {
-                self.status_bar
-                    .flash(format!("{UNREVERT_FAILED}: {reason}"));
+        match smol::block_on(
+            self.changes
+                .unrevert(self.state.session_mut(), self.workspace_session.as_ref()),
+        ) {
+            FileUnrevert::Done => true,
+            FileUnrevert::Refused(reason) => {
+                self.status_bar.flash(reason);
                 false
             }
-            Settled::Unsettled(state) => {
-                let file_status = self.fresh_file_status(service.as_ref(), &holder);
-                if let Some(mut pending) = self.state.session.meta.pending_revert.clone() {
-                    pending.file_status = file_status;
-                    let head = crate::session_history_head(&self.state.session);
-                    self.state
-                        .session_mut()
-                        .set_conversation_state(head, Some(pending));
-                    self.save_reverted_state();
-                }
-                self.status_bar.flash(format!(
-                    "File unrevert is {state}; the conversation was not changed"
-                ));
+            FileUnrevert::Unsettled(reason) => {
+                self.save_reverted_state();
+                self.status_bar.flash(reason);
                 false
             }
         }
@@ -961,40 +231,26 @@ impl App {
     /// New work keeps the reverted files as they are, so the store may
     /// forget what the reverts undid.
     pub(super) fn acknowledge_reverts(&mut self) -> Result<(), String> {
-        let (Some(service), Some(holder)) =
-            (self.change_service(), holder_of(self.state.session.id))
-        else {
-            warn!("no change records to settle reverted files in");
-            return Ok(());
-        };
-        smol::block_on(service.acknowledge(&holder)).map_err(|error| error.to_string())?;
+        smol::block_on(
+            self.changes
+                .acknowledge(self.state.session.id, self.workspace_session.as_ref()),
+        )?;
         self.refresh_record_index();
         Ok(())
     }
 
-    /// Lets the fork revert the files its history changed: it holds every
-    /// record this session holds. Without records the fork simply has no
-    /// file history.
+    /// Lets the fork revert the files its history changed.
     pub(super) fn hold_records_for(&self, child: CaudraId) {
-        if !self.snapshots_config.enabled {
-            return;
-        }
-        let (Some(service), Some(parent), Some(child)) = (
-            self.change_service(),
-            holder_of(self.state.session.id),
-            holder_of(child),
-        ) else {
-            return;
-        };
-        if let Err(error) = smol::block_on(service.hold(&parent, &child)) {
-            warn!(%error, "fork inherits no file history");
-        }
+        smol::block_on(self.changes.hold_records_for(
+            self.state.session.id,
+            child,
+            self.workspace_session.as_ref(),
+            &self.snapshots_config,
+        ));
     }
 
     pub(super) fn release_revert_confirmation(&mut self) {
-        if let Some(confirmation) = self.revert_confirmation.take() {
-            release(confirmation.service.as_ref(), &confirmation.prepared);
-        }
+        smol::block_on(self.changes.release_preview());
     }
 }
 
@@ -1022,7 +278,33 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use caudra_agent::agent::change_recording::RecordClient;
+    use caudra_agent::session::changes::{
+        ChangeServiceFactory, ChangeStores, Gaps, INTERRUPTED_RECORD, LEGACY_RESTORE_CLEARED,
+        LISTED_CONFLICTS, NO_RECORDED_CHANGES, PARTIAL, RECORDS_EVICTED, RECORDS_UNREACHABLE,
+        REPEAT_TO_CONFIRM, REVERT_ADOPTED, REVERT_CONFLICTS, Reconciled, RecordMark,
+        UNKNOWN_BOUNDARY, UNREVERT_CONFLICTS, files_pending, list_conflicts,
+        reconcile_pending_revert, revert_preview,
+    };
+    use caudra_config::SnapshotsConfig;
+    use caudra_providers::HistoryItem;
+    use caudra_storage::projects::workspace_key;
+    use caudra_storage::sessions::{
+        MAX_UNRECORDED_CALLS, PendingConversationRevert, SessionMeta, UnrecordedCall,
+    };
+    use caudra_storage::workspace_binding::StoredWorkspaceBinding;
+    use caudra_workspace::{
+        ChangeOperationPreview, ChangeOperationResult, OperationState, PendingRevert,
+        PreparedChangeOperation, RecordHolder, RecordState, RevertConflict, RevertConflictKind,
+        RevertDirection, RevertId, RevertPreview, RevertState, RevertStatus, UNREVEALED_ROOT,
+        WorkspaceSession,
+    };
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::AppSession;
     use crate::app::tests::{remote_workspace_session, test_app};
     use crate::components::Action;
     use crate::components::message_actions::MessageActionKind;
@@ -1668,7 +950,7 @@ mod tests {
         let session = app.state.session_mut();
         session.replace_messages(turns.items.clone());
         session.meta.record_coverage = everything();
-        app.local_changes = Some(Arc::clone(&changes) as Arc<dyn WorkspaceChangeService>);
+        app.changes.local = Some(Arc::clone(&changes) as Arc<dyn WorkspaceChangeService>);
         (app, changes)
     }
 
@@ -2089,10 +1371,10 @@ mod tests {
         let mut session = session_in(dir.path(), true);
         session.meta.record_coverage = everything();
 
-        let built = session_changes(
+        let built = SessionChanges::open(
             &mut session,
             None,
-            Some(&factory(&Arc::default())),
+            &ChangeStores::new(Some(factory(&Arc::default()))),
             &recording(enabled),
         );
 
@@ -2121,10 +1403,10 @@ mod tests {
             session.set_conversation_state(Some(first), None);
         }
 
-        session_changes(
+        SessionChanges::open(
             &mut session,
             None,
-            Some(&factory(&Arc::default())),
+            &ChangeStores::new(Some(factory(&Arc::default()))),
             &recording(true),
         );
 
@@ -2162,10 +1444,10 @@ mod tests {
         session.replace_messages(items);
         session.set_conversation_state(Some(turns.first_prompt), None);
 
-        session_changes(
+        SessionChanges::open(
             &mut session,
             None,
-            Some(&factory(&Arc::default())),
+            &ChangeStores::new(Some(factory(&Arc::default()))),
             &recording(true),
         );
 
@@ -2180,7 +1462,7 @@ mod tests {
     fn a_local_cd_is_covered_from_the_newest_item() {
         let turns = two_turns();
         let (mut app, changes) = scripted_app(&turns);
-        app.change_factory = Some(factory(&changes));
+        app.change_stores = ChangeStores::new(Some(factory(&changes)));
         let here = PathBuf::from(&app.state.session.cwd);
         app.state.session_mut().meta.record_coverage = Some(RecordCoverage {
             store: workspace_key(&here).unwrap(),
@@ -2199,7 +1481,7 @@ mod tests {
     #[test]
     fn a_load_saves_the_coverage_it_stamps() {
         let mut app = test_app();
-        app.change_factory = Some(factory(&Arc::default()));
+        app.change_stores = ChangeStores::new(Some(factory(&Arc::default())));
         let cwd = PathBuf::from(&app.state.session.cwd);
         let mut stored = session_in(&cwd, true);
         stored.save(&app.storage).unwrap();
@@ -2242,7 +1524,12 @@ mod tests {
         )
         .unwrap();
 
-        session_changes(&mut session, Some(&workspace), None, &recording(true));
+        SessionChanges::open(
+            &mut session,
+            Some(&workspace),
+            &ChangeStores::default(),
+            &recording(true),
+        );
 
         assert_eq!(session.meta.record_coverage, coverage);
     }
@@ -2251,10 +1538,10 @@ mod tests {
     fn a_remote_session_records_on_its_host() {
         let mut session = AppSession::new(MODEL, "");
 
-        let built = session_changes(
+        let built = SessionChanges::open(
             &mut session,
             Some(&remote_workspace_session()),
-            None,
+            &ChangeStores::default(),
             &SnapshotsConfig::default(),
         );
 
@@ -2269,8 +1556,11 @@ mod tests {
     fn only_the_first_binding_of_a_session_abandons_its_open_records() {
         let mut session = AppSession::new(MODEL, "");
 
-        let first = [(); 2]
-            .map(|()| session_changes(&mut session, None, None, &SnapshotsConfig::default()).first);
+        let stores = ChangeStores::default();
+
+        let first = [(); 2].map(|()| {
+            SessionChanges::open(&mut session, None, &stores, &SnapshotsConfig::default()).first
+        });
 
         assert_eq!(first, [true, false]);
     }
@@ -2292,7 +1582,7 @@ mod tests {
             let service = WorkcellHost::new(&workspace)
                 .unwrap()
                 .change_service(&workspace, &StateDir::from_path(state.path().to_path_buf()));
-            app.local_changes = Some(Arc::clone(&service));
+            app.changes.local = Some(Arc::clone(&service));
             app.state.session_mut().meta.record_coverage = everything();
             let holder = holder_of(app.state.session.id).unwrap();
             Self {

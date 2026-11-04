@@ -54,6 +54,7 @@ use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{AgentConfig, PermissionsConfig};
 use caudra_config::decisions::DecisionsConfig;
@@ -121,6 +122,8 @@ pub struct AcpRuntime {
     pub decisions_config: DecisionsConfig,
     pub seed_permission_mode: Option<PermissionMode>,
     pub snapshots: SnapshotsConfig,
+    /// Where a session spawned here records its file changes.
+    pub change_stores: ChangeStores,
     pub prompt_slots: Arc<ResolvedSlots>,
     /// Built from this session's own config, so one project's `builtin_skills.pstack` never
     /// reaches another session's profiles.

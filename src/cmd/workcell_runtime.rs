@@ -4,6 +4,7 @@ use std::path::Path;
 use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner as script_runner;
 use caudra_agent::mcp::config::{http_endpoints, load_global_config};
+use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::tools::{RegistryError, ToolRegistry};
 use caudra_agent::workspace_transfer::RemoteRootIdentity;
 use caudra_config::sandbox::{Revision, SandboxName, SandboxProfile, persistence::SandboxStore};
@@ -401,6 +402,25 @@ impl WorkcellRuntime {
 
     pub fn is_remote(&self) -> bool {
         matches!(self.backend, WorkcellBackend::Remote(_))
+    }
+
+    /// What sessions on this runtime record their file changes in, sharing
+    /// the holders `stores` claimed. A remote runtime keeps no local store.
+    pub fn change_stores(
+        self: &Arc<Self>,
+        storage: &StateDir,
+        stores: &ChangeStores,
+    ) -> ChangeStores {
+        stores.bound(self.local_host().is_some().then(|| {
+            let runtime = Arc::clone(self);
+            let state = storage.clone();
+            let factory: ChangeServiceFactory = Arc::new(move |cwd: &Path| {
+                runtime
+                    .local_host()
+                    .map(|host| host.change_service(cwd, &state))
+            });
+            factory
+        }))
     }
 
     pub fn local_host(&self) -> Option<&WorkcellHost> {

@@ -20,6 +20,7 @@ use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::tools::native::skill;
 use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::worktree::Backend;
@@ -42,9 +43,9 @@ use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateClass, StateDir, hold_instance};
 use caudra_terminal_host::reporter::Reporter;
 use caudra_ui::{
-    AppSession, ChangeServiceFactory, ExitSummary, PatternDiscoveryMode, PatternDiscoveryOutcome,
-    PatternDiscoveryReport, PatternSuggestionLoader, PermissionAuthorityBinding, RunOutcome,
-    SessionRelocationHandoff, SessionTab,
+    AppSession, ExitSummary, PatternDiscoveryMode, PatternDiscoveryOutcome, PatternDiscoveryReport,
+    PatternSuggestionLoader, PermissionAuthorityBinding, RunOutcome, SessionRelocationHandoff,
+    SessionTab,
 };
 use caudra_workcell::editor_adapter::{
     PermissionEditorContext, PermissionEditorRuntime, permission_authority_provider,
@@ -1639,6 +1640,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             decisions_config: stack.config.decisions,
             seed_permission_mode: Some(seed_permission_mode),
             snapshots: stack.config.storage.snapshots,
+            change_stores: workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
             prompt_slots,
             prompt_profiles: stack.prompt_profiles,
@@ -1696,6 +1698,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             stack.config.decisions,
             Some(seed_permission_mode),
             stack.config.storage.snapshots,
+            workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
             stack.plugin_host.event_handle(),
             fast,
@@ -1917,17 +1920,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 })
             })
         };
-        let change_factory: Option<ChangeServiceFactory> =
-            workcell_runtime.local_host().is_some().then(|| {
-                let runtime = Arc::clone(&workcell_runtime);
-                let state = storage.clone();
-                let factory: ChangeServiceFactory = Arc::new(move |cwd: &Path| {
-                    runtime
-                        .local_host()
-                        .map(|host| host.change_service(cwd, &state))
-                });
-                factory
-            });
+        let change_stores = workcell_runtime.change_stores(&storage, &ChangeStores::default());
         let host_workspaces = terminal_host.as_ref().and_then(|host| host.workspaces());
         let worktrees = Backend::select(&stack.config.worktrees, host_workspaces.clone());
         let (linked_process, linked_tabs) = linked::start(
@@ -1964,7 +1957,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 ui_config: stack.config.ui.clone(),
                 snapshots: stack.config.storage.snapshots,
                 models: stack.config.models.clone(),
-                change_factory,
+                change_stores,
                 allow_workspace_recovery: committed_relocation.is_none(),
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_files: stack.config.storage.max_log_files,

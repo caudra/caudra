@@ -1180,6 +1180,7 @@ fn interactive_params(
         permissions_config: runtime.permissions_config.clone(),
         decisions_config: runtime.decisions_config.clone(),
         snapshots: runtime.snapshots,
+        change_stores: runtime.change_stores.clone(),
         timeouts: params.timeouts,
         prompt_slots: runtime.prompt_slots.clone(),
         thinking: start.thinking,

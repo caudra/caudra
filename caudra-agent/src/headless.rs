@@ -62,8 +62,7 @@ use caudra_workflow::{
 };
 use caudra_workspace::{
     CommandText, DirectoryNavigation, ExecRequest, LocalDocumentRef, OperationProgressKind,
-    OperationState, OperationStatus, RecordHolder, UNREVEALED_ROOT, WorkspaceError,
-    WorkspaceSession,
+    OperationState, OperationStatus, WorkspaceError, WorkspaceSession,
 };
 use event_listener::Event;
 use flume::{Receiver, SendError, TrySendError};
@@ -73,7 +72,6 @@ use smol::Timer;
 use tracing::{debug, error, info, warn};
 
 use crate::agent::aside::AsideSource;
-use crate::agent::change_recording::{ChangeRecorder, ChangeSource, cover_records};
 use crate::agent::task_runner::{
     HostExtras, ModeResolver, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
 };
@@ -108,14 +106,17 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemP
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
 };
+use crate::session::changes::{
+    ChangeStores, FileRevert, FileUnrevert, SessionChanges, files_pending, resolve_revert_target,
+};
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, GoalRequest,
-    LearnerControl, LiveControl, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
-    SessionControl, SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
-    WorkflowFuture, WorkspaceRebindTarget,
+    LearnerControl, LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl,
+    SessionCommand, SessionControl, SessionModel, SessionRequest, TaskControl, TaskFuture,
+    TaskGuideReceipt, TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl,
+    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
@@ -871,29 +872,35 @@ impl SessionStore {
             .ok_or(RewindError::NoPrompt)?;
         let before = before_prompt(history.active_items(), message)
             .ok_or(RewindError::UnknownPrompt(message))?;
-        let rewound =
-            History::restored(active_history_items(self.session.messages(), before.head)?)?;
+        let kept_revert = self.session.meta.pending_revert.as_ref();
+        let pending = PendingConversationRevert {
+            original_head: kept_revert.map_or(history.item_head(), |pending| pending.original_head),
+            target_head: before.head,
+            file_status: kept_revert.and_then(|pending| pending.file_status.clone()),
+        };
+        let rewound = self.restore_to(before.head, Some(pending)).await?;
+        Ok((before, rewound))
+    }
+
+    /// Puts the conversation at `head`, with `pending` as its revert, and
+    /// returns the history that starts again from there once that is saved.
+    /// A failed save leaves the session as it was.
+    async fn restore_to(
+        &mut self,
+        head: Option<CaudraId>,
+        pending: Option<PendingConversationRevert>,
+    ) -> Result<History, RewindError> {
+        let restored = History::restored(active_history_items(self.session.messages(), head)?)?;
         let kept_head = self.session.meta.history_head;
         let kept_revert = self.session.meta.pending_revert.clone();
-        let pending = PendingConversationRevert {
-            original_head: kept_revert
-                .as_ref()
-                .map_or(history.item_head(), |pending| pending.original_head),
-            target_head: before.head,
-            file_status: kept_revert
-                .as_ref()
-                .and_then(|pending| pending.file_status.clone()),
-        };
-        self.session
-            .set_conversation_state(before.head, Some(pending));
+        self.session.set_conversation_state(head, pending);
         if let Err(error) = self.barrier().acked().await {
             self.session.set_conversation_state(kept_head, kept_revert);
             return Err(error.into());
         }
-        let rewound = rewound
+        Ok(restored
             .with_todos(self.todos())
-            .with_rewrite_generation(self.session.meta.rewrite_generation);
-        Ok((before, rewound))
+            .with_rewrite_generation(self.session.meta.rewrite_generation))
     }
 
     /// Makes `history` the stored conversation, in `rewrite_generation`,
@@ -933,6 +940,135 @@ impl SessionStore {
             self.session.meta.system_prompt_profile = previous;
         }
         saved
+    }
+
+    fn history_head(&self) -> Option<CaudraId> {
+        resolve_history_head(
+            self.session.messages(),
+            self.session.meta.history_head,
+            self.session.meta.pending_revert.is_some(),
+        )
+    }
+
+    /// Saves what a file revert or unrevert left in the session. The files
+    /// moved whatever the save does, so a failure is only logged; the next
+    /// save carries the session again.
+    async fn save_file_state(&mut self) {
+        if let Err(error) = self.barrier().acked().await {
+            warn!(%error, "files were reverted, but saving the session failed");
+        }
+    }
+
+    /// Reverts the conversation, its files or both to `item_id`, as the TUI
+    /// does: a file revert previews first and runs when asked again, and a
+    /// conflict aborts both halves.
+    async fn revert(
+        &mut self,
+        changes: &mut SessionChanges,
+        files: FileScope<'_>,
+        item_id: CaudraId,
+        mode: RestoreMode,
+    ) -> Result<Reverted, RewindError> {
+        let source = self.history_head();
+        let target = match resolve_revert_target(self.session.messages(), source, item_id) {
+            Ok(target) => target,
+            Err(reason) => {
+                info!(%reason, "revert refused");
+                return Ok((RestoreOutcome::Refused, None));
+            }
+        };
+        let mut blocked = None;
+        if mode.restores_files() {
+            match changes
+                .revert(
+                    &mut self.session,
+                    files.workspace,
+                    source,
+                    &target,
+                    mode,
+                    files.config,
+                )
+                .await
+            {
+                FileRevert::Reverted => {
+                    self.save_file_state().await;
+                    if !mode.restores_conversation() {
+                        return Ok((RestoreOutcome::Applied, None));
+                    }
+                    let restored = History::restored(active_history_items(
+                        self.session.messages(),
+                        target.head,
+                    )?)?
+                    .with_todos(self.todos())
+                    .with_rewrite_generation(self.session.meta.rewrite_generation);
+                    return Ok((RestoreOutcome::Applied, Some(restored)));
+                }
+                FileRevert::Previewed(preview) => {
+                    info!(%preview, "file revert previewed");
+                    return Ok((RestoreOutcome::Preview, None));
+                }
+                FileRevert::Unsettled(reason) => {
+                    self.save_file_state().await;
+                    info!(%reason, "file revert did not finish");
+                    return Ok((RestoreOutcome::Refused, None));
+                }
+                FileRevert::Refused(reason) => {
+                    info!(%reason, "file revert refused");
+                    return Ok((RestoreOutcome::Refused, None));
+                }
+                FileRevert::Blocked(reason) if mode.restores_conversation() => {
+                    blocked = Some(reason);
+                }
+                FileRevert::Blocked(reason) => {
+                    info!(%reason, "file revert refused");
+                    return Ok((RestoreOutcome::Refused, None));
+                }
+            }
+        }
+        changes.release_preview().await;
+        let previous = self.session.meta.pending_revert.clone();
+        let pending = PendingConversationRevert {
+            original_head: previous
+                .as_ref()
+                .map_or(source, |pending| pending.original_head),
+            target_head: target.head,
+            file_status: previous.and_then(|pending| pending.file_status),
+        };
+        let restored = self.restore_to(target.head, Some(pending)).await?;
+        if let Some(reason) = blocked {
+            info!(%reason, "the conversation was reverted without its files");
+        }
+        Ok((RestoreOutcome::Applied, Some(restored)))
+    }
+
+    /// Undoes the session's pending revert: its files first, then the
+    /// conversation, which stays when the files cannot follow.
+    async fn unrevert(
+        &mut self,
+        changes: &mut SessionChanges,
+        files: FileScope<'_>,
+    ) -> Result<Reverted, RewindError> {
+        let Some(pending) = self.session.meta.pending_revert.clone() else {
+            return Ok((RestoreOutcome::Unchanged, None));
+        };
+        changes.release_preview().await;
+        active_history_items(self.session.messages(), pending.original_head)?;
+        if files_pending(&pending) {
+            match changes.unrevert(&mut self.session, files.workspace).await {
+                FileUnrevert::Done => {}
+                FileUnrevert::Refused(reason) => {
+                    info!(%reason, "file unrevert refused");
+                    return Ok((RestoreOutcome::Refused, None));
+                }
+                FileUnrevert::Unsettled(reason) => {
+                    self.save_file_state().await;
+                    info!(%reason, "file unrevert did not finish");
+                    return Ok((RestoreOutcome::Refused, None));
+                }
+            }
+        }
+        let restored = self.restore_to(pending.original_head, None).await?;
+        Ok((RestoreOutcome::Applied, Some(restored)))
     }
 
     /// A cancelled turn never delivers the `ToolDone` that resolves a running
@@ -991,6 +1127,9 @@ impl SessionStore {
                 title: Some(title), ..
             } => {
                 self.session.set_title_if_auto(title.clone());
+            }
+            AgentEvent::Unrecorded { gap, .. } => {
+                self.session.meta.push_unrecorded(gap.clone());
             }
             AgentEvent::ToolDone(done) => {
                 let local_plan_written = self
@@ -1139,6 +1278,7 @@ pub struct HeadlessParams {
     pub decisions_config: DecisionsConfig,
     pub seed_permission_mode: Option<PermissionMode>,
     pub snapshots: SnapshotsConfig,
+    pub change_stores: ChangeStores,
     pub timeouts: Timeouts,
     pub prompt: String,
     pub thinking: crate::ThinkingConfig,
@@ -1266,44 +1406,6 @@ fn remote_output_line_count(text: &str) -> usize {
         return 0;
     }
     text.bytes().filter(|byte| *byte == b'\n').count() + usize::from(!text.ends_with('\n'))
-}
-
-/// What a headless run records through. A remote run records on the host for
-/// its session; a local one records nothing, since no headless mode offers a
-/// file revert.
-fn remote_recorder(
-    remote: bool,
-    session_id: CaudraId,
-    config: &SnapshotsConfig,
-) -> Option<ChangeRecorder> {
-    if !remote {
-        return None;
-    }
-    let holder = RecordHolder::new(session_id.to_string())
-        .inspect_err(|error| warn!(%session_id, %error, "session id is not a record holder"))
-        .ok()?;
-    ChangeRecorder::new(
-        ChangeSource::Remote,
-        holder,
-        PathBuf::from(UNREVEALED_ROOT),
-        config,
-    )
-}
-
-/// [`remote_recorder`] for a stored session, whose record coverage follows
-/// where it records.
-fn session_recorder(
-    session: &mut StoredSession,
-    remote: bool,
-    config: &SnapshotsConfig,
-) -> Option<ChangeRecorder> {
-    let recorder = remote_recorder(remote, session.id, config);
-    let store = recorder
-        .as_ref()
-        .and(session.workspace_binding())
-        .map(StoredWorkspaceBinding::change_store_key);
-    cover_records(session, store);
-    recorder
 }
 
 pub fn direct_shell_command(prompt: &str) -> Option<&str> {
@@ -1754,11 +1856,13 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 });
                 return;
             }
-            let changes = remote_recorder(
-                params.workspace_session.is_some(),
-                session_id,
+            let changes = SessionChanges::open(
+                &mut store.session,
+                params.workspace_session.as_ref(),
+                &params.change_stores,
                 &params.snapshots,
-            );
+            )
+            .recorder;
             let peer_session = peer_host.as_ref().and_then(|host| {
                 match host.register_with_controls(
                     PeerDescriptor {
@@ -2045,6 +2149,8 @@ pub struct InteractiveParams {
     pub permissions_config: PermissionsConfig,
     pub decisions_config: DecisionsConfig,
     pub snapshots: SnapshotsConfig,
+    /// Where a local session records its file changes.
+    pub change_stores: ChangeStores,
     pub timeouts: Timeouts,
     pub prompt_slots: Arc<dyn PromptSlotSource>,
     pub thinking: crate::ThinkingConfig,
@@ -3366,10 +3472,33 @@ enum TransitionRequest {
         message: Option<CaudraId>,
         response: flume::Sender<Result<BeforePrompt, RewindError>>,
     },
+    Revert {
+        action: RevertAction,
+        response: flume::Sender<Result<RestoreOutcome, RewindError>>,
+    },
     Apply {
         transition: Transition,
         reply: ControlReply<TransitionReceipt>,
     },
+}
+
+/// What a revert or unrevert answers, with the conversation the session
+/// starts again from when it moved.
+type Reverted = (RestoreOutcome, Option<History>);
+
+enum RevertAction {
+    Revert {
+        item_id: CaudraId,
+        mode: RestoreMode,
+    },
+    Unrevert,
+}
+
+/// Where a session's file reverts run: its remote workspace, if it has one,
+/// under the session's recording settings.
+struct FileScope<'a> {
+    workspace: Option<&'a WorkspaceSession>,
+    config: &'a SnapshotsConfig,
 }
 
 type LiveModel = (Arc<dyn Provider>, Arc<Model>);
@@ -3693,9 +3822,25 @@ impl InteractiveHandle {
             SessionCommand::SetFast { fast, reply } => {
                 reply.send(self.select_fast(fast).map_err(ControlError::Failed));
             }
-            command @ (SessionCommand::Revert { .. }
-            | SessionCommand::Unrevert { .. }
-            | SessionCommand::Fork { .. }
+            SessionCommand::Revert {
+                item_id,
+                mode,
+                reply,
+            } => {
+                let future = self.restore(RevertAction::Revert { item_id, mode });
+                smol::spawn(async move {
+                    reply.send(future.await.map_err(ControlError::Rewind));
+                })
+                .detach();
+            }
+            SessionCommand::Unrevert { reply } => {
+                let future = self.restore(RevertAction::Unrevert);
+                smol::spawn(async move {
+                    reply.send(future.await.map_err(ControlError::Rewind));
+                })
+                .detach();
+            }
+            command @ (SessionCommand::Fork { .. }
             | SessionCommand::Aside(_)
             | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
         }
@@ -3707,8 +3852,6 @@ impl InteractiveHandle {
             | UnsupportedControl::GoalAdmission
             | UnsupportedControl::AsideThreads
             | UnsupportedControl::LocalWorkspace
-            | UnsupportedControl::Revert
-            | UnsupportedControl::Unrevert
             | UnsupportedControl::Fork
             | UnsupportedControl::Mcp => false,
             UnsupportedControl::Autopilot => self.autopilot.is_some(),
@@ -3725,6 +3868,8 @@ impl InteractiveHandle {
             | UnsupportedControl::Rewind
             | UnsupportedControl::ResetHistory
             | UnsupportedControl::SwitchProfile
+            | UnsupportedControl::Revert
+            | UnsupportedControl::Unrevert
             | UnsupportedControl::CancelRun
             | UnsupportedControl::RetryNow
             | UnsupportedControl::LiveSwitch
@@ -4367,6 +4512,26 @@ impl InteractiveHandle {
         }
     }
 
+    /// Reverts the session to an item, or undoes its pending revert, once no
+    /// run is going. Refused while prompts wait to run.
+    fn restore(
+        &self,
+        action: RevertAction,
+    ) -> impl Future<Output = Result<RestoreOutcome, RewindError>> + Send + 'static + use<> {
+        let transitions = self.transition_tx.clone();
+        async move {
+            let (response, received) = flume::bounded(1);
+            transitions
+                .send_async(TransitionRequest::Revert { action, response })
+                .await
+                .map_err(|_| RewindError::Ended)?;
+            received
+                .recv_async()
+                .await
+                .map_err(|_| RewindError::Ended)?
+        }
+    }
+
     pub async fn remote_control(&self, args: &str) -> Result<String, String> {
         let workspace = self
             .remote_workspace_session()
@@ -4399,7 +4564,7 @@ pub struct PreparedInteractive {
     model: Model,
     provider: Arc<dyn Provider>,
     store: SessionStore,
-    changes: Option<ChangeRecorder>,
+    changes: SessionChanges,
 }
 
 impl PreparedInteractive {
@@ -4541,11 +4706,23 @@ pub async fn prepare_interactive(
             InteractiveStartError(format!("Session changed before startup: {error}"))
         })?;
     store.set_system_prompt_profile(params.system_prompt_profile_name.as_deref());
-    let changes = session_recorder(
+    let changes = SessionChanges::open(
         &mut store.session,
-        params.workspace_session.is_some(),
+        params.workspace_session.as_ref(),
+        &params.change_stores,
         &params.snapshots,
     );
+    let reconciled = changes
+        .reconcile(
+            &mut store.session,
+            params.workspace_session.as_ref(),
+            changes.first,
+            &params.snapshots,
+        )
+        .await;
+    for notice in reconciled.notices {
+        warn!(%session_id, notice, "file revert reconciled at start");
+    }
     store
         .barrier()
         .acked()
@@ -4773,7 +4950,7 @@ async fn spawn_prepared_session(
         model,
         provider,
         mut store,
-        changes,
+        mut changes,
     } = prepared;
     let session_ref = params.session_id.clone();
     let session_id = session_ref.id();
@@ -5021,7 +5198,7 @@ async fn spawn_prepared_session(
         timeouts: params.timeouts,
         file_tracker: FileReadTracker::fresh(),
         path_locks: PathLocks::fresh(),
-        changes,
+        changes: changes.recorder.clone(),
         prompt_slots: Arc::new(params.prompt_slots.collect(&params.config).await),
         prompt_profiles: Arc::clone(&params.prompt_profiles),
         default_task_prompt_profile_name: Arc::clone(&active_prompt_profile_name),
@@ -6064,6 +6241,40 @@ async fn spawn_prepared_session(
                                 let _ = response.send(rewound);
                                 continue;
                             }
+                            TransitionRequest::Revert { action, response } => {
+                                let restored = if !queue_rx.is_empty() {
+                                    Err(RewindError::PromptsWaiting)
+                                } else if let Some(store) = &mut *store.lock().await {
+                                    let files = FileScope {
+                                        workspace: live.assembler.base().workspace_session.as_ref(),
+                                        config: &params.snapshots,
+                                    };
+                                    match action {
+                                        RevertAction::Revert { item_id, mode } => {
+                                            store.revert(&mut changes, files, item_id, mode).await
+                                        }
+                                        RevertAction::Unrevert => {
+                                            store.unrevert(&mut changes, files).await
+                                        }
+                                    }
+                                } else {
+                                    Err(RewindError::Unstored)
+                                };
+                                let restored = match restored {
+                                    Ok((outcome, Some(history))) => {
+                                        live.transition(Swap::History {
+                                            history,
+                                            model: None,
+                                        })
+                                        .await;
+                                        Ok(outcome)
+                                    }
+                                    Ok((outcome, None)) => Ok(outcome),
+                                    Err(error) => Err(error),
+                                };
+                                let _ = response.send(restored);
+                                continue;
+                            }
                             TransitionRequest::Apply { transition, reply } => (transition, reply),
                         };
                         match transition {
@@ -6210,6 +6421,7 @@ async fn spawn_prepared_session(
                                 let fatal = persisted.is_ok();
                                 let receipt = match persisted {
                                     Ok(()) => {
+                                        changes.release_preview().await;
                                         if let Some(environment) = &mut params.remote_environment {
                                             environment.cwd = cwd.clone();
                                         }
@@ -6354,11 +6566,21 @@ async fn spawn_prepared_session(
                     input.resume |= held.resume;
                     held.resume
                 });
-                let opened = store
-                    .lock()
-                    .await
-                    .as_mut()
-                    .map(|store| store.open_run(resumed));
+                let opened = match &mut *store.lock().await {
+                    Some(store) => {
+                        if let Err(error) = changes
+                            .run_started(
+                                &store.session,
+                                assembler.base().workspace_session.as_ref(),
+                            )
+                            .await
+                        {
+                            warn!(%error, "reverted files not settled");
+                        }
+                        Some(store.open_run(resumed))
+                    }
+                    None => None,
+                };
                 if let Some(opened) = opened
                     && let Err(error) = opened.acked().await
                 {
@@ -6989,7 +7211,7 @@ mod tests {
     use caudra_storage::usage_ledger::UsageLedger;
     use caudra_storage::workflow::WorkflowRunStatus;
     use caudra_workflow::{RunStatus, WorkflowError, WorkflowEvent};
-    use caudra_workspace::PlanRef;
+    use caudra_workspace::{PlanRef, UNREVEALED_ROOT, WorkspaceChangeService};
     use futures_lite::future;
     #[cfg(unix)]
     use serde_json::Map;
@@ -6998,6 +7220,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::change_recording::ChangeRecorder;
+    use crate::agent::change_recording::fixture::FakeChanges;
     use crate::agent::subagent::TaskIdentity;
     use crate::agent::task_runner::TaskRequest;
     use crate::automation::clock::FakeClock;
@@ -7023,6 +7247,7 @@ mod tests {
     };
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::remote_project_context::tests::AssetService;
+    use crate::session::changes::ChangeServiceFactory;
     use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL};
     use crate::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LiveCommand,
@@ -7585,12 +7810,12 @@ mod tests {
         assert!(cancel.is_empty());
     }
 
-    #[test_case(false; "revert")]
-    #[test_case(true; "unrevert")]
-    fn session_control_reports_missing_revert_support(unrevert: bool) {
+    #[test_case(UnsupportedControl::Revert; "revert")]
+    #[test_case(UnsupportedControl::Unrevert; "unrevert")]
+    fn session_control_takes_reverts_to_the_session_loop(capability: UnsupportedControl) {
         let (_temp, handle, cancel) = control_handle();
         let (reply, response) = ControlReply::channel();
-        let command = if unrevert {
+        let command = if capability == UnsupportedControl::Unrevert {
             SessionCommand::Unrevert { reply }
         } else {
             SessionCommand::Revert {
@@ -7599,14 +7824,14 @@ mod tests {
                 reply,
             }
         };
-        handle.request(command.into()).unwrap();
+        let control: &dyn SessionControl = &handle;
+
+        assert!(control.capabilities().supports(&capability));
+        control.request(command.into()).unwrap();
+
         assert!(matches!(
-            response.try_recv(),
-            Ok(Err(ControlError::Unsupported(actual))) if actual == if unrevert {
-                UnsupportedControl::Unrevert
-            } else {
-                UnsupportedControl::Revert
-            }
+            smol::block_on(response.recv_async()),
+            Ok(Err(ControlError::Rewind(RewindError::Ended)))
         ));
         assert!(cancel.is_empty());
     }
@@ -7960,6 +8185,7 @@ mod tests {
             decisions_config: DecisionsConfig::default(),
             seed_permission_mode: None,
             snapshots: SnapshotsConfig::default(),
+            change_stores: ChangeStores::default(),
             timeouts: Timeouts::default(),
             prompt: String::new(),
             thinking: crate::ThinkingConfig::default(),
@@ -8033,22 +8259,34 @@ mod tests {
         assert_eq!(refreshed.apply("{cwd}"), worktree.to_string_lossy());
     }
 
-    #[test_case(true ; "a_remote_run_records_on_its_host")]
-    #[test_case(false ; "a_local_run_records_nothing")]
-    fn only_a_remote_run_records_changes(remote: bool) {
-        let recorder = remote_recorder(remote, session_id(), &SnapshotsConfig::default());
+    #[test_case(true, false, Some(UNREVEALED_ROOT) ; "a_remote_run_records_on_its_host")]
+    #[test_case(false, true, Some(CWD) ; "a_local_run_records_in_its_directory")]
+    #[test_case(false, false, None ; "a_local_run_without_a_store_records_nothing")]
+    fn a_run_records_where_its_session_lives(remote: bool, store: bool, root: Option<&str>) {
+        let (workspace, _) = AssetService::permission_fixture();
+        let factory: ChangeServiceFactory = Arc::new(|_: &Path| {
+            Some(Arc::new(FakeChanges::default()) as Arc<dyn WorkspaceChangeService>)
+        });
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+
+        let changes = SessionChanges::open(
+            &mut session,
+            remote.then_some(&workspace),
+            &ChangeStores::new(store.then_some(factory)),
+            &SnapshotsConfig::default(),
+        );
 
         assert_eq!(
-            recorder.as_ref().map(ChangeRecorder::root),
-            remote.then_some(Path::new(UNREVEALED_ROOT))
+            changes.recorder.as_ref().map(ChangeRecorder::root),
+            root.map(Path::new)
         );
     }
 
     #[test_case(true ; "a_remote_run_keeps_what_its_host_covers")]
-    #[test_case(false ; "a_local_run_covers_nothing")]
+    #[test_case(false ; "a_local_run_without_a_store_covers_nothing")]
     fn a_run_covers_only_what_it_records(remote: bool) {
+        let (workspace, _) = AssetService::permission_fixture();
         let binding = if remote {
-            let (workspace, _) = AssetService::permission_fixture();
             StoredWorkspaceBinding::new_with_cursor(
                 workspace.binding().clone(),
                 workspace.cursor().clone(),
@@ -8067,7 +8305,12 @@ mod tests {
             .replace_messages(History::new(vec![Message::user(CHANGE_PROMPT.into())]).into_items());
         session.meta.record_coverage = coverage.clone();
 
-        session_recorder(&mut session, remote, &SnapshotsConfig::default());
+        SessionChanges::open(
+            &mut session,
+            remote.then_some(&workspace),
+            &ChangeStores::default(),
+            &SnapshotsConfig::default(),
+        );
 
         assert_eq!(session.meta.record_coverage, coverage.filter(|_| remote));
     }
@@ -9760,6 +10003,7 @@ return { report: first.output };
                 permissions_config: PermissionsConfig::default(),
                 decisions_config: DecisionsConfig::default(),
                 snapshots: SnapshotsConfig::default(),
+                change_stores: ChangeStores::default(),
                 timeouts: Timeouts::default(),
                 prompt_slots: Arc::clone(&self.slots),
                 thinking: crate::ThinkingConfig::default(),
@@ -9809,7 +10053,7 @@ return { report: first.output };
                     model: self.model.clone(),
                     provider: Arc::clone(&self.provider) as Arc<dyn Provider>,
                     store,
-                    changes: None,
+                    changes: SessionChanges::default(),
                 },
                 background,
             )

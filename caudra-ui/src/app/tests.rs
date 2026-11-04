@@ -75,6 +75,7 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
+use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
     AsideAdmission, AsidePrompt, AsideRequest, ControlReply, Controller, RunController,
 };
@@ -19286,7 +19287,7 @@ fn a_files_revert_without_change_records_says_why() {
     assert!(actions.is_empty(), "{EXPLAINED_MSG}");
     assert_eq!(
         app.status_bar.flash_text(),
-        Some(file_revert::NO_CHANGE_RECORDS),
+        Some(NO_CHANGE_RECORDS),
         "{EXPLAINED_MSG}"
     );
 }
@@ -19308,7 +19309,7 @@ fn a_both_revert_without_change_records_still_rewinds_the_conversation() {
     );
     assert_eq!(
         app.status_bar.flash_text(),
-        Some(file_revert::NO_CHANGE_RECORDS),
+        Some(NO_CHANGE_RECORDS),
         "{DOWNGRADED_MSG}"
     );
 }

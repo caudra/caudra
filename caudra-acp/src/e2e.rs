@@ -49,6 +49,7 @@ use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 mod automations;
+mod reverts;
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
 const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";

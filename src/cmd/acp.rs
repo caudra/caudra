@@ -10,6 +10,7 @@ use color_eyre::eyre::Context;
 use caudra_agent::headless;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
     BrowserConfig, FeatureFlags, LinkConfig, ProviderConfig, ServeConfig, WorktreesConfig,
@@ -31,7 +32,7 @@ use crate::startup::Startup;
 
 struct SessionResources {
     plugin_host: Option<PluginHost>,
-    _runtime: WorkcellRuntime,
+    _runtime: Arc<WorkcellRuntime>,
 }
 
 impl AcpRuntimeGuard for SessionResources {
@@ -124,6 +125,7 @@ fn runtime_resolver(
     no_snapshots: bool,
     peer_host: Option<Arc<PeerHost>>,
 ) -> AcpRuntimeResolver {
+    let change_stores = ChangeStores::default();
     Arc::new(
         move |cwd: PathBuf, stored: Option<StoredWorkspaceBinding>| {
             let resolve = || -> Result<AcpRuntime> {
@@ -133,13 +135,13 @@ fn runtime_resolver(
                     super::sandbox::recover_binding_source(&mut selection, &storage, binding)?;
                 }
                 let registry = Arc::new(ToolRegistry::default());
-                let runtime = WorkcellRuntime::initialize_session(
+                let runtime = Arc::new(WorkcellRuntime::initialize_session(
                     &selection,
                     &cwd,
                     &storage,
                     &registry,
                     startup.features,
-                )?;
+                )?);
                 if !runtime.is_remote() {
                     super::adopt_checkout_state(&storage, &cwd);
                     super::reconcile_worktrees(&storage, &cwd);
@@ -185,6 +187,7 @@ fn runtime_resolver(
                     decisions_config: config.decisions,
                     seed_permission_mode,
                     snapshots: config.storage.snapshots,
+                    change_stores: runtime.change_stores(&storage, &change_stores),
                     plugin_rules: plugin_host.plugin_rules(),
                     registry,
                     workspace_binding: runtime.stored_binding().cloned(),

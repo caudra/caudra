@@ -402,14 +402,14 @@ mod tests {
             "session/cancel",
             "session/liveSwitch",
             "session/retryNow",
+            "session/revert",
+            "session/unrevert",
         ] {
             assert!(features.contains(&feature), "{feature}");
         }
         for feature in [
             "goal",
             "autopilot",
-            "session/revert",
-            "session/unrevert",
             "btw",
             "btw/shared",
             "btw/tasks",
