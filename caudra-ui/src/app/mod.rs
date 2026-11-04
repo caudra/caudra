@@ -258,8 +258,8 @@ pub(crate) use permission_editor::ConversationPermissions;
 pub(crate) use queue::{MODE_DECISION_ERR, MessageQueue, SubmitOutcome};
 use session::{MergedHistory, Sent};
 pub(crate) use session::{
-    REVERT_BUSY_MSG, ResetReservation, reachable_subagent_ids, session_has_content,
-    source_target_id,
+    PreparedSessionReset, REVERT_BUSY_MSG, ResetReservation, reachable_subagent_ids,
+    session_has_content, source_target_id,
 };
 use session_state::SessionState;
 

@@ -1639,6 +1639,20 @@ impl SessionRuntime {
         }
     }
 
+    /// Puts the fresh session reserved for the only tab in place of the one
+    /// taken over, as an idle `/new` does.
+    fn give_way(
+        &mut self,
+        Replacement { session, lease }: Replacement,
+        ctx: &SpawnCtx,
+    ) -> Result<Vec<Action>, String> {
+        self.replace_session(
+            ctx,
+            |app| Ok(app.prepare_reserved_reset(*session, lease)),
+            App::commit_session_reset,
+        )
+    }
+
     /// Stops the agent of a tab closing for the process taking its session
     /// over, letting go of the session's lease off the loop, since the agent
     /// may have ended and let go of its share already.
@@ -1689,7 +1703,7 @@ impl EventLoop<'_> {
                 ReleaseProgress::Close(request, replacement) => {
                     dirty = Dirty::YES;
                     match self.let_go(index, replacement) {
-                        Ok(write_version) => request.released(write_version),
+                        Ok(()) => answer_once_stored(request, &self.ctx),
                         Err(error) => {
                             self.sessions[index].install_peer(&self.ctx);
                             self.sessions[index].app.flash(error.clone());
@@ -1705,21 +1719,16 @@ impl EventLoop<'_> {
 
     /// Closes the tab at `index`, whose session is saved, for the process
     /// taking it over, the only tab giving way to `replacement`, and says
-    /// so in the tab left in front. An error leaves the tab open. Returns
-    /// the write version of the last save.
-    fn let_go(
-        &mut self,
-        index: usize,
-        replacement: Option<Replacement>,
-    ) -> Result<Option<i64>, String> {
-        let id = self.sessions[index].id();
+    /// so in the tab left in front. An error leaves the tab open.
+    fn let_go(&mut self, index: usize, replacement: Option<Replacement>) -> Result<(), String> {
         let label = self.sessions[index].release_label();
         match (
             departure(index, self.focused, self.sessions.len()),
             replacement,
         ) {
-            (Departure::OnlyTab, Some(Replacement { session, lease })) => {
-                self.reset_in_place(index, move |app| app.try_reset_to_reserved(*session, lease))?
+            (Departure::OnlyTab, Some(replacement)) => {
+                let actions = self.sessions[index].give_way(replacement, &self.ctx)?;
+                self.dispatch(index, actions);
             }
             (Departure::OnlyTab, None) => return Err(RELEASE_UNREPLACED.into()),
             (departure, replacement) => {
@@ -1736,13 +1745,34 @@ impl EventLoop<'_> {
             DisplayRole::Notice,
             format!("{TAKEN_OVER} “{label}”"),
         ));
-        Ok(
-            stored_write_version(&self.ctx.storage, id).unwrap_or_else(|error| {
-                warn!(%error, session = %id, "write version of a session let go unread");
-                None
-            }),
-        )
+        Ok(())
     }
+}
+
+/// Tells the process taking a session over that it may, with the write
+/// version of its last save, once the writer stored everything queued
+/// before now, the save the session gave way with included. The wait runs
+/// off the loop.
+fn answer_once_stored(request: ReleaseRequest, ctx: &SpawnCtx) {
+    let flushed = ctx.storage_writer.flushed();
+    let storage = ctx.storage.clone();
+    smol::unblock(move || {
+        let id = request.session();
+        let stored = flushed
+            .recv()
+            .map_err(|_| RELEASE_WRITER_GONE.to_owned())
+            .and_then(|stored| stored.map_err(|error| error.to_string()));
+        if let Err(error) = stored {
+            warn!(%error, session = %id, "last save of a session let go not stored");
+            request.refuse(error);
+            return;
+        }
+        request.released(stored_write_version(&storage, id).unwrap_or_else(|error| {
+            warn!(%error, session = %id, "write version of a session let go unread");
+            None
+        }));
+    })
+    .detach();
 }
 
 #[cfg(test)]
@@ -2085,7 +2115,7 @@ mod tests {
         };
         use super::super::{
             RELEASE_RESET_LIMIT, RELEASE_TRANSITION, Release, ReleaseProgress, Stage,
-            stored_write_version,
+            answer_once_stored, stored_write_version,
         };
         use crate::app::Msg;
         use crate::components::Action;
@@ -2122,6 +2152,10 @@ mod tests {
         const RETIRING_KEPT: &str = "the lease of a tab taken over was never let go of";
         const RESERVE_UNBOUNDED: &str =
             "reserving the fresh session waited on the lease lock past the take-over's wait";
+        const NOT_CLOSED: &str = "the take-over never closed the only tab";
+        const ANSWERED_BEFORE_STORED: &str =
+            "the taker heard the write version before the last save was stored";
+        const NOT_ANSWERED: &str = "the taker never heard the take-over's answer";
 
         type Answer = Receiver<Result<Option<i64>, String>>;
 
@@ -2527,6 +2561,49 @@ mod tests {
             let progress = runtime.advance_release(release, None, true, &ctx);
 
             assert!(matches!(progress, ReleaseProgress::Close(_, Some(_))));
+            runtime.handles.cancel();
+        }
+
+        /// The taker hears the write version only once the save the only tab
+        /// gives way with is stored, so reading the session at that version
+        /// finds it. The draft typed once the take-over closed stands for
+        /// what the session changed since its release save.
+        #[test]
+        fn a_taker_reading_at_the_reported_version_sees_the_last_save() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (storage, id) = (runtime.app.storage.clone(), runtime.id());
+            runtime
+                .app
+                .state
+                .session_mut()
+                .replace_messages(crate::history_items(&[Message::user(SAID.into())]));
+            let (release, answer) = asked(&runtime, ReleaseWhen::Idle);
+            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            landed(&mut release);
+            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            reserved(&release);
+            let ReleaseProgress::Close(request, Some(replacement)) =
+                runtime.advance_release(release, None, true, &ctx)
+            else {
+                panic!("{NOT_CLOSED}");
+            };
+            runtime.app.update(Msg::Paste(UNSAVED.into()));
+            let resume = pause(&ctx.storage_writer);
+
+            let Some(Action::NewSession(fresh)) =
+                runtime.give_way(replacement, &ctx).unwrap().pop()
+            else {
+                panic!("{NOT_RESET}");
+            };
+            runtime.start_new_session(fresh, &ctx);
+            answer_once_stored(request, &ctx);
+            assert!(answer.is_empty(), "{ANSWERED_BEFORE_STORED}");
+            resume.send(()).unwrap();
+            let reported = answer.recv_timeout(WAIT).expect(NOT_ANSWERED).unwrap();
+
+            let stored = load_app_session(id, &storage).unwrap();
+            assert_eq!(stored.meta.input_draft.as_deref(), Some(UNSAVED));
+            assert_eq!(reported, stored.persisted_write_version());
             runtime.handles.cancel();
         }
 

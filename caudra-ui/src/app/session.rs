@@ -105,9 +105,22 @@ impl Drop for ReservedLease {
     }
 }
 
-struct PreparedSessionReset {
+/// A fresh session a reset may put in place, everything that could refuse
+/// it already done, so the current session is shut down only once nothing
+/// keeps it.
+pub(crate) struct PreparedSessionReset {
     session: AppSession,
     lease: Arc<SessionLease>,
+    permissions: Arc<PermissionManager>,
+    conversation_permissions: ConversationPermissions,
+    mode: Mode,
+    saved: bool,
+}
+
+/// A stored session a load may put in place, checked and its permissions
+/// forked, as [`PreparedSessionReset`] is for a fresh one.
+pub(crate) struct PreparedLoad {
+    session: AppSession,
     permissions: Arc<PermissionManager>,
     conversation_permissions: ConversationPermissions,
 }
@@ -1092,16 +1105,24 @@ impl App {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn try_reset_session(&mut self) -> Result<Vec<Action>, String> {
         self.prepare_session_reset()
-            .and_then(|prepared| self.commit_session_reset(prepared, self.state.mode, false))
+            .and_then(|prepared| self.commit_session_reset(prepared))
     }
 
-    /// The plan goes with the work, so the session left behind is saved
-    /// without it, and keeps it only if it is not left behind after all.
+    #[cfg(test)]
     pub(crate) fn reset_session_for_plan(&mut self) -> Result<Vec<Action>, String> {
+        self.prepare_plan_reset()
+            .and_then(|prepared| self.commit_plan_reset(prepared))
+    }
+
+    /// The fresh session the work of the plan runs in, refused as a run
+    /// would be. It starts with its conversation permissions published.
+    pub(crate) fn prepare_plan_reset(&self) -> Result<PreparedSessionReset, String> {
         self.check_run_admission()?;
         let mut prepared = self.prepare_session_reset()?;
+        prepared.mode = Mode::Build;
         if matches!(
             prepared.conversation_permissions,
             ConversationPermissions::Pending
@@ -1121,8 +1142,17 @@ impl App {
                 }
             }
         }
+        Ok(prepared)
+    }
+
+    /// The plan goes with the work, so the session left behind is saved
+    /// without it, and keeps it only if it is not left behind after all.
+    pub(crate) fn commit_plan_reset(
+        &mut self,
+        prepared: PreparedSessionReset,
+    ) -> Result<Vec<Action>, String> {
         let plan = mem::take(&mut self.state.plan);
-        self.commit_session_reset(prepared, Mode::Build, false)
+        self.commit_session_reset(prepared)
             .inspect_err(|_| self.state.plan = plan)
     }
 
@@ -1132,14 +1162,14 @@ impl App {
         }
     }
 
-    fn prepare_session_reset(&self) -> Result<PreparedSessionReset, String> {
+    pub(crate) fn prepare_session_reset(&self) -> Result<PreparedSessionReset, String> {
         let replacement = self.replacement_session()?;
         let private = private_sessions(&self.storage)
             .map_err(reserve_failed)?
             .contains(&self.state.session.id);
         let lease = SessionLease::acquire_private(&self.storage, replacement.id, private)
             .map_err(reserve_failed)?;
-        Ok(self.prepared_reset(replacement, lease))
+        Ok(self.prepared_reset(replacement, lease, false))
     }
 
     /// Starts reserving a fresh session to take this one's place, taking
@@ -1161,16 +1191,15 @@ impl App {
         })
     }
 
-    /// [`Self::try_reset_session`] onto `session`, reserved under `lease`,
-    /// for a session saved a moment ago, which leaves it as stored rather
-    /// than waiting on the storage writer again.
-    pub(crate) fn try_reset_to_reserved(
-        &mut self,
+    /// A reset onto `session`, reserved under `lease`, for a session saved
+    /// a moment ago, which leaves it as stored rather than waiting on the
+    /// storage writer again.
+    pub(crate) fn prepare_reserved_reset(
+        &self,
         session: AppSession,
         lease: SessionLease,
-    ) -> Result<Vec<Action>, String> {
-        let prepared = self.prepared_reset(session, lease);
-        self.commit_session_reset(prepared, self.state.mode, true)
+    ) -> PreparedSessionReset {
+        self.prepared_reset(session, lease, true)
     }
 
     /// The fresh session a reset puts in place, refused while a change that
@@ -1194,22 +1223,27 @@ impl App {
         ))
     }
 
-    fn prepared_reset(&self, session: AppSession, lease: SessionLease) -> PreparedSessionReset {
+    fn prepared_reset(
+        &self,
+        session: AppSession,
+        lease: SessionLease,
+        saved: bool,
+    ) -> PreparedSessionReset {
         PreparedSessionReset {
             permissions: Arc::new(self.permissions.fork_session(session.id)),
             session,
             lease: Arc::new(lease),
             conversation_permissions: self.conversation_permissions.deferred(),
+            mode: self.state.mode,
+            saved,
         }
     }
 
-    fn commit_session_reset(
+    pub(crate) fn commit_session_reset(
         &mut self,
         prepared: PreparedSessionReset,
-        mode: Mode,
-        saved: bool,
     ) -> Result<Vec<Action>, String> {
-        let retired = if saved {
+        let retired = if prepared.saved {
             self.close_current_session();
             Ok(())
         } else {
@@ -1232,8 +1266,8 @@ impl App {
         self.state.goal = GoalHandle::default();
         self.goal_deferred = false;
         self.state.plan = PlanState::None;
-        self.state.mode = mode;
-        self.state.applied_mode = mode;
+        self.state.mode = prepared.mode;
+        self.state.applied_mode = prepared.mode;
         self.permissions.set_session_mode(None);
         // Fire before the swap. A handler cleaning up after the session
         // that just ended needs its id, and the stamp always reads
@@ -1784,15 +1818,15 @@ impl App {
         session: AppSession,
         fallback_model: &Model,
     ) -> Result<LoadedSession, String> {
-        self.apply_loaded_session_reporting(session, fallback_model, LoadProgress::SILENT)
+        self.prepare_load(session, LoadProgress::SILENT)
+            .and_then(|prepared| self.commit_load(prepared, fallback_model, LoadProgress::SILENT))
     }
 
-    pub(crate) fn apply_loaded_session_reporting(
-        &mut self,
+    pub(crate) fn prepare_load(
+        &self,
         mut session: AppSession,
-        fallback_model: &Model,
         progress: LoadProgress<'_>,
-    ) -> Result<LoadedSession, String> {
+    ) -> Result<PreparedLoad, String> {
         if self.permission_mutation_pending() {
             return Err(PERMISSION_WORKER_BUSY.into());
         }
@@ -1855,6 +1889,24 @@ impl App {
                 deferred
             }
         };
+        Ok(PreparedLoad {
+            session,
+            permissions,
+            conversation_permissions,
+        })
+    }
+
+    pub(crate) fn commit_load(
+        &mut self,
+        prepared: PreparedLoad,
+        fallback_model: &Model,
+        progress: LoadProgress<'_>,
+    ) -> Result<LoadedSession, String> {
+        let PreparedLoad {
+            session,
+            permissions,
+            conversation_permissions,
+        } = prepared;
         let (stored_suppression, stored_reason) = restored_wake_suppression(&session.meta);
         let kept_suppression =
             session.id == self.state.session.id && self.automatic_wakes_suppressed;

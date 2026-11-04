@@ -1327,6 +1327,7 @@ mod background_runtime {
     use arc_swap::ArcSwap;
     use caudra_agent::background::ShellJobMetadata;
     use caudra_agent::prompt::profile::PromptProfileCatalog;
+    use caudra_agent::session::SessionEvent;
     use caudra_agent::session::control::QueueControl;
     use caudra_agent::tools::native::task::configure_background;
     use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
@@ -1361,7 +1362,9 @@ mod background_runtime {
     };
     use crate::AppSession;
     use crate::agent::shared_queue::QueueItem;
-    use crate::agent::{AgentHandles, ModelSlot, QueuedMessage, reserve_background_transition};
+    use crate::agent::{
+        AgentHandles, ModelSlot, QueuedMessage, TransitionDeps, reserve_background_transition,
+    };
     use crate::app::SubmitOutcome;
     use crate::app::background_delivery::DeliveryFailure;
     use crate::app::tasks::TaskActivity;
@@ -1491,6 +1494,16 @@ mod background_runtime {
         )
     }
 
+    fn live_config() -> AgentConfig {
+        AgentConfig {
+            generate_titles: false,
+            summarize_memory: false,
+            compaction_requirements: false,
+            features: FeatureFlags::NONE.with(Feature::Workflows),
+            ..Default::default()
+        }
+    }
+
     /// An app on a live agent runtime whose provider is the test, answering
     /// each request it receives.
     fn live_app(
@@ -1528,13 +1541,7 @@ mod background_runtime {
             0,
             Vec::new(),
             None,
-            AgentConfig {
-                generate_titles: false,
-                summarize_memory: false,
-                compaction_requirements: false,
-                features: FeatureFlags::NONE.with(Feature::Workflows),
-                ..Default::default()
-            },
+            live_config(),
             app.ui_config.tool_output_lines,
             &app.permissions,
             Some(SessionRef::from(app.state.session.id)),
@@ -2681,6 +2688,63 @@ mod background_runtime {
             }));
             request.reply.send(final_response()).unwrap();
             fixture.drain_parent().await;
+            fixture.close().await;
+        }));
+    }
+
+    /// A background task that finishes while the session moves on in place,
+    /// its boundary opened, reaches the session once, in a run after the
+    /// boundary.
+    #[test]
+    fn a_background_completion_during_a_transition_is_delivered_once() {
+        smol::block_on(bounded(async {
+            let mut fixture = Fixture::after_final().await;
+            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let events = fixture.handles.events.subscribe();
+            let (config, lua_handle) = (live_config(), EventHandle::disconnected_for_test());
+            let permissions = Arc::clone(&fixture.app.permissions);
+            let history = fixture.handles.history.load().messages.to_vec();
+            let rewrite_generation = fixture.app.state.session.meta.rewrite_generation;
+            let deps = TransitionDeps {
+                config: &config,
+                tool_output_lines: fixture.app.ui_config.tool_output_lines,
+                permissions: &permissions,
+                lua_handle: &lua_handle,
+            };
+            let receipt = fixture
+                .handles
+                .restore(history, rewrite_generation, None, &deps, &mut fixture.app)
+                .unwrap();
+
+            fixture.child.reply.send(final_response()).unwrap();
+            background.notified().await;
+            let messages = background.claim_messages().unwrap();
+            let actions = fixture
+                .app
+                .start_mailbox_run(messages, StartedBy::Background);
+            enqueue(&fixture.app, &fixture.handles, actions);
+            let request = fixture.requests.recv_async().await.unwrap();
+            request.reply.send(final_response()).unwrap();
+            fixture.drain_parent().await;
+
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.task_event.is_some())
+                    .count(),
+                1
+            );
+            assert!(fixture.requests.is_empty());
+            assert!(!background.has_pending());
+            assert!(background.claim_messages().unwrap().is_empty());
+            loop {
+                if let SessionEvent::Boundary(snapshot) = events.recv_event_async().await.unwrap()
+                    && snapshot.first_run_id == receipt.boundary_run_id
+                {
+                    break;
+                }
+            }
             fixture.close().await;
         }));
     }

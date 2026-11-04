@@ -1224,7 +1224,7 @@ mod tests {
     use crate::agent::shared_queue;
     use crate::app::mode::{Mode, PlanState};
     use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
-    use crate::app::{App, FAST_UNSUPPORTED_MSG, Msg, THINKING_UNSUPPORTED_MSG};
+    use crate::app::{App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG};
     use crate::components::{Action, DisplayRole, Status, key};
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
@@ -1320,7 +1320,7 @@ mod tests {
         let previous = runtime.handles.cancels.arm(PREVIOUS_RUN);
         let boundary = if next_session {
             let Some(Action::NewSession(lease)) = runtime
-                .replace_session(&ctx, App::try_reset_session)
+                .replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset)
                 .unwrap()
                 .pop()
             else {
@@ -1368,6 +1368,31 @@ mod tests {
                 .unwrap(),
             stale
         );
+        runtime.handles.cancel();
+    }
+
+    /// A next session refused by a check, as one is while a revert cancels
+    /// the run, leaves the session running on its runtime: no boundary
+    /// opens and its run stays live.
+    #[test_case(false; "fresh_session")]
+    #[test_case(true; "plan_session")]
+    fn a_refused_next_session_leaves_the_session_running(plan: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.run_id = CURRENT_RUN;
+        runtime.app.cancelling_run = Some(CURRENT_RUN);
+        let first_run = runtime.app.agent_first_run_id;
+        let live = runtime.handles.cancels.arm(CURRENT_RUN);
+
+        let refused = if plan {
+            runtime.replace_session(&ctx, App::prepare_plan_reset, App::commit_plan_reset)
+        } else {
+            runtime.replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset)
+        };
+
+        assert_eq!(refused.err().as_deref(), Some(REVERT_BUSY_MSG));
+        assert!(!live.token().is_cancelled());
+        assert_eq!(runtime.app.agent_first_run_id, first_run);
+        drop(live);
         runtime.handles.cancel();
     }
 
@@ -2555,7 +2580,7 @@ mod tests {
             SubagentInfo, steering_queue,
         };
         use caudra_config::{Feature, PermissionsConfig, ToolKey};
-        use caudra_providers::{Message, Model};
+        use caudra_providers::{ContentBlock, Message, Model};
         use caudra_storage::id::{CaudraId, SessionRef};
         use caudra_storage::sessions::PermissionMode;
         use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
@@ -2573,6 +2598,9 @@ mod tests {
         use crate::app::App;
         use crate::app::tests::{BtwScript, btw_reply, gated_provider};
         use crate::components::{Action, Overlay};
+        use crate::event_loop::CWD_BUSY_ERR;
+        use crate::event_loop::control::PROFILE_BUSY;
+        use crate::inline_image::tests::png_source;
 
         use super::{
             EDITED_PROMPT, LIVE_TASK, LOCAL_PROMPT, LoadProgress, Mode, Msg, NO_REPLACEMENT,
@@ -2620,6 +2648,8 @@ mod tests {
         const REVIEW_WORKFLOW: &str = "review-changes";
         const WORKFLOW_BUDGET: u32 = 1;
         const WORKING_DIRECTORY: &str = "Working directory: ";
+        const IMAGE_SIDE: u32 = 4;
+        const PNG_MIME: &str = "image/png";
 
         enum Ending {
             Remove,
@@ -2682,6 +2712,18 @@ mod tests {
                         return frame;
                     }
                 }
+            }
+
+            /// Replies to concurrent requests come in no fixed order.
+            async fn responses<const N: usize>(&mut self, ids: [u64; N]) -> [Value; N] {
+                let mut found = ids.map(|_| None);
+                while found.iter().any(Option::is_none) {
+                    let frame = self.next().await;
+                    if let Some(index) = ids.iter().position(|id| frame["id"] == *id) {
+                        found[index] = Some(frame);
+                    }
+                }
+                found.map(Option::unwrap)
             }
 
             async fn method(&mut self, method: &str) -> Value {
@@ -2930,7 +2972,7 @@ mod tests {
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
                 if respawn {
-                    respawn_and_reload(&mut runtime, &ctx, &mut client).await;
+                    transition_and_reload(&mut runtime, &ctx, &mut client, restore()).await;
                 }
                 client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}]}})).await;
                 let first = drive(&mut runtime, &ctx, script.requests.recv_async())
@@ -3025,19 +3067,26 @@ mod tests {
             }));
         }
 
-        #[test_case(false, false; "remote_wins")]
-        #[test_case(true, false; "native_wins")]
-        #[test_case(false, true; "remote_wins_after_respawn")]
-        #[test_case(true, true; "native_wins_after_respawn")]
-        fn native_and_remote_question_answers_close_both_cards_once(native: bool, respawn: bool) {
+        #[test_case(false, None; "remote_wins")]
+        #[test_case(true, None; "native_wins")]
+        #[test_case(false, Some(restore); "remote_wins_after_respawn")]
+        #[test_case(true, Some(restore); "native_wins_after_respawn")]
+        #[test_case(false, Some(profile); "remote_wins_after_a_profile_switch")]
+        #[test_case(true, Some(profile); "native_wins_after_a_profile_switch")]
+        #[test_case(false, Some(rebind); "remote_wins_after_a_rebind")]
+        #[test_case(true, Some(rebind); "native_wins_after_a_rebind")]
+        fn native_and_remote_question_answers_close_both_cards_once(
+            native: bool,
+            transition: Option<fn() -> Transition>,
+        ) {
             smol::block_on(Box::pin(async {
                 let (runtime, ctx, _receiver) = queue_runtime();
                 let mut runtime = Box::new(runtime);
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
-                if respawn {
+                if let Some(transition) = transition {
                     let retired = Arc::clone(&runtime.handles.answers);
-                    respawn_and_reload(&mut runtime, &ctx, &mut client).await;
+                    transition_and_reload(&mut runtime, &ctx, &mut client, transition()).await;
                     assert!(Arc::ptr_eq(&retired, &runtime.handles.answers));
                 }
                 let answers = Arc::clone(&runtime.handles.answers);
@@ -3088,6 +3137,80 @@ mod tests {
                         .frames
                         .iter()
                         .all(|frame| !frame.to_string().contains(PRIVATE_REPLY))
+                );
+                drop(adoption);
+                drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        /// A question pending as the session is asked onto another profile
+        /// or directory keeps it where it is: the move is refused before a
+        /// boundary opens, and the question stays answerable once from
+        /// either card, the answer closing both.
+        #[test_case(profile, PROFILE_BUSY, false; "profile_remote_wins")]
+        #[test_case(profile, PROFILE_BUSY, true; "profile_native_wins")]
+        #[test_case(rebind, CWD_BUSY_ERR, false; "rebind_remote_wins")]
+        #[test_case(rebind, CWD_BUSY_ERR, true; "rebind_native_wins")]
+        fn a_question_pending_through_a_transition_is_answered_once(
+            transition: fn() -> Transition,
+            refusal: &str,
+            native: bool,
+        ) {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let answers = Arc::clone(&runtime.handles.answers);
+                let sender = EventSender::new(runtime.handles.agent_tx.clone(), runtime.app.run_id);
+                let pending = answers
+                    .ask(
+                        &sender,
+                        QuestionEvent {
+                            questions: vec![AskedQuestion {
+                                question: QUESTION.into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                let asked = drive(&mut runtime, &ctx, client.method(QUESTION_METHOD)).await;
+                drain_native(&mut runtime);
+                assert!(runtime.app.question_form.is_open());
+
+                let refused = runtime.control(
+                    |reply| SessionCommand::Transition {
+                        transition: transition(),
+                        reply,
+                    },
+                    &ctx,
+                );
+                assert!(
+                    matches!(&refused, Err(ControlError::Failed(message)) if message == refusal),
+                    "{refused:?}"
+                );
+                drain_native(&mut runtime);
+                assert!(runtime.app.question_form.is_open());
+                if native {
+                    assert!(answers.answer(pending.request_id(), PRIVATE_REPLY.into()));
+                }
+                client.send(json!({"id": asked["id"], "result": {"reply": if native { LOSING_REPLY } else { PRIVATE_REPLY }}})).await;
+                let resolved = drive(&mut runtime, &ctx, client.method(QUESTION_RESOLVED)).await;
+                drain_native(&mut runtime);
+
+                assert!(!runtime.app.question_form.is_open());
+                assert!(!answers.answer(pending.request_id(), LOSING_REPLY.into()));
+                assert_eq!(pending.try_recv().unwrap(), PRIVATE_REPLY);
+                assert!(pending.try_recv().is_err());
+                assert_eq!(resolved["params"]["requestId"], pending.request_id());
+                assert_answerer(&resolved["params"]["by"], native);
+                assert!(
+                    client
+                        .frames
+                        .iter()
+                        .all(|frame| frame["method"] != BOUNDARY)
                 );
                 drop(adoption);
                 drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
@@ -3433,22 +3556,16 @@ mod tests {
             }));
         }
 
-        async fn respawn_and_reload(
+        async fn transition_and_reload(
             runtime: &mut SessionRuntime,
             ctx: &SpawnCtx,
             client: &mut Client,
+            transition: Transition,
         ) {
             runtime.app.status = Status::Idle;
             runtime
                 .control(
-                    |reply| SessionCommand::Transition {
-                        transition: Transition::Restore {
-                            history: Vec::new(),
-                            rewrite_generation: 0,
-                            model: None,
-                        },
-                        reply,
-                    },
+                    |reply| SessionCommand::Transition { transition, reply },
                     ctx,
                 )
                 .unwrap();
@@ -3538,6 +3655,97 @@ mod tests {
             }));
         }
 
+        fn says(message: &Message, said: &str) -> bool {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text == said))
+        }
+
+        /// An adopter's prompt with an image, queued while the loop is held
+        /// in a turn the provider has not answered, is still waiting when a
+        /// rewind opens its boundary: it carries over with its image, runs
+        /// once after the boundary, and gets one reply. The turn that ran is
+        /// the one the boundary ends.
+        #[test]
+        fn an_adopted_prompt_waiting_through_a_transition_runs_once_with_its_extras() {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, ctx, script) = scripted_runtime();
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let image = png_source(IMAGE_SIDE, IMAGE_SIDE);
+                runtime
+                    .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+                    .unwrap();
+                let held = drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                assert!(
+                    held.messages
+                        .iter()
+                        .any(|message| says(message, LOCAL_PROMPT))
+                );
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}, {"type": "image", "data": image.data().unwrap().as_ref(), "mimeType": PNG_MIME}], "_meta": {"caudra": {"delivery": "queue"}}}})).await;
+                client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": runtime.id()}})).await;
+                drive(&mut runtime, &ctx, client.response(LIST)).await;
+                assert_eq!(runtime.app.queue.snapshot_entries().len(), 1);
+
+                runtime.app.status = Status::Idle;
+                let receipt = runtime
+                    .control(
+                        |reply| SessionCommand::Transition {
+                            transition: restore(),
+                            reply,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                let request = drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                assert!(runtime.app.run_id >= receipt.boundary_run_id);
+                script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
+                let replied = drive(&mut runtime, &ctx, client.response(PROMPT)).await;
+
+                assert_eq!(replied["result"]["stopReason"], END_TURN);
+                let prompted: Vec<_> = request
+                    .messages
+                    .iter()
+                    .filter(|message| says(message, REMOTE_PROMPT))
+                    .collect();
+                assert_eq!(prompted.len(), 1);
+                assert!(prompted[0].content.iter().any(
+                    |block| matches!(block, ContentBlock::Image { source } if *source == image)
+                ));
+                assert!(
+                    request
+                        .messages
+                        .iter()
+                        .all(|message| !says(message, LOCAL_PROMPT))
+                );
+                assert_eq!(
+                    client
+                        .frames
+                        .iter()
+                        .filter(|frame| frame["id"] == PROMPT)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    client
+                        .frames
+                        .iter()
+                        .filter(|frame| frame["method"] == BOUNDARY)
+                        .count(),
+                    1
+                );
+                assert!(script.requests.try_recv().is_err());
+                drop(adoption);
+                drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
         /// What the retired session's loop still sends after the tab moved
         /// to another session reaches neither the tab nor the adopter of
         /// the session that took its place.
@@ -3549,7 +3757,7 @@ mod tests {
                 runtime.app.status = Status::Idle;
                 let retired = (runtime.id(), runtime.app.run_id);
                 let Some(Action::NewSession(lease)) = runtime
-                    .replace_session(&ctx, App::try_reset_session)
+                    .replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset)
                     .unwrap()
                     .pop()
                 else {
@@ -3601,7 +3809,7 @@ mod tests {
                     .app
                     .permissions
                     .set_session_mode(Some(PermissionMode::Yolo));
-                respawn_and_reload(&mut runtime, &ctx, &mut client).await;
+                transition_and_reload(&mut runtime, &ctx, &mut client, restore()).await;
                 let workflow = runtime.handles.workflow_handle().unwrap();
                 let started = workflow
                     .request(WorkflowRequest::Start(LaunchRequest {
@@ -3701,7 +3909,7 @@ mod tests {
                 let mut runtime = Box::new(runtime);
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
-                respawn_and_reload(&mut runtime, &ctx, &mut client).await;
+                transition_and_reload(&mut runtime, &ctx, &mut client, restore()).await;
                 runtime.app.state.mode = Mode::Build;
                 let source = btw_ready_app();
                 runtime.app.task_host = source.task_host;
@@ -3832,16 +4040,10 @@ mod tests {
                 let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
                 assert_eq!(listed["result"]["items"][0]["lane"], "compact");
                 client.send(json!({"id": CANCEL, "method": "_caudra/session/cancel", "params": {"sessionId": runtime.id()}})).await;
-                let cancelled = service(&mut runtime, &ctx, client.response(CANCEL)).await;
+                let [cancelled, compact] =
+                    service(&mut runtime, &ctx, client.responses([CANCEL, COMPACT])).await;
                 assert!(cancelled.get("error").is_none());
-                assert_eq!(
-                    client
-                        .frames
-                        .iter()
-                        .find(|frame| frame["id"] == COMPACT)
-                        .unwrap()["result"]["stopReason"],
-                    CANCELLED
-                );
+                assert_eq!(compact["result"]["stopReason"], CANCELLED);
                 drop(adoption);
                 service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
                 runtime.handles.cancel();
@@ -4167,7 +4369,14 @@ mod tests {
                         );
                     }
                 }
-                let response = service(&mut runtime, &ctx, client.response(PROMPT)).await;
+                let response = if matches!(ending, Ending::Withdraw) {
+                    let [response, cancelled] =
+                        service(&mut runtime, &ctx, client.responses([PROMPT, CANCEL])).await;
+                    assert!(cancelled.get("error").is_none());
+                    response
+                } else {
+                    service(&mut runtime, &ctx, client.response(PROMPT)).await
+                };
                 assert_eq!(
                     response["result"]["stopReason"],
                     if matches!(ending, Ending::Consume) {
@@ -4176,14 +4385,6 @@ mod tests {
                         CANCELLED
                     }
                 );
-                if matches!(ending, Ending::Withdraw) {
-                    assert!(
-                        service(&mut runtime, &ctx, client.response(CANCEL))
-                            .await
-                            .get("error")
-                            .is_none()
-                    );
-                }
                 assert!(runtime.app.queue.snapshot_entries().is_empty());
                 emit(
                     &runtime,

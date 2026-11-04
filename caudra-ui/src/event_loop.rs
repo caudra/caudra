@@ -133,7 +133,9 @@ use crate::app::shell::{
     spawn_shell,
 };
 use crate::app::tasks::{TaskStatus, diff_task_states};
-use crate::app::{App, Msg, Notification, QueuedMessage, session_has_content, turn_response};
+use crate::app::{
+    App, Msg, Notification, PreparedSessionReset, QueuedMessage, session_has_content, turn_response,
+};
 use crate::appearance::{self, AutoSwitch, Observation};
 use crate::color_compat;
 use crate::components::input::Submission;
@@ -761,18 +763,22 @@ impl SessionRuntime {
         let_go_off_loop(departing);
     }
 
-    /// Puts another session in this tab through `replace`, in the order a
-    /// session retires: its work stops, then `replace` saves it through the
-    /// shared writer and installs the next, whose fresh runtime the result
-    /// starts. A session that stays after all reopens on a fresh runtime.
-    fn replace_session<T>(
+    /// Puts another session in this tab, in the order a session retires:
+    /// `prepare` does everything that could refuse the next one, so a
+    /// refusal leaves this session running, then its work stops, then
+    /// `commit` saves it through the shared writer and installs the next,
+    /// whose fresh runtime the result starts. A session that stays after
+    /// all reopens on a fresh runtime.
+    fn replace_session<Prepared, T>(
         &mut self,
         ctx: &SpawnCtx,
-        replace: impl FnOnce(&mut App) -> Result<T, String>,
+        prepare: impl FnOnce(&App) -> Result<Prepared, String>,
+        commit: impl FnOnce(&mut App, Prepared) -> Result<T, String>,
     ) -> Result<T, String> {
+        let prepared = prepare(&self.app)?;
         self.close_peer();
         self.handles.shutdown_workflow();
-        replace(&mut self.app).inspect_err(|_| {
+        commit(&mut self.app, prepared).inspect_err(|_| {
             let history = self.handles.history.load().messages.to_vec();
             self.open_session(history, ctx);
         })
@@ -3861,7 +3867,7 @@ impl<'t> EventLoop<'t> {
             return Err(DELETE_BUSY_ERR.into());
         }
         let lease = Arc::clone(&focused.lease);
-        self.reset_in_place(self.focused, App::try_reset_session)?;
+        self.reset_in_place(self.focused, App::prepare_session_reset)?;
         Ok(lease)
     }
 
@@ -4123,9 +4129,11 @@ impl<'t> EventLoop<'t> {
             && self.ctx.workspace_session.is_none();
         if reuses_tab {
             let model = focused.app.state.model.clone();
-            let loaded = focused.replace_session(&self.ctx, |app| {
-                app.apply_loaded_session_reporting(session, &model, progress)
-            })?;
+            let loaded = focused.replace_session(
+                &self.ctx,
+                |app| app.prepare_load(session, progress),
+                |app, prepared| app.commit_load(prepared, &model, progress),
+            )?;
             focused.app.state.system_prompt_profile_name = profile_name;
             focused.app.state.system_prompt_profile = profile;
             focused.app.state.system_prompt_profile_override =
@@ -4374,7 +4382,7 @@ impl<'t> EventLoop<'t> {
             );
             return true;
         }
-        match self.reset_in_place(idx, App::try_reset_session) {
+        match self.reset_in_place(idx, App::prepare_session_reset) {
             Ok(()) => true,
             Err(error) => {
                 self.sessions[idx].app.flash(error);
@@ -4383,29 +4391,33 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Swaps a fresh session into the runtime at `idx` as `reset` does, the
-    /// way an idle `/new` does. The retiring session's runtime work is torn
-    /// down and the session saved before this returns.
+    /// Swaps the fresh session `prepare` makes ready into the runtime at
+    /// `idx`, the way an idle `/new` does. The retiring session's runtime
+    /// work is torn down and the session saved before this returns.
     fn reset_in_place(
         &mut self,
         idx: usize,
-        reset: impl FnOnce(&mut App) -> Result<Vec<Action>, String>,
+        prepare: impl FnOnce(&App) -> Result<PreparedSessionReset, String>,
     ) -> Result<(), String> {
-        let actions = self.sessions[idx].replace_session(&self.ctx, reset)?;
+        let actions =
+            self.sessions[idx].replace_session(&self.ctx, prepare, App::commit_session_reset)?;
         self.dispatch(idx, actions);
         Ok(())
     }
 
     fn clear_and_implement(&mut self, idx: usize, handoff: PlanHandoff) {
         let target = if self.sessions[idx].work_quiescent() {
-            let actions =
-                match self.sessions[idx].replace_session(&self.ctx, App::reset_session_for_plan) {
-                    Ok(actions) => actions,
-                    Err(error) => {
-                        self.sessions[idx].app.flash(error);
-                        return;
-                    }
-                };
+            let actions = match self.sessions[idx].replace_session(
+                &self.ctx,
+                App::prepare_plan_reset,
+                App::commit_plan_reset,
+            ) {
+                Ok(actions) => actions,
+                Err(error) => {
+                    self.sessions[idx].app.flash(error);
+                    return;
+                }
+            };
             self.dispatch(idx, actions);
             idx
         } else {
