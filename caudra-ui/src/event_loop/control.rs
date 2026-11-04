@@ -2724,7 +2724,7 @@ mod tests {
         use caudra_agent::permissions::PermissionAnswer;
         use caudra_agent::session::control::{
             AsideRequest, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
-            ForkedSession, QueueControl, QueueRequest, SessionCommand, Transition,
+            ForkedSession, QueueControl, QueueRequest, SessionCommand, SessionRequest, Transition,
             WorkspaceRebindTarget,
         };
         use caudra_agent::tools::PermissionScopes;
@@ -2986,6 +2986,20 @@ mod tests {
                         },
                     )
                     .await
+                })
+                .await
+            }
+        }
+
+        /// The owner's next control request, left for the caller to apply.
+        #[track_caller]
+        fn next_control(runtime: &SessionRuntime) -> impl Future<Output = SessionRequest> {
+            let caller = Location::caller();
+            let requests = runtime.handles.control_rx.clone();
+            async move {
+                future::race(async { requests.recv_async().await.unwrap() }, async {
+                    Timer::after(REPLY_DEADLINE).await;
+                    panic!("{DEADLINE} at {caller}");
                 })
                 .await
             }
@@ -3753,8 +3767,11 @@ mod tests {
         }
 
         /// The adopter hears the boundary and keeps the same adoption: a
-        /// prompt it sends at once, on whichever side of the loop taking the
-        /// boundary up it lands, runs once, numbered after it.
+        /// prompt it sent as the transition opened, which the owner takes
+        /// after it on whichever side of the loop taking the boundary up,
+        /// runs once, numbered after it. The host refuses a prompt that
+        /// reaches it after the boundary until the client loads again, so
+        /// the owner holds the admitted prompt while the transition opens.
         #[test_case(restore; "restore")]
         #[test_case(profile; "profile")]
         #[test_case(rebind; "rebind")]
@@ -3764,6 +3781,12 @@ mod tests {
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
                 runtime.app.status = Status::Idle;
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}]}})).await;
+                let submitted = next_control(&runtime).await;
+                assert!(matches!(
+                    submitted,
+                    SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit { .. }))
+                ));
                 let receipt = runtime
                     .control(
                         |reply| SessionCommand::Transition {
@@ -3773,7 +3796,7 @@ mod tests {
                         &ctx,
                     )
                     .unwrap();
-                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}]}})).await;
+                runtime.apply_control(submitted, &ctx);
                 let request = drive(&mut runtime, &ctx, script.requests.recv_async())
                     .await
                     .unwrap();
