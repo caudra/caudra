@@ -1904,7 +1904,7 @@ pub fn run(params: SdkParams) -> Result<()> {
                 "slash_commands": [],
                 "output_style": "default",
             }),
-            handle.workflow.is_some(),
+            handle.workflow().is_some(),
             handle.automations.is_some(),
             handle.autopilot.as_ref(),
             &config,

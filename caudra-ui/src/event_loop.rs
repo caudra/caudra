@@ -73,8 +73,8 @@ use caudra_agent::worktree::{
     plan_close,
 };
 use caudra_agent::{
-    AgentConfig, AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, McpCommand,
-    McpConfigErrors, McpHandle, SettingsChange, mcp,
+    AgentConfig, AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, McpCommand, McpHandle,
+    SettingsChange,
 };
 use caudra_automation::request::ProfileArming;
 use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
@@ -698,9 +698,8 @@ struct SessionRuntime {
     /// apply is not asked for again every tick.
     requested_adoption: Option<(AgentMode, String)>,
     vacating: Option<Vacating>,
-    /// The servers of the directory the tab opened in, when that is not the
-    /// process's.
-    root_mcp: Option<Arc<RootMcp>>,
+    /// The MCP servers of the directory the tab works in.
+    mcp: Arc<RootMcp>,
 }
 
 impl SessionRuntime {
@@ -1421,9 +1420,12 @@ struct SpawnCtx {
     keymap_reader: KeymapReader,
     hint_reader: HintReader,
     lua_event_handle: EventHandle,
-    mcp_handle: Option<McpHandle>,
-    mcp_config_errors: McpConfigErrors,
+    /// The MCP servers of the process's directory, which a new tab there and
+    /// every workspace tab run.
+    mcp: Arc<RootMcp>,
     root_mcps: RootMcps,
+    /// Starts the servers of a directory a tab opens in, where none run yet.
+    start_mcp: fn(&Path) -> RootMcp,
     /// The model a new tab starts on.
     model_slot: Arc<ArcSwap<ModelSlot>>,
     available_models: Arc<ArcSwapOption<Vec<String>>>,
@@ -1563,10 +1565,32 @@ impl SpawnCtx {
         .then_some(root)
     }
 
+    /// The MCP servers a local tab working in `cwd` runs, started unless a
+    /// tab there or the process already runs them.
+    fn mcp_for(&self, cwd: &Path) -> Arc<RootMcp> {
+        match canonical_cwd(cwd) {
+            Ok(root) if self.workspace_session.is_none() => {
+                self.root_mcps.acquire(&root, self.start_mcp)
+            }
+            _ => Arc::clone(&self.mcp),
+        }
+    }
+
     /// `automations` are `--automation` entries, which only the session focused at launch takes.
     fn spawn_runtime(
         &self,
         tab: SessionTab,
+        automations: Vec<ProfileArming>,
+        progress: LoadProgress<'_>,
+    ) -> Result<SessionRuntime, String> {
+        self.spawn_runtime_on(tab, self.model_slot.load_full(), automations, progress)
+    }
+
+    /// [`Self::spawn_runtime`] on `model` instead of the new-tab default.
+    fn spawn_runtime_on(
+        &self,
+        tab: SessionTab,
+        model: Arc<ModelSlot>,
         automations: Vec<ProfileArming>,
         progress: LoadProgress<'_>,
     ) -> Result<SessionRuntime, String> {
@@ -1684,15 +1708,8 @@ impl SpawnCtx {
         let subagent_history = crate::agent::stored_subagent_history(&session);
         let subagent_history_ms = lap();
         progress.phase(LoadPhase::Agent);
-        let root_mcp = self
-            .foreign_root(&session)
-            .and_then(|root| canonical_cwd(root).ok())
-            .map(|root| self.root_mcps.acquire(&root, RootMcp::start));
-        let (mcp_handle, mcp_config_errors) = root_mcp.as_ref().map_or_else(
-            || (self.mcp_handle.clone(), self.mcp_config_errors.clone()),
-            |root| (root.handle.clone(), root.errors.clone()),
-        );
-        let model_slot = Arc::new(ArcSwap::new(self.model_slot.load_full()));
+        let mcp = self.mcp_for(Path::new(&session.cwd));
+        let model_slot = Arc::new(ArcSwap::new(model));
         let mut handles = AgentHandles::spawn(
             &model_slot,
             initial_history,
@@ -1706,8 +1723,8 @@ impl SpawnCtx {
             Some(Arc::clone(&lease)),
             self.timeouts,
             self.lua_event_handle.clone(),
-            mcp_handle,
-            mcp_config_errors,
+            mcp.handle.clone(),
+            mcp.errors(),
             Arc::clone(&self.model_policy),
             goal,
             subagent_history,
@@ -1842,7 +1859,7 @@ impl SpawnCtx {
             restore_transitions: Vec::new(),
             requested_adoption: None,
             vacating: None,
-            root_mcp,
+            mcp,
         })
     }
 }
@@ -2278,7 +2295,8 @@ impl<'t> EventLoop<'t> {
         let cwd =
             canonical_cwd(&std::env::current_dir().context("read current working directory")?)
                 .map_err(|error| eyre!(error))?;
-        let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start(&cwd));
+        let root_mcps = RootMcps::default();
+        let process_mcp = root_mcps.acquire(&cwd, RootMcp::start);
         let mcp_ms = lap();
 
         let (provider, login) = startup_provider(
@@ -2351,9 +2369,9 @@ impl<'t> EventLoop<'t> {
             keymap_reader,
             hint_reader,
             lua_event_handle,
-            mcp_handle,
-            mcp_config_errors,
-            root_mcps: RootMcps::default(),
+            mcp: process_mcp,
+            root_mcps,
+            start_mcp: RootMcp::start,
             model_slot,
             available_models: bg.available,
             storage_writer,
@@ -2415,12 +2433,14 @@ impl<'t> EventLoop<'t> {
         }
         app.open_awaiting_mcp_trust(show_login);
         app.open_awaiting_permission_config_trust(show_login);
-        if !ctx.mcp_config_errors.is_empty() {
-            let msg = format!("MCP config error: {}", ctx.mcp_config_errors);
+        let mcp_config_errors = ctx.mcp.errors();
+        if !mcp_config_errors.is_empty() {
+            let msg = format!("MCP config error: {mcp_config_errors}");
             app.flash(msg);
         }
         if ctx
-            .mcp_handle
+            .mcp
+            .handle
             .as_ref()
             .is_some_and(McpHandle::has_enabled_server)
             && let Some(reason) = code_runner::unavailable()
@@ -2496,13 +2516,11 @@ impl<'t> EventLoop<'t> {
         )
     }
 
-    /// Each root's servers the tabs hold, once.
+    /// Each root's servers the process and its tabs hold, once.
     fn root_mcps(&self) -> Vec<Arc<RootMcp>> {
         let mut roots: Vec<Arc<RootMcp>> = Vec::new();
-        for root in self
-            .sessions
-            .iter()
-            .filter_map(|runtime| runtime.root_mcp.as_ref())
+        for root in
+            std::iter::once(&self.ctx.mcp).chain(self.sessions.iter().map(|runtime| &runtime.mcp))
         {
             if !roots.iter().any(|held| Arc::ptr_eq(held, root)) {
                 roots.push(Arc::clone(root));
@@ -4717,10 +4735,7 @@ impl<'t> EventLoop<'t> {
             self.sessions[idx].app.flash(format!("cd: {error}"));
             return false;
         }
-        let link_error = self
-            .linked
-            .as_ref()
-            .and_then(|linked| linked.change_directory(&cwd).err());
+        self.ctx.mcp = self.ctx.mcp_for(&cwd);
         let permissions = self
             .checked_permissions(&cwd)
             .unwrap_or_else(|_| fail_closed_permissions());
@@ -4756,9 +4771,7 @@ impl<'t> EventLoop<'t> {
                 save_error = Some(error);
             }
         }
-        if let Some(error) = link_error {
-            self.sessions[idx].app.flash(error);
-        } else if let Some(error) = rebind_error {
+        if let Some(error) = rebind_error {
             self.sessions[idx].app.flash(format!(
                 "cd: changed working directory but failed to rebind every session: {error}"
             ));
@@ -5736,9 +5749,6 @@ impl<'t> EventLoop<'t> {
             elapsed
         };
         let exit = self.sessions[self.focused].app.exit_request;
-        if let Some(ref h) = self.ctx.mcp_handle {
-            mcp::kill_process_groups(&h.reader().load().pids);
-        }
         let root_mcps = self.root_mcps();
         for root in &root_mcps {
             root.kill_process_groups();
@@ -5855,9 +5865,6 @@ impl<'t> EventLoop<'t> {
                 .persist_workspace_tabs(final_workspace_tabs.cwd, final_workspace_tabs.tabs);
         }
         let save_sessions_ms = lap();
-        if let Some(ref h) = self.ctx.mcp_handle {
-            smol::block_on(h.shutdown());
-        }
         for root in &root_mcps {
             root.shutdown();
         }
@@ -5982,6 +5989,7 @@ mod tests {
     use crate::components::docs_modal::fixture as docs_fixture;
     use crate::components::{key, test_model};
     use crate::sandbox::transfer::{TransferCommand, TransferLink, TransferScope};
+    use caudra_agent::McpConfigErrors;
     use caudra_agent::background::BackgroundTasks;
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::{AgentMode, McpSnapshotReader, SubagentInfo, ToolDoneEvent};
@@ -6184,7 +6192,14 @@ mod tests {
         }
     }
 
+    /// A directory's MCP servers as a test starts them: none, whatever the
+    /// user's own config holds.
+    pub(super) fn idle_mcp(root: &Path) -> RootMcp {
+        RootMcp::new(None, McpConfigErrors::new(root.to_path_buf()))
+    }
+
     fn plan_spawn_context(source: &mut App) -> SpawnCtx {
+        let root_mcps = RootMcps::default();
         let path = Path::new(&source.state.session.cwd).join(source.state.plan.path().unwrap());
         source.state.plan = PlanState::Ready(path);
         source.state.session_mut().cwd = source.permissions.project_cwd().to_string_lossy().into();
@@ -6225,9 +6240,9 @@ mod tests {
             keymap_reader: KeymapReader::empty(),
             hint_reader: HintReader::empty(),
             lua_event_handle: EventHandle::disconnected_for_test(),
-            mcp_handle: None,
-            mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
-            root_mcps: RootMcps::default(),
+            mcp: root_mcps.acquire(&source.permissions.project_cwd(), idle_mcp),
+            root_mcps,
+            start_mcp: idle_mcp,
             model_slot: Arc::new(ArcSwap::from_pointee(ModelSlot {
                 model: test_model(),
                 provider: Arc::new(PlanProvider),
@@ -7445,8 +7460,8 @@ mod tests {
         );
         assert_eq!(process_tab.app.permissions.project_cwd(), process_root);
         assert_eq!(ctx.permissions.project_cwd(), process_root);
-        assert!(other_tab.root_mcp.is_some());
-        assert!(process_tab.root_mcp.is_none());
+        assert!(!Arc::ptr_eq(&other_tab.mcp, &ctx.mcp));
+        assert!(Arc::ptr_eq(&process_tab.mcp, &ctx.mcp));
         for runtime in [process_tab, other_tab] {
             runtime.handles.cancel();
         }

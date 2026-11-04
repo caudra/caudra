@@ -481,7 +481,7 @@ impl Owner {
 
     pub(crate) fn workflow(&self) -> Option<WorkflowHandle> {
         match self {
-            Self::Spawned { handle, .. } => handle.workflow.clone(),
+            Self::Spawned { handle, .. } => handle.workflow(),
             Self::Adopted { resources, .. } => resources.live.load().workflow.clone(),
         }
     }

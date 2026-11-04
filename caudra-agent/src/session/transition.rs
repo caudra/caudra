@@ -16,6 +16,7 @@ use super::{EnvelopeSender, RunCancels, SessionEvents};
 use crate::background::{BackgroundTasks, BackgroundTransition};
 use crate::code::CodeSession;
 use crate::headless::prepare_background_transition;
+use crate::mcp::McpHandle;
 use crate::prompt::profile::SystemPromptProfile;
 use crate::workflow::{
     WorkflowHandle, WorkflowTransition, WorkspaceRebind, prepare_workspace_transition,
@@ -31,8 +32,12 @@ pub enum Swap {
     Profile(Option<Arc<SystemPromptProfile>>),
     /// A remote session's host moved its workspace cursor.
     Remote(WorkspaceRebind),
-    /// A local session moved to another directory.
-    Local(PathBuf),
+    /// A local session moved to `cwd`. `mcp`, when set, replaces its MCP
+    /// servers with the ones `cwd` configures, `Some(None)` when it has none.
+    Local {
+        cwd: PathBuf,
+        mcp: Option<Option<McpHandle>>,
+    },
 }
 
 /// The parts of a live session a transition changes, borrowed from the loop
@@ -70,7 +75,7 @@ impl LiveSession<'_> {
         swap: Swap,
         install: impl FnOnce(),
     ) -> TransitionReceipt {
-        let relocated = matches!(swap, Swap::Remote(_) | Swap::Local(_));
+        let relocated = matches!(swap, Swap::Remote(_) | Swap::Local { .. });
         match swap {
             Swap::History { history, model } => {
                 if let Some(slot) = model {
@@ -84,7 +89,7 @@ impl LiveSession<'_> {
                 context,
                 cwd,
             }) => self.assembler.rebind_remote(workspace, context, cwd),
-            Swap::Local(cwd) => self.assembler.rebind_local(&cwd),
+            Swap::Local { cwd, mcp } => self.assembler.rebind_local(&cwd, mcp),
         }
         *self.code = CodeSession::new(self.history.as_slice());
         let restarted = self.assembler.restart(self.history).await;

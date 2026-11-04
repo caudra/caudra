@@ -1836,7 +1836,6 @@ mod tests {
             policy: Some(Arc::new(ConnectionPolicy {
                 allow_new_sessions: false,
                 roots: vec![root.path().canonicalize().unwrap()],
-                tui_cwd: None,
                 max_permission_mode: PermissionMode::Auto,
             })),
         };

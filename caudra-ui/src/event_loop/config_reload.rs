@@ -28,7 +28,8 @@ use caudra_workcell::WebsearchControl;
 use toml::Table;
 use tracing::{debug, info, warn};
 
-use super::{EventLoop, SessionRuntime, same_directory};
+use super::root_mcp::RootMcp;
+use super::{EventLoop, SessionRuntime, canonical_cwd, same_directory};
 use crate::agent::Settings;
 use crate::app::decisions::rebuilt_decisions;
 
@@ -605,12 +606,11 @@ impl EventLoop<'_> {
         if self.ctx.workspace_session.is_none() {
             let _ = self.checked_permissions(cwd);
         }
-        if !self.ctx.mcp_config_errors.is_empty() {
-            self.ctx.config_problems.set(
-                MCP_FILE,
-                self.ctx.mcp_config_errors.to_string(),
-                MCP_KEPT,
-            );
+        let mcp_config_errors = self.ctx.mcp.errors();
+        if !mcp_config_errors.is_empty() {
+            self.ctx
+                .config_problems
+                .set(MCP_FILE, mcp_config_errors.to_string(), MCP_KEPT);
         }
         self.check_providers(&mut Report::default());
         self.check_prompt_profiles(&mut Report::default());
@@ -830,10 +830,7 @@ impl EventLoop<'_> {
             let settings = Box::new(Settings {
                 config: self.ctx.config.clone(),
                 prompt_profiles: Arc::clone(&self.ctx.prompt_profiles),
-                mcp: self.sessions[index]
-                    .root_mcp
-                    .as_ref()
-                    .map_or_else(|| self.ctx.mcp_handle.clone(), |root| root.handle.clone()),
+                mcp: self.sessions[index].mcp.handle.clone(),
             });
             if let Err(error) = self.session_control(index, |reply| {
                 SessionCommand::ReloadSettings { settings, reply }
@@ -916,7 +913,7 @@ impl EventLoop<'_> {
         };
         self.ctx.config_problems.clear(MCP_FILE);
         self.show_mcp_errors(McpConfigErrors::new(cwd.to_path_buf()));
-        if let Some(handle) = &self.ctx.mcp_handle {
+        if let Some(handle) = &self.ctx.mcp.handle {
             handle.reload(config);
             report.reloaded.push(MCP_FILE);
             return false;
@@ -924,26 +921,33 @@ impl EventLoop<'_> {
         let Some(handle) = start_with_config(config) else {
             return false;
         };
-        for runtime in self.process_root_sessions() {
-            runtime.app.adopt_mcp_reader(handle.reader());
+        let reader = handle.reader();
+        let started = Arc::new(RootMcp::new(Some(handle), self.ctx.mcp.errors()));
+        if let Ok(root) = canonical_cwd(cwd) {
+            self.ctx.root_mcps.replace(&root, &started);
         }
-        self.ctx.mcp_handle = Some(handle);
+        for runtime in self.process_root_sessions() {
+            runtime.app.adopt_mcp_reader(reader.clone());
+            runtime.mcp = Arc::clone(&started);
+        }
+        self.ctx.mcp = started;
         report.reloaded.push(MCP_FILE);
         true
     }
 
-    /// The tabs on the process's own servers, which its `mcp.toml` drives.
+    /// The tabs on the process directory's servers, which its `mcp.toml` drives.
     fn process_root_sessions(&mut self) -> impl Iterator<Item = &mut SessionRuntime> {
+        let process = Arc::clone(&self.ctx.mcp);
         self.sessions
             .iter_mut()
-            .filter(|runtime| runtime.root_mcp.is_none())
+            .filter(move |runtime| Arc::ptr_eq(&runtime.mcp, &process))
     }
 
     fn show_mcp_errors(&mut self, errors: McpConfigErrors) {
         for runtime in self.process_root_sessions() {
             runtime.app.set_mcp_config_errors(errors.clone());
         }
-        self.ctx.mcp_config_errors = errors;
+        self.ctx.mcp.set_errors(errors);
     }
 }
 

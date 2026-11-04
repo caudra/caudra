@@ -1,5 +1,4 @@
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_acp::{AcpHost, AcpParams};
@@ -21,7 +20,6 @@ use crate::cmd::acp;
 use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
 
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
-const POLICY_FAILED: &str = "Remote control paused because the new directory could not be shared";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
 
 pub(super) struct LinkState {
@@ -79,18 +77,15 @@ fn connect(
     state: &LinkState,
 ) -> Result<(LinkedProcess, LinkedTabs)> {
     let store = LinkStore::open(storage.persistent_path()).map_err(NodeError::from)?;
-    let cwd = std::env::current_dir()?.canonicalize()?;
-    let configured = Roots::new(&config.link.roots)?;
-    let (roots, admitted) = roots_for(&configured, &cwd)?;
-    let policy = LiveNodePolicy::new(
-        NodePolicy {
-            allow_new_sessions: admitted && config.link.allow_new_sessions.unwrap_or(false),
-            roots,
-            max_permission_mode: config.link.max_permission_mode.clone(),
-            services: config.link.services.clone(),
-        },
-        Some(cwd),
-    );
+    let policy = LiveNodePolicy::new(NodePolicy {
+        allow_new_sessions: config.link.allow_new_sessions.unwrap_or(false),
+        roots: Arc::new(Roots::new(&roots_or_launch_directory(
+            &config.link.roots,
+            &std::env::current_dir()?,
+        ))?),
+        max_permission_mode: config.link.max_permission_mode.clone(),
+        services: config.link.services.clone(),
+    });
     policy.set_enabled(state.enabled)?;
     policy.set_paused(state.paused)?;
     let params = AcpParams {
@@ -120,14 +115,8 @@ fn connect(
         Some(told_to(&status)),
         Some(handoff.new_session()),
     );
-    let live = policy.clone();
-    let allow_new = config.link.allow_new_sessions.unwrap_or(false);
-    let tabs = handoff
-        .attach(host.adopter())
-        .with_directory_policy(move |cwd| {
-            update_directory_policy(&live, &configured, cwd, allow_new)
-        });
-    let host = Arc::new(SharedHost::for_hubs(host, policy.clone()));
+    let tabs = handoff.attach(host.adopter());
+    let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).open_only());
     let projects = Projects::new(
         storage.clone(),
         Backend::select(&config.worktrees, None),
@@ -241,74 +230,43 @@ impl LinkControl for Controls {
     }
 }
 
-fn roots_for(configured: &Roots, cwd: &Path) -> io::Result<(Arc<Roots>, bool)> {
-    let admitted = configured.paths().is_empty()
-        || configured.paths().iter().any(|root| cwd.starts_with(root));
-    let paths = if admitted {
-        vec![cwd.to_path_buf()]
+/// A TUI's hubs start sessions in `[link] roots`, else in the directory it
+/// was launched in, whichever directory its tabs or `/cd` move to later.
+fn roots_or_launch_directory(configured: &[PathBuf], launch: &Path) -> Vec<PathBuf> {
+    if configured.is_empty() {
+        vec![launch.to_path_buf()]
     } else {
-        Vec::new()
-    };
-    Ok((Arc::new(Roots::new(&paths)?), admitted))
-}
-
-fn update_directory_policy(
-    live: &LiveNodePolicy,
-    configured: &Roots,
-    cwd: &Path,
-    allow_new: bool,
-) -> Result<(), String> {
-    let updated = (|| {
-        let cwd = cwd.canonicalize()?;
-        let (roots, admitted) = roots_for(configured, &cwd)?;
-        let current = live.snapshot();
-        live.update(
-            NodePolicy {
-                roots,
-                allow_new_sessions: admitted && allow_new,
-                ..current.policy.clone()
-            },
-            Some(cwd),
-            current.paused,
-        )
-    })();
-    updated.map_err(|error| {
-        if let Err(pausing) = live.set_paused(true) {
-            tracing::error!(%pausing, "could not pause linked control after a directory policy failure");
-        }
-        format!("{POLICY_FAILED}: {error}")
-    })
+        configured.to_vec()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    use std::slice;
-    use std::sync::Arc;
+    use std::path::{Path, PathBuf};
 
-    use caudra_config::LinkService;
     #[cfg(unix)]
     use caudra_config::{Feature, FeatureFlags, RawConfig};
     #[cfg(unix)]
     use caudra_serve::{LinkStore, NodeError};
-    use caudra_serve::{LiveNodePolicy, NodePolicy, Roots};
     #[cfg(unix)]
     use caudra_storage::StateDir;
-    use caudra_storage::sessions::PermissionMode;
+    #[cfg(unix)]
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use super::roots_or_launch_directory;
     #[cfg(unix)]
     use super::{LINKING_UNAVAILABLE, start};
-    use super::{POLICY_FAILED, update_directory_policy};
     #[cfg(unix)]
     use crate::cmd::tui::login_placeholder_model;
 
-    const FIRST: &str = "first";
-    const SECOND: &str = "second";
-    const MISSING: &str = "missing";
+    const LAUNCH: &str = "/work/launch";
+    const FIRST: &str = "/work/first";
+    const SECOND: &str = "/work/second";
     #[cfg(unix)]
     const GROUP_WRITABLE_MODE: u32 = 0o770;
     #[cfg(unix)]
@@ -356,69 +314,17 @@ mod tests {
         );
     }
 
-    #[test_case(true, true; "admitted_creation_enabled")]
-    #[test_case(true, false; "admitted_creation_disabled")]
-    #[test_case(false, true; "excluded_creation_disabled")]
-    fn cd_replaces_the_exact_root_and_creation_policy_without_resuming_control(
-        admitted: bool,
-        allow_new: bool,
+    #[test_case(&[], &[LAUNCH] ; "unset_roots_are_the_launch_directory")]
+    #[test_case(&[FIRST, SECOND], &[FIRST, SECOND] ; "configured_roots_stay_as_configured")]
+    fn a_tui_shares_its_configured_roots_or_its_launch_directory(
+        configured: &[&str],
+        shared: &[&str],
     ) {
-        let temp = TempDir::new().unwrap();
-        let first = temp.path().join(FIRST);
-        let second = temp.path().join(SECOND);
-        fs::create_dir(&first).unwrap();
-        fs::create_dir(&second).unwrap();
-        let configured =
-            Roots::new(&[if admitted { temp.path() } else { &first }.to_owned()]).unwrap();
-        let source = LiveNodePolicy::new(
-            NodePolicy {
-                roots: Arc::new(Roots::new(slice::from_ref(&first)).unwrap()),
-                allow_new_sessions: allow_new,
-                max_permission_mode: PermissionMode::Ask,
-                services: [LinkService::Workbench].into(),
-            },
-            Some(first),
-        );
-        source.set_paused(true).unwrap();
-        let before = source.snapshot();
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
 
-        update_directory_policy(&source, &configured, &second, allow_new).unwrap();
-
-        let current = source.snapshot();
-        assert_eq!(current.revision.0, before.revision.0 + 1);
-        assert_eq!(current.tui_cwd, Some(second.canonicalize().unwrap()));
-        assert_eq!(current.policy.allow_new_sessions, admitted && allow_new);
         assert_eq!(
-            current.policy.roots.paths().as_ref(),
-            if admitted {
-                vec![second.canonicalize().unwrap()]
-            } else {
-                Vec::new()
-            }
+            roots_or_launch_directory(&paths(configured), Path::new(LAUNCH)),
+            paths(shared)
         );
-        assert!(current.paused);
-        assert_eq!(current.policy.services, before.policy.services);
-        assert_eq!(
-            current.policy.max_permission_mode,
-            before.policy.max_permission_mode
-        );
-    }
-
-    #[test]
-    fn a_directory_policy_failure_pauses_remote_control() {
-        let temp = TempDir::new().unwrap();
-        let roots = Arc::new(Roots::new(&[temp.path().to_owned()]).unwrap());
-        let source = LiveNodePolicy::from(NodePolicy {
-            roots: Arc::clone(&roots),
-            allow_new_sessions: true,
-            max_permission_mode: PermissionMode::Auto,
-            services: LinkService::ALL.into(),
-        });
-
-        let error =
-            update_directory_policy(&source, &roots, &temp.path().join(MISSING), true).unwrap_err();
-
-        assert!(error.starts_with(POLICY_FAILED));
-        assert!(source.snapshot().paused);
     }
 }

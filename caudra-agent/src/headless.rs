@@ -188,6 +188,11 @@ const MILLIS_PER_SECOND: i64 = 1_000;
 const UNSTAMPED_STATUS: i64 = 0;
 const IMPLEMENT_VERB: &str = "Implement";
 const IMPLEMENT_PLAN_PREFIX: &str = "Implement the plan";
+const LOCAL_CD_BUSY: &str =
+    "cd: wait for queued prompts, subagents and workflow runs to finish first";
+const LOCAL_CD_REVERT_PENDING: &str = "cd: resolve the pending revert first";
+const LOCAL_CD_AUTOMATIONS: &str =
+    "cd: this session runs automations, which stay in the directory it started in";
 
 struct SessionPermissionPublication {
     database: Arc<StdMutex<SessionDatabase>>,
@@ -2220,8 +2225,6 @@ pub struct InteractiveHandle {
     /// The last run storage holds, for a host that streams a run to some
     /// clients and replays it from storage to others.
     pub saved_run: SavedRun,
-    /// The session's workflow runtime, when `workflow_mode` asked for one.
-    pub workflow: Option<WorkflowHandle>,
     /// What runs the session's workflows and automations for its whole life.
     work: SessionRuntimes,
     /// The session's goal, the one every run of it pursues.
@@ -3515,7 +3518,7 @@ impl WorkflowControl for InteractiveHandle {
         let cancels = Arc::clone(&self.cancels);
         let epoch = cancels.epoch();
         let background = self.background.clone();
-        let workflow = self.workflow.clone();
+        let workflow = self.workflow();
         Box::pin(async move {
             let workflow = workflow.ok_or(WorkflowError::Unavailable)?;
             if !matches!(
@@ -3615,22 +3618,15 @@ impl InteractiveHandle {
                 })
                 .detach();
             }
-            SessionCommand::Transition { transition, reply } => match transition {
-                Transition::Rebind(target)
-                    if matches!(*target, WorkspaceRebindTarget::Local { .. }) =>
+            SessionCommand::Transition { transition, reply } => {
+                if let Err(SendError(request)) = self
+                    .transition_tx
+                    .send(TransitionRequest::Apply { transition, reply })
+                    && let TransitionRequest::Apply { reply, .. } = request
                 {
-                    reply.send(Err(ControlError::Unsupported(capability)));
+                    reply.send(Err(ControlError::Closed));
                 }
-                transition => {
-                    if let Err(SendError(request)) = self
-                        .transition_tx
-                        .send(TransitionRequest::Apply { transition, reply })
-                        && let TransitionRequest::Apply { reply, .. } = request
-                    {
-                        reply.send(Err(ControlError::Closed));
-                    }
-                }
-            },
+            }
             SessionCommand::Goal(request) => match request {
                 GoalRequest::Set { reply, .. } => {
                     reply.send(Err(ControlError::Unsupported(capability)));
@@ -3838,18 +3834,24 @@ impl InteractiveHandle {
         .detach();
     }
 
+    /// The session's workflow runtime, when `workflow_mode` asked for one: the
+    /// one serving where the session is now, after any `cd`.
+    pub fn workflow(&self) -> Option<WorkflowHandle> {
+        self.work.workflow()
+    }
+
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
         let supported = match capability {
             UnsupportedControl::TaskAttachments
             | UnsupportedControl::GoalAdmission
             | UnsupportedControl::AsideThreads
-            | UnsupportedControl::LocalWorkspace
             | UnsupportedControl::Fork
             | UnsupportedControl::Mcp => false,
             UnsupportedControl::Autopilot => self.autopilot.is_some(),
             UnsupportedControl::Tasks => self.background.is_some(),
+            UnsupportedControl::LocalWorkspace => self.remote_workspace.is_none(),
             UnsupportedControl::RemoteWorkspace => self.remote_workspace.is_some(),
-            UnsupportedControl::Workflow => self.workflow.is_some(),
+            UnsupportedControl::Workflow => self.workflow().is_some(),
             UnsupportedControl::Automation => self.automations.is_some(),
             UnsupportedControl::Queue
             | UnsupportedControl::ReloadSettings
@@ -4069,7 +4071,6 @@ impl InteractiveHandle {
             state_dir,
             permissions,
             saved_run: SavedRun::default(),
-            workflow: None,
             work,
             goal: GoalHandle::default(),
             automations: None,
@@ -4253,7 +4254,7 @@ impl InteractiveHandle {
         }
         self.cancels.cancel_running();
         let _turn = self.mode_route.turn.lock().await;
-        drain_work(self.background.as_ref(), self.workflow.as_ref()).await
+        drain_work(self.background.as_ref(), self.workflow().as_ref()).await
     }
 
     /// Cancels the run `target` names, or one not started yet; either stops
@@ -5147,12 +5148,15 @@ async fn spawn_prepared_session(
         Arc::clone(&provider),
         Arc::new(model.clone()),
     )));
-    let live_resolver = || -> ModelResolver {
+    let live_resolver = {
         let live_model = Arc::clone(&live_model);
-        Arc::new(move || {
-            let live = live_model.load();
-            (Arc::clone(&live.0), Arc::clone(&live.1))
-        })
+        move || -> ModelResolver {
+            let live_model = Arc::clone(&live_model);
+            Arc::new(move || {
+                let live = live_model.load();
+                (Arc::clone(&live.0), Arc::clone(&live.1))
+            })
+        }
     };
     let store_cwd = store.session.cwd.clone();
     let host_writer = Arc::downgrade(&store.writer);
@@ -5257,38 +5261,52 @@ async fn spawn_prepared_session(
         .detach();
     }
 
-    let workflow_start = params.workflow_mode.take().map(|mode| {
-        let mode = routed_mode(&mode_route, mode);
-        let subagent_cancels = Arc::new(CancelMap::new());
-        let host = WorkflowHostContext::from_agent_params(
-            assembler.base(),
-            HostExtras {
-                mcp: mcp.clone(),
-                loaded_instructions: assembler.loaded_instructions().clone(),
-                answers: Some(Arc::clone(&answer_rx)),
-            },
-            live_resolver(),
-            Arc::clone(&mode),
-            Arc::clone(&subagent_cancels),
-        );
-        // A runtime that fails to open leaves the `workflow` tool reporting
-        // unavailable rather than taking the session down.
-        WorkflowStart {
-            deps: RuntimeDeps {
-                state_dir: state_dir.clone(),
-                session_id,
-                cwd: params.initial_wd.clone(),
-                user_config_dir: None,
-                remote_project_context: params.remote_project_context.clone(),
-                runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
-                events: agent_tx.clone().into(),
-                mode,
-                subagent_cancels,
-                features: params.config.features,
-            },
-            decisions: permissions.decisions(),
+    let workflow_start_at = {
+        let workflow_mode = params.workflow_mode.take();
+        let mode_route = Arc::clone(&mode_route);
+        let mcp = mcp.clone();
+        let answers = Arc::clone(&answer_rx);
+        let state_dir = state_dir.clone();
+        let remote_project_context = params.remote_project_context.clone();
+        let events = agent_tx.downgrade();
+        let features = params.config.features;
+        let permissions = Arc::clone(&permissions);
+        let live_resolver = live_resolver.clone();
+        move |assembler: &TurnAssembler, cwd: PathBuf| {
+            let (mode, events) = (workflow_mode.clone()?, events.upgrade()?);
+            let mode = routed_mode(&mode_route, mode);
+            let subagent_cancels = Arc::new(CancelMap::new());
+            let host = WorkflowHostContext::from_agent_params(
+                assembler.base(),
+                HostExtras {
+                    mcp: mcp.clone(),
+                    loaded_instructions: assembler.loaded_instructions().clone(),
+                    answers: Some(Arc::clone(&answers)),
+                },
+                live_resolver(),
+                Arc::clone(&mode),
+                Arc::clone(&subagent_cancels),
+            );
+            // A runtime that fails to open leaves the `workflow` tool reporting
+            // unavailable rather than taking the session down.
+            Some(WorkflowStart {
+                deps: RuntimeDeps {
+                    state_dir: state_dir.clone(),
+                    session_id,
+                    cwd,
+                    user_config_dir: None,
+                    remote_project_context: remote_project_context.clone(),
+                    runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
+                    events: events.into(),
+                    mode,
+                    subagent_cancels,
+                    features,
+                },
+                decisions: permissions.decisions(),
+            })
         }
-    });
+    };
+    let workflow_start = workflow_start_at(&assembler, params.initial_wd.clone());
     let work = SessionRuntimes::new(
         session_id,
         PlanEntry::Drain,
@@ -5461,7 +5479,7 @@ async fn spawn_prepared_session(
         let events = events.clone();
         let permissions = Arc::clone(&permissions);
         let saved_run = saved_run.clone();
-        let workflow = workflow.clone();
+        let mut workflow = workflow.clone();
         let work = work.clone();
         let background = background.clone();
         let live_model = Arc::clone(&live_model);
@@ -6350,12 +6368,99 @@ async fn spawn_prepared_session(
                                 reply.send(receipt);
                             }
                             Transition::Rebind(target) => {
-                                let WorkspaceRebindTarget::Remote { previous, change } = *target
-                                else {
-                                    reply.send(Err(ControlError::Unsupported(
-                                        UnsupportedControl::LocalWorkspace,
-                                    )));
-                                    continue;
+                                let (previous, change) = match *target {
+                                    WorkspaceRebindTarget::Remote { previous, change } => {
+                                        (previous, change)
+                                    }
+                                    WorkspaceRebindTarget::Local {
+                                        cwd,
+                                        permissions: config,
+                                    } => {
+                                        if live.assembler.base().workspace_session.is_some()
+                                            || params.host_cwd.is_some()
+                                        {
+                                            reply.send(Err(ControlError::Unsupported(
+                                                UnsupportedControl::LocalWorkspace,
+                                            )));
+                                            continue;
+                                        }
+                                        if automations.is_some() {
+                                            reply.send(Err(ControlError::Failed(
+                                                LOCAL_CD_AUTOMATIONS.into(),
+                                            )));
+                                            continue;
+                                        }
+                                        if !queue_rx.is_empty()
+                                            || subagent_cancels.active_count() > 0
+                                            || workflow
+                                                .as_ref()
+                                                .is_some_and(|workflow| workflow.active_count() > 0)
+                                        {
+                                            reply.send(Err(ControlError::Failed(
+                                                LOCAL_CD_BUSY.into(),
+                                            )));
+                                            continue;
+                                        }
+                                        // Boxed: inline, these futures grow the session loop's future
+                                        // past an ACP session thread's stack.
+                                        let moved = Box::pin(async {
+                                            let _background = prepare_background_transition(background.as_ref())
+                                                .await
+                                                .map_err(ControlError::Failed)?;
+                                            let moved = match &mut *store.lock().await {
+                                                Some(store) if store.session.meta.pending_revert.is_some() => {
+                                                    Err(LOCAL_CD_REVERT_PENDING.to_owned())
+                                                }
+                                                Some(store) => {
+                                                    let previous = store.session.clone();
+                                                    store.session.set_cwd(cwd.to_string_lossy().into_owned());
+                                                    let moved = SessionChanges::open(
+                                                        &mut store.session,
+                                                        None,
+                                                        &params.change_stores,
+                                                        &params.snapshots,
+                                                    );
+                                                    match store.barrier().acked().await {
+                                                        Ok(()) => Ok(moved),
+                                                        Err(error) => {
+                                                            store.session = previous;
+                                                            Err(format!("{PERSIST_FAILED}: {error}"))
+                                                        }
+                                                    }
+                                                }
+                                                None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
+                                            }
+                                            .map_err(ControlError::Failed)?;
+                                            changes.release_preview().await;
+                                            changes = moved;
+                                            permissions.set_project_with_config(&cwd, config);
+                                            params.initial_wd.clone_from(&cwd);
+                                            live.assembler.base_mut().changes = changes.recorder.clone();
+                                            work.retire_workflow().await;
+                                            let receipt = live
+                                                .transition(Swap::Local {
+                                                    cwd: cwd.clone(),
+                                                    mcp: None,
+                                                })
+                                                .await;
+                                            if let Err(error) = work
+                                                .start(WorkStart {
+                                                    workflow: workflow_start_at(live.assembler, cwd),
+                                                    background: background.clone(),
+                                                    automations: None,
+                                                })
+                                                .await
+                                            {
+                                                warn!(%error, "workflow runtime did not restart after cd");
+                                            }
+                                            workflow = work.workflow();
+                                            live.assembler.base_mut().workflow = workflow.clone();
+                                            Ok(receipt)
+                                        })
+                                        .await;
+                                        reply.send(moved);
+                                        continue;
+                                    }
                                 };
                                 let RemoteDirectoryChange {
                                     workspace,
@@ -6901,7 +7006,6 @@ async fn spawn_prepared_session(
         state_dir,
         permissions,
         saved_run,
-        workflow,
         goal,
         automations: automations.map(|automations| automations.handle().clone()),
         automation_events,
@@ -7801,7 +7905,6 @@ mod tests {
     }
 
     #[test_case(|| refusal(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }), UnsupportedControl::Mcp; "mcp")]
-    #[test_case(|| refusal(|reply| SessionCommand::Transition { transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local { cwd: PathBuf::from(CONTROL_LABEL), permissions: PermissionsConfig::default() })), reply }), UnsupportedControl::LocalWorkspace; "local_workspace")]
     fn session_control_reports_unsupported_in_its_reply(
         request: fn() -> (SessionCommand, Refusal),
         unsupported: UnsupportedControl,
@@ -11829,7 +11932,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(true);
             let handle = session.spawn_session(true, None, true).await;
-            let workflow = handle.workflow.as_ref().unwrap();
+            let workflow = &handle.workflow().unwrap();
             trust_and_start(workflow).await;
             session.started.recv_async().await.unwrap();
             assert_eq!(workflow.active_count(), 1);
@@ -12729,7 +12832,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(true);
             let handle = session.spawn_session(true, None, true).await;
-            let workflow = handle.workflow.as_ref().unwrap();
+            let workflow = &handle.workflow().unwrap();
             let run = trust_and_start(workflow).await;
             session.started.recv_async().await.unwrap();
             let request = || {
@@ -13266,11 +13369,67 @@ return { report: first.output };
     }
 
     #[test]
+    fn a_local_cd_moves_the_session_its_instructions_and_its_workflows() {
+        const INSTRUCTIONS: &str = "Instructions of the other root.";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let other = session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("AGENTS.md"), INSTRUCTIONS).unwrap();
+            let handle = session.spawn(true).await;
+            let control: &dyn SessionControl = &handle;
+            assert!(
+                control
+                    .capabilities()
+                    .supports(&UnsupportedControl::LocalWorkspace)
+            );
+
+            let receipt = transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other.clone(),
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await
+            .unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let next_run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
+
+            assert_eq!(next_run, receipt.boundary_run_id);
+            let system = session.provider.systems.lock().unwrap().last().cloned();
+            let said = last_request_texts(&session);
+            assert!(
+                system.is_some_and(|system| system.contains(INSTRUCTIONS))
+                    || said.iter().any(|text| text.contains(INSTRUCTIONS)),
+                "{said:?}"
+            );
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(stored.cwd, other.to_string_lossy());
+            assert_eq!(handle.permissions.project_cwd(), other);
+            let workflow = handle.workflow().expect(NO_RUNTIME);
+            let Ok(WorkflowResponse::Catalog(catalog)) =
+                workflow.request(WorkflowRequest::List).await
+            else {
+                panic!("expected the catalog");
+            };
+            assert!(
+                catalog
+                    .entries
+                    .iter()
+                    .all(|entry| entry.name != WORKFLOW_NAME),
+                "the workflow runtime still reads the old root"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
     fn workflow_model_route_updates_without_another_main_prompt() {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(true).await;
-            let workflow = handle.workflow.clone().expect(NO_RUNTIME);
+            let workflow = handle.workflow().expect(NO_RUNTIME);
             let route = handle.model_route.as_ref().expect(NO_RUNTIME);
             let mut model = Model::from_spec(MODEL_SPEC).unwrap();
             model.id = UPDATED_MODEL_ID.into();
@@ -13441,7 +13600,7 @@ return { report: first.output };
             let (workspace, service) =
                 crate::stored_session::tests::remote_workspace("workflow-cd", WORKFLOW_SOURCE);
             let handle = session.spawn_in(true, Some(workspace)).await;
-            let workflow = handle.workflow.clone().unwrap();
+            let workflow = handle.workflow().unwrap();
             let transition = workflow.suspend().await.unwrap();
             assert!(workflow.suspend().await.is_err());
             assert!(
@@ -13536,7 +13695,7 @@ return { report: first.output };
             let (workspace, service) =
                 crate::stored_session::tests::remote_workspace("workflow-busy", WORKFLOW_SOURCE);
             let handle = session.spawn_in(true, Some(workspace)).await;
-            let workflow = handle.workflow.clone().unwrap();
+            let workflow = handle.workflow().unwrap();
             trust_and_start(&workflow).await;
             session.started.recv_async().await.unwrap();
             assert!(handle.change_remote_directory("nested").await.is_err());
@@ -13564,7 +13723,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(true).await;
-            let workflow = handle.workflow.clone().expect(NO_RUNTIME);
+            let workflow = handle.workflow().expect(NO_RUNTIME);
             let run = trust_and_start(&workflow).await;
             wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
             assert_eq!(workflow.pending_completions(), 1);
@@ -13626,7 +13785,7 @@ return { report: first.output };
             if enabled {
                 assert!(!handle.run_rx.recv_async().await.unwrap().automatic);
             }
-            let workflow = handle.workflow.as_ref().unwrap();
+            let workflow = &handle.workflow().unwrap();
             let run = trust_and_start(workflow).await;
             wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
             if enabled {
@@ -13670,7 +13829,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(true).await;
-            let workflow = handle.workflow.as_ref().unwrap();
+            let workflow = &handle.workflow().unwrap();
             let run = trust_and_start(workflow).await;
             wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
             let claims = completion_messages(workflow).await.unwrap();
@@ -13702,7 +13861,7 @@ return { report: first.output };
                     .unwrap();
             }
             let handle = session.spawn(true).await;
-            let workflow = handle.workflow.as_ref().unwrap();
+            let workflow = &handle.workflow().unwrap();
             assert!(
                 workflow
                     .received_completion(claims[0].workflow_event.clone().unwrap())
@@ -13723,12 +13882,12 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(true).await;
-            let run = trust_and_start(handle.workflow.as_ref().expect(NO_RUNTIME)).await;
+            let run = trust_and_start(handle.workflow().as_ref().expect(NO_RUNTIME)).await;
             wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
             shutdown_interactive(handle).await;
 
             let handle = session.spawn(true).await;
-            let workflow = handle.workflow.clone().expect(NO_RUNTIME);
+            let workflow = handle.workflow().expect(NO_RUNTIME);
             assert_eq!(workflow.pending_completions(), 1);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -13754,7 +13913,7 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             let handle = session.spawn(true).await;
-            let workflow = handle.workflow.as_ref().expect(NO_RUNTIME);
+            let workflow = handle.workflow().expect(NO_RUNTIME);
             assert_eq!(workflow.pending_completions(), 0, "{REPORTED_ONCE}");
             shutdown_interactive(handle).await;
         });
@@ -13765,7 +13924,7 @@ return { report: first.output };
         smol::block_on(async {
             let session = WorkflowSession::new(true);
             let handle = session.spawn(true).await;
-            let workflow = handle.workflow.clone().expect(NO_RUNTIME);
+            let workflow = handle.workflow().expect(NO_RUNTIME);
             let run = trust_and_start(&workflow).await;
             session
                 .started
@@ -13795,7 +13954,7 @@ return { report: first.output };
             let mut session = WorkflowSession::new(false);
             session.features = features;
             let handle = session.spawn(workflow_mode).await;
-            assert!(handle.workflow.is_none());
+            assert!(handle.workflow().is_none());
             let InteractiveHandle { open, task, .. } = handle;
             drop(open);
             task.await;
@@ -14522,7 +14681,7 @@ return { report: first.output };
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
             let handle = session.spawn(AutomationsConfig::default()).await;
             let automations = handle.automations.clone().expect(NO_AUTOMATIONS);
-            let workflow = handle.workflow.clone().expect(NO_RUNTIME);
+            let workflow = handle.workflow().expect(NO_RUNTIME);
             let finished = trust_and_start(&workflow).await;
             wait_for_run(&handle.event_rx, &finished.run_id, RunStatus::Completed).await;
 

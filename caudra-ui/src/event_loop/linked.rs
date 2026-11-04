@@ -16,13 +16,15 @@ use flume::{Receiver, Sender, TryRecvError};
 
 use super::{EventLoop, SessionRuntime, SpawnCtx, install_fork_draft};
 use crate::SessionTab;
+use crate::agent::ModelSlot;
 use crate::components::link_modal::{LINK_UNAVAILABLE, LinkStatus, PRIVATE_TAB};
 use crate::components::{DisplayMessage, DisplayRole};
 use crate::loading_screen::LoadProgress;
 
 const STOPPED: &str = "The TUI stopped before opening the requested tab";
 const ADOPTION_FAILED: &str = "The tab could not be shared with linked hubs";
-const OWNER_CONTEXT: &str = "A TUI session uses this process's workspace and MCP servers";
+const OWNER_CONTEXT: &str =
+    "A TUI tab runs only the MCP servers and directories this machine configures";
 const LINK_USAGE: &str = "Usage: /link [status|on|off|private|public|pause|resume|<invitation>]";
 const PUBLIC_TAB: &str = "This tab is shared with this TUI's linked hubs.";
 const LINK_ON: &str = "Linking enabled for this TUI.";
@@ -157,7 +159,6 @@ impl TabHandoff {
             incoming: self.receiver,
             sender: self.sender,
             adopter,
-            directory_policy: None,
             control: None,
             updates: None,
         }
@@ -169,12 +170,9 @@ pub struct LinkedTabs {
     sender: Sender<TabRequest>,
     fork: ForkHandoff,
     adopter: Adopter,
-    directory_policy: Option<DirectoryPolicy>,
     control: Option<Arc<dyn LinkControl>>,
     updates: Option<smol::Task<()>>,
 }
-
-type DirectoryPolicy = Box<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 impl LinkedTabs {
     pub fn with_controls(
@@ -185,20 +183,6 @@ impl LinkedTabs {
         self.control = Some(control);
         self.updates = Some(smol::spawn(updates));
         self
-    }
-
-    pub fn with_directory_policy(
-        mut self,
-        update: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static,
-    ) -> Self {
-        self.directory_policy = Some(Box::new(update));
-        self
-    }
-
-    pub(super) fn change_directory(&self, cwd: &Path) -> Result<(), String> {
-        self.directory_policy
-            .as_ref()
-            .map_or(Ok(()), |update| update(cwd))
     }
 
     /// Whether a removal holds the worktree `cwd` is in.
@@ -343,7 +327,7 @@ impl SessionRuntime {
             mode: self.app.execution_agent_mode(),
             thinking: self.app.state.thinking.clone(),
             fast: self.app.state.fast,
-            mcp: ctx.mcp_handle.clone(),
+            mcp: self.mcp.handle.clone(),
             runtime: SessionView {
                 config: ctx.config.clone(),
                 registry: Arc::clone(ToolRegistry::global_arc()),
@@ -544,32 +528,42 @@ impl SpawnCtx {
         Ok(runtime)
     }
 
+    /// Opens `new` in the directory and on the model the hub asked for, which
+    /// the host admitted; neither depends on what this process uses now.
     fn spawn_linked_new(&self, new: NewSession) -> Result<SessionRuntime, NewSessionError> {
-        let model = self.model_slot.load().model.clone();
-        if new.model.spec() != model.spec() {
-            return Err(NewSessionError::Model(model.spec()));
-        }
-        let cwd = std::env::current_dir()
-            .and_then(|cwd| cwd.canonicalize())
-            .map_err(|error| NewSessionError::Failed(error.to_string()))?;
-        if new.request.cwd.canonicalize().ok().as_ref() != Some(&cwd) {
-            return Err(NewSessionError::Directory(cwd));
-        }
         if !new.request.mcp_servers.is_empty() || !new.request.additional_directories.is_empty() {
             return Err(NewSessionError::Failed(OWNER_CONTEXT.to_owned()));
         }
-        let mut session = StoredSession::new(&model.spec(), &cwd.to_string_lossy());
+        let cwd = new
+            .request
+            .cwd
+            .canonicalize()
+            .map_err(|error| NewSessionError::Failed(error.to_string()))?;
+        let spec = new.model.spec();
+        let default = self.model_slot.load_full();
+        let model = if spec == default.model.spec() {
+            default
+        } else {
+            let (model, provider) = self.resolve_model(&spec).map_err(NewSessionError::Failed)?;
+            Arc::new(ModelSlot {
+                model,
+                provider,
+                home: None,
+            })
+        };
+        let mut session = StoredSession::new(&spec, &cwd.to_string_lossy());
         session.id = new.session.id();
         session.meta.permission_mode = Some(new.permission_mode(self.permissions.mode()));
         let lease = SessionLease::acquire(&self.storage, session.id)
             .map_err(|error| NewSessionError::Failed(error.to_string()))?;
-        self.spawn_runtime(
+        self.spawn_runtime_on(
             SessionTab {
                 session,
                 lease: Arc::new(lease),
                 link_private: false,
                 cursor: None,
             },
+            model,
             Vec::new(),
             LoadProgress::SILENT,
         )
@@ -579,16 +573,19 @@ impl SpawnCtx {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
 
-    use caudra_acp::{AcpAccounts, AcpHost, AcpParams, NewSession, NewSessionError};
+    use caudra_acp::{AcpAccounts, AcpHost, AcpParams, NewSession};
     use caudra_agent::session::control::{SessionCommand, Transition};
+    use caudra_config::PermissionsConfig;
     use caudra_providers::{Message, Model};
     use caudra_storage::id::SessionRef;
     use caudra_storage::sessions::{
         PermissionMode, SessionLease, hold_lease_catalog, private_sessions,
     };
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
@@ -605,14 +602,18 @@ mod tests {
     const OTHER_MODEL: &str = "openai/gpt-5-mini";
 
     fn new_session(ctx: &SpawnCtx, cap: PermissionMode) -> NewSession {
+        new_session_in(
+            &ctx.permissions.project_cwd(),
+            ctx.model_slot.load().model.clone(),
+            cap,
+        )
+    }
+
+    fn new_session_in(cwd: &Path, model: Model, cap: PermissionMode) -> NewSession {
         NewSession {
             session: SessionRef::generate(),
-            request: serde_json::from_value(json!({
-                "cwd": std::env::current_dir().unwrap(),
-                "mcpServers": [],
-            }))
-            .unwrap(),
-            model: ctx.model_slot.load().model.clone(),
+            request: serde_json::from_value(json!({"cwd": cwd, "mcpServers": []})).unwrap(),
+            model,
             max_permission_mode: Some(cap),
         }
     }
@@ -792,26 +793,62 @@ mod tests {
         }));
     }
 
-    #[test_case(false; "model_changed_during_handoff")]
-    #[test_case(true; "directory_changed_during_handoff")]
-    fn stale_creation_requests_do_not_acquire_a_lease(directory: bool) {
+    #[test]
+    fn a_hub_opens_tabs_in_two_roots_each_on_the_model_it_asked_for() {
         let (parent, ctx) = idle_runtime_with_context();
-        let mut new = new_session(&ctx, PermissionMode::Auto);
-        let id = new.session.id();
-        if directory {
-            new.request.cwd = std::env::temp_dir();
-        } else {
-            new.model = Model::from_spec(OTHER_MODEL).unwrap();
+        let default = ctx.model_slot.load().model.spec();
+        let roots = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+        let models = [default.as_str(), OTHER_MODEL];
+
+        let tabs: Vec<_> = roots
+            .iter()
+            .zip(models)
+            .map(|(root, model)| {
+                let new = new_session_in(
+                    root.path(),
+                    Model::from_spec(model).unwrap(),
+                    PermissionMode::Auto,
+                );
+                ctx.spawn_linked_new(new).unwrap()
+            })
+            .collect();
+
+        for ((tab, root), model) in tabs.iter().zip(&roots).zip(models) {
+            let root = root.path().canonicalize().unwrap();
+            assert_eq!(tab.app.permissions.project_cwd(), root);
+            assert_eq!(Path::new(&tab.app.state.session.cwd), root);
+            assert_eq!(tab.handles.model_slot.load().model.spec(), model);
+            assert_eq!(tab.app.state.model.spec(), model);
         }
-        let error = ctx.spawn_linked_new(new).err().unwrap();
-        if directory {
-            assert!(matches!(error, NewSessionError::Directory(_)));
-        } else {
-            assert!(
-                matches!(error, NewSessionError::Model(model) if model == ctx.model_slot.load().model.spec())
-            );
+        assert!(!Arc::ptr_eq(&tabs[0].mcp, &tabs[1].mcp));
+        assert_eq!(ctx.model_slot.load().model.spec(), default);
+        for tab in tabs {
+            tab.handles.cancel();
         }
-        assert!(SessionLease::acquire(&ctx.storage, id).is_ok());
+        parent.handles.cancel();
+    }
+
+    /// `/cd` moves the process while a hub's request to open a tab is in
+    /// flight: the tab still opens where the hub asked, on that directory's
+    /// permissions and servers.
+    #[test]
+    fn a_cd_during_a_hub_creation_leaves_the_tab_where_the_hub_asked() {
+        let (parent, mut ctx) = idle_runtime_with_context();
+        let asked = ctx.permissions.project_cwd();
+        let new = new_session(&ctx, PermissionMode::Auto);
+        let moved_to = TempDir::new().unwrap();
+        let moved_to = moved_to.path().canonicalize().unwrap();
+        ctx.permissions
+            .set_project_with_config(&moved_to, PermissionsConfig::default());
+        ctx.mcp = ctx.mcp_for(&moved_to);
+
+        let tab = ctx.spawn_linked_new(new).unwrap();
+
+        assert_eq!(Path::new(&tab.app.state.session.cwd), asked);
+        assert_eq!(tab.app.permissions.project_cwd(), asked);
+        assert!(!Arc::ptr_eq(&tab.mcp, &ctx.mcp));
+        assert!(Arc::ptr_eq(&tab.mcp, &parent.mcp));
+        tab.handles.cancel();
         parent.handles.cancel();
     }
 

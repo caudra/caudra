@@ -22,7 +22,6 @@ const DIRECTORY_REMOVED: &str = "directory is outside the shared roots";
 #[derive(Clone, Debug)]
 pub struct PolicySnapshot {
     pub policy: NodePolicy,
-    pub tui_cwd: Option<PathBuf>,
     pub paused: bool,
     pub enabled: bool,
     pub revision: Counter,
@@ -143,7 +142,7 @@ impl ChannelPolicy {
 }
 
 impl LiveNodePolicy {
-    pub fn new(policy: NodePolicy, tui_cwd: Option<PathBuf>) -> Self {
+    pub fn new(policy: NodePolicy) -> Self {
         let policy = NodePolicy {
             roots: Arc::new(policy.roots.snapshot()),
             ..policy
@@ -151,7 +150,6 @@ impl LiveNodePolicy {
         Self(Arc::new(LivePolicy {
             snapshot: watch::channel(Arc::new(PolicySnapshot {
                 policy,
-                tui_cwd,
                 paused: false,
                 enabled: true,
                 revision: FIRST_REVISION,
@@ -187,19 +185,13 @@ impl LiveNodePolicy {
         }
     }
 
-    pub fn update(
-        &self,
-        policy: NodePolicy,
-        tui_cwd: Option<PathBuf>,
-        paused: bool,
-    ) -> io::Result<()> {
+    pub fn update(&self, policy: NodePolicy, paused: bool) -> io::Result<()> {
         let policy = NodePolicy {
             roots: Arc::new(Roots::new(&policy.roots.paths())?),
             ..policy
         };
         self.change(|current| PolicySnapshot {
             policy,
-            tui_cwd,
             paused,
             ..current.clone()
         })
@@ -320,7 +312,7 @@ impl LiveNodePolicy {
 
 impl From<NodePolicy> for LiveNodePolicy {
     fn from(policy: NodePolicy) -> Self {
-        Self::new(policy, None)
+        Self::new(policy)
     }
 }
 
@@ -374,12 +366,11 @@ mod tests {
         next.max_permission_mode = PermissionMode::Ask;
         next.services = [LinkService::Browser].into();
 
-        source.update(next, Some(inside.clone()), true).unwrap();
+        source.update(next, true).unwrap();
 
         let current = changes.borrow_and_update().clone();
         assert_eq!(current.revision, Counter(before.revision.0 + 1));
         assert!(current.paused);
-        assert_eq!(current.tui_cwd.as_deref(), Some(inside.as_path()));
         assert_eq!(
             current.wire().services,
             [LinkService::Browser.name().to_owned()].into()
@@ -404,9 +395,7 @@ mod tests {
         wider.max_permission_mode = PermissionMode::Ask;
         wider.services = [service].into();
 
-        source
-            .update(wider, Some(root.path().to_owned()), false)
-            .unwrap();
+        source.update(wider, false).unwrap();
 
         assert!(channel.revoked().now_or_never().is_none());
     }
@@ -422,8 +411,8 @@ mod tests {
         let mut narrowed = policy(root.path());
         narrowed.services.retain(|offered| offered != &service);
 
-        source.update(narrowed, None, false).unwrap();
-        source.update(policy(root.path()), None, false).unwrap();
+        source.update(narrowed, false).unwrap();
+        source.update(policy(root.path()), false).unwrap();
 
         assert_eq!(
             channel.revoked().now_or_never(),
@@ -449,7 +438,7 @@ mod tests {
         let retained = open_channel(&source, service, &inside);
         let removed = open_channel(&source, service, &outside);
 
-        source.update(policy(&inside), None, false).unwrap();
+        source.update(policy(&inside), false).unwrap();
 
         assert!(retained.revoked().now_or_never().is_none());
         assert_eq!(
@@ -521,7 +510,6 @@ mod tests {
                         services,
                         ..policy(root.path())
                     },
-                    None,
                     paused,
                 )
                 .unwrap();

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
@@ -12,9 +11,7 @@ use caudra_storage::sessions::PermissionMode;
 use flume::{Receiver, Sender};
 
 use crate::claims::resolved_holder;
-use crate::errors::{
-    being_removed, internal, invalid_params, invalid_request, not_served, tui_directory, tui_model,
-};
+use crate::errors::{being_removed, internal, invalid_params, invalid_request, not_served};
 use crate::lifecycle::{StartContext, requested_model, require_credentials};
 use crate::listing::{INVALID_CURSOR, RELATIVE_CWD, archived_only};
 use crate::methods;
@@ -52,18 +49,12 @@ pub struct NewSessionHandoff {
 pub enum NewSessionError {
     #[error("{0}")]
     Failed(String),
-    #[error("the TUI model changed to {0}")]
-    Model(String),
-    #[error("the TUI directory changed to {}", .0.display())]
-    Directory(PathBuf),
 }
 
 impl NewSessionError {
     fn into_acp(self) -> AcpError {
         match self {
             Self::Failed(error) => internal(&error),
-            Self::Model(model) => tui_model(&model),
-            Self::Directory(cwd) => tui_directory(&cwd),
         }
     }
 }
@@ -205,9 +196,6 @@ async fn create(
     let handoff = handoff.ok_or_else(|| invalid_request(NEW_SESSIONS_OFF))?;
     ctx.default_model = (handoff.model)().await.map_err(|error| internal(&error))?;
     let model = requested_model(&ctx, request.meta.as_ref())?;
-    if model.spec() != ctx.default_model.spec() {
-        return Err(tui_model(&ctx.default_model.spec()));
-    }
     require_credentials(&ctx, &model).await?;
     let expected = session.id();
     let session = (handoff.open)(
@@ -256,7 +244,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{NewSession, NewSessionFuture, NewSessionHandoff, SessionOwnership};
-    use crate::errors::{NOT_SERVED, NOT_SERVED_KIND, TUI_MODEL, TUI_MODEL_KIND, TUI_MODEL_REMEDY};
+    use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
     use crate::outbound::ConnectionId;
     use crate::owner::{AdoptedSession, Adoption, ForkHandoff, SessionResources, SessionView};
     use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
@@ -399,7 +387,6 @@ mod tests {
             .policy = Some(Arc::new(ConnectionPolicy {
             allow_new_sessions: outside,
             roots: Vec::new(),
-            tui_cwd: None,
             max_permission_mode: PermissionMode::Ask,
         }));
         test.server
@@ -436,7 +423,6 @@ mod tests {
             .policy = Some(Arc::new(ConnectionPolicy {
             allow_new_sessions: outside,
             roots: Vec::new(),
-            tui_cwd: None,
             max_permission_mode: PermissionMode::Ask,
         }));
         let sid = test.sid.clone();
@@ -490,7 +476,6 @@ mod tests {
             .policy = Some(Arc::new(ConnectionPolicy {
             allow_new_sessions: true,
             roots: vec![PathBuf::from(project_dir()).canonicalize().unwrap()],
-            tui_cwd: None,
             max_permission_mode: PermissionMode::Auto,
         }));
         test.server.handle_message(
@@ -545,7 +530,6 @@ mod tests {
             .policy = Some(Arc::new(ConnectionPolicy {
             allow_new_sessions: true,
             roots: vec![PathBuf::from(project_dir()).canonicalize().unwrap()],
-            tui_cwd: None,
             max_permission_mode: cap,
         }));
         test.server
@@ -570,13 +554,10 @@ mod tests {
         assert!(test.server.sessions.is_empty());
     }
 
-    #[test_case(None, true; "unspecified_uses_current_native_model")]
-    #[test_case(Some(CURRENT_MODEL), true; "explicit_current_model")]
-    #[test_case(Some(OFFLINE_SPEC), false; "different_model_never_opens_a_tab")]
-    fn creation_uses_the_native_model_not_the_hosts_startup_model(
-        requested: Option<&str>,
-        allowed: bool,
-    ) {
+    #[test_case(None, CURRENT_MODEL ; "unspecified_uses_the_new_tab_default")]
+    #[test_case(Some(CURRENT_MODEL), CURRENT_MODEL ; "explicit_new_tab_default")]
+    #[test_case(Some(OFFLINE_SPEC), OFFLINE_SPEC ; "another_model_opens_its_own_tab")]
+    fn creation_opens_the_tab_on_the_requested_model(requested: Option<&str>, opened: &str) {
         let mut test = TestServer::initialized();
         let (sent, received) = flume::bounded(1);
         test.server.ownership =
@@ -595,21 +576,10 @@ mod tests {
             .handle_message(json!({"id": PROMPT_ID, "method": "session/new", "params": params}));
         test.settle_next();
         let response = response(&test);
-        if allowed {
-            assert!(response.get("error").is_none(), "{response}");
-            let (model, adoption, _requests) = received.recv_timeout(FRAME_TIMEOUT).unwrap();
-            assert_eq!(model, CURRENT_MODEL);
-            let _guard = adoption.recv_timeout(FRAME_TIMEOUT).unwrap();
-            assert_eq!(test.server.sessions.len(), 1);
-        } else {
-            assert_eq!(response["error"]["data"]["kind"], TUI_MODEL_KIND);
-            assert_eq!(response["error"]["data"]["model"], CURRENT_MODEL);
-            assert_eq!(
-                response["error"]["message"],
-                format!("{TUI_MODEL} {CURRENT_MODEL}; {TUI_MODEL_REMEDY}")
-            );
-            assert!(received.is_empty());
-            assert!(test.server.sessions.is_empty());
-        }
+        assert!(response.get("error").is_none(), "{response}");
+        let (model, adoption, _requests) = received.recv_timeout(FRAME_TIMEOUT).unwrap();
+        assert_eq!(model, opened);
+        let _guard = adoption.recv_timeout(FRAME_TIMEOUT).unwrap();
+        assert_eq!(test.server.sessions.len(), 1);
     }
 }

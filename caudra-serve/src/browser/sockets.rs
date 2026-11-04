@@ -362,9 +362,7 @@ mod tests {
                     max_permission_mode: PermissionMode::Ask,
                     allow_new_sessions: false,
                 };
-                source
-                    .update(policy.clone(), Some(temp.path().to_owned()), false)
-                    .unwrap();
+                source.update(policy.clone(), false).unwrap();
                 output.send(Outgoing::Text(STILL_OPEN.to_owned())).unwrap();
                 assert_eq!(
                     timeout(SEND_TIMEOUT, client.next())
@@ -379,11 +377,11 @@ mod tests {
                     Narrowing::Pause => source.set_paused(true).unwrap(),
                     Narrowing::Service => {
                         policy.services.clear();
-                        source.update(policy, None, false).unwrap();
+                        source.update(policy, false).unwrap();
                     }
                     Narrowing::Directory => {
                         policy.roots = Arc::new(Roots::new(&[elsewhere]).unwrap());
-                        source.update(policy, None, false).unwrap();
+                        source.update(policy, false).unwrap();
                     }
                 }
                 let Message::Close(Some(closed)) = timeout(SEND_TIMEOUT, client.next())

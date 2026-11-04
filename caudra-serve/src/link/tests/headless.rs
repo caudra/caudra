@@ -142,9 +142,7 @@ fn a_live_policy_reaches_http_nodes_and_status_without_reconnecting() {
         max_permission_mode: PermissionMode::Ask,
         services: [LinkService::Workbench].into(),
     };
-    process
-        .update_policy(policy, Some(state.path().join(ELSEWHERE)), true)
-        .unwrap();
+    process.update_policy(policy, true).unwrap();
     let revision = process.policy().snapshot().revision.0;
     let told = stream.until(&rig, |event, view| {
         event == NODE_EVENT
@@ -184,7 +182,7 @@ struct NarrowsMidRequest(Mutex<Option<(LiveNodePolicy, NodePolicy)>>);
 impl HostSessions for NarrowsMidRequest {
     fn open_sessions(&self) -> Option<Vec<OpenSession>> {
         if let Some((live, narrowed)) = self.0.lock().unwrap().take() {
-            live.update(narrowed, None, false).unwrap();
+            live.update(narrowed, false).unwrap();
         }
         Some(Vec::new())
     }
@@ -290,7 +288,7 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
         max_permission_mode: PermissionMode::Ask,
         allow_new_sessions: false,
     };
-    process.update_policy(wider.clone(), None, false).unwrap();
+    process.update_policy(wider.clone(), false).unwrap();
     rig.hub.block_on(async {
         socket
             .send(Message::binary(format!("{TYPED}{ENTER}").into_bytes()))
@@ -316,7 +314,7 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
         roots: Arc::new(Roots::new(&[state.path().join(ELSEWHERE)]).unwrap()),
         ..wider
     };
-    process.update_policy(narrowed, None, paused).unwrap();
+    process.update_policy(narrowed, paused).unwrap();
     let closed = rig.hub.block_on(async {
         time::timeout(WAIT, async {
             loop {

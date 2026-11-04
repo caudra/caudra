@@ -14,11 +14,6 @@ pub(crate) const REQUEST_CANCELLED: &str = "request cancelled";
 pub(crate) const UNKNOWN_SESSION: &str = "unknown session";
 pub(crate) const NOT_SERVED: &str = "session is not served by this process";
 pub(crate) const NOT_SERVED_KIND: &str = "not_served";
-pub(crate) const TUI_DIRECTORY: &str = "This TUI serves only";
-pub(crate) const TUI_DIRECTORY_KIND: &str = "tui_directory";
-pub(crate) const TUI_MODEL: &str = "This TUI opens sessions with";
-pub(crate) const TUI_MODEL_REMEDY: &str = "switch models after the session opens";
-pub(crate) const TUI_MODEL_KIND: &str = "tui_model";
 pub(crate) const PAUSED: &str = "Remote control is paused in this process";
 pub(crate) const PAUSED_KIND: &str = "paused";
 pub(crate) const POLICY_DENIED_KIND: &str = "policy_denied";
@@ -131,24 +126,6 @@ pub(crate) fn not_served() -> AcpError {
         ErrorCode::ResourceNotFound,
         NOT_SERVED,
         json!({ DATA_DETAILS: NOT_SERVED, DATA_KIND: NOT_SERVED_KIND }),
-    )
-}
-
-pub(crate) fn tui_directory(cwd: &Path) -> AcpError {
-    let text = format!("{TUI_DIRECTORY} {}", cwd.display());
-    described(
-        ErrorCode::InvalidParams,
-        &text,
-        json!({ DATA_DETAILS: text, DATA_KIND: TUI_DIRECTORY_KIND, "cwd": cwd }),
-    )
-}
-
-pub(crate) fn tui_model(model: &str) -> AcpError {
-    let text = format!("{TUI_MODEL} {model}; {TUI_MODEL_REMEDY}");
-    described(
-        ErrorCode::InvalidParams,
-        &text,
-        json!({ DATA_DETAILS: text, DATA_KIND: TUI_MODEL_KIND, "model": model }),
     )
 }
 

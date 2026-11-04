@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::env;
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use caudra_config::LinkService;
@@ -372,13 +371,8 @@ impl LinkedProcess {
         self.control.set_enabled(enabled)
     }
 
-    pub fn update_policy(
-        &self,
-        policy: NodePolicy,
-        tui_cwd: Option<PathBuf>,
-        paused: bool,
-    ) -> Result<(), NodeError> {
-        self.policy.update(policy, tui_cwd, paused)?;
+    pub fn update_policy(&self, policy: NodePolicy, paused: bool) -> Result<(), NodeError> {
+        self.policy.update(policy, paused)?;
         Ok(())
     }
 

@@ -17,7 +17,6 @@ const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions 
 const SESSION_OUTSIDE_ROOTS: &str =
     "is outside every directory [link] roots lets a hub start sessions in";
 const SESSION_NOT_SERVED: &str = "session is not served by this process";
-const TUI_DIRECTORY: &str = "This TUI serves only";
 const MISSING_DIRECTORY: &str = "Choose the new session's directory";
 const NO_INSTANCE: &str = "No linked instance admits this request";
 
@@ -136,7 +135,7 @@ impl Selection {
         self
     }
 
-    fn reason(&self, policy: &PolicyView, kind: &ProcessKind) -> Option<String> {
+    fn reason(&self, policy: &PolicyView) -> Option<String> {
         if policy.paused && (self.new_session || self.mutation) {
             return Some(CONTROL_PAUSED.to_owned());
         }
@@ -149,14 +148,8 @@ impl Selection {
             if !policy.allow_new_sessions {
                 return Some(NEW_SESSIONS_OFF.to_owned());
             }
-            let Some(cwd) = &self.cwd else {
+            if self.cwd.is_none() {
                 return Some(MISSING_DIRECTORY.to_owned());
-            };
-            if *kind == ProcessKind::Tui
-                && let [served] = policy.roots.as_slice()
-                && !(below(cwd, served) && below(served, cwd))
-            {
-                return Some(format!("{TUI_DIRECTORY} {served}"));
             }
         }
         if let Some(cwd) = &self.cwd
@@ -198,7 +191,7 @@ impl Linked {
                 .find(|attached| attached.instance == owner.holder.instance)
                 .filter(|_| !owner.offline)
                 .ok_or(RoutingRefusal::OfflineInstance)?;
-            return match selection.reason(&attached.policy, &attached.process_kind) {
+            return match selection.reason(&attached.policy) {
                 None => Ok(attached),
                 Some(reason) => Err(RoutingRefusal::PolicyDenied {
                     candidates: vec![InstanceRefusal::new(attached, reason)],
@@ -212,7 +205,7 @@ impl Linked {
             {
                 Some(SESSION_NOT_SERVED.to_owned())
             } else {
-                selection.reason(&attached.policy, &attached.process_kind)
+                selection.reason(&attached.policy)
             };
             match reason {
                 Some(reason) => candidates.push(InstanceRefusal::new(attached, reason)),
@@ -284,7 +277,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CONTROL_PAUSED, InstanceRefusal, NEW_SESSIONS_OFF, Selection, TUI_DIRECTORY, below, explain,
+        CONTROL_PAUSED, InstanceRefusal, NEW_SESSIONS_OFF, SESSION_OUTSIDE_ROOTS, Selection, below,
+        explain,
     };
     use crate::link::PolicyView;
 
@@ -314,10 +308,10 @@ mod tests {
         assert_eq!(explain(&candidates), expected);
     }
 
-    #[test_case(ROOT, true; "process_cwd")]
-    #[test_case("/work/project/child", false; "child_cwd")]
+    #[test_case(ROOT, true; "root")]
+    #[test_case("/work/project/child", true; "child_cwd")]
     #[test_case("/work/elsewhere", false; "outside_cwd")]
-    fn a_tui_admits_new_tabs_only_in_its_announced_directory(cwd: &str, admitted: bool) {
+    fn a_new_session_may_start_anywhere_inside_the_roots(cwd: &str, admitted: bool) {
         let policy = PolicyView {
             revision: 1,
             paused: false,
@@ -332,8 +326,8 @@ mod tests {
             ..Selection::default()
         };
         assert_eq!(
-            selection.reason(&policy, &ProcessKind::Tui),
-            (!admitted).then(|| format!("{TUI_DIRECTORY} {ROOT}")),
+            selection.reason(&policy),
+            (!admitted).then(|| format!("{cwd} {SESSION_OUTSIDE_ROOTS}")),
         );
     }
 
@@ -377,16 +371,13 @@ mod tests {
             new_session: true,
             ..Selection::default()
         };
-        assert_eq!(
-            selection.reason(&policy, &ProcessKind::Headless).is_none(),
-            admitted
-        );
+        assert_eq!(selection.reason(&policy).is_none(), admitted);
         assert!(
             Selection {
                 cwd: None,
                 ..selection
             }
-            .reason(&policy, &ProcessKind::Headless)
+            .reason(&policy)
             .is_some()
         );
     }

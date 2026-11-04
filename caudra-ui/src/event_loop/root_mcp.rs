@@ -1,6 +1,7 @@
-//! The MCP servers of a directory other than the process's, which the tabs
-//! working there share: started for the first of them and shut down once the
-//! last lets go, so a server one project configured never acts in another.
+//! The MCP servers of a directory, which the tabs working there and, for
+//! the process's own directory, the process share: started for the first of
+//! them and shut down once the last lets go, so a server one project
+//! configured never acts in another.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,13 +11,35 @@ use caudra_agent::{McpConfigErrors, McpHandle, mcp};
 
 pub(super) struct RootMcp {
     pub(super) handle: Option<McpHandle>,
-    pub(super) errors: McpConfigErrors,
+    errors: Mutex<McpConfigErrors>,
 }
 
 impl RootMcp {
+    pub(super) fn new(handle: Option<McpHandle>, errors: McpConfigErrors) -> Self {
+        Self {
+            handle,
+            errors: Mutex::new(errors),
+        }
+    }
+
     pub(super) fn start(root: &Path) -> Self {
         let (handle, errors) = smol::block_on(mcp::start(root));
-        Self { handle, errors }
+        Self::new(handle, errors)
+    }
+
+    /// What the directory's MCP config last failed to load with.
+    pub(super) fn errors(&self) -> McpConfigErrors {
+        self.errors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(super) fn set_errors(&self, errors: McpConfigErrors) {
+        *self
+            .errors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = errors;
     }
 
     /// Ends the servers' process groups at once, ahead of an exit that may
@@ -63,6 +86,14 @@ impl RootMcps {
         roots.insert(root.to_path_buf(), Arc::downgrade(&started));
         started
     }
+
+    /// Hands `root`'s next tabs `servers`, which replace the ones there.
+    pub(super) fn replace(&self, root: &Path, servers: &Arc<RootMcp>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(root.to_path_buf(), Arc::downgrade(servers));
+    }
 }
 
 #[cfg(test)]
@@ -78,10 +109,7 @@ mod tests {
     const OTHER: &str = "/other";
 
     fn idle(root: &Path) -> RootMcp {
-        RootMcp {
-            handle: None,
-            errors: McpConfigErrors::new(root.to_path_buf()),
-        }
+        RootMcp::new(None, McpConfigErrors::new(root.to_path_buf()))
     }
 
     #[test]

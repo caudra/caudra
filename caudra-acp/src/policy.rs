@@ -9,7 +9,7 @@ use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::permissions::PermissionManager;
 use caudra_storage::sessions::PermissionMode;
 
-use crate::errors::{invalid_target, policy_denied, tui_directory};
+use crate::errors::{invalid_target, policy_denied};
 use crate::lifecycle::StartRequest;
 use crate::methods;
 
@@ -38,8 +38,6 @@ pub struct ConnectionPolicy {
     /// Each resolved, symlinks and all, as a session's directory is before
     /// it is judged.
     pub roots: Vec<PathBuf>,
-    /// A TUI opens native tabs only in its resolved process directory.
-    pub tui_cwd: Option<PathBuf>,
     pub max_permission_mode: PermissionMode,
 }
 
@@ -58,11 +56,6 @@ impl ConnectionPolicy {
     pub(crate) fn admit_new(&self, cwd: &Path) -> Result<(), AcpError> {
         if !self.allow_new_sessions {
             return Err(policy_denied(NEW_SESSIONS_OFF));
-        }
-        if let Some(served) = &self.tui_cwd
-            && !cwd.canonicalize().is_ok_and(|cwd| cwd == *served)
-        {
-            return Err(tui_directory(served));
         }
         self.admit_cwd(cwd)
     }
@@ -129,7 +122,6 @@ mod tests {
     use test_case::test_case;
 
     use super::{ABOVE_CAP, ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
-    use crate::errors::{TUI_DIRECTORY, TUI_DIRECTORY_KIND};
     use crate::lifecycle::StartRequest;
     use crate::test_support::permission_manager;
 
@@ -160,7 +152,6 @@ mod tests {
             ConnectionPolicy {
                 allow_new_sessions,
                 roots: vec![self.path(ROOT).canonicalize().unwrap()],
-                tui_cwd: None,
                 max_permission_mode: PermissionMode::Auto,
             }
         }
@@ -170,46 +161,12 @@ mod tests {
         StartRequest::New(NewSessionRequest::new(cwd))
     }
 
-    #[test]
-    fn a_new_session_inside_a_root_starts() {
+    #[test_case(ROOT ; "the_root")]
+    #[test_case(INSIDE ; "a_directory_inside_it")]
+    fn a_new_session_inside_a_root_starts(cwd: &str) {
         let tree = Tree::new();
 
-        assert!(tree.policy(true).admit(&new_in(&tree.path(INSIDE))).is_ok());
-    }
-
-    #[test_case(ROOT, true; "process_directory")]
-    #[test_case(INSIDE, false; "child_directory")]
-    #[test_case(ELSEWHERE, false; "outside_directory")]
-    #[cfg_attr(unix, test_case(LINK, false; "symlink_out"))]
-    fn a_tui_opens_only_in_its_process_directory(cwd: &str, allowed: bool) {
-        let tree = Tree::new();
-        let mut policy = tree.policy(true);
-        let served = tree.path(ROOT).canonicalize().unwrap();
-        policy.tui_cwd = Some(served.clone());
-        let result = policy.admit_new(&tree.path(cwd));
-        assert_eq!(result.is_ok(), allowed);
-        if let Err(error) = result {
-            assert_eq!(
-                error.message,
-                format!("{TUI_DIRECTORY} {}", served.display())
-            );
-            let data = error.data.unwrap();
-            assert_eq!(data["kind"], TUI_DIRECTORY_KIND);
-            assert_eq!(data["cwd"], served.to_str().unwrap());
-        }
-    }
-
-    #[test_case(true; "configured_roots_include_cwd")]
-    #[test_case(false; "configured_roots_exclude_cwd")]
-    fn a_tui_directory_still_requires_an_allowed_root(included: bool) {
-        let tree = Tree::new();
-        let mut policy = tree.policy(true);
-        let cwd = tree.path(ROOT).canonicalize().unwrap();
-        policy.tui_cwd = Some(cwd.clone());
-        if !included {
-            policy.roots.clear();
-        }
-        assert_eq!(policy.admit_new(&cwd).is_ok(), included);
+        assert!(tree.policy(true).admit(&new_in(&tree.path(cwd))).is_ok());
     }
 
     #[test]

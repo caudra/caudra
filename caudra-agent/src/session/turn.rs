@@ -519,9 +519,17 @@ impl TurnAssembler {
         self.set_cwd(cwd);
     }
 
-    /// Moves a local session to `cwd`, which its host already transitioned to.
-    pub fn rebind_local(&mut self, cwd: &Path) {
+    /// Moves a local session to `cwd`, which its host already transitioned
+    /// to, on the MCP servers `mcp` replaces its own with when set.
+    pub fn rebind_local(&mut self, cwd: &Path, mcp: Option<Option<McpHandle>>) {
         self.base.task_environment = template::env_vars_at(cwd);
+        if let Some(mcp) = mcp {
+            self.mcp = mcp.map(|handle| {
+                McpSession::new(handle)
+                    .with_elicitors(self.elicitors.clone())
+                    .with_disabled_tools(&self.base.config.disabled_tools)
+            });
+        }
     }
 
     /// Builds the session's turns from `profile` from now on.

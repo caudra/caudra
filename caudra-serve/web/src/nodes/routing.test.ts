@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { nodeIdSchema } from "@/lib/node"
 import type { LinkedNode, NodeInstance } from "@/nodes/api"
-import { AMBIGUOUS_INSTANCE, chooseInstance, instancePath, NEW_SESSIONS_OFF, NO_INSTANCE, OUTSIDE_ROOTS, SESSION_NOT_SERVED, TUI_DIRECTORY, withinRoot } from "@/nodes/routing"
+import { AMBIGUOUS_INSTANCE, chooseInstance, instancePath, NEW_SESSIONS_OFF, NO_INSTANCE, OUTSIDE_ROOTS, OUTSIDE_START_ROOTS, SESSION_NOT_SERVED, withinRoot } from "@/nodes/routing"
 
 const ROOT = "/work/project"
 const FIRST: NodeInstance = {
@@ -39,7 +39,7 @@ test("an explicit instance is selected even when its host will refuse the reques
 test("a request with zero or several admitting instances is never sent to an arbitrary host", () => {
   expect(() => chooseInstance(NODE, { cwd: ROOT, newSession: true })).toThrow(AMBIGUOUS_INSTANCE)
   expect(() => chooseInstance(undefined)).toThrow(NO_INSTANCE)
-  expect(() => chooseInstance(NODE, { cwd: `${ROOT}-other`, newSession: true })).toThrow(`TUI (PID 1): ${TUI_DIRECTORY} ${ROOT}; TUI (PID 2): ${TUI_DIRECTORY} ${ROOT}`)
+  expect(() => chooseInstance(NODE, { cwd: `${ROOT}-other`, newSession: true })).toThrow(`TUI (PID 1): ${ROOT}-other ${OUTSIDE_START_ROOTS}; TUI (PID 2): ${ROOT}-other ${OUTSIDE_START_ROOTS}`)
   expect(() => chooseInstance(NODE, { cwd: ROOT, savedSession: true })).toThrow(`TUI (PID 1): ${SESSION_NOT_SERVED}; TUI (PID 2): ${SESSION_NOT_SERVED}`)
 })
 
@@ -47,8 +47,8 @@ test("one refused candidate says exactly why its node would refuse", () => {
   const node = { ...NODE, instances: [FIRST] }
   const cwd = `${ROOT}-other`
   expect(() => chooseInstance(node, { cwd, http: true })).toThrow(`${cwd} ${OUTSIDE_ROOTS}`)
-  expect(() => chooseInstance(node, { cwd, newSession: true })).toThrow(`${TUI_DIRECTORY} ${ROOT}`)
-  expect(() => chooseInstance(node, { cwd: `${ROOT}/child`, newSession: true })).toThrow(`${TUI_DIRECTORY} ${ROOT}`)
+  expect(() => chooseInstance(node, { cwd, newSession: true })).toThrow(`${cwd} ${OUTSIDE_START_ROOTS}`)
+  expect(chooseInstance(node, { cwd: `${ROOT}/child`, newSession: true })).toBe(FIRST.instance)
   expect(() => chooseInstance({ ...node, instances: [{ ...FIRST, policy: { ...FIRST.policy, allow_new_sessions: false } }] }, { cwd: ROOT, newSession: true })).toThrow(NEW_SESSIONS_OFF)
 })
 
@@ -57,7 +57,7 @@ test("several refused candidates each explain their own policy", () => {
     { ...FIRST, policy: { ...FIRST.policy, allow_new_sessions: false } },
     { ...SECOND, policy: { ...SECOND.policy, roots: [`${ROOT}-other`] } },
   ] }
-  expect(() => chooseInstance(node, { cwd: ROOT, newSession: true })).toThrow(`TUI (PID 1): ${NEW_SESSIONS_OFF}; TUI (PID 2): ${TUI_DIRECTORY} ${ROOT}-other`)
+  expect(() => chooseInstance(node, { cwd: ROOT, newSession: true })).toThrow(`TUI (PID 1): ${NEW_SESSIONS_OFF}; TUI (PID 2): ${ROOT} ${OUTSIDE_START_ROOTS}`)
 })
 
 test("saved sessions exclude TUIs while policy selects the unique admitting host", () => {

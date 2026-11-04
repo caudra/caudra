@@ -649,7 +649,7 @@ impl AgentHandles {
         deps: &TransitionDeps,
         app: &mut App,
     ) -> Result<TransitionReceipt, ControlError> {
-        let runtimes = self.start_owed_runtimes(matches!(swap, Swap::Local(_)), deps, app);
+        let runtimes = self.start_owed_runtimes(matches!(swap, Swap::Local { .. }), deps, app);
         self.cancels.issue(app.run_id);
         let boundary = self.cancels.open_boundary();
         self.transitions

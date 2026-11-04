@@ -1622,7 +1622,6 @@ mod tests {
             connection: ConnectionPolicy {
                 allow_new_sessions: true,
                 roots: vec![test.session().cwd.clone()],
-                tui_cwd: None,
                 max_permission_mode: PermissionMode::Auto,
             },
             paused,
@@ -4676,7 +4675,6 @@ mod tests {
         hub.policy = Some(Arc::new(ConnectionPolicy {
             allow_new_sessions: true,
             roots: Vec::new(),
-            tui_cwd: None,
             max_permission_mode: PermissionMode::Auto,
         }));
         let before = test.session().headless().permissions.mode();

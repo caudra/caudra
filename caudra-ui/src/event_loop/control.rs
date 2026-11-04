@@ -1085,7 +1085,20 @@ impl SessionRuntime {
                     .map_err(ControlError::Failed)?;
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
-                self.take_transition(Swap::Local(cwd), ctx)
+                let mcp = ctx.mcp_for(&cwd);
+                self.handles.mcp_handle.clone_from(&mcp.handle);
+                self.handles.mcp_config_errors = mcp.errors();
+                self.app.adopt_mcp_reader(self.handles.mcp_reader());
+                self.app.set_mcp_config_errors(mcp.errors());
+                let receipt = self.take_transition(
+                    Swap::Local {
+                        cwd,
+                        mcp: Some(mcp.handle.clone()),
+                    },
+                    ctx,
+                );
+                self.mcp = mcp;
+                receipt
             }
             WorkspaceRebindTarget::Remote { previous, change } => {
                 let current =
@@ -2245,6 +2258,37 @@ mod tests {
             destination.path().canonicalize().unwrap()
         );
         assert_eq!(env::current_dir().unwrap(), process_cwd);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(true ; "the_process_moves_too")]
+    #[test_case(false ; "only_the_tab_moves")]
+    fn a_rebind_moves_the_tab_onto_its_new_roots_servers(process_moves: bool) {
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let destination = tempfile::tempdir().unwrap();
+        let destination = destination.path().canonicalize().unwrap();
+        let previous = Arc::downgrade(&runtime.mcp);
+        if process_moves {
+            ctx.mcp = ctx.mcp_for(&destination);
+        }
+
+        runtime
+            .control(
+                |reply| SessionCommand::Transition {
+                    transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                        cwd: destination.clone(),
+                        permissions: PermissionsConfig::default(),
+                    })),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        let servers = ctx.root_mcps.acquire(&destination, |_| unreachable!());
+        assert!(Arc::ptr_eq(&runtime.mcp, &servers));
+        assert_eq!(Arc::ptr_eq(&ctx.mcp, &servers), process_moves);
+        assert_eq!(previous.upgrade().is_none(), process_moves);
         runtime.handles.cancel();
     }
 

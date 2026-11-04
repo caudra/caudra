@@ -52,6 +52,8 @@ pub(super) struct SharedHost {
     stopping: Arc<AtomicBool>,
     /// What every client is held to, when each one is a hub's.
     policy: Option<PolicySource>,
+    /// Whether a TUI's hubs see only the tabs it has open.
+    open_only: bool,
 }
 
 impl SharedHost {
@@ -60,6 +62,7 @@ impl SharedHost {
             host: Mutex::new(Some(host)),
             stopping: Arc::default(),
             policy: None,
+            open_only: false,
         }
     }
 
@@ -75,12 +78,18 @@ impl SharedHost {
                     connection: ConnectionPolicy {
                         allow_new_sessions: current.policy.allow_new_sessions,
                         roots: current.policy.roots.paths().into_owned(),
-                        tui_cwd: current.tui_cwd.clone(),
                         max_permission_mode: current.policy.max_permission_mode.clone(),
                     },
                 }
             })),
             ..Self::new(host)
+        }
+    }
+
+    pub(super) fn open_only(self) -> Self {
+        Self {
+            open_only: true,
+            ..self
         }
     }
 
@@ -95,11 +104,7 @@ impl SharedHost {
 
 impl HostSessions for SharedHost {
     fn session_visibility(&self) -> SessionVisibility {
-        if self
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy().connection.tui_cwd.is_some())
-        {
+        if self.open_only {
             SessionVisibility::Only(
                 self.open_sessions()
                     .unwrap_or_default()

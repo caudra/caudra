@@ -5,9 +5,9 @@ import type { AppState } from "@/store"
 export const AMBIGUOUS_INSTANCE = "More than one instance admits this request. Select an instance"
 export const NO_INSTANCE = "No linked instance admits this request"
 export const NEW_SESSIONS_OFF = "this machine lets a hub reach only the sessions it already runs, since [link] allow_new_sessions is off"
-export const TUI_DIRECTORY = "This TUI serves only"
 export const SESSION_NOT_SERVED = "session is not served by this process"
 export const OUTSIDE_ROOTS = "is outside the directories this machine lets a hub reach"
+export const OUTSIDE_START_ROOTS = "is outside every directory [link] roots lets a hub start sessions in"
 const PROCESS_LABELS = { tui: "TUI", headless: "Headless node", server: "Server" }
 
 export interface InstanceTarget {
@@ -82,14 +82,10 @@ function refusal({ policy, process_kind }: NodeInstance, request: InstanceReques
   if (request.newSession) {
     if (!policy.allow_new_sessions) return NEW_SESSIONS_OFF
     if (cwd === undefined) return "Choose the new session's directory"
-    const served = policy.roots[0]
-    if (process_kind === "tui" && policy.roots.length === 1 && served !== undefined && !(withinRoot(cwd, served) && withinRoot(served, cwd))) {
-      return `${TUI_DIRECTORY} ${served}`
-    }
   }
   if (cwd !== undefined && !policy.roots.some((root) => withinRoot(cwd, root))) {
     if (request.service === "terminal") return `cwd ${cwd} ${OUTSIDE_ROOTS}`
-    return request.http ? `${cwd} ${OUTSIDE_ROOTS}` : `${cwd} is outside every directory [link] roots lets a hub start sessions in`
+    return request.http ? `${cwd} ${OUTSIDE_ROOTS}` : `${cwd} ${OUTSIDE_START_ROOTS}`
   }
   return null
 }
