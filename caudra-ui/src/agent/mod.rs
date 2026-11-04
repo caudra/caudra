@@ -375,10 +375,20 @@ impl AgentHandles {
         self.automation_events = None;
         self.background = None;
         let answers = &self.answers;
-        match &self.work {
-            Some(work) => shutdown_work(work, answers),
-            None => answers.close(),
-        }
+        shutdown_work(self.work.as_ref(), || answers.close());
+    }
+
+    /// Exit's stop, in the order headless closes a session: the automations,
+    /// then every run and subagent cancelled with the answers closed, then
+    /// the background tasks and the workflow runtime.
+    pub(crate) fn shutdown(&mut self) {
+        self.automation_events = None;
+        self.background = None;
+        shutdown_work(self.work.as_ref(), || {
+            self.answers.close();
+            self.cancels.cancel_all();
+            self.subagent_cancels.cancel_all();
+        });
     }
 
     /// The app keeps its handles, whose mirror holds the final counters for
@@ -607,7 +617,8 @@ impl AgentHandles {
                 if let Some(stale) = stale {
                     self.automation_events = None;
                     app.automation = AutomationLink::default();
-                    shutdown_work(&stale, &self.answers);
+                    let answers = &self.answers;
+                    shutdown_work(Some(&stale), || answers.close());
                     self.background = None;
                 }
                 SessionRuntimes::new(
@@ -744,12 +755,18 @@ impl AgentHandles {
         self.task.is_finished()
     }
 
-    /// Hand back the agent task, dropping every channel so the loop can
-    /// wind down. The caller sends `CancelAll` first and then awaits all
-    /// tabs at once via [`join_all`] instead of paying a serial timeout
-    /// per tab.
-    pub(crate) fn into_task(self) -> smol::Task<()> {
+    #[cfg(test)]
+    fn into_task(self) -> smol::Task<()> {
         self.task
+    }
+
+    /// Hand back the agent task, dropping every channel so the loop can
+    /// wind down, and what the loop still sends once those are gone: exit
+    /// [`Self::shutdown`]s first, awaits all tabs at once via [`join_all`]
+    /// instead of paying a serial timeout per tab, then applies the loops'
+    /// last events.
+    pub(crate) fn into_task_and_events(self) -> (smol::Task<()>, NativeSubscription) {
+        (self.task, self.agent_rx)
     }
 }
 
@@ -780,10 +797,13 @@ pub(crate) fn join_all(tasks: Vec<smol::Task<()>>, timeout: Duration) -> bool {
     })
 }
 
-/// Stops the session's runtimes, with `answers` closing in its place in the
-/// order.
-fn shutdown_work(work: &SessionRuntimes, answers: &AnswerBroker) {
-    if let Err(error) = smol::block_on(work.shutdown(|| answers.close())) {
+/// Stops the session's runtimes, with `interrupt` in its place in the order,
+/// or only interrupts when the session has none.
+fn shutdown_work(work: Option<&SessionRuntimes>, interrupt: impl FnOnce()) {
+    let Some(work) = work else {
+        return interrupt();
+    };
+    if let Err(error) = smol::block_on(work.shutdown(interrupt)) {
         warn!(%error, "background task shutdown failed");
     }
 }

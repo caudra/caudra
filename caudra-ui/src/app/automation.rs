@@ -18,14 +18,14 @@ pub(crate) use caudra_agent::automation::frontend::InputWait;
 pub(super) use caudra_agent::automation::frontend::run_end;
 use caudra_agent::automation::frontend::{
     autopilot_view, claim_next, goal_finished, goal_stalled, mode_name, needs_input,
-    profile_armings, saved_controls, set_claimed_goal,
+    profile_armings, set_claimed_goal,
 };
 use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::automation::outbox::claim_message;
 use caudra_agent::peers::{AssignedWork, WorkPause, WorkReported, WorkState};
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::session::control::AutomationControl;
-use caudra_agent::session::persist::{SaveAcknowledgment, answered};
+use caudra_agent::session::persist::Barrier;
 use caudra_agent::session::{ObservedSession, SessionAutomations};
 use caudra_automation::event::{
     GoalView, HeldWork, InputKind, PausedWork, SessionStatus, SessionView, StartedBy, TurnOutcome,
@@ -41,7 +41,6 @@ use caudra_automation::untrusted::Untrusted;
 use caudra_config::{Feature, ToolKey};
 use caudra_providers::{AutomationEventOrigin, Message, PeerMessageOrigin};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::StoredAutomationControls;
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -90,10 +89,11 @@ pub(crate) struct AutomationLink {
     failure_flashes: HashMap<String, Instant>,
 }
 
-/// A save for the automations that asked for it: they hear `Saved` once it is on disk.
+/// A save for the automations that asked for it: they hear `Saved` once it and the rows queued
+/// before it are on disk.
 struct AutomationSave {
     automations: Arc<SessionAutomations>,
-    ack: SaveAcknowledgment,
+    barrier: Barrier,
 }
 
 /// Where an answer lands: in the inspector, or as a flash for the command that asked.
@@ -507,8 +507,9 @@ impl App {
     }
 
     /// The runtime writes nothing until the session has its row, so it hears `Saved` only once
-    /// a save went through. Publishing a session's permissions saves it first; any other session
-    /// saves now, and the answer lands on a later tick.
+    /// a save went through, behind a barrier as headless answers it. Publishing a session's
+    /// permissions saves it first; any other session saves its record as it stands now, its
+    /// automation controls included, and the answer lands on a later tick.
     fn save_for_automations(&mut self) {
         let Some(automations) = self.session_automations().cloned() else {
             return;
@@ -525,10 +526,15 @@ impl App {
             automations.handle().signal(SessionSignal::Saved);
             return;
         }
+        self.update_record();
         let ack = self
             .storage_writer
             .save_acked(Arc::clone(&self.state.session));
-        self.automation.saving = Some(AutomationSave { automations, ack });
+        let barrier = self.storage_writer.barrier(vec![ack], None);
+        self.automation.saving = Some(AutomationSave {
+            automations,
+            barrier,
+        });
     }
 
     /// Tells the automations that asked for a save once it is on disk, or says it failed.
@@ -536,8 +542,8 @@ impl App {
         let Some(result) = self
             .automation
             .saving
-            .as_ref()
-            .and_then(|saving| answered(&saving.ack))
+            .as_mut()
+            .and_then(|saving| saving.barrier.answered())
         else {
             return Dirty::NO;
         };
@@ -785,12 +791,6 @@ impl App {
                 fire_id,
             },
         )
-    }
-
-    /// What `SessionMeta.automations` keeps while a runtime serves this session; `None` leaves
-    /// the stored value as it is.
-    pub(super) fn stored_automation_controls(&self) -> Option<StoredAutomationControls> {
-        self.automation_handle().map(saved_controls)
     }
 }
 

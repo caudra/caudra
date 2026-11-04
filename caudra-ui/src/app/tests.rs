@@ -29686,6 +29686,42 @@ fn shutdown_writes_a_draft_that_is_still_waiting() {
     assert_eq!(saved.meta.input_draft.as_deref(), Some(TYPED_DRAFT));
 }
 
+/// A crash takes the screen without exit's settle: storage holds the last
+/// acknowledged save and nothing queued behind it, and the writer the process
+/// shares still lands the queued save when it outlives the screen.
+#[test]
+fn a_screen_dropped_without_settling_reopens_at_its_last_acknowledged_save() {
+    let tmp = private_tempdir();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let writer = SessionWriter::shared(&dir);
+    let mut app = build_app(dir.clone(), Arc::clone(&writer));
+    let id = app.state.session.id;
+    writer.save_sync(Arc::clone(&app.state.session)).unwrap();
+    let pause = writer.pause();
+    type_draft_leaving_last_key_waiting(&mut app);
+    app.checkpoint_now();
+
+    drop(app);
+
+    assert!(
+        AppSession::load(id, &dir)
+            .unwrap()
+            .meta
+            .input_draft
+            .is_none()
+    );
+    drop(pause);
+    writer.settle(WRITER_DRAIN_TIMEOUT).unwrap();
+    assert_eq!(
+        AppSession::load(id, &dir)
+            .unwrap()
+            .meta
+            .input_draft
+            .as_deref(),
+        Some(TYPED_DRAFT)
+    );
+}
+
 #[test]
 fn shutdown_preparation_preserves_unclaimed_queue_for_the_final_checkpoint() {
     let mut app = app_with_queued_message();

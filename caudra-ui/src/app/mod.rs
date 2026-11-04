@@ -55,7 +55,7 @@ use caudra_agent::session::choice;
 #[cfg(test)]
 pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORTED_MSG;
 pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
-use caudra_agent::session::persist::{SessionWriter, WarmingWrite};
+use caudra_agent::session::persist::{SessionWriter, Spend, WarmingWrite, tool_calls};
 use caudra_agent::session::scheduler;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -234,8 +234,8 @@ use caudra_storage::id::SessionRef;
 use caudra_storage::input_history::InputHistory;
 use caudra_storage::media::MediaStore;
 use caudra_storage::model::persist_model;
-use caudra_storage::tool_ledger::{ToolCall, ToolLedger, ToolStats};
-use caudra_storage::usage_ledger::{LedgerPurpose, LifetimeUsage, TurnUsage, UsageLedger};
+use caudra_storage::tool_ledger::{ToolLedger, ToolStats};
+use caudra_storage::usage_ledger::{LedgerPurpose, LifetimeUsage, UsageLedger};
 use caudra_storage::view::ViewMode;
 use caudra_terminal_host::status::{BlockKind, PaneMetadata, PaneState, PaneStatus};
 use caudra_workspace::WorkspaceChangeService;
@@ -5485,15 +5485,15 @@ impl App {
         {
             self.state.token_usage += usage;
             self.add_session_spend(cost, billing);
-            self.record_model_usage(
-                &provider,
-                None,
-                &model,
-                LedgerPurpose::Title,
+            self.record_model_usage(Spend {
+                provider: &provider,
+                account: None,
+                model: &model,
+                purpose: LedgerPurpose::Title,
                 usage,
                 cost,
                 billing,
-            );
+            });
             self.record_external_spend(usage, cost, billing, LedgerPurpose::Title);
             if let Some(title) = title {
                 self.state.session_mut().set_title_if_auto(title);
@@ -5913,15 +5913,15 @@ impl App {
             if subagent_id.is_some() {
                 self.record_external_spend(tc.usage, tc.cost, tc.billing, tc.purpose);
             }
-            self.record_model_usage(
-                &tc.provider,
-                tc.account.as_deref(),
-                &tc.model,
-                tc.purpose,
-                tc.usage,
-                tc.cost,
-                tc.billing,
-            );
+            self.record_model_usage(Spend {
+                provider: &tc.provider,
+                account: tc.account.as_deref(),
+                model: &tc.model,
+                purpose: tc.purpose,
+                usage: tc.usage,
+                cost: tc.cost,
+                billing: tc.billing,
+            });
             let ctx_size = tc.context_size.unwrap_or_else(|| tc.usage.context_tokens());
             self.chats[chat_idx].context_size = ctx_size;
             if matches!(tc.purpose, LedgerPurpose::Chat) {
@@ -5976,15 +5976,15 @@ impl App {
                 if subagent_id.is_some() {
                     self.record_external_spend(usage, cost, billing, purpose);
                 }
-                self.record_model_usage(
-                    &provider,
-                    account.as_deref(),
-                    &model,
+                self.record_model_usage(Spend {
+                    provider: &provider,
+                    account: account.as_deref(),
+                    model: &model,
                     purpose,
                     usage,
                     cost,
                     billing,
-                );
+                });
                 return vec![];
             }
             AgentEvent::CacheWarmEpisode(episode) => {
@@ -7961,83 +7961,18 @@ impl App {
     /// ledger keeps the project's history: a forgotten session must not take
     /// what it did with it.
     ///
-    /// A call with no accounting never reached the dispatch site that fills it
-    /// in — a synthetic cancellation, say — and recording a zero for it would
-    /// invent activity.
-    ///
-    /// Each server call an `code` snippet made counts as a call of its own,
-    /// under its `server.tool` name. The model never reads those results
-    /// directly, so they cost the context window nothing.
-    ///
-    /// Each child a batch ran counts as a call of its own too. The batch's
-    /// tokens are what the model read of the whole answer, the children's
-    /// sections included, so each child takes its own share out of them and
-    /// the batch keeps the remainder: the rows still add up to what the
-    /// context window was charged.
+    /// The rows are what [`tool_calls`] makes of it, as headless records them.
     fn record_tool_call(&mut self, done: &caudra_agent::ToolDoneEvent) {
-        let (Some(outcome), Some(source)) = (done.accounting.outcome, &done.accounting.source)
-        else {
-            return;
-        };
-        let mut tokens = done.accounting.model_tokens;
-        if let ToolOutput::Batch { entries, .. } = &done.output {
-            for entry in entries {
-                let accounting = &entry.accounting;
-                let (Some(outcome), Some(source)) = (accounting.outcome, &accounting.source) else {
-                    continue;
-                };
-                let child_tokens = accounting.model_tokens.min(tokens);
-                tokens -= child_tokens;
-                self.record_tool_usage(ToolCall {
-                    tool: entry.tool.clone(),
-                    source: source.to_string(),
-                    cwd: self.state.session.cwd.clone(),
-                    outcome,
-                    duration_ms: accounting.duration_ms,
-                    tokens: child_tokens,
-                });
-                if let Some(output) = &entry.output {
-                    self.record_code_calls(output);
-                }
-            }
+        for call in tool_calls(done, &self.state.session.cwd) {
+            self.state.session_mut().add_tool_usage(
+                &call.tool,
+                &call.source,
+                call.outcome,
+                call.duration_ms,
+                call.tokens,
+            );
+            self.storage_writer.record_tool_call(call);
         }
-        self.record_tool_usage(ToolCall {
-            tool: done.tool.to_string(),
-            source: source.to_string(),
-            cwd: self.state.session.cwd.clone(),
-            outcome,
-            duration_ms: done.accounting.duration_ms,
-            tokens,
-        });
-        self.record_code_calls(&done.output);
-    }
-
-    fn record_code_calls(&mut self, output: &ToolOutput) {
-        let ToolOutput::Code(run) = output else {
-            return;
-        };
-        for call in &run.calls {
-            let (tool, source) = call.ledger_name();
-            self.record_tool_usage(ToolCall {
-                tool,
-                source,
-                cwd: self.state.session.cwd.clone(),
-                outcome: call.ledger_outcome(),
-                duration_ms: call.duration_ms,
-                tokens: 0,
-            });
-        }
-    }
-
-    fn record_tool_usage(&mut self, call: ToolCall) {
-        self.state.session_mut().add_tool_usage(
-            &call.tool,
-            &call.source,
-            call.outcome,
-            call.duration_ms,
-            call.tokens,
-        );
-        self.storage_writer.record_tool_call(call);
     }
 
     /// The one place a turn's spend is recorded. The session keeps its own
@@ -8049,43 +7984,20 @@ impl App {
     /// provider, and billing them to the conversation's provider would make
     /// `--group-by provider` describe a session that never happened. `account`
     /// is the provider account that served the turn, when routing named one.
-    #[allow(clippy::too_many_arguments)]
-    fn record_model_usage(
-        &mut self,
-        provider: &str,
-        account: Option<&str>,
-        model: &str,
-        purpose: LedgerPurpose,
-        usage: TokenUsage,
-        cost: Option<f64>,
-        billing: Billing,
-    ) {
-        let key = session_usage_model(provider, model);
-        self.state
-            .session_mut()
-            .add_model_usage(&key, purpose, usage.billed(cost, billing));
-        if purpose.ledgered_at_source() {
-            return;
+    /// The ledger row is the one headless records.
+    fn record_model_usage(&mut self, spend: Spend<'_>) {
+        let key = session_usage_model(spend.provider, spend.model);
+        self.state.session_mut().add_model_usage(
+            &key,
+            spend.purpose,
+            spend.usage.billed(spend.cost, spend.billing),
+        );
+        if let Some(turn) = spend.ledger_row(&self.state.session.cwd) {
+            self.storage_writer.record_usage(turn);
         }
-        self.storage_writer.record_usage(TurnUsage {
-            provider: provider.to_owned(),
-            account: account.unwrap_or_default().to_owned(),
-            model: model.to_owned(),
-            cwd: self.state.session.cwd.clone(),
-            purpose,
-            input: usage.input,
-            output: usage.output,
-            cache_creation: usage.cache_creation,
-            cache_read: usage.cache_read,
-            cost,
-            subscription: billing.is_subscription(),
-        });
     }
 
-    /// The evaluator reports a fully qualified spec because it may have been
-    /// served by a provider this session never chose. A resolution that failed
-    /// before reaching a model reports no spec and no spend, and recording
-    /// zeroes would invent a row for a request that never happened.
+    /// A goal check's spend, as [`Spend::goal`] reads it.
     fn record_goal_usage(
         &mut self,
         spec: &str,
@@ -8093,22 +8005,10 @@ impl App {
         cost: Option<f64>,
         billing: Billing,
     ) {
-        if usage.context_tokens() == 0 && cost.is_none() {
-            return;
+        let chat_provider = self.state.model.provider.to_string();
+        if let Some(spend) = Spend::goal(spec, usage, cost, billing, &chat_provider) {
+            self.record_model_usage(spend);
         }
-        let (provider, model) = match spec.split_once('/') {
-            Some((provider, model)) => (provider.to_owned(), model.to_owned()),
-            None => (self.state.model.provider.to_string(), spec.to_owned()),
-        };
-        self.record_model_usage(
-            &provider,
-            None,
-            &model,
-            LedgerPurpose::Goal,
-            usage,
-            cost,
-            billing,
-        );
     }
 
     /// The session's running spend, filed under whoever pays for it. Every
@@ -8138,7 +8038,15 @@ impl App {
         self.state.token_usage += usage;
         self.add_session_spend(cost, billing);
         add_chat_spend(self.main_chat(), cost, billing);
-        self.record_model_usage(provider, account, model, purpose, usage, cost, billing);
+        self.record_model_usage(Spend {
+            provider,
+            account,
+            model,
+            purpose,
+            usage,
+            cost,
+            billing,
+        });
         self.record_external_spend(usage, cost, billing, purpose);
     }
 

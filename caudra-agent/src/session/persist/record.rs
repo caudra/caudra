@@ -1,125 +1,229 @@
-//! What a session's events add to the spend and tool ledgers, worked out the
-//! same way for every front end that records them.
+//! What every front end writes into a session's record: the one merge of a
+//! producer's history into the stored graph, the meta the session's runtime
+//! keeps, and the spend and tool ledger rows its events add.
 
-use caudra_providers::{Billing, TokenUsage};
+use caudra_providers::{
+    Billing, HistoryItem, HistoryProjectionError, TokenUsage, merge_history_items,
+    validate_history_items,
+};
+use caudra_storage::sessions::SessionMeta;
 use caudra_storage::tool_ledger::ToolCall;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage};
 
-use crate::{AgentEvent, ToolDoneEvent, ToolOutput};
+use crate::automation::frontend::saved_controls;
+use crate::automation::handle::AutomationHandle;
+use crate::{AgentEvent, GoalHandle, HistorySnapshot, StoredSession, ToolDoneEvent, ToolOutput};
+
+/// A session's stored record as a front end brings it up to date before a
+/// save. Both front ends merge their producer's history and keep their
+/// runtime's meta through it, so a session saves alike whichever runs it.
+pub struct SessionRecord<'a> {
+    session: &'a StoredSession,
+}
+
+/// What a producer's history changes in the stored graph, worked out before
+/// the session is touched, so a front end sharing the session copies it only
+/// when there is a change.
+#[must_use = "a merge changes nothing until it is applied"]
+pub enum HistoryMerge {
+    /// The producer only appended past the first `known` items.
+    Append { known: usize },
+    /// The whole graph, the producer's items merged in.
+    Replace(Vec<HistoryItem>),
+}
+
+impl<'a> SessionRecord<'a> {
+    pub fn new(session: &'a StoredSession) -> Self {
+        Self { session }
+    }
+
+    /// How `snapshot` joins the stored graph; `None` when it changes nothing.
+    /// `known`, from a caller that knows the producer only appended since the
+    /// last merge, counts the items of `snapshot` the record already holds as
+    /// that merge left them, sparing the clone, the graph walk and the deep
+    /// compares of everything stored, which grow with the session rather than
+    /// with the context window.
+    pub fn merge(
+        &self,
+        snapshot: &HistorySnapshot,
+        known: Option<usize>,
+    ) -> Result<Option<HistoryMerge>, HistoryProjectionError> {
+        if let Some(known) = known {
+            validate_history_items(&snapshot.messages)?;
+            return Ok(Some(HistoryMerge::Append { known }));
+        }
+        let mut merged = self.session.messages().to_vec();
+        merge_history_items(&mut merged, &snapshot.messages)?;
+        Ok((merged.as_slice() != self.session.messages()).then_some(HistoryMerge::Replace(merged)))
+    }
+
+    /// Writes into `meta` what the session's runtime keeps there: its goal,
+    /// and its automation controls while a runtime serves it. Without one,
+    /// the stored controls stay as they are.
+    pub fn keep_runtime(
+        meta: &mut SessionMeta,
+        goal: &GoalHandle,
+        automations: Option<&AutomationHandle>,
+    ) {
+        let goal = goal.stored();
+        meta.active_goal = goal.active;
+        meta.goal_result = goal.result;
+        meta.goal_continuation_limit = goal.continuation_limit;
+        meta.goal_log = goal.log;
+        if let Some(automations) = automations {
+            meta.automations = Some(saved_controls(automations));
+        }
+    }
+}
+
+impl HistoryMerge {
+    pub fn apply(self, session: &mut StoredSession, snapshot: &HistorySnapshot) {
+        match self {
+            Self::Append { known } => session.append_history(snapshot, known),
+            Self::Replace(merged) => session.merge_history(snapshot, merged),
+        }
+        session.update_title_if_default();
+    }
+}
 
 /// Who answered a request and what it cost, before it becomes a ledger row.
-struct Spend<'a> {
-    provider: &'a str,
-    account: Option<&'a str>,
-    model: &'a str,
-    purpose: LedgerPurpose,
-    usage: TokenUsage,
-    cost: Option<f64>,
-    billing: Billing,
+pub struct Spend<'a> {
+    pub provider: &'a str,
+    pub account: Option<&'a str>,
+    pub model: &'a str,
+    pub purpose: LedgerPurpose,
+    pub usage: TokenUsage,
+    pub cost: Option<f64>,
+    pub billing: Billing,
+}
+
+impl<'a> Spend<'a> {
+    /// What `event` spent, or `None` when it reports no request.
+    /// `chat_provider` stands for a goal check whose spec names no provider.
+    pub fn of(event: &'a AgentEvent, chat_provider: &'a str) -> Option<Self> {
+        match event {
+            AgentEvent::TurnComplete(turn) => Some(Self {
+                provider: &turn.provider,
+                account: turn.account.as_deref(),
+                model: &turn.model,
+                purpose: turn.purpose,
+                usage: turn.usage,
+                cost: turn.cost,
+                billing: turn.billing,
+            }),
+            AgentEvent::ModelUsage {
+                usage,
+                cost,
+                billing,
+                provider,
+                model,
+                purpose,
+                account,
+            } => Some(Self {
+                provider,
+                account: account.as_deref(),
+                model,
+                purpose: *purpose,
+                usage: *usage,
+                cost: *cost,
+                billing: *billing,
+            }),
+            AgentEvent::SessionTitle {
+                usage,
+                cost,
+                billing,
+                model,
+                provider,
+                ..
+            } => Some(Self {
+                provider,
+                account: None,
+                model,
+                purpose: LedgerPurpose::Title,
+                usage: *usage,
+                cost: *cost,
+                billing: *billing,
+            }),
+            AgentEvent::GoalEvaluation {
+                usage,
+                cost,
+                billing,
+                model,
+                ..
+            }
+            | AgentEvent::GoalEvaluationFailed {
+                usage,
+                cost,
+                billing,
+                model,
+                ..
+            } => Self::goal(model, *usage, *cost, *billing, chat_provider),
+            _ => None,
+        }
+    }
+
+    /// A goal check's spend. The evaluator reports a fully qualified spec,
+    /// since a provider the session never chose may have served it; one that
+    /// failed before reaching a model reports no spend, and recording zeroes
+    /// would invent a request that never happened.
+    pub fn goal(
+        spec: &'a str,
+        usage: TokenUsage,
+        cost: Option<f64>,
+        billing: Billing,
+        chat_provider: &'a str,
+    ) -> Option<Self> {
+        if usage.context_tokens() == 0 && cost.is_none() {
+            return None;
+        }
+        let (provider, model) = spec.split_once('/').unwrap_or((chat_provider, spec));
+        Some(Self {
+            provider,
+            account: None,
+            model,
+            purpose: LedgerPurpose::Goal,
+            usage,
+            cost,
+            billing,
+        })
+    }
+
+    /// The spend ledger's row, or `None` for a purpose its maker records at
+    /// the source.
+    pub fn ledger_row(&self, cwd: &str) -> Option<TurnUsage> {
+        if self.purpose.ledgered_at_source() {
+            return None;
+        }
+        Some(TurnUsage {
+            provider: self.provider.to_owned(),
+            account: self.account.unwrap_or_default().to_owned(),
+            model: self.model.to_owned(),
+            cwd: cwd.to_owned(),
+            purpose: self.purpose,
+            input: self.usage.input,
+            output: self.usage.output,
+            cache_creation: self.usage.cache_creation,
+            cache_read: self.usage.cache_read,
+            cost: self.cost,
+            subscription: self.billing.is_subscription(),
+        })
+    }
 }
 
 /// The spend ledger's row for `event`, or `None` when it spent nothing the
 /// ledger keeps here: no spend, or a purpose its maker records at the source.
 /// `chat_provider` stands for a goal check whose spec names no provider.
 pub fn turn_usage(event: &AgentEvent, cwd: &str, chat_provider: &str) -> Option<TurnUsage> {
-    let spend = match event {
-        AgentEvent::TurnComplete(turn) => Spend {
-            provider: &turn.provider,
-            account: turn.account.as_deref(),
-            model: &turn.model,
-            purpose: turn.purpose,
-            usage: turn.usage,
-            cost: turn.cost,
-            billing: turn.billing,
-        },
-        AgentEvent::ModelUsage {
-            usage,
-            cost,
-            billing,
-            provider,
-            model,
-            purpose,
-            account,
-        } => Spend {
-            provider,
-            account: account.as_deref(),
-            model,
-            purpose: *purpose,
-            usage: *usage,
-            cost: *cost,
-            billing: *billing,
-        },
-        AgentEvent::SessionTitle {
-            usage,
-            cost,
-            billing,
-            model,
-            provider,
-            ..
-        } => Spend {
-            provider,
-            account: None,
-            model,
-            purpose: LedgerPurpose::Title,
-            usage: *usage,
-            cost: *cost,
-            billing: *billing,
-        },
-        AgentEvent::GoalEvaluation {
-            usage,
-            cost,
-            billing,
-            model,
-            ..
-        }
-        | AgentEvent::GoalEvaluationFailed {
-            usage,
-            cost,
-            billing,
-            model,
-            ..
-        } => {
-            // A resolution that failed before reaching a model spent nothing.
-            if usage.context_tokens() == 0 && cost.is_none() {
-                return None;
-            }
-            let (provider, model) = model
-                .split_once('/')
-                .unwrap_or((chat_provider, model.as_str()));
-            Spend {
-                provider,
-                account: None,
-                model,
-                purpose: LedgerPurpose::Goal,
-                usage: *usage,
-                cost: *cost,
-                billing: *billing,
-            }
-        }
-        _ => return None,
-    };
-    if spend.purpose.ledgered_at_source() {
-        return None;
-    }
-    Some(TurnUsage {
-        provider: spend.provider.to_owned(),
-        account: spend.account.unwrap_or_default().to_owned(),
-        model: spend.model.to_owned(),
-        cwd: cwd.to_owned(),
-        purpose: spend.purpose,
-        input: spend.usage.input,
-        output: spend.usage.output,
-        cache_creation: spend.usage.cache_creation,
-        cache_read: spend.usage.cache_read,
-        cost: spend.cost,
-        subscription: spend.billing.is_subscription(),
-    })
+    Spend::of(event, chat_provider)?.ledger_row(cwd)
 }
 
 /// The tool ledger's rows for one finished call. Each child a batch ran is a
 /// call of its own and takes its share of the tokens the model read of the
 /// whole answer, the batch keeping the remainder, so the rows still add up to
 /// what the context window was charged. A code run's own calls follow it.
+/// A call with no accounting never reached the dispatch site that fills it
+/// in, such as a synthetic cancellation, so it has no rows: a zero would
+/// invent activity.
 pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
     let (Some(outcome), Some(source)) = (done.accounting.outcome, &done.accounting.source) else {
         return Vec::new();

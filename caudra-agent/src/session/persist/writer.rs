@@ -87,7 +87,9 @@ type PendingUsage = Arc<Mutex<Vec<QueuedUsage>>>;
 type PendingRows<R> = Arc<Mutex<Vec<QueuedRow<R>>>>;
 type PendingWarming = Arc<Mutex<Vec<WarmingWrite>>>;
 /// Waiters for the next whole pass, rows included.
-type PendingPasses = Arc<Mutex<Vec<SaveCallback>>>;
+type PendingPasses = Arc<Mutex<Vec<Pass>>>;
+/// Whoever shows the writer's notices: every front end sharing it.
+type Listeners = Arc<Mutex<Vec<flume::Sender<String>>>>;
 /// The pass the writer holds before, and what releases it.
 #[cfg(any(test, feature = "test-support"))]
 type Gate = Arc<Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>>;
@@ -101,6 +103,14 @@ type SaveCallback = flume::Sender<Result<(), SessionError>>;
 pub type SaveAcknowledgment = flume::Receiver<Result<(), SessionError>>;
 pub type PermissionMutationAcknowledgment =
     flume::Receiver<Result<PermissionCommitReceipt, PermissionMutationError>>;
+
+/// A wait for the next whole pass.
+enum Pass {
+    Flushed(SaveCallback),
+    /// The pass, then what a checked shutdown would report, the writer still
+    /// running.
+    Settled(SaveCallback),
+}
 
 struct PermissionWrite {
     prepared: PreparedPermissionMutation,
@@ -234,6 +244,7 @@ pub struct SessionWriter {
     account_switches: PendingRows<StoredAccountSwitch>,
     warming: PendingWarming,
     passes: PendingPasses,
+    listeners: Listeners,
     /// Where tool activity and calibrations are held for their deferred write.
     dir: StateDir,
     done_rx: flume::Receiver<Result<(), SessionError>>,
@@ -275,6 +286,8 @@ impl SessionWriter {
         let writer_warming = Arc::clone(&warming);
         let passes: PendingPasses = Arc::default();
         let writer_passes = Arc::clone(&passes);
+        let listeners: Listeners = Arc::new(Mutex::new(vec![warn_tx]));
+        let writer_listeners = Arc::clone(&listeners);
         #[cfg(any(test, feature = "test-support"))]
         let gate: Gate = Arc::default();
         #[cfg(any(test, feature = "test-support"))]
@@ -293,7 +306,7 @@ impl SessionWriter {
             .spawn(move || {
                 let mut writer = Writer {
                     dir: writer_dir,
-                    warn_tx,
+                    listeners: writer_listeners,
                     database: None,
                     ledger: None,
                     cursors: HashMap::new(),
@@ -339,6 +352,7 @@ impl SessionWriter {
             account_switches,
             warming,
             passes,
+            listeners,
             dir,
             done_rx,
             thread,
@@ -351,9 +365,10 @@ impl SessionWriter {
         }
     }
 
-    /// The writer every session in `dir` this process opens shares. Nobody
-    /// listens for its warnings, so it logs them; it stops once the last
-    /// session holding it lets go.
+    /// The writer every session in `dir` this process opens shares, whichever
+    /// front end runs it. Its notices reach whoever [`Self::listen`]s, or the
+    /// log while nobody does; it stops once the last session holding it lets
+    /// go.
     pub fn shared(dir: &StateDir) -> Arc<Self> {
         let mut writers = SHARED_WRITERS
             .lock()
@@ -369,6 +384,15 @@ impl SessionWriter {
         let writer = Arc::new(Self::new(dir.clone(), flume::unbounded().0));
         writers.push((dir.clone(), Arc::downgrade(&writer)));
         writer
+    }
+
+    /// Sends the writer's notices to `warnings` as well, until its receiver
+    /// is dropped.
+    pub fn listen(&self, warnings: flume::Sender<String>) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(warnings);
     }
 
     /// Holds the writer before its next pass, so what is queued meanwhile
@@ -588,13 +612,40 @@ impl SessionWriter {
     /// snapshot and row queued before it is on disk, or was refused with a
     /// warning as rows are.
     pub fn flushed(&self) -> SaveAcknowledgment {
+        self.pass(Pass::Flushed)
+    }
+
+    /// Waits up to `timeout` for a whole pass that starts after this call,
+    /// then flushes the held rows and checkpoints the database. Reports what
+    /// [`Self::shutdown_checked`] would, a write still failing included, but
+    /// leaves the writer running for whoever else shares it: a front end's
+    /// last word before it lets go.
+    pub fn settle(&self, timeout: Duration) -> Result<(), SessionError> {
+        self.pass(Pass::Settled)
+            .recv_timeout(timeout)
+            .map_err(writer_wait_error)?
+    }
+
+    /// Covers `acks`, the saves a caller submitted since its last barrier, and
+    /// a pass that starts now, for the rows queued alongside them. `failed` is
+    /// a failure among them the caller already heard.
+    pub fn barrier(&self, acks: Vec<SaveAcknowledgment>, failed: Option<SessionError>) -> Barrier {
+        Barrier {
+            acks,
+            pass: self.flushed(),
+            failed,
+        }
+    }
+
+    fn pass(&self, pass: fn(SaveCallback) -> Pass) -> SaveAcknowledgment {
         let (done, ack) = flume::bounded(1);
         self.passes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(done);
+            .push(pass(done));
         if let Err(flume::TrySendError::Disconnected(())) = self.wake.try_send(()) {
-            for done in mem::take(&mut *self.passes.lock().unwrap_or_else(|e| e.into_inner())) {
+            for pass in mem::take(&mut *self.passes.lock().unwrap_or_else(|e| e.into_inner())) {
+                let (Pass::Flushed(done) | Pass::Settled(done)) = pass;
                 let _ = done.send(Err(writer_gone()));
             }
         }
@@ -708,6 +759,49 @@ pub fn answered(ack: &SaveAcknowledgment) -> Option<Result<(), SessionError>> {
     }
 }
 
+/// Every session write a caller submitted since its previous barrier, and a
+/// writer pass behind them for the rows queued alongside.
+#[must_use = "a barrier reports nothing until it is awaited"]
+pub struct Barrier {
+    acks: Vec<SaveAcknowledgment>,
+    pass: SaveAcknowledgment,
+    failed: Option<SessionError>,
+}
+
+impl Barrier {
+    /// Succeeds only once every covered write has, and reports the first
+    /// that failed.
+    pub async fn acked(self) -> Result<(), SessionError> {
+        let mut first_failure = self.failed;
+        for ack in self.acks.into_iter().chain([self.pass]) {
+            if let Err(error) = acknowledged(ack).await {
+                first_failure.get_or_insert(error);
+            }
+        }
+        first_failure.map_or(Ok(()), Err)
+    }
+
+    /// [`Self::acked`] for a caller that polls: `None` while a covered write
+    /// or the pass is still on its way.
+    pub fn answered(&mut self) -> Option<Result<(), SessionError>> {
+        let failed = &mut self.failed;
+        self.acks.retain(|ack| match answered(ack) {
+            None => true,
+            Some(result) => {
+                if let Err(error) = result {
+                    failed.get_or_insert(error);
+                }
+                false
+            }
+        });
+        if !self.acks.is_empty() {
+            return None;
+        }
+        let pass = answered(&self.pass)?;
+        Some(self.failed.take().map_or(pass, Err))
+    }
+}
+
 fn lock(pending: &Pending) -> std::sync::MutexGuard<'_, HashMap<CaudraId, Entry>> {
     pending.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -787,7 +881,7 @@ fn resolve_entry(entry: Entry, result: Result<(), SessionError>) {
 /// here needs a lock.
 struct Writer {
     dir: StateDir,
-    warn_tx: flume::Sender<String>,
+    listeners: Listeners,
     database: Option<SessionDatabase>,
     ledger: Option<UsageLedger>,
     cursors: HashMap<CaudraId, SessionCursor>,
@@ -821,7 +915,9 @@ impl Writer {
     /// Tells whoever listens, or the log when nobody does, as for a writer
     /// shared by sessions without a screen.
     fn notify(&self, message: String) {
-        if let Err(flume::SendError(message)) = self.warn_tx.send(message) {
+        let mut listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|listener| listener.send(message.clone()).is_ok());
+        if listeners.is_empty() {
             warn!(message, "session writer notice");
         }
     }
@@ -1164,7 +1260,14 @@ impl Writer {
         self.flush_usage(usage);
         self.write_warming();
         for pass in passes {
-            let _ = pass.send(Ok(()));
+            match pass {
+                Pass::Flushed(done) => {
+                    let _ = done.send(Ok(()));
+                }
+                Pass::Settled(done) => {
+                    let _ = done.send(self.settle(usage));
+                }
+            }
         }
     }
 
@@ -1175,15 +1278,25 @@ impl Writer {
         usage: &PendingUsage,
     ) -> Result<(), SessionError> {
         self.drain(pending, tabs, usage);
+        let settled = self.settle(usage);
+        if !lock(pending).is_empty() {
+            return Err(StorageError::Io(io::Error::other(WRITER_DRAIN_FAILED)).into());
+        }
+        settled
+    }
+
+    /// Flushes the held rows and checkpoints the database after a pass, then
+    /// reports whatever that pass left unwritten.
+    fn settle(&mut self, usage: &PendingUsage) -> Result<(), SessionError> {
         let held = deferred::flush(&self.dir);
         let checkpoint = self
             .database
             .as_ref()
             .map_or(Ok(()), |database| database.checkpoint(false).map(|_| ()));
         if let Err(error) = &checkpoint {
-            warn!(%error, "session database checkpoint failed during shutdown");
+            warn!(%error, "session database checkpoint failed while settling");
         }
-        if !self.failing.is_empty() || !lock(pending).is_empty() {
+        if !self.failing.is_empty() {
             return Err(StorageError::Io(io::Error::other(WRITER_DRAIN_FAILED)).into());
         }
         if !usage.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -1543,6 +1656,7 @@ mod tests {
     const CWD: &str = "/tmp/writer";
     const RELOCATION_DESTINATION: &str = "/tmp/writer-relocated";
     const MSG_PREFIX: &str = "msg-";
+    const NOTICE: &str = "session database is large";
     const RESUMED_MSG: &str = "resumed";
     const TOOL_ID: &str = "tool-1";
     const TOOL_TEXT: &str = "tool output";
@@ -1921,7 +2035,7 @@ mod tests {
     fn bare_writer(dir: &StateDir, warn_tx: flume::Sender<String>) -> Writer {
         Writer {
             dir: dir.clone(),
-            warn_tx,
+            listeners: Arc::new(Mutex::new(vec![warn_tx])),
             database: None,
             ledger: None,
             cursors: HashMap::new(),
@@ -2149,6 +2263,94 @@ mod tests {
             error,
             SessionError::Storage(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotADirectory
         ));
+    }
+
+    #[test_case(false; "pending_retryable_save")]
+    #[test_case(true; "failed_save_without_pending_retry")]
+    fn settle_reports_session_persistence_failure_and_keeps_running(synchronous: bool) {
+        let (_tmp, dir) = state_dir();
+        block_session_database(&dir);
+        let (writer, _warn_rx) = writer(&dir);
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
+        let (done_tx, done_rx) = flume::bounded(1);
+        let entry = Entry::save(Arc::clone(&session), synchronous.then_some(done_tx));
+        lock(&writer.pending).insert(session.id, entry);
+
+        let error = writer.settle(DRAIN_TIMEOUT).unwrap_err();
+
+        assert_writer_error(error, io::ErrorKind::Other, WRITER_DRAIN_FAILED);
+        if synchronous {
+            assert!(done_rx.recv_timeout(DRAIN_TIMEOUT).unwrap().is_err());
+        }
+        writer
+            .flushed()
+            .recv_timeout(DRAIN_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert!(writer.done_rx.is_empty());
+    }
+
+    #[test]
+    fn settle_reports_a_workspace_tabs_failure_once() {
+        let (tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let parent = tmp.path().join(BLOCKED_PARENT);
+        fs::write(&parent, []).unwrap();
+        writer.persist_workspace_tabs(parent.join(WORKSPACE), WorkspaceTabs::default());
+
+        let error = writer.settle(DRAIN_TIMEOUT).unwrap_err();
+
+        assert!(matches!(
+            error,
+            SessionError::Storage(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotADirectory
+        ));
+        writer.settle(DRAIN_TIMEOUT).unwrap();
+        writer.shutdown_checked(DRAIN_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn settle_times_out_without_stopping_the_writer() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let release = pause_writer(&writer);
+
+        let error = writer.settle(Duration::ZERO).unwrap_err();
+
+        assert_writer_error(error, io::ErrorKind::TimedOut, WRITER_TIMEOUT);
+        release.send(()).unwrap();
+        writer.settle(DRAIN_TIMEOUT).unwrap();
+        writer.shutdown_checked(DRAIN_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn notices_reach_every_listener_still_listening() {
+        let (_tmp, dir) = state_dir();
+        let (first_tx, first) = flume::unbounded();
+        let writer = bare_writer(&dir, first_tx);
+        let (second_tx, second) = flume::unbounded();
+        let (gone_tx, gone) = flume::unbounded();
+        drop(gone);
+        writer
+            .listeners
+            .lock()
+            .unwrap()
+            .extend([second_tx, gone_tx]);
+
+        writer.notify(NOTICE.into());
+
+        assert_eq!(first.try_recv().unwrap(), NOTICE);
+        assert_eq!(second.try_recv().unwrap(), NOTICE);
+        assert_eq!(writer.listeners.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn one_writer_serves_a_state_dir() {
+        let (_tmp, dir) = state_dir();
+        let (_other_tmp, other) = state_dir();
+        let writer = SessionWriter::shared(&dir);
+
+        assert!(Arc::ptr_eq(&writer, &SessionWriter::shared(&dir)));
+        assert!(!Arc::ptr_eq(&writer, &SessionWriter::shared(&other)));
     }
 
     #[test_case(false; "same_workspace_recovers")]

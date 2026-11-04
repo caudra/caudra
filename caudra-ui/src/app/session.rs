@@ -30,13 +30,13 @@ use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
 use caudra_agent::session::control::RestoreOutcome;
+use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{before_prompt, history_output_ids, last_prompt};
 use caudra_agent::worktree::ClosePlan;
 use caudra_config::Feature;
 use caudra_providers::{
     HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model, TokenUsage,
-    UserOrigin, active_history_items, merge_history_items, project_messages,
-    validate_history_items,
+    UserOrigin, active_history_items, project_messages,
 };
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::CaudraId;
@@ -282,6 +282,17 @@ impl App {
     }
 
     pub(super) fn checkpoint_with(&mut self, soft_delay: Duration) {
+        if !self.update_record() {
+            return;
+        }
+        self.send_record(soft_delay);
+    }
+
+    /// Brings the session's record up to date with live state, as headless
+    /// does before each save: the history merged, the runtime's meta kept,
+    /// the UI's own fields built. `false` when a file revert the merge would
+    /// settle failed to, leaving the record as it was.
+    pub(super) fn update_record(&mut self) -> bool {
         let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
         let mut meta = self.build_meta();
         if let Some(snapshot) = snapshot.filter(|snapshot| self.history_moved(snapshot)) {
@@ -319,7 +330,7 @@ impl App {
                     .is_some_and(file_revert::files_pending);
             if settles_file_revert && let Err(error) = self.acknowledge_reverts() {
                 self.status_bar.flash(format!("{SETTLE_FAILED}: {error}"));
-                return;
+                return false;
             }
             match self.merge_snapshot(&snapshot, appended) {
                 Ok(()) => {
@@ -346,7 +357,10 @@ impl App {
             }
         }
         AppSession::checkpoint(&mut self.state.session, None, meta, self.state.token_usage);
+        true
+    }
 
+    fn send_record(&mut self, soft_delay: Duration) {
         if !self.has_content() {
             // A published session is fenced against its own row, so the row
             // outlives whatever emptied the session.
@@ -460,28 +474,15 @@ impl App {
         appended_len(&merged.snapshot, snapshot)
     }
 
-    /// Brings the producer's snapshot into the stored graph. A pure append
-    /// joins as it is, sparing the clone, the graph walk and the three deep
-    /// compares of everything already stored, which grow with the session
-    /// rather than with the context window. Anything else takes the full merge.
+    /// Brings the producer's snapshot into the stored graph, through the one
+    /// merge headless saves with. The session is copied only for a change.
     fn merge_snapshot(
         &mut self,
         snapshot: &HistorySnapshot,
         appended: Option<usize>,
     ) -> Result<(), HistoryProjectionError> {
-        if let Some(known) = appended {
-            validate_history_items(&snapshot.messages)?;
-            let session = self.state.session_mut();
-            session.append_history(snapshot, known);
-            session.update_title_if_default();
-            return Ok(());
-        }
-        let mut merged = self.state.session.messages().to_vec();
-        merge_history_items(&mut merged, &snapshot.messages)?;
-        if merged.as_slice() != self.state.session.messages() {
-            let session = self.state.session_mut();
-            session.merge_history(snapshot, merged);
-            session.update_title_if_default();
+        if let Some(merge) = SessionRecord::new(&self.state.session).merge(snapshot, appended)? {
+            merge.apply(self.state.session_mut(), snapshot);
         }
         Ok(())
     }
@@ -503,7 +504,6 @@ impl App {
         } else {
             self.recoverable_queue.clone()
         };
-        let goal = state.goal.stored();
         let mut meta = SessionMeta {
             system_prompt_profile: if state.system_prompt_profile_override {
                 state.session.meta.system_prompt_profile.clone()
@@ -583,10 +583,11 @@ impl App {
                 .collect(),
             thinking: Some(state.thinking.clone().into()),
             fast: state.fast,
-            active_goal: goal.active,
-            goal_result: goal.result,
-            goal_continuation_limit: goal.continuation_limit,
-            goal_log: goal.log,
+            // `SessionRecord::keep_runtime` fills these four and the automations.
+            active_goal: None,
+            goal_result: None,
+            goal_continuation_limit: None,
+            goal_log: None,
             autopilot: self.stored_autopilot(),
             automatic_wakes_suppressed: self.automatic_wakes_suppressed
                 || peer.as_ref().is_some_and(PeerSession::wakes_suppressed),
@@ -598,13 +599,12 @@ impl App {
             peer_controls: peer
                 .map(|peer| peer.controls())
                 .or_else(|| state.session.meta.peer_controls.clone()),
-            automations: self
-                .stored_automation_controls()
-                .or_else(|| state.session.meta.automations.clone()),
+            automations: state.session.meta.automations.clone(),
             unrecorded: state.session.meta.unrecorded.clone(),
             record_coverage: state.session.meta.record_coverage.clone(),
             open_run: state.session.meta.open_run.clone(),
         };
+        SessionRecord::keep_runtime(&mut meta, &state.goal, self.automation_handle());
         if let Some(snapshot) = self.conversation_permissions.published() {
             let snapshot = snapshot.load();
             if let Err(error) = snapshot.apply_to_meta(state.session.id, &mut meta) {

@@ -189,6 +189,7 @@ const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// write waits up to five for it, and the writer runs its writes one after
 /// another. A move that gave up sooner would fail under ordinary contention.
 const RELOCATION_STORAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITER_STILL_SHARED: &str = "storage writer still has active owners";
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const DELETE_BUSY_ERR: &str = "wait for the session to become idle before deleting it";
 const MODEL_POLICY_ERR: &str = "Model is not allowed by policy";
@@ -1293,6 +1294,32 @@ fn measure_storage(storage: &StateDir, unavailable: Option<String>) -> StorageFe
     }))
 }
 
+/// The one writer this process keeps for `storage`, which the headless
+/// sessions it runs there share, with its notices shown on screen.
+fn session_writer(storage: &StateDir, warnings: flume::Sender<String>) -> Arc<SessionWriter> {
+    let writer = SessionWriter::shared(storage);
+    writer.listen(warnings);
+    writer
+}
+
+/// A relocation moves the state dir out from under the writer, so it needs
+/// the writer stopped. While anyone else in the process still holds it, their
+/// writes could land in the old database, so the relocation is refused; the
+/// exit's own saves settle either way.
+fn stop_writer_for_relocation(writer: Arc<SessionWriter>) -> Result<(), String> {
+    match Arc::try_unwrap(writer) {
+        Ok(writer) => writer
+            .shutdown_checked(RELOCATION_STORAGE_TIMEOUT)
+            .map_err(|error| error.to_string()),
+        Err(writer) => {
+            if let Err(error) = writer.settle(RELOCATION_STORAGE_TIMEOUT) {
+                warn!(%error, "storage writer did not settle before exit");
+            }
+            Err(WRITER_STILL_SHARED.to_owned())
+        }
+    }
+}
+
 fn prepare_session_for_runtime(
     mut session: AppSession,
     workspace: Option<&caudra_workspace::WorkspaceSession>,
@@ -2185,7 +2212,7 @@ impl<'t> EventLoop<'t> {
             home: None,
         }));
         let bg = spawn_model_fetch(&model_slot, timeouts, Arc::clone(&model_policy));
-        let storage_writer = Arc::new(SessionWriter::new(storage.clone(), bg.warn_tx.clone()));
+        let storage_writer = session_writer(&storage, bg.warn_tx.clone());
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
 
@@ -5562,14 +5589,15 @@ impl<'t> EventLoop<'t> {
         if let Some(ref h) = self.ctx.mcp_handle {
             mcp::kill_process_groups(&h.reader().load().pids);
         }
-        // Workflows first: their runs are interrupted and journaled while the
-        // store is still open, and their agents are gone before the loops
-        // are asked to quiesce.
+        // The order headless closes a session in, ending in one final save:
+        // automations; runs, subagents, background tasks and workflows, whose
+        // runs are journaled while the store is still open; the loops, whose
+        // assemblers and sidecars report last; their events; the permissions
+        // and the rest of the record; the barrier.
         for rt in &mut self.sessions {
             rt.close_peer();
             rt.app.prepare_shutdown();
-            rt.handles.shutdown_workflow();
-            let _ = rt.handles.run_command(AgentCommand::CancelAll);
+            rt.handles.shutdown();
         }
         let kill_mcp_ms = lap();
         let deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
@@ -5617,8 +5645,9 @@ impl<'t> EventLoop<'t> {
             } = rt;
             app.disconnect_agent_queue();
             let private = lease.is_private();
-            apps.push((app, lease, private));
-            agent_tasks.push(handles.into_task());
+            let (task, events) = handles.into_task_and_events();
+            apps.push((app, lease, private, events));
+            agent_tasks.push(task);
         }
         let agents_joined = crate::agent::join_all(
             agent_tasks,
@@ -5627,13 +5656,18 @@ impl<'t> EventLoop<'t> {
         if relocating && !agents_joined {
             relocation_error.get_or_insert_with(|| "agents did not finish".to_owned());
         }
+        for (app, _, _, events) in &mut apps {
+            while let Ok(envelope) = events.try_recv() {
+                app.update(Msg::Agent(Box::new(envelope)));
+            }
+        }
         let join_agents_ms = lap();
 
         let mut tabs = Vec::with_capacity(apps.len());
         // Split across the two operations so a slow exit points at one of
         // them instead of at the whole phase.
         let (mut checkpoint_ms, mut session_clone_ms) = (0, 0);
-        for (mut app, lease, link_private) in apps {
+        for (mut app, lease, link_private, _) in apps {
             let mut step = Instant::now();
             let mut step_ms = || {
                 let elapsed = step.elapsed().as_millis() as u64;
@@ -5671,19 +5705,16 @@ impl<'t> EventLoop<'t> {
             smol::block_on(h.shutdown());
         }
         let mcp_shutdown_ms = lap();
-        match Arc::try_unwrap(self.ctx.storage_writer) {
-            Ok(writer) if relocating => {
-                if let Err(error) = writer.shutdown_checked(RELOCATION_STORAGE_TIMEOUT) {
-                    relocation_error = Some(error.to_string());
-                }
+        // The writer is the process's for this state dir and outlives the
+        // screen while headless sessions hold it, so a plain exit waits for
+        // it to settle rather than to stop.
+        if relocating {
+            if let Err(error) = stop_writer_for_relocation(self.ctx.storage_writer) {
+                warn!(error, "storage writer not stopped before relocation");
+                relocation_error = Some(error);
             }
-            Ok(writer) => writer.shutdown(AGENT_SHUTDOWN_TIMEOUT),
-            Err(_) => {
-                warn!("storage writer has outstanding references, skipping graceful shutdown");
-                if relocating {
-                    relocation_error = Some("storage writer still has active owners".to_owned());
-                }
-            }
+        } else if let Err(error) = self.ctx.storage_writer.settle(AGENT_SHUTDOWN_TIMEOUT) {
+            warn!(%error, "storage writer did not settle before exit");
         }
         let storage_drain_ms = lap();
         info!(
@@ -6250,6 +6281,7 @@ mod tests {
     const RELOCATION_VERSION: i64 = 7;
     const RELOCATION_INPUT_HISTORY: usize = 100;
     const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+    const BLOCKED_WORKSPACE_PARENT: &str = "a-file-not-a-directory";
     const LAUNCH_AUTOMATION: &str = "nightly";
     const PERMISSION_ID: &str = "permission";
     const PERMISSION_TOOL: &str = "bash";
@@ -6385,6 +6417,48 @@ mod tests {
             .unwrap()
             .shutdown_checked(WRITER_DRAIN_TIMEOUT)
             .unwrap();
+    }
+
+    #[test]
+    fn the_screen_shares_its_state_dirs_writer_and_hears_its_notices() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let headless = SessionWriter::shared(&storage);
+        let (warn_tx, warn_rx) = flume::unbounded();
+
+        let screen = session_writer(&storage, warn_tx);
+
+        assert!(Arc::ptr_eq(&screen, &headless));
+        let blocked = temp.path().join(BLOCKED_WORKSPACE_PARENT);
+        fs::write(&blocked, []).unwrap();
+        headless.persist_workspace_tabs(blocked.join(REMOTE_ROOT), WorkspaceTabs::default());
+        warn_rx.recv_timeout(WRITER_DRAIN_TIMEOUT).unwrap();
+    }
+
+    #[test_case(false; "last_holder_stops_it")]
+    #[test_case(true; "another_holder_refuses")]
+    fn relocation_stops_the_writer_only_as_its_last_holder(shared: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let screen = session_writer(&storage, flume::unbounded().0);
+        let headless = shared.then(|| SessionWriter::shared(&storage));
+        let session = Arc::new(AppSession::new(RELOCATION_MODEL, RELOCATION_SOURCE));
+        screen.send(Arc::clone(&session));
+
+        let stopped = stop_writer_for_relocation(screen);
+
+        assert_eq!(
+            stopped.err().as_deref(),
+            shared.then_some(WRITER_STILL_SHARED)
+        );
+        assert!(load_app_session(session.id, &storage).is_ok());
+        if let Some(headless) = headless {
+            headless
+                .flushed()
+                .recv_timeout(WRITER_DRAIN_TIMEOUT)
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[test_case(false; "unsaved_blank_current")]

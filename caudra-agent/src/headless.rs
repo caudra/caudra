@@ -34,7 +34,7 @@ use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
     HistoryProjectionError, Message, RequestOptions, TokenUsage, WorkflowEventOrigin,
-    active_history_items, merge_history_items, resolve_history_head, transcript_history_items,
+    active_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(test)]
 use caudra_providers::{ContentBlock, Role};
@@ -81,7 +81,7 @@ use crate::agent::{self, History};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::automation::frontend::{
-    autopilot_view, launch_armings, mode_name, saved_controls, set_claimed_goal, wake_origin,
+    autopilot_view, launch_armings, mode_name, set_claimed_goal, wake_origin,
 };
 use crate::automation::handle::AutomationHandle;
 use crate::automation::http::HttpClient;
@@ -122,8 +122,8 @@ use crate::session::control::{
     QueueRemoval, QueueRequest, QueuedMessage,
 };
 use crate::session::persist::{
-    AutopilotWrite, SaveAcknowledgment, SessionWriter, WarmingWrite, acknowledged, answered,
-    tool_calls, turn_usage,
+    AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, WarmingWrite,
+    acknowledged, answered, tool_calls, turn_usage,
 };
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::scheduler::{
@@ -415,15 +415,8 @@ impl SessionStore {
     /// reports reaches the next [`Self::barrier`].
     fn submit(&mut self) -> Result<(), SessionError> {
         self.session.updated_at = caudra_storage::now_epoch();
-        let goal = self.goal.stored();
         let meta = &mut self.session.meta;
-        meta.active_goal = goal.active;
-        meta.goal_result = goal.result;
-        meta.goal_continuation_limit = goal.continuation_limit;
-        meta.goal_log = goal.log;
-        if let Some(automations) = &self.automations {
-            meta.automations = Some(saved_controls(automations));
-        }
+        SessionRecord::keep_runtime(meta, &self.goal, self.automations.as_ref());
         if let Some(autopilot) = &self.autopilot {
             meta.autopilot = autopilot.stored().map(Box::new);
         }
@@ -469,11 +462,10 @@ impl SessionStore {
     fn barrier(&mut self) -> Barrier {
         let submitted = self.submit().err();
         self.settle_answered();
-        Barrier {
-            acks: mem::take(&mut self.unacked),
-            pass: self.writer.flushed(),
-            failed: self.failed.take().or(submitted),
-        }
+        self.writer.barrier(
+            mem::take(&mut self.unacked),
+            self.failed.take().or(submitted),
+        )
     }
 
     /// A barrier for a caller that cannot wait without blocking: opening a
@@ -785,15 +777,18 @@ impl SessionStore {
         model_spec: String,
         permissions: &PermissionManager,
     ) -> Result<Barrier, SessionError> {
-        let mut merged = self.session.messages().to_vec();
-        if let Err(error) = merge_history_items(&mut merged, history.active_items()) {
-            warn!(%error, "refusing to persist invalid history graph");
-            return Err(SessionError::CorruptDatabaseValue {
-                field: "history",
-                reason: error.to_string(),
-            });
+        let merge = SessionRecord::new(&self.session)
+            .merge(history.snapshot(), None)
+            .map_err(|error| {
+                warn!(%error, "refusing to persist invalid history graph");
+                SessionError::CorruptDatabaseValue {
+                    field: "history",
+                    reason: error.to_string(),
+                }
+            })?;
+        if let Some(merge) = merge {
+            merge.apply(&mut self.session, history.snapshot());
         }
-        self.session.merge_history(history.snapshot(), merged);
         self.session
             .set_conversation_state(history.item_head(), None);
         self.session.set_model(model_spec);
@@ -1084,29 +1079,6 @@ impl SessionStore {
             _ => return Ok(()),
         }
         self.submit()
-    }
-}
-
-/// Every session write since the previous barrier, and a writer pass behind
-/// them for the rows queued alongside.
-#[must_use = "a barrier reports nothing until it is awaited"]
-struct Barrier {
-    acks: Vec<SaveAcknowledgment>,
-    pass: SaveAcknowledgment,
-    failed: Option<SessionError>,
-}
-
-impl Barrier {
-    /// Succeeds only once every covered write has, and reports the first
-    /// that failed.
-    async fn acked(self) -> Result<(), SessionError> {
-        let mut first_failure = self.failed;
-        for ack in self.acks.into_iter().chain([self.pass]) {
-            if let Err(error) = acknowledged(ack).await {
-                first_failure.get_or_insert(error);
-            }
-        }
-        first_failure.map_or(Ok(()), Err)
     }
 }
 
@@ -8709,6 +8681,16 @@ mod tests {
         drop(pause);
         smol::block_on(acked).unwrap();
         assert_eq!(load(&tmp).meta.activity.unwrap().main_model_turns, 1);
+    }
+
+    #[test]
+    fn a_session_opens_on_the_writer_its_state_dir_already_has() {
+        let tmp = TempDir::new().unwrap();
+        let screen = SessionWriter::shared(&StateDir::from_path(tmp.path().to_path_buf()));
+
+        let store = store_in(&tmp);
+
+        assert!(Arc::ptr_eq(&store.writer, &screen));
     }
 
     /// Spend rows ride the writer beside the session, so the barrier that
