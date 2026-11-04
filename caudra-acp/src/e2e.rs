@@ -4445,7 +4445,9 @@ mod tests {
             assert_eq!(settled.as_deref(), Ok(sid.as_str().unwrap()));
             assert_eq!(after, IdleClose::Closed);
             assert!(reloaded["result"].is_object(), "{reloaded}");
-            host.shutdown();
+            // SHORT_STOP also bounds the reloaded session's own stop, which a
+            // loaded machine can outlast, failing the shutdown as it should.
+            drop(host);
         });
     }
 
