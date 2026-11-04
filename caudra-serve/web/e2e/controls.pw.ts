@@ -26,8 +26,6 @@ const NOT_OFFERED = [
   WORKFLOW_FEATURE,
   AUTOMATION_FEATURE,
   GOAL_FEATURE,
-  REVERT_FEATURE,
-  UNREVERT_FEATURE,
   BTW_TASKS_FEATURE,
 ]
 const COMPACTED = "Context compacted"
@@ -102,7 +100,7 @@ test("a server session offers only its own controls, fences Stop to the seen run
 
     const features = answered.find((entry) => entry.method === "session/new")?.result?._meta?.caudra?.features ?? []
     expect(features).toEqual(
-      expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, AUTOPILOT_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE]),
+      expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, AUTOPILOT_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE]),
     )
     expect(features.filter((feature) => NOT_OFFERED.includes(feature))).toEqual([])
     await page.getByTestId("open-controls").click()
@@ -112,7 +110,7 @@ test("a server session offers only its own controls, fences Stop to the seen run
 
     await holdRun(page, CANCEL_PROMPT, 1)
     const first = await stopRun(page, answered)
-    await expect(page.getByRole("button", { name: "Revert", exact: true })).toHaveCount(0)
+    await expect(page.getByRole("button", { name: "Revert", exact: true })).toHaveCount(1)
 
     await holdRun(page, `${CANCEL_PROMPT} Once more.`, 2)
     await expect(page.getByRole("combobox", { name: "Follow-up action" }).locator("option")).toHaveText(["Queue", "Steer", "Interrupt"])
