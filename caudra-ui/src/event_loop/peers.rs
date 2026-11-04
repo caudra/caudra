@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use caudra_agent::peers::{
     ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, bound_label,
     handle_address, literal,
 };
+use caudra_agent::session::control::{ControlError, ControlReply};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_automation::event::StartedBy;
@@ -25,7 +26,9 @@ use flume::{Receiver, TryRecvError};
 use smol::Task;
 use tracing::{debug, warn};
 
-use super::{EventLoop, SessionRuntime, SessionStatus, SpawnCtx, let_go_off_loop};
+use super::{
+    EventLoop, SessionRuntime, SessionStatus, SpawnCtx, cwd_change_blocker, let_go_off_loop,
+};
 use crate::AppSession;
 use crate::app::background_delivery::DeliveryFailure;
 use crate::app::{App, ResetReservation};
@@ -92,6 +95,11 @@ const RELEASE_RESET_TIMED_OUT: &str =
     "A new session to take this tab's place could not be reserved in time";
 const RELEASE_RESET_GONE: &str = "Reserving a new session to take this tab's place stopped";
 const RELEASE_UNREPLACED: &str = "No new session was reserved to take this tab's place";
+const VACATED: &str = "Closed for the removal of its worktree:";
+const VACATE_SAVE_TIMED_OUT: &str =
+    "The session was not saved in time to leave the worktree being removed";
+const VACATE_ONLY_TAB: &str =
+    "The worktree stays: its session is this terminal's only tab, which cannot close";
 /// The longest a session letting go of its only tab waits for the fresh
 /// session that takes its place.
 const RELEASE_RESET_LIMIT: Duration = Duration::from_secs(2);
@@ -1378,6 +1386,14 @@ pub(super) struct Replacement {
     lease: SessionLease,
 }
 
+/// A session leaving `root` for its removal, its tab closing once the save
+/// it left with is stored.
+pub(super) struct Vacating {
+    root: PathBuf,
+    saving: ReleaseSave,
+    reply: ControlReply<()>,
+}
+
 /// Where a take-over stands after one more step.
 pub(super) enum ReleaseProgress {
     /// It waits on, once the actions a cancelled turn leaves are dispatched.
@@ -1664,6 +1680,65 @@ impl SessionRuntime {
         handles.cancel();
         let_go_off_loop(lease);
     }
+
+    /// Leaves `root` for its removal: refused while the session is busy by
+    /// the rules a directory change follows, or leaves already. Otherwise
+    /// no run starts here from now on, and what the session holds is saved,
+    /// its tab closing once [`Self::settled_vacate`] finds it stored.
+    pub(super) fn vacate(&mut self, root: PathBuf, reply: ControlReply<()>, ctx: &SpawnCtx) {
+        if self.vacating.is_some() {
+            return reply.send(Err(ControlError::BeingRemoved));
+        }
+        let pending_revert = self.app.state.session.meta.pending_revert.is_some();
+        if cwd_change_blocker([(self.quiescent(), pending_revert)]).is_some() {
+            return reply.send(Err(ControlError::Busy {
+                session_id: self.id(),
+            }));
+        }
+        self.app.being_removed = true;
+        let saving = self.save_for_release(&ctx.storage_writer);
+        self.vacating = Some(Vacating {
+            root,
+            saving,
+            reply,
+        });
+    }
+
+    /// The leaving this session may finish now: its save stored, and
+    /// nothing changed since. It saves again when something did, and stays
+    /// when the save failed or it is the `only_tab`, answering why.
+    fn settled_vacate(&mut self, only_tab: bool, ctx: &SpawnCtx) -> Option<Vacating> {
+        let vacating = self.vacating.take()?;
+        let stored = match vacating.saving.done.try_recv() {
+            Err(TryRecvError::Empty) if Instant::now() < vacating.saving.until => {
+                self.vacating = Some(vacating);
+                return None;
+            }
+            Err(TryRecvError::Empty) => Err(VACATE_SAVE_TIMED_OUT.to_owned()),
+            Err(TryRecvError::Disconnected) => Err(RELEASE_WRITER_GONE.to_owned()),
+            Ok(stored) => stored.map_err(|error| error.to_string()),
+        };
+        let refusal = match stored {
+            Err(error) => error,
+            Ok(()) if only_tab => VACATE_ONLY_TAB.to_owned(),
+            Ok(()) => {
+                self.app.checkpoint_now();
+                if Arc::ptr_eq(&vacating.saving.saved, &self.app.state.session) {
+                    return Some(vacating);
+                }
+                self.vacating = Some(Vacating {
+                    saving: self.save_for_release(&ctx.storage_writer),
+                    ..vacating
+                });
+                return None;
+            }
+        };
+        self.app.being_removed = false;
+        self.install_peer(ctx);
+        self.app.flash(refusal.clone());
+        vacating.reply.send(Err(ControlError::Failed(refusal)));
+        None
+    }
 }
 
 impl EventLoop<'_> {
@@ -1746,6 +1821,43 @@ impl EventLoop<'_> {
             format!("{TAKEN_OVER} “{label}”"),
         ));
         Ok(())
+    }
+
+    /// Closes each tab whose session left the worktree being removed, as
+    /// [`SessionRuntime::settled_vacate`] says, answering the removal once
+    /// the session's lease is free.
+    pub(super) fn advance_vacates(&mut self) -> Dirty {
+        let mut dirty = Dirty::NO;
+        for index in (0..self.sessions.len()).rev() {
+            if self.sessions[index].vacating.is_none() {
+                continue;
+            }
+            let only_tab = self.sessions.len() == 1;
+            let settled = self.sessions[index].settled_vacate(only_tab, &self.ctx);
+            dirty |= Dirty::from(self.sessions[index].vacating.is_none());
+            let Some(Vacating { root, reply, .. }) = settled else {
+                continue;
+            };
+            let label = self.sessions[index].release_label();
+            if let Departure::Focused { next } = departure(index, self.focused, self.sessions.len())
+            {
+                self.focused = next;
+            }
+            self.sessions[index].vacate_link(&root);
+            let runtime = self.remove_runtime(index);
+            let released = runtime.lease.released();
+            runtime.retire();
+            self.focused_app().main_chat().push(DisplayMessage::new(
+                DisplayRole::Notice,
+                format!("{VACATED} “{label}”"),
+            ));
+            smol::spawn(async move {
+                let _ = released.recv_async().await;
+                reply.send(Ok(()));
+            })
+            .detach();
+        }
+        dirty
     }
 }
 

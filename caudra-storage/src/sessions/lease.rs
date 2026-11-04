@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -55,6 +56,10 @@ pub struct SessionLease {
     active_path: PathBuf,
     active_lock: Option<File>,
     _migration_lock: File,
+    /// Dropped after [`Drop::drop`] lets the session go, which ends every
+    /// [`Self::released`] wait.
+    _releasing: flume::Sender<Infallible>,
+    released: flume::Receiver<Infallible>,
 }
 
 impl SessionLease {
@@ -126,6 +131,7 @@ impl SessionLease {
             return Err(error.into());
         }
 
+        let (releasing, released) = flume::bounded(0);
         Ok(Self {
             id,
             private: AtomicBool::new(private),
@@ -134,11 +140,19 @@ impl SessionLease {
             active_path: lock_path,
             active_lock: Some(active_lock),
             _migration_lock: migration_lock,
+            _releasing: releasing,
+            released,
         })
     }
 
     pub fn id(&self) -> CaudraId {
         self.id
+    }
+
+    /// Disconnects once the last share of this lease is gone and the session
+    /// may be leased again, by this process or another.
+    pub fn released(&self) -> flume::Receiver<Infallible> {
+        self.released.clone()
     }
 
     pub fn is_private(&self) -> bool {
@@ -611,6 +625,7 @@ fn cleanup_inactive_leases(
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
@@ -800,6 +815,24 @@ mod tests {
 
         assert!(!lock_path.exists());
         assert!(!owner_path(&lock_path).exists());
+        assert_eq!(SessionLease::acquire(&state_dir, id).unwrap().id(), id);
+    }
+
+    /// The wait ends with the last share, never before, and the session is
+    /// free to lease the moment it does.
+    #[test]
+    fn released_ends_with_the_last_share_and_frees_the_session() {
+        let (_temp, state_dir) = state_dir();
+        let id = CaudraId::generate();
+        let lease = Arc::new(SessionLease::acquire(&state_dir, id).unwrap());
+        let other_share = Arc::clone(&lease);
+        let released = lease.released();
+        drop(lease);
+
+        assert_eq!(released.try_recv(), Err(flume::TryRecvError::Empty));
+        drop(other_share);
+
+        assert_eq!(released.try_recv(), Err(flume::TryRecvError::Disconnected));
         assert_eq!(SessionLease::acquire(&state_dir, id).unwrap().id(), id);
     }
 

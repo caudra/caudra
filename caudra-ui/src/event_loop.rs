@@ -39,7 +39,7 @@ use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
-use peers::{PeerRegistration, Release};
+use peers::{PeerRegistration, Release, Vacating};
 
 use crate::sandbox::{
     LiveOperation, NETWORK_RECOVERY, NetworkGate, SandboxAttachment, SandboxConnector,
@@ -695,6 +695,7 @@ struct SessionRuntime {
     /// The last selection handed over for adoption, so one that fails to
     /// apply is not asked for again every tick.
     requested_adoption: Option<(AgentMode, String)>,
+    vacating: Option<Vacating>,
 }
 
 impl SessionRuntime {
@@ -1783,6 +1784,7 @@ impl SpawnCtx {
             notifications: RunNotificationState::default(),
             restore_transitions: Vec::new(),
             requested_adoption: None,
+            vacating: None,
         })
     }
 }
@@ -3222,6 +3224,7 @@ impl<'t> EventLoop<'t> {
         drop(slot_model);
 
         dirty |= self.advance_releases();
+        dirty |= self.advance_vacates();
         // `emit_focus_change` and `emit_status_changes` only fire Lua
         // autocmds. Anything a handler does comes back as a `UiAction` on the
         // next wake, which repaints then.

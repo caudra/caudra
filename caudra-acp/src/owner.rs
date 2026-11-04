@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -84,6 +84,17 @@ impl Adopter {
             }
             answer.recv_async().await.unwrap_or(Err(AdoptError::Closed))
         }
+    }
+}
+
+impl Adoption {
+    /// Withdraws ACP access for a removal of `worktree`, which each attached
+    /// client hears as the reason the session closed.
+    pub fn vacate(self, worktree: &Path) {
+        self.outbound.close(json!({
+            "sessionId": self.session,
+            "worktree": worktree.to_string_lossy(),
+        }));
     }
 }
 

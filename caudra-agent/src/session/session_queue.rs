@@ -4,7 +4,7 @@
 //! that run is dropped at the next claim, as the TUI drops what waited behind
 //! a cancelled run.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::id::CaudraId;
@@ -62,6 +62,8 @@ pub struct SessionQueue {
     generations: Arc<QueueGenerations>,
     route: ModeRoute,
     held: Arc<Mutex<Vec<HeldPrompt>>>,
+    /// Set while a removal holds the session's worktree.
+    removing: Arc<AtomicBool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +79,7 @@ impl SessionQueue {
             generations,
             route,
             held: Arc::default(),
+            removing: Arc::default(),
         }
     }
 
@@ -157,7 +160,20 @@ impl SessionQueue {
         if self.sender.is_closed() {
             return Err(ControlError::Closed);
         }
+        if self.removing.load(Ordering::Acquire) {
+            return Err(ControlError::BeingRemoved);
+        }
         Ok(())
+    }
+
+    /// Refuses every prompt from now on with [`ControlError::BeingRemoved`].
+    /// False when a removal already did.
+    pub fn fence(&self) -> bool {
+        !self.removing.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn lift_fence(&self) {
+        self.removing.store(false, Ordering::Release);
     }
 
     /// Where `id` stands among what will run, counting from one.

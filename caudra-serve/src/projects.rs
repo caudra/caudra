@@ -48,7 +48,7 @@ use crate::removals::{
     Holders, HostClaim, IdleClose, Removals, Unsettled, Working, inside, judged,
 };
 use crate::roots::Roots;
-use crate::sessions::{HostSessions, SessionVisibility};
+use crate::sessions::HostSessions;
 use crate::terminal::{Terminals, Unclaimed};
 
 pub(crate) const PROJECTS_PATH: &str = "/projects";
@@ -118,8 +118,6 @@ pub(crate) enum ProjectError {
     UnknownWorktree(String),
     #[error("there is no saved session {0}")]
     UnknownSession(String),
-    #[error("Remove worktrees from the TUI or from `caudra node`")]
-    TuiWorktreeRemoval,
     #[error("{} is not a git repository", .0.display())]
     NotARepository(PathBuf),
     #[error("{} is the main checkout, which cannot be removed", .0.display())]
@@ -185,7 +183,7 @@ impl ProjectError {
             | Self::NotADirectory { .. }
             | Self::BadCursor(_)
             | Self::BadArchived(_) => StatusCode::BAD_REQUEST,
-            Self::OutsideRoots(_) | Self::TuiWorktreeRemoval => StatusCode::FORBIDDEN,
+            Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
             Self::UnknownProject(_) | Self::UnknownWorktree(_) | Self::UnknownSession(_) => {
                 StatusCode::NOT_FOUND
             }
@@ -798,10 +796,12 @@ impl Projects {
     }
 
     /// [`Self::list`], once the sessions left in worktrees removed since have
-    /// moved out, as the next change to their repository would move them.
+    /// moved out, as the next change to their repository would move them:
+    /// those the host shows, and those a removal recorded as leaving.
     pub(crate) fn listing(&self) -> Result<Vec<Project>, ProjectError> {
-        if matches!(self.host.session_visibility(), SessionVisibility::All)
-            && let Err(error) = recorded::reconcile_removed(&self.storage)
+        let visibility = self.host.session_visibility();
+        if let Err(error) =
+            recorded::reconcile_removed_where(&self.storage, |id| visibility.contains(id))
         {
             tracing::warn!(%error, "could not move sessions out of removed worktrees");
         }
@@ -935,7 +935,8 @@ impl Projects {
     /// Removes a linked worktree, keeping its branch, and moves its sessions
     /// to the same directory in the main checkout, or the main checkout
     /// itself; a bare repository's go to the repository's own directory.
-    /// The host's idle sessions there close first. Refused while one of them
+    /// The host's idle sessions there leave it first, each through the
+    /// runtime that owns it, a terminal's tab closing. Refused while one of them
     /// is busy or open elsewhere, or a terminal of the server's started in
     /// it, so no running session or shell loses its directory, while it has
     /// uncommitted changes, checked before any closes and again once they
@@ -948,9 +949,6 @@ impl Projects {
     /// next listing moves any that could not move now, and are forgotten when
     /// git leaves the worktree in place.
     pub(crate) fn remove(&self, worktree_id: &str) -> Result<(), ProjectError> {
-        if matches!(self.host.session_visibility(), SessionVisibility::Only(_)) {
-            return Err(ProjectError::TuiWorktreeRemoval);
-        }
         let (project, worktree) = self.worktree(worktree_id)?;
         if worktree.main {
             return Err(ProjectError::MainCheckout(worktree.root));
@@ -3022,9 +3020,12 @@ mod tests {
         assert!(main.is_dir());
     }
 
+    /// A TUI host removes a worktree once its tabs there left, and refuses
+    /// one holding a session it does not show as it refuses one it never
+    /// listed.
     #[test_case(false; "no_hidden_sessions")]
     #[test_case(true; "hidden_sessions")]
-    fn restricted_worktree_removal_has_one_refusal(hidden: bool) {
+    fn restricted_worktree_removal_refuses_only_as_unknown(hidden: bool) {
         let fixture = Fixture::new();
         let main = fixture.repository(MAIN);
         let linked = fixture.path(LINKED);
@@ -3039,18 +3040,69 @@ mod tests {
             projects.add(&main).unwrap();
             projects
         });
-
-        for id in [path_id(&linked), path_id(Path::new(FOREIGN))] {
-            let (status, body) = signed_in(
+        let removal = |id: &str| {
+            signed_in(
                 &server,
                 Method::DELETE,
-                &WORKTREE_PATH.replace("{id}", &id),
+                &WORKTREE_PATH.replace("{id}", id),
                 None,
-            );
-            assert_eq!(status, StatusCode::FORBIDDEN);
-            assert_eq!(body.trim(), ProjectError::TuiWorktreeRemoval.message());
+            )
+        };
+
+        let foreign = path_id(Path::new(FOREIGN));
+        let (status, body) = removal(&foreign);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(
+            body.trim(),
+            ProjectError::UnknownWorktree(foreign).message()
+        );
+        let (status, body) = removal(&path_id(&linked));
+
+        if hidden {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            let unknown = ProjectError::UnknownWorktree(path_id(&linked));
+            assert_eq!(body.trim(), unknown.message());
+            assert!(linked.is_dir());
+        } else {
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            assert!(!linked.exists());
         }
-        assert!(linked.is_dir());
+    }
+
+    /// A TUI host's removal that stopped once git removed the worktree, its
+    /// tab there closed and no longer shown, moves the session on the next
+    /// listing, as the removal recorded it leaving.
+    #[test]
+    fn a_tui_removal_cut_short_after_git_moves_its_vacated_session_on_the_next_listing() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let id = fixture.session_in(&linked);
+        let (host, _detaches) = Echo::new();
+        host.show_only([id]);
+        let state_dir = fixture.state_dir.clone();
+        let server = TestServer::start_hosting(host.clone(), |_| {
+            let projects =
+                Projects::new(state_dir, Backend::git(None), host.clone()).failing(Failing::Move);
+            projects.add(&main).unwrap();
+            projects
+        });
+        let (status, body) = signed_in(
+            &server,
+            Method::DELETE,
+            &WORKTREE_PATH.replace("{id}", &path_id(&linked)),
+            None,
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!linked.exists());
+        assert_eq!(fixture.cwd_of(id), linked);
+        host.show_only([]);
+
+        let (status, body) = signed_in(&server, Method::GET, PROJECTS_PATH, None);
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fixture.cwd_of(id), main);
     }
 
     #[test]

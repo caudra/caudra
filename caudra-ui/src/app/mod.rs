@@ -757,6 +757,9 @@ pub struct App {
     pub(super) pending_input: PendingInput,
     pub(crate) run_id: u64,
     pub(crate) cancelling_run: Option<u64>,
+    /// A removal of the worktree this session works in waits for it to
+    /// leave, so no run may start.
+    pub(crate) being_removed: bool,
     replacement_item: Option<QueueItemId>,
     /// A goal set with "stop work" waits for the stopped run to end before
     /// its first run may start.
@@ -1129,6 +1132,7 @@ impl App {
             pending_input: PendingInput::None,
             run_id: 0,
             cancelling_run: None,
+            being_removed: false,
             replacement_item: None,
             goal_replaces_run: false,
             goal_deferred: false,

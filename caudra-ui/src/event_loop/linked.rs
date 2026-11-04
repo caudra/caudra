@@ -309,6 +309,19 @@ impl SessionRuntime {
         self.link.registration = None;
     }
 
+    /// Withdraws ACP access for a removal of `worktree`, which each attached
+    /// client hears as the reason the session closed.
+    pub(super) fn vacate_link(&mut self, worktree: &Path) {
+        if let Some(adoption) = self
+            .link
+            .registration
+            .take()
+            .and_then(|registration| registration.guard)
+        {
+            adoption.vacate(worktree);
+        }
+    }
+
     fn shared_session(&self, ctx: &SpawnCtx, fork: &ForkHandoff) -> AdoptedSession {
         AdoptedSession {
             control: Arc::new(self.handles.session_control.clone()),

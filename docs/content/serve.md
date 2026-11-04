@@ -560,7 +560,7 @@ Linked-node HTTP routes and the chat socket accept `instance=<id>` to select one
 
 When no instance admits a request, the refusal explains each candidate's policy. One candidate returns the same reason its node would give. With several candidates, each reason names the process kind and PID. The JSON response keeps its refusal `kind` and includes `candidates` with each instance ID, process kind, PID, and reason.
 
-A TUI host exposes only its adopted, non-private tabs through both ACP and HTTP. Stored sessions that are not open there and private tabs are indistinguishable from unknown sessions, including in searches, project lists, counts, and media requests. Remote worktree removal through a TUI is refused with ``Remove worktrees from the TUI or from `caudra node` ``. Worktree creation reconciles only sessions that instance exposes. Other sessions and their pending reconciliation records stay unchanged.
+A TUI host exposes only its adopted, non-private tabs through both ACP and HTTP. Stored sessions that are not open there and private tabs are indistinguishable from unknown sessions, including in searches, project lists, counts, and media requests. Removing a worktree through a TUI first asks each tab open there to leave: an idle tab saves its session and closes, while a busy tab, or the terminal's only tab, keeps the worktree. A worktree holding a session the TUI does not expose is refused as unknown. Worktree creation reconciles only sessions that instance exposes. Other sessions and their pending reconciliation records stay unchanged.
 
 | Route | What it does |
 |---|---|

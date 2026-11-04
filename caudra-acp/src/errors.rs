@@ -211,6 +211,7 @@ pub(crate) fn control_error(error: ControlError) -> AcpError {
         ControlError::Unsupported(_)
         | ControlError::Reentrant
         | ControlError::Busy { .. }
+        | ControlError::BeingRemoved
         | ControlError::StaleTask
         | ControlError::QueueEditing { .. }
         | ControlError::StaleQueue { .. } => invalid_request(&error.to_string()),

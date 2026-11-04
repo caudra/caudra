@@ -189,7 +189,7 @@ where
         Err(said)
     };
     match smol::block_on(future::or(answered, said)) {
-        Ok(HostClose::Closed) => IdleClose::Closed,
+        Ok(HostClose::Closed | HostClose::Moved(_)) => IdleClose::Closed,
         Ok(HostClose::Busy { working, stopping }) => IdleClose::Busy(Holders {
             working,
             stopping,

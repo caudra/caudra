@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use caudra_agent::autopilot::ActionName;
 use caudra_agent::session::control::{
-    Controller, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval,
+    BEING_REMOVED, Controller, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
+    QueueRemoval,
 };
 use caudra_agent::{AgentEvent, AgentInput, AgentMode};
 use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_marker};
@@ -2149,6 +2150,9 @@ impl App {
     }
 
     pub(crate) fn check_run_admission(&self) -> Result<(), String> {
+        if self.being_removed {
+            return Err(BEING_REMOVED.into());
+        }
         if let Some(reason) = self.sandbox_network_dispatch_blocker() {
             return Err(reason.into());
         }

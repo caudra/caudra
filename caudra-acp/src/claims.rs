@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::SessionId;
+use caudra_agent::session::control::ControlError;
 use caudra_storage::id::CaudraId;
 use caudra_storage::paths::incremental_canonicalize;
 use flume::{Sender, WeakSender};
@@ -46,6 +47,9 @@ pub enum IdleClose {
     },
     /// The host is stopping, and keeps every session until it has stopped.
     Stopping,
+    /// Each session asked about left the worktree, these by moving their
+    /// tab out of it in place, and the rest by closing.
+    Moved(Vec<CaudraId>),
 }
 
 /// What a session the host has open is doing.
@@ -65,6 +69,15 @@ pub(crate) struct Claims {
     held: HashMap<u64, ClaimedRoot>,
     next_id: u64,
     waiting: Vec<Waiter>,
+}
+
+/// What the owners of a removal's adopted sessions answered when asked to
+/// leave its worktree, with the sessions closing for it.
+pub(crate) struct Vacated {
+    pub(crate) claim: u64,
+    pub(crate) closing: HashSet<SessionId>,
+    pub(crate) answers: Vec<(SessionId, Result<(), ControlError>)>,
+    pub(crate) reply: Sender<IdleClose>,
 }
 
 /// A removal, by the ID of its claim, waiting on the sessions still closing.

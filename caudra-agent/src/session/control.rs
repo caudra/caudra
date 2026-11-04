@@ -34,6 +34,9 @@ use crate::{
     TaskCard,
 };
 
+/// Why a session whose worktree a removal holds takes no new prompt.
+pub const BEING_REMOVED: &str = "The worktree this session works in is being removed";
+
 pub enum AgentCommand {
     Cancel { run_id: u64 },
     CancelAll,
@@ -141,6 +144,8 @@ pub enum UnsupportedControl {
     SelectSettings,
     #[error("change MCP servers")]
     Mcp,
+    #[error("leave a worktree being removed")]
+    Vacate,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -174,6 +179,8 @@ pub enum ControlError {
     Reentrant,
     #[error("session {session_id} has active or queued work")]
     Busy { session_id: CaudraId },
+    #[error("{BEING_REMOVED}")]
+    BeingRemoved,
     #[error("The session changed before task control began")]
     StaleTask,
     #[error("The queue changed from revision {expected} to {actual}")]
@@ -675,6 +682,14 @@ pub enum SessionCommand {
         signal: SessionSignal,
         reply: ControlReply<()>,
     },
+    /// Leaves the worktree at `root`, which a removal is about to delete:
+    /// refused while the session, or another of its host's sessions there,
+    /// is busy. Otherwise the session takes no new prompt, saves, and
+    /// retires, and the reply comes once its lease is free.
+    Vacate {
+        root: PathBuf,
+        reply: ControlReply<()>,
+    },
 }
 
 pub enum SessionRequest {
@@ -782,6 +797,7 @@ impl SessionCommand {
             Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
+            Self::Vacate { .. } => UnsupportedControl::Vacate,
         }
     }
 
@@ -810,7 +826,8 @@ impl SessionCommand {
             | Self::SetFast { reply, .. }
             | Self::ReloadSettings { reply, .. }
             | Self::Mcp { reply, .. }
-            | Self::AutomationSignal { reply, .. } => reply.send(Err(error)),
+            | Self::AutomationSignal { reply, .. }
+            | Self::Vacate { reply, .. } => reply.send(Err(error)),
             Self::Answer { reply, .. } | Self::RunLearner { reply } => reply.send(Err(error)),
         }
     }

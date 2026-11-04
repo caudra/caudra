@@ -3795,10 +3795,41 @@ impl InteractiveHandle {
                 })
                 .detach();
             }
+            SessionCommand::Vacate { reply, .. } => self.vacate(reply),
             command @ (SessionCommand::Fork { .. }
             | SessionCommand::Aside(_)
             | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
         }
+    }
+
+    /// Fences the queue before judging the session, so no prompt slips in
+    /// between, then answers once everything the session queued to its
+    /// writer is stored. The host closes the session after.
+    fn vacate(&self, reply: ControlReply<()>) {
+        if !self.queue.fence() {
+            reply.send(Err(ControlError::BeingRemoved));
+            return;
+        }
+        let busy = self.cancels.current().is_some()
+            || !self.queue.sender().is_empty()
+            || self.queue.sender().is_processing()
+            || self
+                .background
+                .as_ref()
+                .is_some_and(|background| background.has_pending());
+        if busy {
+            self.queue.lift_fence();
+            reply.send(Err(ControlError::Busy {
+                session_id: self.session_id.id(),
+            }));
+            return;
+        }
+        let written = self.written();
+        smol::spawn(async move {
+            written.await;
+            reply.send(Ok(()));
+        })
+        .detach();
     }
 
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
@@ -3834,7 +3865,8 @@ impl InteractiveHandle {
             | UnsupportedControl::Learner
             | UnsupportedControl::TaskGuidance
             | UnsupportedControl::GoalState
-            | UnsupportedControl::SelectSettings => true,
+            | UnsupportedControl::SelectSettings
+            | UnsupportedControl::Vacate => true,
         };
         if supported {
             Ok(())
@@ -7268,6 +7300,8 @@ mod tests {
     const REVISED_TODO: &str = "backfill the rows";
     const CHANGE_PROMPT: &str = "change the files";
     const QUEUE_UNANSWERED: &str = "the session answers a queue request at once";
+    const VACATE_UNANSWERED: &str = "the session answers a removal once its writer stored";
+    const VACATED_ROOT: &str = "/projects/removed";
     const STALE_CHANGE_APPLIED: &str =
         "a change against a stale revision leaves the queue as it was";
     const CONTROL_RUN_ID: u64 = 42;
@@ -7996,6 +8030,72 @@ mod tests {
             queue.claim_idle(0).as_slice(),
             [(_, QueueItem::Compact { .. })]
         ));
+    }
+
+    fn vacate(handle: &InteractiveHandle) -> Result<(), ControlError> {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Vacate {
+                    root: PathBuf::from(VACATED_ROOT),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        smol::block_on(response.recv_async()).expect(VACATE_UNANSWERED)
+    }
+
+    fn send_input(handle: &InteractiveHandle) -> Result<(), ControlError> {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::SendInput {
+                    input: Box::new(prompt(CHANGE_PROMPT)),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        response.try_recv().expect(QUEUE_UNANSWERED)
+    }
+
+    /// A removal finding queued work answers busy and fences nothing, so
+    /// the work stays and new prompts still queue.
+    #[test]
+    fn a_removal_while_work_waits_is_busy_and_fences_nothing() {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let queue = handle.take_queue();
+        handle.queue.prompt(prompt(CHANGE_PROMPT)).unwrap();
+
+        let refused = vacate(&handle);
+
+        assert!(
+            matches!(refused, Err(ControlError::Busy { .. })),
+            "{refused:?}"
+        );
+        assert!(send_input(&handle).is_ok());
+        assert_eq!(
+            claimed_texts(&queue).first().map(String::as_str),
+            Some(CHANGE_PROMPT)
+        );
+    }
+
+    /// Once a session left for one removal, a prompt and a second removal
+    /// are both refused as being removed.
+    #[test]
+    fn a_vacated_session_refuses_prompts_and_a_second_removal() {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let queue = handle.take_queue();
+
+        vacate(&handle).unwrap();
+
+        assert!(matches!(
+            send_input(&handle),
+            Err(ControlError::BeingRemoved)
+        ));
+        assert!(matches!(vacate(&handle), Err(ControlError::BeingRemoved)));
+        assert!(claimed_texts(&queue).is_empty());
     }
 
     /// The texts of the prompts one claim hands a run, in order.
