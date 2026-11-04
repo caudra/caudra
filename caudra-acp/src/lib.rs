@@ -102,6 +102,9 @@ pub struct AcpParams {
     pub(crate) start_steps: Option<StartHook>,
     #[cfg(test)]
     pub(crate) start_threads: Option<ThreadHook>,
+    /// The stack each session start runs on, in place of the real one.
+    #[cfg(test)]
+    pub(crate) start_stack: Option<usize>,
     /// Hears each session that was still stopping once its stop ended.
     #[cfg(test)]
     pub(crate) stopped: Option<Sender<SessionId>>,

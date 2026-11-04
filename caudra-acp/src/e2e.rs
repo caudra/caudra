@@ -50,6 +50,7 @@ use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 mod automations;
 mod reverts;
+mod start_stack;
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
 const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
@@ -89,6 +90,16 @@ fn isolated(scenario: impl FnOnce()) {
 
 /// [`isolated`], in a child that also has `vars` set.
 fn isolated_with(vars: &[(&str, &str)], scenario: impl FnOnce()) {
+    run_children(vars, None, scenario);
+}
+
+/// [`isolated`], whose failure leads with `advice`, for a child that dies
+/// before it can say what went wrong.
+fn isolated_advising(advice: &str, scenario: impl FnOnce()) {
+    run_children(&[], Some(advice), scenario);
+}
+
+fn run_children(vars: &[(&str, &str)], advice: Option<&str>, scenario: impl FnOnce()) {
     if env::var_os(CHILD_ENV).is_some() {
         return scenario();
     }
@@ -97,11 +108,11 @@ fn isolated_with(vars: &[(&str, &str)], scenario: impl FnOnce()) {
         .expect("libtest names each test's thread")
         .to_owned();
     for transport in crate::test_link::TRANSPORTS {
-        run_isolated(&name, vars, transport);
+        run_isolated(&name, vars, advice, transport);
     }
 }
 
-fn run_isolated(name: &str, vars: &[(&str, &str)], transport: &str) {
+fn run_isolated(name: &str, vars: &[(&str, &str)], advice: Option<&str>, transport: &str) {
     let home = tempfile::Builder::new()
         .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
         .tempdir()
@@ -126,7 +137,8 @@ fn run_isolated(name: &str, vars: &[(&str, &str)], transport: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains(ONE_PASSED),
-        "{transport}: {stdout}\n{}",
+        "{}{transport}: {stdout}\n{}",
+        advice.map_or_else(String::new, |advice| format!("{advice}\n")),
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -377,6 +389,7 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,
+        start_stack: None,
         stopped: None,
     }
 }

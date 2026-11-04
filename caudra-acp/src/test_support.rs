@@ -552,6 +552,7 @@ pub(crate) fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
         stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,
+        start_stack: None,
         stopped: None,
     }
 }

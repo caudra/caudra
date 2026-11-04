@@ -60,6 +60,9 @@ use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, methods}
 
 const SESSION_IN_USE_ERROR_CODE: i32 = -32001;
 const START_THREAD: &str = "acp-start";
+/// The stack a session start runs on: Rust's own default, pinned so the
+/// guard in `e2e::start_stack` measures against a known size.
+pub(crate) const START_STACK_BYTES: usize = 2 << 20;
 const UNKNOWN_PANIC: &str = "unknown panic";
 /// How long a closing session gets to stop before it counts as still
 /// stopping, so a hung agent or MCP server leaves no load waiting on it and
@@ -356,6 +359,7 @@ pub(crate) fn spawn_start(
         session: SessionId::from(session.to_string()),
     };
     let threaded = may_spawn(&ctx.params);
+    let stack = start_stack(&ctx.params);
     let ending = report.clone();
     let run = move || {
         let mut resolved = None;
@@ -370,8 +374,12 @@ pub(crate) fn spawn_start(
         });
         ending.send(result, resolved);
     };
-    let spawned =
-        threaded.and_then(|()| thread::Builder::new().name(START_THREAD.into()).spawn(run));
+    let spawned = threaded.and_then(|()| {
+        thread::Builder::new()
+            .name(START_THREAD.into())
+            .stack_size(stack)
+            .spawn(run)
+    });
     if let Err(error) = spawned {
         error!(session = %report.session, %error, "ACP session start got no thread");
         report.send(Err(internal(&error)), None);
@@ -389,6 +397,16 @@ fn may_spawn(params: &AcpParams) -> io::Result<()> {
 #[cfg(not(test))]
 fn may_spawn(_: &AcpParams) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+fn start_stack(params: &AcpParams) -> usize {
+    params.start_stack.unwrap_or(START_STACK_BYTES)
+}
+
+#[cfg(not(test))]
+fn start_stack(_: &AcpParams) -> usize {
+    START_STACK_BYTES
 }
 
 fn panic_detail(panic: &(dyn Any + Send)) -> &str {
