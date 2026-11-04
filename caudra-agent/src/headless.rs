@@ -51,14 +51,14 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
     SessionLease, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget, StoredSubagent,
-    StoredSubagentOutcome, add_cost,
+    StoredSubagentOutcome,
 };
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError, now_epoch};
 use caudra_workflow::{
-    RunSnapshot, RunStatus, WorkflowError, WorkflowEvent, WorkflowRequest, WorkflowResponse,
+    RunSnapshot, WorkflowError, WorkflowEvent, WorkflowRequest, WorkflowResponse,
 };
 use caudra_workspace::{
     CommandText, DirectoryNavigation, ExecRequest, LocalDocumentRef, OperationProgressKind,
@@ -81,15 +81,12 @@ use crate::agent::{self, History};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::automation::frontend::{
-    SessionSignals, autopilot_view, claim_next, delivery_due, goal_finished, goal_stalled,
-    launch_armings, mode_name, run_end, saved_controls, set_claimed_goal, stop_runtime,
-    wake_origin,
+    autopilot_view, launch_armings, mode_name, saved_controls, set_claimed_goal, wake_origin,
 };
 use crate::automation::handle::AutomationHandle;
 use crate::automation::http::HttpClient;
-use crate::automation::manager::{AutomationRuntime, RuntimeDeps as AutomationDeps};
+use crate::automation::manager::RuntimeDeps as AutomationDeps;
 use crate::automation::outbox::claim_message;
-use crate::automation::workflows::Workflows;
 use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopilot_caveats};
 use crate::background::{
     BackgroundTasks, BackgroundTransition, MAX_REQUEST_BYTES, SessionWork, guidance_queued,
@@ -138,9 +135,11 @@ use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
     TurnWiring, run_inputs, spawn_mcp_oauth, tool_names,
 };
+use crate::session::work::drain_work;
 use crate::session::{
-    ArmedRun, Compaction, LiveSettings, PrefixPublisher, RunCancels, Selection, SessionSidecars,
-    SidecarDeps, ToolsPreviewSource, compact_between_runs,
+    ArmedRun, Compaction, LiveSettings, ObservedSession, PlanEntry, PrefixPublisher, RunCancels,
+    SaveResponder, Selection, SessionAutomations, SessionRuntimes, SessionSave, SessionSidecars,
+    SidecarDeps, ToolsPreviewSource, WorkStart, WorkflowStart, compact_between_runs,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
@@ -152,7 +151,7 @@ use crate::types::{
     AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, CompactOutcome, HOST_EVENT_RUN_ID,
     TodoItem,
 };
-use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime, WorkspaceRebind};
+use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, ConversationControl,
     DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, ImageSource, InterruptSource,
@@ -185,6 +184,8 @@ const PERSIST_UNAVAILABLE: &str = "Session persistence unavailable";
 /// runtime drops its own.
 const AUTOMATION_EVENT_CAPACITY: usize = 1024;
 const MILLIS_PER_SECOND: i64 = 1_000;
+/// The facts' `status_since`, which the session's tally stamps.
+const UNSTAMPED_STATUS: i64 = 0;
 const IMPLEMENT_VERB: &str = "Implement";
 const IMPLEMENT_PLAN_PREFIX: &str = "Implement the plan";
 
@@ -2157,6 +2158,8 @@ pub struct InteractiveHandle {
     pub saved_run: SavedRun,
     /// The session's workflow runtime, when `workflow_mode` asked for one.
     pub workflow: Option<WorkflowHandle>,
+    /// What runs the session's workflows and automations for its whole life.
+    work: SessionRuntimes,
     /// The session's goal, the one every run of it pursues.
     pub goal: GoalHandle,
     /// The session's automation runtime, when `automations` asked for one and it started.
@@ -2332,15 +2335,14 @@ impl InteractiveModeRoute {
         });
     }
 
-    /// Adopts a pending mode change between runs, with both locks held. As in
-    /// the TUI, only a move into plan calls off the work build mode admitted;
+    /// Adopts a pending mode change between runs, with both locks held. Only a
+    /// move into plan calls off the work build mode admitted, as `work` says;
     /// then the new permission mode takes over.
     async fn adopt(
         &self,
         cancels: &RunCancels,
         permissions: &PermissionManager,
-        background: Option<&BackgroundTasks>,
-        workflow: Option<&WorkflowHandle>,
+        work: &SessionRuntimes,
     ) -> Result<(), String> {
         let Some(adoption) = self.adoption().take() else {
             return Ok(());
@@ -2352,8 +2354,7 @@ impl InteractiveModeRoute {
             .as_deref()
             .is_some_and(AgentMode::is_planning);
         if planning && !adoption.applied_planning {
-            let _transition = background.map(BackgroundTasks::suspend).transpose()?;
-            drain_session_work(background, workflow).await?;
+            work.enter_plan().await?;
         }
         if let Some(permission_mode) = adoption.permission_mode {
             permissions.set_session_mode(Some(permission_mode));
@@ -2368,8 +2369,7 @@ struct ModeSelector {
     route: Arc<InteractiveModeRoute>,
     cancels: Arc<RunCancels>,
     permissions: Arc<PermissionManager>,
-    background: Option<BackgroundTasks>,
-    workflow: Option<WorkflowHandle>,
+    work: SessionRuntimes,
 }
 
 impl ModeSelector {
@@ -2386,12 +2386,7 @@ impl ModeSelector {
         }
         let _turn = route.turn.lock().await;
         route
-            .adopt(
-                &self.cancels,
-                &self.permissions,
-                self.background.as_ref(),
-                self.workflow.as_ref(),
-            )
+            .adopt(&self.cancels, &self.permissions, &self.work)
             .await
     }
 }
@@ -3114,191 +3109,57 @@ impl HostEvents {
     }
 }
 
-/// A session's automation runtime as the loop, its forwarder and its events task share it.
-struct SessionAutomations {
-    handle: AutomationHandle,
+/// A session's automation runtime as the SDK serves it: the session's tally, and what its facts
+/// and its automation runs read.
+struct SdkAutomations {
+    shared: Arc<SessionAutomations>,
     /// The mode an automation run starts in while no prompt has set the session's continuation.
     mode: ModeResolver,
     fast: bool,
-    host: HostEvents,
-    tally: StdMutex<AutomationTally>,
     /// The session's autopilot, when its host gave it one.
     autopilot: Option<AutopilotHandle>,
 }
 
-/// What the runtime heard from the session, so each signal goes out on a change only.
-struct AutomationTally {
-    signals: SessionSignals,
-    /// The main run the runtime last heard start; it is in flight until the forwarder hands
-    /// over its end.
-    run: Option<u64>,
-    /// The session's running API spend in USD, the bill it resumed with included.
-    cost: Option<f64>,
-}
-
-impl SessionAutomations {
-    fn tally(&self) -> MutexGuard<'_, AutomationTally> {
-        self.tally.lock().unwrap_or_else(|error| error.into_inner())
+impl SdkAutomations {
+    fn handle(&self) -> &AutomationHandle {
+        self.shared.handle()
     }
 
     /// Tells the runtime what the session looks like now: its facts, then what keeps it from
     /// settling. A `Busy` session is working.
     fn observe(&self, title: &str, goal: &GoalHandle, blockers: Vec<SettleBlocker>) {
-        let now = self.handle.now_ms();
         let status = if blockers.contains(&SettleBlocker::Busy) {
             SessionStatus::Working
         } else {
             SessionStatus::Idle
         };
-        let mode = (self.mode)();
-        let signals = {
-            let mut tally = self.tally();
-            tally.signals.observe_goal(goal.snapshot());
-            let facts = session_view(
-                self.handle.session_id(),
-                title,
-                &mode,
-                goal,
-                self.autopilot.as_ref(),
-                tally.cost,
-                status,
-                tally.signals.status_since(status, now),
-            );
-            [
-                tally.signals.facts(facts),
-                tally.signals.settle(blockers, now),
-            ]
-        };
-        for signal in signals.into_iter().flatten() {
-            self.handle.signal(signal);
-        }
+        let facts = session_view(
+            self.handle().session_id(),
+            title,
+            &(self.mode)(),
+            goal,
+            self.autopilot.as_ref(),
+            self.shared.cost(),
+            status,
+            UNSTAMPED_STATUS,
+        );
+        self.shared.observe(ObservedSession {
+            facts,
+            goal: goal.snapshot(),
+            wait: None,
+            blockers,
+        });
     }
 
     /// A main run started, so the session is busy until the forwarder hands over its end.
     fn run_started(&self, run_id: u64, started_by: StartedBy, title: &str, goal: &GoalHandle) {
-        {
-            let mut tally = self.tally();
-            tally.run = Some(run_id);
-            let cost = tally.cost;
-            tally
-                .signals
-                .run_started(started_by, self.handle.now_ms(), cost);
-        }
+        self.shared.run_started(run_id, started_by);
         self.observe(title, goal, vec![SettleBlocker::Busy]);
-    }
-
-    /// Follows a forwarded event: the session's spend, the goal's end, and for the main run in
-    /// flight the automation messages it took, its response so far and its end.
-    fn forwarded(&self, envelope: &Envelope, goal: &GoalHandle) {
-        let signal = {
-            let mut tally = self.tally();
-            add_cost(&mut tally.cost, billed_cost(&envelope.event));
-            let main_run = envelope.subagent.is_none()
-                && envelope.task.is_none()
-                && tally.signals.running()
-                && tally.run == Some(envelope.run_id);
-            match &envelope.event {
-                AgentEvent::GoalFinished {
-                    result,
-                    autopilot_owned,
-                } => Some(goal_finished(result, *autopilot_owned)),
-                AgentEvent::GoalClearedAfterError {
-                    condition,
-                    message,
-                    autopilot_owned,
-                } => Some(
-                    tally
-                        .signals
-                        .goal_cleared(condition, message, *autopilot_owned),
-                ),
-                AgentEvent::GoalEvaluation { .. } | AgentEvent::GoalEvaluationFailed { .. } => {
-                    tally.signals.observe_goal(goal.snapshot());
-                    None
-                }
-                AgentEvent::GoalStalled {
-                    autopilot_owned, ..
-                }
-                | AgentEvent::GoalLoopCap {
-                    autopilot_owned, ..
-                } => goal
-                    .snapshot()
-                    .map(|goal| goal_stalled(&goal, *autopilot_owned)),
-                AgentEvent::Injected {
-                    automation_event: Some(origin),
-                    ..
-                } if main_run => {
-                    tally.signals.injected(origin);
-                    None
-                }
-                AgentEvent::TurnComplete(turn)
-                    if main_run && matches!(turn.purpose, LedgerPurpose::Chat) =>
-                {
-                    tally.signals.turn_complete(&turn.message);
-                    None
-                }
-                event if main_run => run_end(event).map(|(outcome, error)| {
-                    let cost = tally.cost;
-                    tally.signals.run_ended(outcome, error, cost)
-                }),
-                _ => None,
-            }
-        };
-        if let Some(signal) = signal {
-            self.handle.signal(signal);
-        }
-    }
-
-    /// Whether the blockers would tell the runtime anything new.
-    fn changes(&self, blockers: &[SettleBlocker]) -> bool {
-        self.tally().signals.changes(blockers)
-    }
-
-    /// What keeps the session from settling: `Busy` while session work is pending or a run is,
-    /// then `others`.
-    fn blockers(&self, work_pending: bool, mut others: Vec<SettleBlocker>) -> Vec<SettleBlocker> {
-        if work_pending || self.running() {
-            others.insert(0, SettleBlocker::Busy);
-        }
-        others
-    }
-
-    /// Whether a main run started whose end the forwarder has not handed over yet. Its last
-    /// response and cost come with that end, so the session stays busy until then.
-    fn running(&self) -> bool {
-        self.tally().signals.running()
-    }
-
-    /// The run a failure outside the loop's own runs reports under: the one in flight, or the
-    /// last to end.
-    fn last_run(&self) -> u64 {
-        self.tally().run.unwrap_or_default()
-    }
-
-    /// Whether a `next` item could start a turn now: the runtime heard the session settle, and
-    /// an item waits on nothing that still holds.
-    fn due(&self) -> bool {
-        self.tally().signals.settled() && delivery_due(&self.handle)
     }
 
     /// The mode, thinking and speed of an automation run no prompt has set them for.
     fn fallback(&self, thinking: &ThinkingConfig) -> (AgentMode, ThinkingConfig, bool) {
         ((self.mode)(), thinking.clone(), self.fast)
-    }
-
-    /// Claims the next item for the turn about to start. A stopping runtime keeps its items.
-    async fn claim(&self) -> Option<OutboxClaim> {
-        let session_id = self.handle.session_id();
-        match claim_next(&self.handle).await {
-            Ok(claim) => claim,
-            Err(AutomationError::Unavailable) => {
-                debug!(%session_id, "automation runtime stopped before its delivery claim");
-                None
-            }
-            Err(error) => {
-                warn!(%error, %session_id, "automation delivery claim failed");
-                None
-            }
-        }
     }
 
     /// Sets the goal a claim asks for; a refusal reaches the host as a notice, and the turn
@@ -3311,7 +3172,7 @@ impl SessionAutomations {
         if let Some(requested) = &claim.goal
             && let Some(refusal) = set_claimed_goal(goal, requested, autopilot_owns_goal)
         {
-            self.host.push(AutomationEvent::Notice {
+            self.shared.announce(AutomationEvent::Notice {
                 automation: claim.automation.clone(),
                 fire_id: Some(claim.fire_id.clone()),
                 text: refusal,
@@ -3320,48 +3181,42 @@ impl SessionAutomations {
     }
 }
 
-/// Serves the runtime's events, taking what is queued before `stop` closes: saves the session
-/// the runtime asks to be saved, wakes the loop for outbox and session news, and hands firings
-/// and notices to the host. The session's record exists before its runtime starts, so a save
-/// request only writes it again.
-async fn serve_automation_events(
-    automations: Arc<SessionAutomations>,
-    stop: Receiver<()>,
-    store: Arc<Mutex<Option<SessionStore>>>,
-    wake: flume::Sender<()>,
-    errors: EnvelopeSender,
-) {
-    let events = automations.handle.events();
-    loop {
-        let event = futures_lite::future::or(async { events.recv_async().await.ok() }, async {
-            let _ = stop.recv_async().await;
-            None
+/// The session's answer to its runtime's `SaveSession`: the record exists before the runtime
+/// starts, so a save request only writes it again. A failure reaches the host as a run error.
+fn session_save(store: &Arc<Mutex<Option<SessionStore>>>, errors: EnvelopeSender) -> SessionSave {
+    let store = Arc::clone(store);
+    Arc::new(move |run_id| {
+        let store = Arc::clone(&store);
+        let errors = errors.clone();
+        Box::pin(async move {
+            let Some(barrier) = store.lock().await.as_mut().map(SessionStore::barrier) else {
+                return false;
+            };
+            let Err(error) = barrier.acked().await else {
+                return true;
+            };
+            let _ = EventSender::new(errors, run_id).send(AgentEvent::Error {
+                message: format!("{PERSIST_FAILED}: {error}"),
+            });
+            false
         })
-        .await;
+    })
+}
+
+/// Hands the host what the runtime fired and what its scripts asked it to show, and wakes the
+/// loop for outbox and session news, until the session's runtimes stop.
+async fn serve_host_events(
+    events: Receiver<AutomationEvent>,
+    host: HostEvents,
+    wake: flume::Sender<()>,
+) {
+    while let Ok(event) = events.recv_async().await {
         match event {
-            None => break,
-            Some(AutomationEvent::SaveSession) => {
-                let Some(barrier) = store.lock().await.as_mut().map(SessionStore::barrier) else {
-                    continue;
-                };
-                match barrier.acked().await {
-                    Ok(()) => automations.handle.signal(SessionSignal::Saved),
-                    Err(error) => {
-                        let _ = EventSender::new(errors.clone(), automations.last_run()).send(
-                            AgentEvent::Error {
-                                message: format!("{PERSIST_FAILED}: {error}"),
-                            },
-                        );
-                    }
-                }
-            }
-            Some(AutomationEvent::Outbox(_) | AutomationEvent::Session(_)) => {
+            AutomationEvent::Outbox(_) | AutomationEvent::Session(_) => {
                 let _ = wake.try_send(());
             }
-            Some(event @ (AutomationEvent::Firing { .. } | AutomationEvent::Notice { .. })) => {
-                automations.host.push(event);
-            }
-            Some(AutomationEvent::Automation(_)) => {}
+            AutomationEvent::Firing { .. } | AutomationEvent::Notice { .. } => host.push(event),
+            AutomationEvent::Automation(_) | AutomationEvent::SaveSession => {}
         }
     }
 }
@@ -3371,7 +3226,6 @@ struct PendingAutomations {
     deps: AutomationDeps,
     mode: ModeResolver,
     fast: bool,
-    autopilot: Option<AutopilotHandle>,
 }
 
 impl PendingAutomations {
@@ -3382,7 +3236,7 @@ impl PendingAutomations {
         store: &SessionStore,
         mode_route: &Arc<InteractiveModeRoute>,
         model: &Model,
-        autopilot: Option<AutopilotHandle>,
+        autopilot: Option<&AutopilotHandle>,
     ) -> Self {
         let session_id = store.session.id;
         let mode = routed_mode(mode_route, automation.mode);
@@ -3391,7 +3245,7 @@ impl PendingAutomations {
             &store.session.title,
             &mode(),
             &store.goal,
-            autopilot.as_ref(),
+            autopilot,
             restored_cost(&store.session, model),
             SessionStatus::Idle,
             automation.clock.now_ms() / MILLIS_PER_SECOND,
@@ -3421,53 +3275,27 @@ impl PendingAutomations {
             deps,
             mode,
             fast: automation.fast,
-            autopilot,
         }
     }
 
-    /// Starts the runtime, which starts its workflows through `workflow`, and has every save of
-    /// `store` keep its controls. One that cannot start leaves the session without automations.
-    async fn spawn(
+    /// Starts the runtime on `work`'s workflow runtime, and has every save of `store` keep its
+    /// controls. Holding `store` keeps a save the runtime asks for until then. One that cannot
+    /// start leaves the session without automations.
+    async fn start(
         self,
-        workflow: Option<&WorkflowHandle>,
+        work: &SessionRuntimes,
         store: &mut SessionStore,
-    ) -> Option<(
-        AutomationRuntime,
-        SessionAutomations,
-        Receiver<AutomationEvent>,
-    )> {
-        let Self {
-            mut deps,
+        autopilot: Option<AutopilotHandle>,
+    ) -> Option<SdkAutomations> {
+        let Self { deps, mode, fast } = self;
+        let shared = work.start_automations(deps).await?;
+        store.automations = Some(shared.handle().clone());
+        Some(SdkAutomations {
+            shared,
             mode,
             fast,
             autopilot,
-        } = self;
-        deps.workflows = workflow.map(|workflow| Arc::new(workflow.clone()) as Arc<dyn Workflows>);
-        let session_id = deps.session_id;
-        let facts = deps.facts.clone();
-        let runtime = AutomationRuntime::spawn(deps)
-            .await
-            .map_err(
-                |error| warn!(%error, %session_id, "automation runtime unavailable for this session"),
-            )
-            .ok()?;
-        info!(%session_id, "automation runtime started");
-        let handle = runtime.handle();
-        store.automations = Some(handle.clone());
-        let (host, events) = HostEvents::new();
-        let automations = SessionAutomations {
-            handle,
-            mode,
-            fast,
-            host,
-            tally: StdMutex::new(AutomationTally {
-                cost: facts.cost,
-                signals: SessionSignals::new(facts),
-                run: None,
-            }),
-            autopilot,
-        };
-        Some((runtime, automations, events))
+        })
     }
 }
 
@@ -4045,6 +3873,11 @@ impl InteractiveHandle {
         permissions: Arc<PermissionManager>,
         answers: Arc<AnswerBroker>,
     ) -> Self {
+        let work = SessionRuntimes::new(
+            session_lease.id(),
+            PlanEntry::Drain,
+            SaveResponder::Subscribers,
+        );
         Self {
             event_rx: NativeSubscription::closed(),
             events: SessionEvents::new(SessionSnapshot::default()),
@@ -4088,6 +3921,7 @@ impl InteractiveHandle {
             permissions,
             saved_run: SavedRun::default(),
             workflow: None,
+            work,
             goal: GoalHandle::default(),
             automations: None,
             automation_events: flume::unbounded().1,
@@ -4251,8 +4085,7 @@ impl InteractiveHandle {
             route: Arc::clone(&self.mode_route),
             cancels: Arc::clone(&self.cancels),
             permissions: Arc::clone(&self.permissions),
-            background: self.background.clone(),
-            workflow: self.workflow.clone(),
+            work: self.work.clone(),
         }
     }
 
@@ -4272,7 +4105,7 @@ impl InteractiveHandle {
         }
         self.cancels.cancel_running();
         let _turn = self.mode_route.turn.lock().await;
-        drain_session_work(self.background.as_ref(), self.workflow.as_ref()).await
+        drain_work(self.background.as_ref(), self.workflow.as_ref()).await
     }
 
     /// Cancels the run `target` names, or one not started yet; either stops
@@ -5104,7 +4937,7 @@ async fn spawn_prepared_session(
                 &store,
                 &mode_route,
                 &model,
-                autopilot.clone(),
+                autopilot.as_ref(),
             )
         });
     let remote_workspace = params
@@ -5277,68 +5110,71 @@ async fn spawn_prepared_session(
         .detach();
     }
 
-    let mut runtime = match params.workflow_mode.take() {
-        Some(mode) => {
-            let mode = routed_mode(&mode_route, mode);
-            let model = live_resolver();
-            let subagent_cancels = Arc::new(CancelMap::new());
-            let host = WorkflowHostContext::from_agent_params(
-                assembler.base(),
-                HostExtras {
-                    mcp: mcp.clone(),
-                    loaded_instructions: assembler.loaded_instructions().clone(),
-                    answers: Some(Arc::clone(&answer_rx)),
-                },
-                model,
-                Arc::clone(&mode),
-                Arc::clone(&subagent_cancels),
-            );
-            // A runtime that fails to open leaves the `workflow` tool reporting
-            // unavailable rather than taking the session down.
-            WorkflowRuntime::spawn(
-                RuntimeDeps {
-                    state_dir: state_dir.clone(),
-                    session_id,
-                    cwd: params.initial_wd.clone(),
-                    user_config_dir: None,
-                    remote_project_context: params.remote_project_context.clone(),
-                    runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
-                    events: agent_tx.clone().into(),
-                    mode,
-                    subagent_cancels,
-                    features: params.config.features,
-                },
-                permissions.decisions(),
-            )
-            .await
-            .map_err(|error| warn!(%error, "workflow runtime unavailable for this session"))
-            .ok()
+    let workflow_start = params.workflow_mode.take().map(|mode| {
+        let mode = routed_mode(&mode_route, mode);
+        let subagent_cancels = Arc::new(CancelMap::new());
+        let host = WorkflowHostContext::from_agent_params(
+            assembler.base(),
+            HostExtras {
+                mcp: mcp.clone(),
+                loaded_instructions: assembler.loaded_instructions().clone(),
+                answers: Some(Arc::clone(&answer_rx)),
+            },
+            live_resolver(),
+            Arc::clone(&mode),
+            Arc::clone(&subagent_cancels),
+        );
+        // A runtime that fails to open leaves the `workflow` tool reporting
+        // unavailable rather than taking the session down.
+        WorkflowStart {
+            deps: RuntimeDeps {
+                state_dir: state_dir.clone(),
+                session_id,
+                cwd: params.initial_wd.clone(),
+                user_config_dir: None,
+                remote_project_context: params.remote_project_context.clone(),
+                runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
+                events: agent_tx.clone().into(),
+                mode,
+                subagent_cancels,
+                features: params.config.features,
+            },
+            decisions: permissions.decisions(),
         }
-        None => None,
-    };
-    let workflow = runtime.as_ref().map(WorkflowRuntime::handle);
-    if let (Some(workflow), Some(background)) = (&workflow, &background)
-        && let Err(error) = workflow.bind_background(background.clone()).await
+    });
+    let work = SessionRuntimes::new(
+        session_id,
+        PlanEntry::Drain,
+        SaveResponder::Await(session_save(&store, raw_tx.clone())),
+    );
+    let host_feed = work.subscribe();
+    if let Err(error) = work
+        .start(WorkStart {
+            workflow: workflow_start,
+            background: background.clone(),
+            automations: None,
+        })
+        .await
     {
-        if let Some(runtime) = runtime.take() {
-            runtime.shutdown().await;
-        }
-        if let Err(error) = background.shutdown().await {
+        if let Err(error) = work.shutdown(|| ()).await {
             warn!(%error, "background shutdown after workflow binding failure failed");
         }
         return Err(InteractiveStartError(error.to_string()));
     }
-    let started = match (pending_automations, store.lock().await.as_mut()) {
-        (Some(pending), Some(session_store)) => {
-            pending.spawn(workflow.as_ref(), session_store).await
-        }
+    let workflow = work.workflow();
+    let automations = match (pending_automations, store.lock().await.as_mut()) {
+        (Some(pending), Some(session_store)) => pending
+            .start(&work, session_store, autopilot.clone())
+            .await
+            .map(Arc::new),
         _ => None,
     };
-    let (automation_runtime, automations, automation_events) = match started {
-        Some((runtime, automations, events)) => {
-            (Some(runtime), Some(Arc::new(automations)), events)
+    let (host_events_feed, automation_events) = match &automations {
+        Some(_) => {
+            let (host, events) = HostEvents::new();
+            (Some((host_feed, host)), events)
         }
-        None => (None, None, flume::bounded(0).1),
+        None => (None, flume::bounded(0).1),
     };
     let peer_host = params.peer_host.take();
     let peer = match (&peer_host, store.lock().await.as_ref()) {
@@ -5360,8 +5196,8 @@ async fn spawn_prepared_session(
         _ => None,
     };
     if let (Some(peer), Some(automations)) = (&peer, &automations) {
-        automations.handle.attach_messaging(Some(peer.clone()));
-        peer.set_observer(Some(automations.handle.message_observer()));
+        automations.handle().attach_messaging(Some(peer.clone()));
+        peer.set_observer(Some(automations.handle().message_observer()));
     }
     let (automation_wake_tx, automation_wake_rx) = flume::bounded::<()>(1);
     if background_enabled
@@ -5479,6 +5315,7 @@ async fn spawn_prepared_session(
         let permissions = Arc::clone(&permissions);
         let saved_run = saved_run.clone();
         let workflow = workflow.clone();
+        let work = work.clone();
         let background = background.clone();
         let live_model = Arc::clone(&live_model);
         let remote_workspace = remote_workspace.clone();
@@ -5521,7 +5358,7 @@ async fn spawn_prepared_session(
                         task_conversations.observe(&envelope);
                         // Before the deferral wakes the settle watch, so it sees the run's end.
                         if let Some(automations) = &automations {
-                            automations.forwarded(&envelope, &goal);
+                            automations.shared.forwarded(&envelope, &goal);
                         }
                         goal_deferral.observe(&envelope);
                         let persistence_error = if let Some(store) = &mut *store.lock().await {
@@ -5567,16 +5404,8 @@ async fn spawn_prepared_session(
                     }
                 }
             });
-            let automation_events_task = automations.as_ref().map(|automations| {
-                let (stop, stopped) = flume::bounded::<()>(1);
-                let task = smol::spawn(serve_automation_events(
-                    Arc::clone(automations),
-                    stopped,
-                    Arc::clone(&store),
-                    automation_wake_tx,
-                    raw_tx.clone(),
-                ));
-                (stop, task)
+            let host_relay = host_events_feed.map(|(events, host)| {
+                smol::spawn(serve_host_events(events, host, automation_wake_tx))
             });
             let mut run_id: u64 = 0;
             let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
@@ -5594,7 +5423,7 @@ async fn spawn_prepared_session(
                 if mode_route.adoption().is_some() {
                     let _admission = mode_route.admission.lock().await;
                     let _turn = mode_route.turn.lock().await;
-                    adopt_mode(&mode_route, &cancels, &permissions, &background, &workflow).await;
+                    adopt_mode(&mode_route, &cancels, &permissions, &work).await;
                 }
                 if background_enabled && closed.is_disconnected() {
                     break;
@@ -5703,7 +5532,7 @@ async fn spawn_prepared_session(
                 };
                 if let Some(automations) = &automations {
                     let title = session_title(&store).await;
-                    automations.observe(&title, &goal, settle_blockers(automations));
+                    automations.observe(&title, &goal, settle_blockers(&automations.shared));
                 }
                 // Each resolves once the scheduler admits its input, earlier ones first.
                 let retry_save = async {
@@ -5832,7 +5661,11 @@ async fn spawn_prepared_session(
                             }
                         },
                         until_due(
-                            || automations.changes(&settle_blockers(automations)),
+                            || {
+                                automations
+                                    .shared
+                                    .changes(&settle_blockers(&automations.shared))
+                            },
                             &goal_deferral,
                             &goal,
                             background.as_ref(),
@@ -5869,7 +5702,7 @@ async fn spawn_prepared_session(
                         // What follows a run reaches the runtime after the run's end does.
                         if let Some(automations) = &automations {
                             until_due(
-                                || !automations.running(),
+                                || !automations.shared.running(),
                                 &goal_deferral,
                                 &goal,
                                 background.as_ref(),
@@ -5913,7 +5746,7 @@ async fn spawn_prepared_session(
                     .then(|| QueuedRun::start(&queue_rx, &generations));
                 let admission = mode_route.admission.lock().await;
                 let _turn = mode_route.turn.lock().await;
-                adopt_mode(&mode_route, &cancels, &permissions, &background, &workflow).await;
+                adopt_mode(&mode_route, &cancels, &permissions, &work).await;
                 let automatic = next.is_automatic();
                 let keeps_route = next.keeps_route();
                 let autopilots_run = match next {
@@ -5950,7 +5783,7 @@ async fn spawn_prepared_session(
                         };
                         batched.extend(inputs);
                         if let Some(automations) = &automations {
-                            automations.handle.signal(SessionSignal::HumanInput);
+                            automations.handle().signal(SessionSignal::HumanInput);
                         }
                         if let Some(background) = &background {
                             background.rearm();
@@ -6216,7 +6049,7 @@ async fn spawn_prepared_session(
                         let Some(automations) = &automations else {
                             continue;
                         };
-                        if !queue_rx.is_empty() || !automations.due() {
+                        if !queue_rx.is_empty() || !automations.shared.due() {
                             continue;
                         }
                         match &continuation {
@@ -6428,7 +6261,7 @@ async fn spawn_prepared_session(
                 // after everything that could still call this turn off.
                 let claim = match &automations {
                     Some(automations) if delivering && queue_rx.is_empty() => {
-                        automations.claim().await
+                        automations.shared.claim().await
                     }
                     _ => None,
                 };
@@ -6719,25 +6552,16 @@ async fn spawn_prepared_session(
             }
 
             // Automations stop first, so no firing outlives the work it may have started, and
-            // the final save keeps the stopped runtime's last controls.
-            if let Some(runtime) = automation_runtime {
-                stop_runtime(runtime).await;
+            // the final save keeps the stopped runtime's last controls. Active runs are
+            // interrupted and their agents drained before the session is saved, so nothing
+            // writes to it afterwards.
+            let stopped = work.shutdown(|| subagent_cancels.cancel_all()).await;
+            if let Some(relay) = host_relay {
+                relay.await;
             }
-            if let Some((stop, events)) = automation_events_task {
-                drop(stop);
-                events.await;
-            }
-            // Active runs are interrupted and their agents drained before the
-            // session is saved, so nothing writes to it afterwards.
-            subagent_cancels.cancel_all();
-            if let Some(background) = &background
-                && let Err(message) = background.shutdown().await
-            {
+            if let Err(message) = stopped {
                 let _ =
                     EventSender::new(agent_tx.clone(), run_id).send(AgentEvent::Error { message });
-            }
-            if let Some(runtime) = runtime {
-                runtime.shutdown().await;
             }
             drop(assembler);
             // Its warmer holds a sender for its last episode, which it emits
@@ -6801,8 +6625,9 @@ async fn spawn_prepared_session(
         saved_run,
         workflow,
         goal,
-        automations: automations.map(|automations| automations.handle.clone()),
+        automations: automations.map(|automations| automations.handle().clone()),
         automation_events,
+        work,
         autopilot,
         aside: Some(aside),
         host_events,
@@ -6872,13 +6697,9 @@ async fn adopt_mode(
     route: &InteractiveModeRoute,
     cancels: &RunCancels,
     permissions: &PermissionManager,
-    background: &Option<BackgroundTasks>,
-    workflow: &Option<WorkflowHandle>,
+    work: &SessionRuntimes,
 ) {
-    if let Err(error) = route
-        .adopt(cancels, permissions, background.as_ref(), workflow.as_ref())
-        .await
-    {
+    if let Err(error) = route.adopt(cancels, permissions, work).await {
         warn!(%error, "mode change could not be adopted");
     }
 }
@@ -6906,39 +6727,9 @@ pub(crate) async fn stop_session_work(
     background: Option<&BackgroundTasks>,
     workflow: Option<&WorkflowHandle>,
 ) {
-    if let Err(error) = drain_session_work(background, workflow).await {
+    if let Err(error) = drain_work(background, workflow).await {
         warn!(%error, "session work stop failed");
     }
-}
-
-async fn drain_session_work(
-    background: Option<&BackgroundTasks>,
-    workflow: Option<&WorkflowHandle>,
-) -> Result<(), String> {
-    if let Some(background) = background {
-        background.stop().await?;
-    }
-    if let Some(workflow) = workflow {
-        let response = workflow
-            .request(WorkflowRequest::Status { run_id: None })
-            .await
-            .map_err(|error| error.to_string())?;
-        let WorkflowResponse::Runs(runs) = response else {
-            return Err("Workflow status unavailable while stopping session".into());
-        };
-        for run in runs {
-            if matches!(
-                run.status,
-                RunStatus::Active | RunStatus::Paused | RunStatus::BudgetLimited
-            ) {
-                workflow
-                    .request(WorkflowRequest::Stop { run_id: run.run_id })
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) async fn prepare_background_transition(
@@ -7163,7 +6954,10 @@ mod tests {
     use crate::agent::subagent::TaskIdentity;
     use crate::agent::task_runner::TaskRequest;
     use crate::automation::clock::FakeClock;
-    use crate::automation::manager::{GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, PAUSED_BY_SDK};
+    use crate::automation::frontend::stop_runtime;
+    use crate::automation::manager::{
+        AutomationRuntime, GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, PAUSED_BY_SDK,
+    };
     use crate::automation::testing::AutomationFixture;
     use crate::autopilot::{ActionName, AutopilotDecision, DecisionKind, StoodDown};
     use crate::background::TaskDelivery;
@@ -13763,14 +13557,14 @@ return { report: first.output };
         .unwrap()
     }
 
-    /// `store`'s runtime as the SDK serves it, the events it hands the host, and the store that
-    /// keeps its controls.
+    /// `store`'s runtimes as the SDK serves them, its automations, the events they announce, and
+    /// the store that keeps their controls.
     async fn served(
         fixture: &AutomationFixture,
         store: SessionStore,
     ) -> (
-        AutomationRuntime,
-        Arc<SessionAutomations>,
+        SessionRuntimes,
+        Arc<SdkAutomations>,
         Receiver<AutomationEvent>,
         Arc<Mutex<Option<SessionStore>>>,
     ) {
@@ -13780,31 +13574,35 @@ return { report: first.output };
     /// As [`served`], in a session with `autopilot`.
     async fn served_beside(
         fixture: &AutomationFixture,
-        mut store: SessionStore,
+        store: SessionStore,
         autopilot: Option<AutopilotHandle>,
     ) -> (
-        AutomationRuntime,
-        Arc<SessionAutomations>,
+        SessionRuntimes,
+        Arc<SdkAutomations>,
         Receiver<AutomationEvent>,
         Arc<Mutex<Option<SessionStore>>>,
     ) {
+        let session_id = store.session.id;
+        let store = Arc::new(Mutex::new(Some(store)));
+        let work = SessionRuntimes::new(
+            session_id,
+            PlanEntry::Drain,
+            SaveResponder::Await(session_save(&store, flume::unbounded().0.into())),
+        );
+        let events = work.subscribe();
         let pending = PendingAutomations {
             deps: AutomationDeps {
                 frontend: Frontend::Sdk,
-                ..fixture.deps(store.session.id, &[])
+                ..fixture.deps(session_id, &[])
             },
             mode: Arc::new(|| AgentMode::Build),
             fast: false,
-            autopilot,
         };
-        let (runtime, automations, host) =
-            pending.spawn(None, &mut store).await.expect(NO_AUTOMATIONS);
-        (
-            runtime,
-            Arc::new(automations),
-            host,
-            Arc::new(Mutex::new(Some(store))),
-        )
+        let automations = pending
+            .start(&work, store.lock().await.as_mut().unwrap(), autopilot)
+            .await
+            .expect(NO_AUTOMATIONS);
+        (work, Arc::new(automations), events, store)
     }
 
     fn main_run(event: AgentEvent) -> Envelope {
@@ -14320,26 +14118,27 @@ return { report: first.output };
                 &[ARM_ALWAYS],
                 LOG_BODY,
             );
-            let (runtime, automations, ..) = served(&fixture, fixture_store(&fixture)).await;
-            let events = automations.handle.events();
+            let (work, automations, events, _) = served(&fixture, fixture_store(&fixture)).await;
             let goal = GoalHandle::default();
 
             automations.run_started(AUTOMATION_RUN, StartedBy::User, AUTOMATION_TITLE, &goal);
-            automations.forwarded(&main_run(answered(TURN_COST)), &goal);
+            automations
+                .shared
+                .forwarded(&main_run(answered(TURN_COST)), &goal);
             assert_eq!(
-                automations.blockers(false, Vec::new()),
+                automations.shared.blockers(false, Vec::new()),
                 [SettleBlocker::Busy],
                 "{UNTIL_RUN_END}"
             );
-            automations.forwarded(&main_run(ended()), &goal);
-            let blockers = automations.blockers(false, Vec::new());
+            automations.shared.forwarded(&main_run(ended()), &goal);
+            let blockers = automations.shared.blockers(false, Vec::new());
             automations.observe(AUTOMATION_TITLE, &goal, blockers);
             let idle = firing(&events, WATCHER, FiringStatus::Completed).await;
-            let EventDetail::Idle(detail) = fired_on(&automations.handle, &idle.fire_id).await
+            let EventDetail::Idle(detail) = fired_on(automations.handle(), &idle.fire_id).await
             else {
                 panic!("{IDLE_CARRIES_RUN}");
             };
-            stop_runtime(runtime).await;
+            work.shutdown(|| ()).await.unwrap();
 
             assert_eq!(
                 (detail.last_response, detail.cost),
@@ -14393,17 +14192,18 @@ return { report: first.output };
                 &[ARM_ALWAYS],
                 LOG_BODY,
             );
-            let (runtime, automations, ..) = served(&fixture, fixture_store(&fixture)).await;
-            let events = automations.handle.events();
+            let (work, automations, events, _) = served(&fixture, fixture_store(&fixture)).await;
 
-            automations.forwarded(&main_run(event), &GoalHandle::default());
+            automations
+                .shared
+                .forwarded(&main_run(event), &GoalHandle::default());
             let finished = firing(&events, WATCHER, FiringStatus::Completed).await;
             let EventDetail::GoalFinished(detail) =
-                fired_on(&automations.handle, &finished.fire_id).await
+                fired_on(automations.handle(), &finished.fire_id).await
             else {
                 panic!("{GOAL_REPORTED}");
             };
-            stop_runtime(runtime).await;
+            work.shutdown(|| ()).await.unwrap();
 
             assert_eq!(
                 (detail.verdict, detail.condition.as_str(), detail.autopilot),
@@ -14419,7 +14219,7 @@ return { report: first.output };
             let fixture = AutomationFixture::default();
             let autopilot = AutopilotHandle::default();
             autopilot.engage(true, None);
-            let (runtime, automations, host, _) =
+            let (work, automations, host, _) =
                 served_beside(&fixture, fixture_store(&fixture), Some(autopilot)).await;
             let goal = GoalHandle::default();
             goal.set(OTHER_GOAL).unwrap();
@@ -14439,7 +14239,7 @@ return { report: first.output };
 
             automations.set_goal(&goal, &claim);
             let refused = notice(&host).await;
-            stop_runtime(runtime).await;
+            work.shutdown(|| ()).await.unwrap();
 
             assert_eq!(goal.active_condition().as_deref(), Some(OTHER_GOAL));
             assert_eq!(
@@ -14465,30 +14265,25 @@ return { report: first.output };
                 &[ARM_ALWAYS],
                 &message_body(),
             );
-            let (runtime, automations, ..) = served(&fixture, fixture_store(&fixture)).await;
-            firing(
-                &automations.handle.events(),
-                COURIER,
-                FiringStatus::Completed,
-            )
-            .await;
+            let (work, automations, events, _) = served(&fixture, fixture_store(&fixture)).await;
+            firing(&events, COURIER, FiringStatus::Completed).await;
             let goal = GoalHandle::default();
 
-            let claim = automations.claim().await.expect(NO_CLAIM);
+            let claim = automations.shared.claim().await.expect(NO_CLAIM);
             let started_by = StartedBy::Automation {
                 automation: claim.automation,
                 fire_id: claim.fire_id,
             };
             automations.run_started(AUTOMATION_RUN, started_by, AUTOMATION_TITLE, &goal);
-            automations.forwarded(
+            automations.shared.forwarded(
                 &main_run(AgentEvent::Error {
                     message: TURN_FAILURE.into(),
                 }),
                 &goal,
             );
-            barrier(&automations.handle).await;
-            let controls = automations.handle.state().session.controls.clone();
-            stop_runtime(runtime).await;
+            barrier(automations.handle()).await;
+            let controls = automations.handle().state().session.controls.clone();
+            work.shutdown(|| ()).await.unwrap();
 
             assert_eq!(
                 (controls.delivery_backoff.errors, controls.pause),
@@ -14514,27 +14309,15 @@ return { report: first.output };
             let lease = Arc::new(SessionLease::acquire(fixture.state_dir(), session).unwrap());
             let store =
                 SessionStore::from_session(fixture.state_dir().clone(), unsaved, true, lease);
-            let (runtime, automations, host, store) = served(&fixture, store).await;
-            let (stop, stopped) = flume::bounded(1);
-            let (wake, _woken) = flume::bounded(1);
-            let (errors, _) = flume::unbounded();
-            let events = smol::spawn(serve_automation_events(
-                Arc::clone(&automations),
-                stopped,
-                Arc::clone(&store),
-                wake,
-                errors.into(),
-            ));
+            let (work, automations, host, store) = served(&fixture, store).await;
 
-            automations.handle.request(arm(GREETER)).await.unwrap();
+            automations.handle().request(arm(GREETER)).await.unwrap();
             firing(&host, GREETER, FiringStatus::Completed).await;
             assert!(
                 StoredSession::load(session, fixture.state_dir()).is_ok(),
                 "{SAVED_FIRST}"
             );
-            stop_runtime(runtime).await;
-            drop(stop);
-            events.await;
+            work.shutdown(|| ()).await.unwrap();
             let mut closing = store.lock().await.take().unwrap();
             closing.save().unwrap();
             drop(closing);

@@ -13,6 +13,7 @@ mod settings;
 pub mod sidecars;
 pub mod snapshot;
 pub mod turn;
+pub mod work;
 
 pub use cancel::{ArmedRun, RunCancels};
 pub use compaction::{Compaction, Selection, compact_between_runs};
@@ -30,4 +31,8 @@ pub use snapshot::SessionSnapshot;
 pub use turn::{
     BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RemoteRefresh, RunKind, SessionCwd,
     ToolSurface, TurnAssembler, TurnRoute, TurnSession, TurnWiring,
+};
+pub use work::{
+    ObservedSession, PlanEntry, SaveResponder, SessionAutomations, SessionRuntimes, SessionSave,
+    WorkStart, WorkflowStart,
 };
