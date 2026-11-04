@@ -13198,6 +13198,48 @@ return { report: first.output };
     }
 
     #[test]
+    fn a_report_undelivered_at_exit_reaches_the_restored_session_once() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(true).await;
+            let run = trust_and_start(handle.workflow.as_ref().expect(NO_RUNTIME)).await;
+            wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
+            shutdown_interactive(handle).await;
+
+            let handle = session.spawn(true).await;
+            let workflow = handle.workflow.clone().expect(NO_RUNTIME);
+            assert_eq!(workflow.pending_completions(), 1);
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let reports = session
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .iter()
+                .filter(|message| {
+                    message
+                        .workflow_event
+                        .as_ref()
+                        .is_some_and(|origin| origin.run_id == run.run_id)
+                })
+                .count();
+            assert_eq!(reports, 1, "{REPORTED_ONCE}");
+            assert_eq!(workflow.pending_completions(), 0);
+            shutdown_interactive(handle).await;
+
+            let handle = session.spawn(true).await;
+            let workflow = handle.workflow.as_ref().expect(NO_RUNTIME);
+            assert_eq!(workflow.pending_completions(), 0, "{REPORTED_ONCE}");
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
     fn client_eof_interrupts_an_active_run_before_the_session_closes() {
         smol::block_on(async {
             let session = WorkflowSession::new(true);

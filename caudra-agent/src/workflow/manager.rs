@@ -97,7 +97,10 @@ pub struct WorkflowRuntime {
 
 impl WorkflowRuntime {
     /// Opens the store, marks every run the previous process left active as
-    /// interrupted, publishes the session's history, and starts serving.
+    /// interrupted, acknowledges the completions whose receipt the session
+    /// already saved (the store refuses the rest, which stay pending for the
+    /// front end to deliver), publishes the session's history, and starts
+    /// serving.
     /// Refuses before touching the store or the user scope while the
     /// experiment is off, whichever caller forgot to check.
     pub async fn spawn(
@@ -1110,6 +1113,10 @@ return await Promise.all([
         "a run that ended before the feed opened must not settle until it ends again";
     const RESUME_ADVANCES_THE_REVISION: &str =
         "each settle of a resumed run must carry a newer revision";
+    const UNDELIVERED_SURVIVES_RESTART: &str =
+        "a completion nobody received must still await delivery after a restart";
+    const DELIVERED_STAYS_DELIVERED: &str =
+        "an acknowledged completion must not await delivery again after a restart";
     const MISTYPED: &str = "mistyped";
     const MISTYPED_BODY: &str = r#"
 const count: number = "three";
@@ -3280,6 +3287,49 @@ return result;
                     .unwrap()
             );
             recovered.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn a_completion_undelivered_at_exit_awaits_delivery_once_after_restart() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.user_workflow(ECHO, ECHO_BODY);
+            let runtime = fixture.spawn().await;
+            let started = start(&runtime.handle(), ECHO, None).await;
+            let done = fixture
+                .wait_for(&started.run_id, RunStatus::Completed)
+                .await;
+            runtime.shutdown().await;
+
+            let restored = fixture.spawn().await;
+            let handle = restored.handle();
+            let pending = handle.state().runs[0].clone();
+            assert_eq!(
+                (pending.revision, pending.outbox_pending),
+                (done.revision, true),
+                "{UNDELIVERED_SURVIVES_RESTART}"
+            );
+            assert_eq!(handle.pending_completions(), 1);
+            fixture.save_receipt(&done, false);
+            assert_eq!(
+                handle
+                    .request(WorkflowRequest::AckCompletion {
+                        run_id: done.run_id.clone(),
+                        revision: done.revision,
+                    })
+                    .await,
+                Ok(WorkflowResponse::Acked(true))
+            );
+            restored.shutdown().await;
+
+            let reopened = fixture.spawn().await;
+            assert_eq!(
+                reopened.handle().pending_completions(),
+                0,
+                "{DELIVERED_STAYS_DELIVERED}"
+            );
+            reopened.shutdown().await;
         });
     }
 
