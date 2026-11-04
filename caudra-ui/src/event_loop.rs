@@ -6068,6 +6068,9 @@ mod tests {
     use caudra_storage::sessions::PendingConversationRevert;
     use caudra_workspace::WorkspacePath;
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::layout::Rect;
+    use ratatui::{DefaultTerminal, Terminal, TerminalOptions, Viewport};
     use serde_json::Value;
     use std::process;
     use tempfile::TempDir;
@@ -7587,6 +7590,65 @@ mod tests {
             .spawn_fresh_runtime(&source.state.session, None)
             .unwrap();
         (runtime, ctx)
+    }
+
+    /// A terminal of no size that writes nothing until it draws, which a test
+    /// never asks it to.
+    pub(super) fn undrawn_terminal() -> DefaultTerminal {
+        Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::default()),
+            },
+        )
+        .unwrap()
+    }
+
+    /// An event loop over `sessions` that reads no input and probes no
+    /// terminal, the first of them focused.
+    pub(super) fn quiet_event_loop(
+        terminal: &mut DefaultTerminal,
+        sessions: Vec<SessionRuntime>,
+        ctx: SpawnCtx,
+        config_reload: ConfigReload,
+    ) -> EventLoop<'_> {
+        let (warn_tx, warn_rx) = flume::unbounded();
+        let (title_tx, title_rx) = flume::unbounded();
+        let (caveat_tx, caveat_rx) = flume::unbounded();
+        EventLoop {
+            linked: None,
+            terminal,
+            sessions,
+            focused: 0,
+            started: Instant::now(),
+            last_focused: None,
+            last_workspace_tabs: None,
+            terminal_focused: true,
+            loading: LoadingScreen::idle(),
+            pane_signals: PaneSignals::silent(),
+            ctx,
+            input: InputReader::detached(),
+            auto_theme: None,
+            warn_rx,
+            warn_tx,
+            title_rx,
+            title_tx,
+            caveat_rx,
+            caveat_tx,
+            ui_action_rx: flume::unbounded().1,
+            worktrees: Backend::git(None),
+            host_workspaces: None,
+            _model_fetch_task: smol::spawn(async {}),
+            models_discovered: flume::bounded(1).1,
+            relocation: None,
+            sandbox: None,
+            sandbox_control: None,
+            sandbox_workflows: Vec::new(),
+            config_reload,
+            release_rx: None,
+            releases: Vec::new(),
+            local_removal: None,
+        }
     }
 
     #[test_case(false; "cancelled_run")]

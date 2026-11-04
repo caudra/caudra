@@ -45,6 +45,18 @@ impl InputReader {
         }
     }
 
+    /// A reader with no thread, for a test that must not take the tty.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        let (_, rx) = flume::unbounded();
+        let (ctl_tx, _) = flume::unbounded();
+        Self {
+            rx,
+            ctl_tx,
+            join: None,
+        }
+    }
+
     pub(crate) fn receiver(&self) -> &flume::Receiver<Event> {
         &self.rx
     }

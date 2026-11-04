@@ -107,6 +107,18 @@ impl PaneSignals {
         }
     }
 
+    /// Signals that reach no terminal, for a test that never probes one.
+    #[cfg(test)]
+    pub(crate) const fn silent() -> Self {
+        Self {
+            reporter: None,
+            _osc7501: None,
+            turn_alerts: None,
+            notice_alerts: None,
+            window_title: WindowTitle::Elsewhere,
+        }
+    }
+
     pub(crate) fn reports_status(&self) -> bool {
         self.reporter.is_some()
     }
