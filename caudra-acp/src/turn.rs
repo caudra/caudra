@@ -168,7 +168,6 @@ pub(crate) struct Prompt {
     /// `_caudra/turn/started` went out for it.
     started: bool,
     compact: bool,
-    admission_sequence: Option<u64>,
 }
 
 impl Prompt {
@@ -191,7 +190,6 @@ impl Prompt {
             run: None,
             started: false,
             compact,
-            admission_sequence: None,
         }
     }
 
@@ -256,7 +254,6 @@ pub(crate) struct Turns {
     pub(crate) prompts: Vec<Prompt>,
     /// A retry waiting on its rewind, before its prompt reaches the queue.
     retry: Option<Prompt>,
-    boundary: Option<u64>,
     /// The client cancelled the running turn, so it ends `cancelled` however
     /// it stops.
     cancelled: bool,
@@ -522,12 +519,11 @@ impl Turns {
         self.cancelled
     }
 
-    pub(crate) fn boundary(&mut self, sequence: u64, outbound: &Outbound) {
-        self.boundary = Some(sequence);
+    /// Ends the prompts whose runs the boundary ended. Those still waiting
+    /// in the queue carry over it and run after it.
+    pub(crate) fn boundary(&mut self, first_run_id: u64, outbound: &Outbound) {
         for prompt in self.prompts.extract_if(.., |prompt| {
-            prompt
-                .admission_sequence
-                .is_some_and(|admitted| admitted < sequence)
+            prompt.run.is_some_and(|run| run < first_run_id)
         }) {
             outbound.reply(prompt.caller, Err(session_ended()));
         }
@@ -556,15 +552,15 @@ impl Turns {
         outcome: Result<QueueAdmission, AcpError>,
         outbound: &Outbound,
     ) -> bool {
-        let (item, sequence) = match outcome {
+        let item = match outcome {
             Ok(QueueAdmission {
                 outcome: QueueOutcome::Queued(receipt) | QueueOutcome::Steered(receipt),
-                sequence,
-            }) => (receipt.id, sequence),
+                ..
+            }) => receipt.id,
             Ok(QueueAdmission {
                 outcome: QueueOutcome::Started { id, .. } | QueueOutcome::Replaced { id, .. },
-                sequence,
-            }) => (id, sequence),
+                ..
+            }) => id,
             Ok(QueueAdmission {
                 outcome: QueueOutcome::Refused(reason),
                 ..
@@ -577,13 +573,7 @@ impl Turns {
                 return false;
             }
         };
-        if let Some(prompt) = self.queued(group, item) {
-            prompt.admission_sequence = Some(sequence);
-        }
-        if self.boundary.is_some_and(|boundary| sequence < boundary) {
-            self.refuse(group, session_ended(), outbound);
-            return false;
-        }
+        self.queued(group, item);
         true
     }
 
@@ -609,13 +599,10 @@ impl Turns {
     }
 
     /// Records that the queue took the prompt stored under `group` as `item`.
-    pub(crate) fn queued(&mut self, group: CaudraId, item: QueueItemId) -> Option<&mut Prompt> {
-        let prompt = self
-            .prompts
-            .iter_mut()
-            .find(|prompt| prompt.group == group)?;
-        prompt.item = Some(item);
-        Some(prompt)
+    pub(crate) fn queued(&mut self, group: CaudraId, item: QueueItemId) {
+        if let Some(prompt) = self.prompts.iter_mut().find(|prompt| prompt.group == group) {
+            prompt.item = Some(item);
+        }
     }
 
     /// Answers the prompt stored under `group` with `error`.

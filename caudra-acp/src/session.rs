@@ -889,6 +889,9 @@ impl EventPump {
         let mut drain_deadline: Option<Instant> = None;
         let mut runs_announced = true;
         let mut cards = structured::Stream::new(&cwd);
+        // The first run of the session's current loop: a turn of one before
+        // it that still reports ended at a boundary since.
+        let mut first_run_id = events.snapshot.first_run_id;
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
@@ -959,16 +962,25 @@ impl EventPump {
                 run_id,
                 ..
             } = match wake {
+                Ok(envelope)
+                    if envelope.subagent.is_none()
+                        && envelope.task.is_none()
+                        && envelope.workflow.is_none()
+                        && envelope.run_id < first_run_id =>
+                {
+                    continue;
+                }
                 Ok(envelope) => envelope,
                 Err(Wake::Boundary(snapshot)) => {
                     if matches!(source, PumpSource::Spawned { .. }) {
                         continue;
                     }
                     outbound.boundary(&sid, &snapshot);
+                    first_run_id = snapshot.first_run_id;
                     if let PumpSource::Adopted { resources, .. } = &source {
                         locked(&pending)
                             .turns
-                            .boundary(snapshot.sequence, &outbound);
+                            .boundary(snapshot.first_run_id, &outbound);
                         let current = resources.load().background.clone();
                         let unchanged = match (&background, &current) {
                             (Some(before), Some(after)) => before.same_runtime(after),

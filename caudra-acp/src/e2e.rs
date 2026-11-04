@@ -2307,6 +2307,47 @@ mod tests {
         });
     }
 
+    /// A spawned session rewinds in place, so a prompt sent while it does
+    /// lands on whichever side of the boundary it reaches the loop on, runs
+    /// once and gets one reply.
+    #[test]
+    fn a_prompt_sent_during_a_rewind_runs_once_with_one_reply() {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let (sid, cwd, message, script) = two_turns(&mut opener);
+            script.reply(Reply::Text(RETRIED_REPLY));
+
+            let rewind = opener.request(
+                methods::SESSION_REWIND,
+                json!({"sessionId": sid, "messageId": message}),
+            );
+            let prompt = opener.prompt(&sid, EDITED);
+            let mut frames = opener.until_response(prompt);
+            if !frames.iter().any(|frame| is_response(frame, rewind)) {
+                frames.extend(opener.until_response(rewind));
+            }
+            let replayed = host.connect().load(&sid, &cwd);
+            host.shutdown();
+
+            let replies: Vec<_> = frames
+                .iter()
+                .filter(|frame| is_response(frame, prompt))
+                .collect();
+            assert_eq!(replies.len(), 1, "{frames:#?}");
+            assert_eq!(replies[0]["result"]["stopReason"], END_TURN);
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| is_response(frame, rewind) && frame.get("error").is_none()),
+                "{frames:#?}"
+            );
+            let shown = prompts(&replayed);
+            assert_eq!(shown[0], PROMPT);
+            assert!(shown.len() <= 2 && shown[1..].iter().all(|text| *text == EDITED));
+        });
+    }
+
     /// A retry runs the last prompt again, or the one sent in its place:
     /// every connection hears of the rewind before it is shown the rerun
     /// prompt, the retrying one too, and a load shows the rerun turn where

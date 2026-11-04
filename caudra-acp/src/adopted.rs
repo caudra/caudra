@@ -202,14 +202,20 @@ mod tests {
     const OWNER_ANNOUNCES_REMOVALS: &str =
         "a withdrawn prompt is answered once its owner announces the removal";
 
-    #[test]
-    fn a_delayed_pre_boundary_admission_receipt_cannot_revive_the_owed_prompt() {
+    /// The owner's queue carries a waiting prompt over a boundary, so only
+    /// the prompt whose run the boundary ended is answered, after the
+    /// boundary notice, and a receipt arriving late keeps a waiting one.
+    #[test_case(false; "waiting_prompt_carries_over")]
+    #[test_case(true; "running_prompt_ends")]
+    fn a_boundary_ends_only_the_prompt_whose_run_it_ended(running: bool) {
         let mut test = TestServer::with_session();
         let requests = test.adopt_session_control();
         let pump = test.session_mut().event_pump(no_server(), None);
+        let message_id = CaudraId::generate();
         test.server.handle_message(
             json!({"id": PROMPT_ID, "method": "session/prompt", "params": {
-                "sessionId": test.sid, "prompt": [{"type": "text", "text": PROMPT}]
+                "sessionId": test.sid, "prompt": [{"type": "text", "text": PROMPT}],
+                "_meta": {"caudra": {"messageId": message_id}}
             }}),
         );
         let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit { reply, .. })) =
@@ -225,15 +231,32 @@ mod tests {
                 position: 1,
             }),
         });
+        if running {
+            events
+                .publish(Envelope {
+                    event: AgentEvent::UserExchangeAdmitted {
+                        group_id: message_id,
+                    },
+                    run_id: RUN - 1,
+                    subagent: None,
+                    workflow: None,
+                    task: None,
+                })
+                .unwrap();
+        }
         events.reset(events.snapshot().session_id, RUN, QUEUE_REVISION);
         pump.spawn();
-        assert_eq!(test.awaited_message()["method"], BOUNDARY_METHOD);
         reply.send(Ok(admission));
-        let result = response(&mut test, PROMPT_ID);
-        assert_eq!(result["error"]["message"], SESSION_ENDED);
+        while test.awaited_message()["method"] != BOUNDARY_METHOD {}
+        if running {
+            let result = response(&mut test, PROMPT_ID);
+            assert_eq!(result["error"]["message"], SESSION_ENDED);
+        } else {
+            settled(&test);
+            assert!(test.frames.drain().next().is_none());
+        }
         let pending = locked(&test.session().pending);
-        let turns = &pending.turns;
-        assert!(turns.prompts.is_empty());
+        assert_eq!(pending.turns.prompts.len(), usize::from(!running));
     }
 
     fn accepted_compact(

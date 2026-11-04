@@ -93,7 +93,7 @@ use caudra_providers::accounts::{Reroute, save_login};
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::openai_auth;
 use caudra_providers::provider::{Provider, fetch_all_models, from_model, unconfigured};
-use caudra_providers::{AgentError, HistoryItem, Message, Model, UserFailure};
+use caudra_providers::{AgentError, Message, Model, UserFailure};
 use caudra_storage::StateDir;
 use caudra_storage::StorageError;
 use caudra_storage::accounts::AccountName;
@@ -752,31 +752,30 @@ impl SessionRuntime {
         self.app.state.session.id
     }
 
-    /// Restarts the agent on `history` under the session's lease.
-    fn respawn_agent(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
-        let rewrite_generation = self.app.state.session.meta.rewrite_generation;
-        if let Err(error) = self.apply_prepared_command(
-            |reply| ControlRequest::Transition {
-                transition: Transition::Restore {
-                    history,
-                    rewrite_generation,
-                    model: None,
-                },
-                reply,
-            },
-            ctx,
-        ) {
-            self.app.flash(error.to_string());
-        }
-    }
-
     /// Runs the agent of the fresh session the app reset to, under `lease`,
     /// letting go of the departing session's off the loop, since the
     /// retiring agent may have let go of its share already.
     fn start_new_session(&mut self, lease: Arc<SessionLease>, ctx: &SpawnCtx) {
         let departing = mem::replace(&mut self.lease, lease);
-        self.respawn_agent(Vec::new(), ctx);
+        self.open_session(Vec::new(), ctx);
         let_go_off_loop(departing);
+    }
+
+    /// Puts another session in this tab through `replace`, in the order a
+    /// session retires: its work stops, then `replace` saves it through the
+    /// shared writer and installs the next, whose fresh runtime the result
+    /// starts. A session that stays after all reopens on a fresh runtime.
+    fn replace_session<T>(
+        &mut self,
+        ctx: &SpawnCtx,
+        replace: impl FnOnce(&mut App) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.close_peer();
+        self.handles.shutdown_workflow();
+        replace(&mut self.app).inspect_err(|_| {
+            let history = self.handles.history.load().messages.to_vec();
+            self.open_session(history, ctx);
+        })
     }
 
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
@@ -4124,17 +4123,9 @@ impl<'t> EventLoop<'t> {
             && self.ctx.workspace_session.is_none();
         if reuses_tab {
             let model = focused.app.state.model.clone();
-            focused.close_peer();
-            let loaded = match focused
-                .app
-                .apply_loaded_session_reporting(session, &model, progress)
-            {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    focused.install_peer(&self.ctx);
-                    return Err(error);
-                }
-            };
+            let loaded = focused.replace_session(&self.ctx, |app| {
+                app.apply_loaded_session_reporting(session, &model, progress)
+            })?;
             focused.app.state.system_prompt_profile_name = profile_name;
             focused.app.state.system_prompt_profile = profile;
             focused.app.state.system_prompt_profile_override =
@@ -4393,35 +4384,28 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Swaps a fresh session into the runtime at `idx` as `reset` does, the
-    /// way an idle `/new` does. The retiring session is saved and its
-    /// runtime work torn down before this returns.
+    /// way an idle `/new` does. The retiring session's runtime work is torn
+    /// down and the session saved before this returns.
     fn reset_in_place(
         &mut self,
         idx: usize,
         reset: impl FnOnce(&mut App) -> Result<Vec<Action>, String>,
     ) -> Result<(), String> {
-        self.sessions[idx].close_peer();
-        match reset(&mut self.sessions[idx].app) {
-            Ok(actions) => {
-                self.dispatch(idx, actions);
-                Ok(())
-            }
-            Err(error) => {
-                self.sessions[idx].install_peer(&self.ctx);
-                Err(error)
-            }
-        }
+        let actions = self.sessions[idx].replace_session(&self.ctx, reset)?;
+        self.dispatch(idx, actions);
+        Ok(())
     }
 
     fn clear_and_implement(&mut self, idx: usize, handoff: PlanHandoff) {
         let target = if self.sessions[idx].work_quiescent() {
-            let actions = match self.sessions[idx].app.reset_session_for_plan() {
-                Ok(actions) => actions,
-                Err(error) => {
-                    self.sessions[idx].app.flash(error);
-                    return;
-                }
-            };
+            let actions =
+                match self.sessions[idx].replace_session(&self.ctx, App::reset_session_for_plan) {
+                    Ok(actions) => actions,
+                    Err(error) => {
+                        self.sessions[idx].app.flash(error);
+                        return;
+                    }
+                };
             self.dispatch(idx, actions);
             idx
         } else {

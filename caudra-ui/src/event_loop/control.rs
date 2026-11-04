@@ -1029,8 +1029,7 @@ impl SessionRuntime {
             if let Some(slot) = model {
                 ctx.model_slot.store(slot);
             }
-            self.switch_session(history, ctx);
-            return Ok(self.unchanged());
+            return Ok(self.open_session(history, ctx));
         }
         self.open_transition(ctx, |handles, deps, app| {
             handles.restore(history, rewrite_generation, model, deps, app)
@@ -1141,12 +1140,18 @@ impl SessionRuntime {
         Ok(receipt)
     }
 
-    fn switch_session(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
+    /// Runs the session the app holds on a fresh runtime in this tab's slot,
+    /// served by its own automations and re-adopted under its own id.
+    pub(super) fn open_session(
+        &mut self,
+        history: Vec<HistoryItem>,
+        ctx: &SpawnCtx,
+    ) -> TransitionReceipt {
         self.close_peer();
         self.reset_run_notifications();
         let lua_handle = self.app.lua_event_handle.clone();
         let permissions = Arc::clone(&self.app.permissions);
-        self.handles.switch_session(
+        let receipt = self.handles.open_session(
             history,
             &ctx.model_slot,
             ctx.config.clone(),
@@ -1159,6 +1164,8 @@ impl SessionRuntime {
         self.handles
             .start_automations(&mut self.app, &ctx.automations, Vec::new());
         self.install_peer(ctx);
+        self.withdraw_link();
+        receipt
     }
 }
 
@@ -1217,7 +1224,7 @@ mod tests {
     use crate::agent::shared_queue;
     use crate::app::mode::{Mode, PlanState};
     use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
-    use crate::app::{FAST_UNSUPPORTED_MSG, Msg, THINKING_UNSUPPORTED_MSG};
+    use crate::app::{App, FAST_UNSUPPORTED_MSG, Msg, THINKING_UNSUPPORTED_MSG};
     use crate::components::{Action, DisplayRole, Status, key};
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
@@ -1263,6 +1270,7 @@ mod tests {
     const PREVIOUS_RUN: u64 = 7;
     const CURRENT_RUN: u64 = 8;
     const FUTURE_RUN: u64 = 9;
+    const NO_REPLACEMENT: &str = "expected a replacement session";
 
     #[test_case(CancelTarget::Run(PREVIOUS_RUN), true, CancelOutcome::Stale { current: Some(CURRENT_RUN) }; "old_run")]
     #[test_case(CancelTarget::Run(FUTURE_RUN), true, CancelOutcome::NotIssued; "future_run")]
@@ -1298,6 +1306,68 @@ mod tests {
             matches!(expected, CancelOutcome::Cancelled { .. })
         );
         assert_eq!(runtime.app.run_id, CURRENT_RUN);
+        runtime.handles.cancel();
+    }
+
+    /// A transition ends the run it finds and every id before its boundary,
+    /// in place or on the fresh runtime of the session taking the tab, so
+    /// a cancel naming one of them arriving after it stops nothing.
+    #[test_case(false; "same_session")]
+    #[test_case(true; "next_session")]
+    fn a_cancel_naming_a_run_before_the_boundary_is_stale(next_session: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.run_id = PREVIOUS_RUN;
+        let previous = runtime.handles.cancels.arm(PREVIOUS_RUN);
+        let boundary = if next_session {
+            let Some(Action::NewSession(lease)) = runtime
+                .replace_session(&ctx, App::try_reset_session)
+                .unwrap()
+                .pop()
+            else {
+                panic!("{NO_REPLACEMENT}");
+            };
+            runtime.start_new_session(lease, &ctx);
+            runtime.app.agent_first_run_id
+        } else {
+            runtime
+                .control(
+                    |reply| SessionCommand::Transition {
+                        transition: Transition::Restore {
+                            history: Vec::new(),
+                            rewrite_generation: 0,
+                            model: None,
+                        },
+                        reply,
+                    },
+                    &ctx,
+                )
+                .unwrap()
+                .boundary_run_id
+        };
+        assert!(previous.token().is_cancelled());
+        drop(previous);
+        assert_eq!(boundary, PREVIOUS_RUN + 1);
+        assert_eq!(runtime.app.run_id, boundary);
+        let stale = CancelOutcome::Stale { current: None };
+        assert_eq!(
+            runtime
+                .handles
+                .cancels
+                .cancel(CancelTarget::Run(PREVIOUS_RUN)),
+            stale
+        );
+        assert_eq!(
+            runtime
+                .control(
+                    |reply| SessionCommand::CancelRun {
+                        target: CancelTarget::Run(PREVIOUS_RUN),
+                        reply,
+                    },
+                    &ctx,
+                )
+                .unwrap(),
+            stale
+        );
         runtime.handles.cancel();
     }
 
@@ -2500,12 +2570,13 @@ mod tests {
         use test_case::test_case;
 
         use crate::agent::ModelSlot;
+        use crate::app::App;
         use crate::app::tests::{BtwScript, btw_reply, gated_provider};
-        use crate::components::Overlay;
+        use crate::components::{Action, Overlay};
 
         use super::{
-            EDITED_PROMPT, LIVE_TASK, LOCAL_PROMPT, LoadProgress, Mode, Msg, QueueItem,
-            REMOTE_PROMPT, REPLY_DEADLINE, SessionRuntime, SessionTab, SpawnCtx, Status,
+            EDITED_PROMPT, LIVE_TASK, LOCAL_PROMPT, LoadProgress, Mode, Msg, NO_REPLACEMENT,
+            QueueItem, REMOTE_PROMPT, REPLY_DEADLINE, SessionRuntime, SessionTab, SpawnCtx, Status,
             btw_ready_app, history_runtime, idle_runtime_with_context, key, queue_runtime,
             queue_submit, queued_message,
         };
@@ -2517,6 +2588,7 @@ mod tests {
         const CANCEL: u64 = 5;
         const MAX_LINE: usize = 1024 * 1024;
         const MARKER: &str = "queue identity barrier";
+        const OTHER_PROFILE: &str = "adopted-profile";
         const DEADLINE: &str = "adopted queue fixture did not settle";
         const NO_SPAWN: &str = "the fixture only adopts sessions";
         const EXPECTED_INPUT: &str = "expected one prepared input";
@@ -2844,7 +2916,7 @@ mod tests {
             runtime.app.state.mode = Mode::Build;
             runtime.app.state.applied_mode = Mode::Build;
             ctx.config.generate_titles = false;
-            runtime.switch_session(Vec::new(), &ctx);
+            runtime.open_session(Vec::new(), &ctx);
             (runtime, ctx, script)
         }
 
@@ -3384,6 +3456,133 @@ mod tests {
             client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
             let loaded = service(runtime, ctx, client.response(LOAD)).await;
             assert!(loaded.get("error").is_none(), "{loaded}");
+        }
+
+        fn restore() -> Transition {
+            Transition::Restore {
+                history: Vec::new(),
+                rewrite_generation: 0,
+                model: None,
+            }
+        }
+
+        fn profile() -> Transition {
+            Transition::Profile {
+                name: OTHER_PROFILE.into(),
+                profile: None,
+            }
+        }
+
+        fn rebind() -> Transition {
+            let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+            std::env::set_current_dir(&cwd).unwrap();
+            Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                cwd,
+                permissions: PermissionsConfig::default(),
+            }))
+        }
+
+        /// The adopter hears the boundary and keeps the same adoption: a
+        /// prompt it sends at once, on whichever side of the loop taking the
+        /// boundary up it lands, runs once, numbered after it.
+        #[test_case(restore; "restore")]
+        #[test_case(profile; "profile")]
+        #[test_case(rebind; "rebind")]
+        fn an_adoption_keeps_sending_across_a_transition(transition: fn() -> Transition) {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, ctx, script) = scripted_runtime();
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                runtime.app.status = Status::Idle;
+                let receipt = runtime
+                    .control(
+                        |reply| SessionCommand::Transition {
+                            transition: transition(),
+                            reply,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}]}})).await;
+                let request = drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                assert!(runtime.app.run_id > receipt.boundary_run_id);
+                script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
+                assert_eq!(
+                    drive(&mut runtime, &ctx, client.response(PROMPT)).await["result"]["stopReason"],
+                    END_TURN
+                );
+                assert_eq!(
+                    request
+                        .messages
+                        .iter()
+                        .filter(|message| message.first_text_content() == Some(REMOTE_PROMPT))
+                        .count(),
+                    1
+                );
+                let boundaries: Vec<_> = client
+                    .frames
+                    .iter()
+                    .filter(|frame| frame["method"] == BOUNDARY)
+                    .collect();
+                assert_eq!(boundaries.len(), 1);
+                assert_eq!(
+                    boundaries[0]["params"]["runId"].as_u64(),
+                    Some(receipt.boundary_run_id)
+                );
+                assert!(script.requests.try_recv().is_err());
+                drop(adoption);
+                drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        /// What the retired session's loop still sends after the tab moved
+        /// to another session reaches neither the tab nor the adopter of
+        /// the session that took its place.
+        #[test]
+        fn a_late_envelope_of_the_retired_session_is_dropped_by_the_tab_and_the_adopter() {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.status = Status::Idle;
+                let retired = (runtime.id(), runtime.app.run_id);
+                let Some(Action::NewSession(lease)) = runtime
+                    .replace_session(&ctx, App::try_reset_session)
+                    .unwrap()
+                    .pop()
+                else {
+                    panic!("{NO_REPLACEMENT}");
+                };
+                runtime.start_new_session(lease, &ctx);
+                assert_ne!(runtime.id(), retired.0);
+                assert!(runtime.app.run_id > retired.1);
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                emit_under(
+                    &runtime,
+                    retired.1,
+                    AgentEvent::TextDelta {
+                        text: AFTER_BOUNDARY.into(),
+                    },
+                );
+                drain_native(&mut runtime);
+                assert!(runtime.app.main_chat().streaming_text_is_empty());
+                emit(
+                    &runtime,
+                    AgentEvent::TextDelta {
+                        text: MARKER.into(),
+                    },
+                );
+                service(&mut runtime, &ctx, client.text(MARKER)).await;
+                drain_native(&mut runtime);
+                assert!(!runtime.app.main_chat().streaming_text_is_empty());
+                assert!(client.frames.iter().all(|frame| frame["params"]["update"]["content"]["text"] != AFTER_BOUNDARY));
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
         }
 
         #[test]

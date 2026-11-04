@@ -1066,7 +1066,7 @@ impl App {
     /// The one funnel for handing a history over. When the UI installs one the
     /// agent did not give it (rewind, load, new session), the mirror handle
     /// goes away in the same breath, so no later checkpoint can bring the
-    /// agent's stale copy back. Only `respawn_agent` hands a live mirror in.
+    /// agent's stale copy back. Only `open_session` hands a live mirror in.
     fn install_local_history(&mut self) -> LoadedSession {
         self.shared_history = None;
         self.merged_history = None;
