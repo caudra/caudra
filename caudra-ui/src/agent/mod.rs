@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
-use caudra_agent::automation::workflows::Workflows;
+use caudra_agent::automation::manager::RuntimeDeps;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::permissions::PermissionManager;
@@ -27,7 +27,10 @@ use caudra_agent::session::control::{
     TaskControl, TaskFuture, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
 };
 use caudra_agent::session::turn::RemoteRefresh;
-use caudra_agent::session::{RunCancels, SessionReadResources, SessionResourceSlot};
+use caudra_agent::session::{
+    PlanEntry, RunCancels, SaveResponder, SessionAutomations, SessionReadResources,
+    SessionResourceSlot, SessionRuntimes, WorkStart,
+};
 use caudra_agent::tools::{PathLocks, ToolContext, ToolRegistry};
 use caudra_agent::types::TodoItem;
 use caudra_agent::workflow::WorkflowHandle;
@@ -67,11 +70,11 @@ use crate::off_loop::LetGoOffLoop;
 use self::agent_loop::AgentLoop;
 #[cfg(test)]
 pub(crate) use self::agent_loop::tests::tools_preview_source;
-use self::automation::{AutomationSession, AutomationSpawn};
+use self::automation::AutomationSpawn;
 use self::command_router::spawn_command_router;
 pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
 pub(crate) use self::workflow::SharedMode;
-use self::workflow::{WorkflowSession, WorkflowSpawn, answer_channel};
+use self::workflow::{AnswerChannel, WorkflowSpawn, answer_channel};
 pub(crate) use caudra_agent::session::control::SessionSettings as Settings;
 pub(crate) use caudra_agent::session::turn::ModelSlot;
 pub(crate) use caudra_agent::session::{BtwPrompt, SharedBtwPrompt, ToolsPreviewSource};
@@ -163,12 +166,13 @@ pub(crate) struct AgentHandles {
     model_policy: Arc<ModelPolicy>,
     prompt_profiles: Arc<PromptProfileCatalog>,
     mailbox: Option<SessionMailbox>,
-    /// Session-lifetime: `respawn` carries it over untouched and only a change
-    /// of session id replaces it.
-    workflow: Option<WorkflowSession>,
-    /// Session-lifetime like `workflow`, but started once the app exists, by
-    /// [`Self::start_automations`]: its launch facts come from the app.
-    automation: Option<AutomationSession>,
+    /// The session's workflow and automation runtimes. Session-lifetime:
+    /// `respawn` carries it over and only a change of session id replaces it.
+    /// The automations start once the app exists, by
+    /// [`Self::start_automations`]: their launch facts come from the app.
+    work: Option<SessionRuntimes>,
+    /// The automation events this session takes while its automations run.
+    automation_events: Option<flume::Receiver<AutomationEvent>>,
     pub(crate) background: Option<BackgroundTasks>,
     /// What the previous process left cut off when this loop opened a
     /// session, for the app to take once it has drawn the transcript.
@@ -231,15 +235,15 @@ impl WorkflowControl for AgentHandles {
 
 impl AutomationControl for AgentHandles {
     fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-        let Some(automation) = &self.automation else {
+        let Some(automations) = self.automations() else {
             return Box::pin(async { Err(AutomationError::Unavailable) });
         };
-        automation.handle().automation_control(request)
+        automations.handle().automation_control(request)
     }
 
     fn automation_signal(&self, signal: SessionSignal) {
-        if let Some(automation) = &self.automation {
-            automation.handle().automation_signal(signal);
+        if let Some(automations) = self.automations() {
+            automations.handle().automation_signal(signal);
         }
     }
 }
@@ -292,6 +296,9 @@ impl AgentHandles {
         let mut initial_history = initial_history;
         let interrupted =
             take_interrupted(background.as_ref(), &mut initial_history, &subagent_history);
+        let work = session_id.as_ref().map(|session| {
+            SessionRuntimes::new(session.id(), PlanEntry::Keep, SaveResponder::Subscribers)
+        });
         let mut handles = spawn_agent_internal(
             SessionEvents::channel(SessionSnapshot {
                 session_id: session_id.as_ref().map(SessionRef::id),
@@ -323,7 +330,9 @@ impl AgentHandles {
             subagent_history,
             system_prompt_profile,
             Arc::clone(&prompt_profiles),
-            WorkflowSlot::Fresh(state_dir),
+            state_dir,
+            work,
+            answer_channel(),
             background,
             background_enabled,
             Arc::default(),
@@ -340,7 +349,11 @@ impl AgentHandles {
     }
 
     pub(crate) fn workflow_handle(&self) -> Option<WorkflowHandle> {
-        self.workflow.as_ref().map(WorkflowSession::handle)
+        self.work.as_ref().and_then(SessionRuntimes::workflow)
+    }
+
+    fn automations(&self) -> Option<Arc<SessionAutomations>> {
+        self.work.as_ref().and_then(SessionRuntimes::automations)
     }
 
     /// Settings the session's next turn starts with, and the next loop a
@@ -355,27 +368,25 @@ impl AgentHandles {
     }
 
     /// Interrupts every run of this session and waits for the runtimes to
-    /// close. Idempotent, so exit can call it ahead of the agent join.
-    /// Automations stop first, so no firing starts during the teardown and no
-    /// run it interrupts reaches them.
+    /// close, in the order [`SessionRuntimes::shutdown`] keeps, with the
+    /// answers closing between the automations and the background tasks.
+    /// Idempotent, so exit can call it ahead of the agent join.
     pub(crate) fn shutdown_workflow(&mut self) {
-        self.shutdown_automations();
-        self.answers.close();
-        if let Some(background) = self.background.take()
-            && let Err(error) = smol::block_on(background.shutdown())
-        {
-            warn!(%error, "background task shutdown failed");
-        }
-        if let Some(workflow) = self.workflow.take() {
-            workflow.shutdown();
+        self.automation_events = None;
+        self.background = None;
+        let answers = &self.answers;
+        match &self.work {
+            Some(work) => shutdown_work(work, answers),
+            None => answers.close(),
         }
     }
 
-    /// The app keeps its handle, whose mirror holds the final counters for
+    /// The app keeps its handles, whose mirror holds the final counters for
     /// the save that follows.
     fn shutdown_automations(&mut self) {
-        if let Some(automation) = self.automation.take() {
-            automation.shutdown();
+        self.automation_events = None;
+        if let Some(work) = &self.work {
+            smol::block_on(work.stop_automations());
         }
     }
 
@@ -388,23 +399,30 @@ impl AgentHandles {
         config: &AutomationsConfig,
         cli: Vec<ProfileArming>,
     ) {
-        if self.automation.is_some() {
+        if self.automations().is_some() {
             return;
         }
         let facts = app.automation_facts(false, None, Timestamp::now().as_second());
-        self.automation =
-            AutomationSession::spawn(self.automation_spawn(app, config, cli, facts.clone()));
-        app.automation = self
-            .automation
-            .as_ref()
-            .map_or_else(AutomationLink::default, |automation| {
-                AutomationLink::new(automation.handle(), facts)
-            });
+        let started = self
+            .automation_spawn(app, config, cli, facts)
+            .deps()
+            .and_then(|deps| self.serve_automations(deps));
+        app.automation = started.map_or_else(AutomationLink::default, AutomationLink::new);
+    }
+
+    /// Starts the automations on `deps` and takes their events from the
+    /// first.
+    fn serve_automations(&mut self, deps: RuntimeDeps) -> Option<Arc<SessionAutomations>> {
+        let work = self.work.as_ref()?;
+        let events = work.subscribe();
+        let started = smol::block_on(work.start_automations(deps))?;
+        self.automation_events = Some(events);
+        Some(started)
     }
 
     /// What this session's automation runtime starts from. It reaches the
-    /// session's workflow runtime only while one runs, which `respawn` keeps
-    /// true by restarting the automations whenever that runtime changes.
+    /// session's workflow runtime only while one runs, which the session's
+    /// runtimes keep true by stopping the automations whenever one starts.
     fn automation_spawn<'a>(
         &'a self,
         app: &'a App,
@@ -428,14 +446,11 @@ impl AgentHandles {
             profile: app.state.system_prompt_profile.as_deref(),
             cli,
             facts,
-            workflows: self
-                .workflow_handle()
-                .map(|handle| Arc::new(handle) as Arc<dyn Workflows>),
         }
     }
 
     pub(crate) fn automation_events(&self) -> Option<&flume::Receiver<AutomationEvent>> {
-        self.automation.as_ref().map(AutomationSession::events)
+        self.automation_events.as_ref()
     }
 
     pub(crate) fn mailbox_wake_pending(&self) -> bool {
@@ -545,10 +560,10 @@ impl AgentHandles {
                 .map_or(0, BackgroundTasks::active_count)
     }
 
+    /// Runs whose script is executing right now, which no agent turn owns.
     pub(crate) fn active_workflow_runs(&self) -> usize {
-        self.workflow
-            .as_ref()
-            .map_or(0, WorkflowSession::active_runs)
+        self.workflow_handle()
+            .map_or(0, |workflow| workflow.active_count())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -582,59 +597,43 @@ impl AgentHandles {
         } else {
             stored_subagent_history(&app.state.session)
         };
-        // Automations stop before anything below is torn down. They hold the
-        // workflow runtime they started with, so they follow it as well as the
-        // session, and `start_automations` gives the next ones the new handle.
-        let workflow_kept = self
-            .workflow
-            .as_ref()
-            .is_some_and(|current| current.session_id() == app.state.session.id);
-        let automation = match self.automation.take() {
-            Some(current)
-                if current.session_id() == app.state.session.id
-                    && (workflow_kept || self.workflow.is_none()) =>
-            {
-                Some(current)
-            }
+        // The runtimes follow the session, not the loop: a respawn under the
+        // same id keeps every run going, and a loaded or reset session gets
+        // its own only once the previous ones have stopped and drained, the
+        // automations first, so the app cannot reach them meanwhile.
+        let work = match self.work.take() {
+            Some(current) if current.session_id() == app.state.session.id => current,
             stale => {
                 if let Some(stale) = stale {
-                    retire_automations(stale, app);
+                    self.automation_events = None;
+                    app.automation = AutomationLink::default();
+                    shutdown_work(&stale, &self.answers);
+                    self.background = None;
                 }
-                None
+                SessionRuntimes::new(
+                    app.state.session.id,
+                    PlanEntry::Keep,
+                    SaveResponder::Subscribers,
+                )
             }
+        };
+        let had_automations = work.automations().is_some();
+        let answers = if work.workflow().is_some() {
+            Arc::clone(&self.answers)
+        } else {
+            answer_channel()
         };
         let background = if same_session && self.background.is_some() {
             self.background.clone()
+        } else if !self.background_enabled {
+            None
         } else {
-            if let Some(background) = self.background.take()
-                && let Err(error) = smol::block_on(background.shutdown())
-            {
-                warn!(%error, "background task shutdown failed");
-            }
-            if !self.background_enabled {
-                None
-            } else {
-                smol::block_on(BackgroundTasks::spawn(
-                    app.storage.clone(),
-                    app.state.session.id,
-                ))
-                .map_err(|error| app.flash(error))
-                .ok()
-            }
-        };
-        // The runtime follows the session, not the loop: a respawn under the
-        // same id keeps every run going, and a loaded or reset session gets
-        // its own only once the previous one has stopped and drained.
-        let workflow = match self.workflow.take() {
-            Some(current) if current.session_id() == app.state.session.id => {
-                WorkflowSlot::Reuse(current)
-            }
-            stale => {
-                if let Some(stale) = stale {
-                    stale.shutdown();
-                }
-                WorkflowSlot::Fresh(Some(app.storage.clone()))
-            }
+            smol::block_on(BackgroundTasks::spawn(
+                app.storage.clone(),
+                app.state.session.id,
+            ))
+            .map_err(|error| app.flash(error))
+            .ok()
         };
         let mut history = history;
         let interrupted = (!same_session)
@@ -691,7 +690,9 @@ impl AgentHandles {
             subagent_history,
             app.state.system_prompt_profile.clone(),
             Arc::clone(&self.prompt_profiles),
-            workflow,
+            Some(app.storage.clone()),
+            Some(work),
+            answers,
             background,
             self.background_enabled,
             if same_session {
@@ -713,14 +714,12 @@ impl AgentHandles {
             mem::swap(&mut new.session_control, &mut self.session_control);
             mem::swap(&mut new.control_rx, &mut self.control_rx);
         }
-        let old = mem::replace(self, new);
-        self.automation = match automation {
-            Some(started_without) if !workflow_kept && self.workflow.is_some() => {
-                retire_automations(started_without, app);
-                None
-            }
-            kept => kept,
-        };
+        let mut old = mem::replace(self, new);
+        if self.automations().is_some() {
+            self.automation_events = old.automation_events.take();
+        } else if had_automations {
+            app.automation = AutomationLink::default();
+        }
         // Repoint the app at the new queue before dropping `old`, otherwise the app keeps
         // the last old `QueueSender` alive and the old loop parks in `recv_notify` forever.
         if same_session {
@@ -781,20 +780,12 @@ pub(crate) fn join_all(tasks: Vec<smol::Task<()>>, timeout: Duration) -> bool {
     })
 }
 
-/// Stops a runtime `respawn` will not carry over, so the app cannot reach it
-/// if the next one fails to start.
-fn retire_automations(automation: AutomationSession, app: &mut App) {
-    automation.shutdown();
-    app.automation = AutomationLink::default();
-}
-
-/// Where a new agent generation gets its workflow runtime from.
-enum WorkflowSlot {
-    /// Keep the session's runtime; the new loop only gets a fresh handle.
-    Reuse(WorkflowSession),
-    /// Open one for this session, when there is a state directory to keep
-    /// its runs in.
-    Fresh(Option<StateDir>),
+/// Stops the session's runtimes, with `answers` closing in its place in the
+/// order.
+fn shutdown_work(work: &SessionRuntimes, answers: &AnswerBroker) {
+    if let Err(error) = smol::block_on(work.shutdown(|| answers.close())) {
+        warn!(%error, "background task shutdown failed");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -824,7 +815,9 @@ fn spawn_agent_internal(
     subagent_history: SubagentHistoryStore,
     system_prompt_profile: Option<Arc<SystemPromptProfile>>,
     prompt_profiles: Arc<PromptProfileCatalog>,
-    workflow: WorkflowSlot,
+    state_dir: Option<StateDir>,
+    work: Option<SessionRuntimes>,
+    answers: AnswerChannel,
     background: Option<BackgroundTasks>,
     background_enabled: bool,
     delivery_fence: Arc<DeliveryFence>,
@@ -850,10 +843,6 @@ fn spawn_agent_internal(
     });
     let (run_control, cmd_rx) = RunController::channel();
     let (session_control, control_rx) = SessionController::channel(ControlCapabilities::all());
-    let answers = match &workflow {
-        WorkflowSlot::Reuse(current) => current.answer_channel(),
-        WorkflowSlot::Fresh(_) => answer_channel(),
-    };
     let (queue_tx, queue_rx) = shared_queue::queue();
     queue_tx.announce_removals({
         let removals = agent_tx.downgrade();
@@ -895,41 +884,48 @@ fn spawn_agent_internal(
     );
     // Before the loop, so its `workflow` tool reaches the runtime from the
     // first turn.
-    let workflow = match workflow {
-        WorkflowSlot::Reuse(current) => Some(current),
-        WorkflowSlot::Fresh(state_dir) => {
-            state_dir
-                .zip(session_id.as_ref())
-                .and_then(|(state_dir, session_id)| {
-                    WorkflowSession::spawn(WorkflowSpawn {
-                        background: background.clone(),
-                        state_dir,
-                        session_id: session_id.id(),
-                        effective_model_slot: &effective_model_slot,
-                        execution_mode: &execution_mode,
-                        config: &config,
-                        tool_output_lines,
-                        permissions,
-                        mcp_handle: mcp_handle.as_ref(),
-                        timeouts,
-                        lua_handle: &lua_handle,
-                        model_policy: &model_policy,
-                        subagent_history: &subagent_history,
-                        prompt_profiles: &prompt_profiles,
-                        task_prompt_profile_name: Arc::clone(&task_prompt_profile_name),
-                        context_publisher: context_store.publisher(ContextKey::Main),
-                        answer: Arc::clone(&answers),
-                        events: agent_tx.clone(),
-                        path_locks: Arc::clone(&path_locks),
-                        changes: change_recorder.load_full().as_deref().cloned(),
-                        workspace_session: workspace_session.clone(),
-                        remote_project_context: remote_project_context.clone(),
-                        host_cwd: host_cwd.clone(),
-                        local_documents: local_documents.clone(),
-                    })
-                })
+    if let Some(work) = &work {
+        let workflow = state_dir
+            .filter(|_| work.workflow().is_none())
+            .and_then(|state_dir| {
+                WorkflowSpawn {
+                    background: background.clone(),
+                    state_dir,
+                    session_id: work.session_id(),
+                    effective_model_slot: &effective_model_slot,
+                    execution_mode: &execution_mode,
+                    config: &config,
+                    tool_output_lines,
+                    permissions,
+                    mcp_handle: mcp_handle.as_ref(),
+                    timeouts,
+                    lua_handle: &lua_handle,
+                    model_policy: &model_policy,
+                    subagent_history: &subagent_history,
+                    prompt_profiles: &prompt_profiles,
+                    task_prompt_profile_name: Arc::clone(&task_prompt_profile_name),
+                    context_publisher: context_store.publisher(ContextKey::Main),
+                    answer: Arc::clone(&answers),
+                    events: agent_tx.clone(),
+                    path_locks: Arc::clone(&path_locks),
+                    changes: change_recorder.load_full().as_deref().cloned(),
+                    workspace_session: workspace_session.clone(),
+                    remote_project_context: remote_project_context.clone(),
+                    host_cwd: host_cwd.clone(),
+                    local_documents: local_documents.clone(),
+                }
+                .start()
+            });
+        let started = smol::block_on(work.start(WorkStart {
+            workflow,
+            background: background.clone(),
+            automations: None,
+        }));
+        if let Err(error) = started {
+            warn!(%error, session_id = %work.session_id(), "session runs without workflows");
         }
-    };
+    }
+    let workflow = work.as_ref().and_then(SessionRuntimes::workflow);
     let settings = LiveSettings::default();
     let agent_loop = AgentLoop::new(
         Arc::clone(&registry),
@@ -961,7 +957,7 @@ fn spawn_agent_internal(
         goal.clone(),
         system_prompt_profile,
         Arc::clone(&prompt_profiles),
-        workflow.as_ref().map(WorkflowSession::handle),
+        workflow.clone(),
         background.clone(),
         Arc::clone(&delivery_fence),
         Arc::clone(&execution_mode),
@@ -992,7 +988,7 @@ fn spawn_agent_internal(
         history: Arc::clone(&shared_history),
         answers: Arc::clone(&answers),
         background: background.clone(),
-        workflow: workflow.as_ref().map(WorkflowSession::handle),
+        workflow,
     };
     let read_resources = if let Some(first_run_id) = boundary {
         let slot = read_resources.unwrap_or_else(|| SessionResourceSlot::new(resources.clone()));
@@ -1039,8 +1035,8 @@ fn spawn_agent_internal(
         model_policy,
         prompt_profiles,
         mailbox,
-        workflow,
-        automation: None,
+        work,
+        automation_events: None,
         background,
         interrupted: None,
         background_enabled,
@@ -1218,7 +1214,6 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use caudra_agent::automation::manager::RuntimeDeps;
     use caudra_agent::automation::store::AutomationStore;
     use caudra_agent::automation::testing::AutomationFixture;
     use caudra_agent::automation::workflows::NO_WORKFLOWS;
@@ -2502,7 +2497,7 @@ mod tests {
             None,
             Some(app.storage.clone()),
         );
-        let broker = handles.workflow.as_ref().unwrap().answer_channel();
+        let broker = Arc::clone(&handles.answers);
         let question = smol::block_on(broker.ask(
             &caudra_agent::EventSender::new(flume::unbounded().0, 0),
             caudra_agent::types::QuestionEvent::default(),
@@ -2739,11 +2734,11 @@ mod tests {
             .automation_spawn(app, &AutomationsConfig::default(), cli, facts)
             .deps()
             .expect(AUTOMATIONS_ON);
-        handles.automation = AutomationSession::start(RuntimeDeps {
+        let started = handles.serve_automations(RuntimeDeps {
             user_config_dir: fixture.deps(app.state.session.id, &[]).user_config_dir,
             ..deps
         });
-        assert!(handles.automation.is_some(), "{AUTOMATIONS_STARTED}");
+        assert!(started.is_some(), "{AUTOMATIONS_STARTED}");
     }
 
     /// Reads the session's own event feed, which a second receiver would split.
@@ -2751,14 +2746,14 @@ mod tests {
         handles: &AgentHandles,
         ready: impl Fn(&AutomationState) -> bool,
     ) -> Arc<AutomationState> {
-        let automation = handles.automation.as_ref().expect(AUTOMATIONS_STARTED);
+        let automations = handles.automations().expect(AUTOMATIONS_STARTED);
+        let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
         loop {
-            let state = automation.handle().state();
+            let state = automations.handle().state();
             if ready(&state) {
                 return state;
             }
-            automation
-                .events()
+            events
                 .recv_timeout(LONG_TIMEOUT)
                 .expect(AUTOMATION_EVENTS_STOPPED);
         }
@@ -2772,9 +2767,9 @@ mod tests {
                 .any(|firing| firing.automation == script && !firing.status.is_pending())
         });
         let fire_id = state.recent[0].fire_id.clone();
-        let automation = handles.automation.as_ref().expect(AUTOMATIONS_STARTED);
+        let automations = handles.automations().expect(AUTOMATIONS_STARTED);
         let Ok(AutomationResponse::Firing(detail)) = smol::block_on(
-            automation
+            automations
                 .handle()
                 .request(AutomationRequest::Firing { fire_id }),
         ) else {

@@ -3153,7 +3153,8 @@ impl SdkAutomations {
 
     /// A main run started, so the session is busy until the forwarder hands over its end.
     fn run_started(&self, run_id: u64, started_by: StartedBy, title: &str, goal: &GoalHandle) {
-        self.shared.run_started(run_id, started_by);
+        self.shared
+            .run_started(run_id, started_by, self.shared.cost());
         self.observe(title, goal, vec![SettleBlocker::Busy]);
     }
 

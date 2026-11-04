@@ -31056,10 +31056,9 @@ pub(crate) mod automation_runtime {
 
     use caudra_agent::AgentEvent;
     use caudra_agent::automation::handle::AutomationHandle;
-    use caudra_agent::automation::manager::{
-        AutomationRuntime, GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, RuntimeDeps,
-    };
+    use caudra_agent::automation::manager::{GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, RuntimeDeps};
     use caudra_agent::automation::testing::{AutomationFixture, until};
+    use caudra_agent::session::{PlanEntry, SaveResponder, SessionRuntimes};
     use caudra_automation::event::{InputKind, SessionStatus};
     use caudra_automation::request::{AutomationError, AutomationRequest, GoalClaim, OutboxClaim};
     use caudra_automation::snapshot::{
@@ -31129,7 +31128,7 @@ pub(crate) mod automation_runtime {
     /// clock, linked the way `AgentHandles::start_automations` links it.
     pub(crate) struct LinkedAutomations {
         handle: AutomationHandle,
-        runtime: AutomationRuntime,
+        work: SessionRuntimes,
         _fixture: AutomationFixture,
     }
 
@@ -31147,19 +31146,22 @@ pub(crate) mod automation_runtime {
         }
 
         fn spawn(app: &mut App, fixture: AutomationFixture, launch: &[&str]) -> Self {
-            let runtime = smol::block_on(AutomationRuntime::spawn(RuntimeDeps {
+            let work = SessionRuntimes::new(
+                app.state.session.id,
+                PlanEntry::Keep,
+                SaveResponder::Subscribers,
+            );
+            let automations = smol::block_on(work.start_automations(RuntimeDeps {
                 state_dir: app.storage.clone(),
+                facts: app.automation_facts(false, None, STATUS_SINCE),
                 ..fixture.deps(app.state.session.id, launch)
             }))
             .unwrap();
-            let handle = runtime.handle();
-            app.automation = AutomationLink::new(
-                handle.clone(),
-                app.automation_facts(false, None, STATUS_SINCE),
-            );
+            let handle = automations.handle().clone();
+            app.automation = AutomationLink::new(automations);
             Self {
                 handle,
-                runtime,
+                work,
                 _fixture: fixture,
             }
         }
@@ -31192,7 +31194,7 @@ pub(crate) mod automation_runtime {
         }
 
         pub(crate) fn stop(self) {
-            smol::block_on(self.runtime.shutdown());
+            smol::block_on(self.work.shutdown(|| ())).unwrap();
         }
     }
 

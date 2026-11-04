@@ -1,13 +1,13 @@
-//! One workflow runtime per session. Agent loops come and go with every
-//! respawn; the runtime outlives them all and only follows a change of
-//! session id, so a run keeps going through a model switch or a revert.
+//! What a TUI session's workflow runtime starts from. The session's
+//! [`SessionRuntimes`](caudra_agent::session::SessionRuntimes) runs it: agent
+//! loops come and go with every respawn, and the runtime outlives them all.
 
 use caudra_agent::AnswerBroker;
-use caudra_agent::session::EnvelopeSender;
+use caudra_agent::session::{EnvelopeSender, WorkflowStart};
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use caudra_agent::agent::change_recording::ChangeRecorder;
@@ -22,7 +22,7 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::secrets::SecretVaults;
 use caudra_agent::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter, ToolRegistry};
-use caudra_agent::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime};
+use caudra_agent::workflow::RuntimeDeps;
 use caudra_agent::{
     AgentConfig, AgentMode, AgentParams, CancelMap, McpHandle, SubagentHistoryStore,
     ToolOutputLines, agent,
@@ -35,16 +35,9 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_workspace::WorkspaceSession;
-use futures_lite::future;
-use smol::Timer;
 use tracing::{info, warn};
 
 use super::ModelSlot;
-
-/// How long a session waits for its runs to interrupt and journal before
-/// letting the runtime go. Past this the store may miss the final row, which
-/// the next open repairs by marking the run interrupted.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The mode the agent loop last committed to a turn. Workflow agents read it
 /// when they start, so a run that outlives the turn which launched it is
@@ -97,21 +90,14 @@ pub(crate) fn answer_channel() -> AnswerChannel {
     Arc::default()
 }
 
-pub(crate) struct WorkflowSession {
-    session_id: CaudraId,
-    runtime: WorkflowRuntime,
-    handle: WorkflowHandle,
-    answer: AnswerChannel,
-}
-
-impl WorkflowSession {
-    /// `None` when workflows are off or the runtime cannot open its store: the
-    /// session then runs without workflows rather than not at all.
-    pub(crate) fn spawn(spawn: WorkflowSpawn<'_>) -> Option<Self> {
-        if !spawn.config.features.enabled(Feature::Workflows) {
+impl WorkflowSpawn<'_> {
+    /// `None` when workflows are off or the session's directory cannot be
+    /// read: the session then runs without workflows rather than not at all.
+    pub(crate) fn start(self) -> Option<WorkflowStart> {
+        if !self.config.features.enabled(Feature::Workflows) {
             return None;
         }
-        let cwd = match &spawn.workspace_session {
+        let cwd = match &self.workspace_session {
             Some(workspace) => match smol::block_on(caudra_agent::workspace_logical_cwd(workspace))
             {
                 Ok(cwd) => cwd.into(),
@@ -120,14 +106,14 @@ impl WorkflowSession {
                     return None;
                 }
             },
-            None => env::current_dir().unwrap_or_else(|_| spawn.permissions.project_cwd()),
+            None => env::current_dir().unwrap_or_else(|_| self.permissions.project_cwd()),
         };
-        let slot = spawn.effective_model_slot.load();
-        let tool_filter = ToolFilter::from_config(spawn.config, &slot.model, &[]);
-        let tool_ceiling = ToolFilter::ceiling_from_config(spawn.config, &[]);
-        let profile = match spawn
+        let slot = self.effective_model_slot.load();
+        let tool_filter = ToolFilter::from_config(self.config, &slot.model, &[]);
+        let tool_ceiling = ToolFilter::ceiling_from_config(self.config, &[]);
+        let profile = match self
             .prompt_profiles
-            .resolve(Some(&spawn.task_prompt_profile_name))
+            .resolve(Some(&self.task_prompt_profile_name))
         {
             Ok(profile) => profile,
             Err(error) => {
@@ -141,59 +127,56 @@ impl WorkflowSession {
                 .map(|profile| profile.tools().clone())
                 .unwrap_or_default(),
         );
-        let session_ref = SessionRef::from(spawn.session_id);
+        let session_ref = SessionRef::from(self.session_id);
         let base = AgentParams {
             provider: Arc::clone(&slot.provider),
             model: slot.model.clone(),
             chat_provider: Arc::clone(&slot.provider),
             chat_model: slot.model.clone(),
-            config: spawn.config.clone(),
-            tool_output_lines: spawn.tool_output_lines,
-            tool_output_store: Some(Arc::new(ToolOutputStore::new(spawn.state_dir.clone()))),
-            permissions: Arc::clone(spawn.permissions),
+            config: self.config.clone(),
+            tool_output_lines: self.tool_output_lines,
+            tool_output_store: Some(Arc::new(ToolOutputStore::new(self.state_dir.clone()))),
+            permissions: Arc::clone(self.permissions),
             session_id: Some(session_ref.clone()),
-            secrets: Some(SecretVaults::for_session(
-                &spawn.state_dir,
-                spawn.session_id,
-            )),
+            secrets: Some(SecretVaults::for_session(&self.state_dir, self.session_id)),
             cache_key: Some(CacheKey::session(&session_ref)),
-            workspace_session: spawn.workspace_session,
-            remote_project_context: spawn.remote_project_context.clone(),
-            host_cwd: spawn.host_cwd.clone(),
-            local_documents: spawn.local_documents,
+            workspace_session: self.workspace_session,
+            remote_project_context: self.remote_project_context.clone(),
+            host_cwd: self.host_cwd.clone(),
+            local_documents: self.local_documents,
             task_environment: caudra_agent::template::env_vars()
                 .set("{cwd}", cwd.to_string_lossy().into_owned()),
             root_tool_use_id: None,
             mailbox: None,
-            context_publisher: Some(spawn.context_publisher),
-            timeouts: spawn.timeouts,
+            context_publisher: Some(self.context_publisher),
+            timeouts: self.timeouts,
             file_tracker: FileReadTracker::fresh(),
-            path_locks: spawn.path_locks,
-            changes: spawn.changes,
-            prompt_slots: Arc::new(spawn.lua_handle.collect_prompt_slots(spawn.config)),
-            prompt_profiles: Arc::clone(spawn.prompt_profiles),
-            default_task_prompt_profile_name: Arc::clone(&spawn.task_prompt_profile_name),
-            active_prompt_profile_name: Some(spawn.task_prompt_profile_name),
+            path_locks: self.path_locks,
+            changes: self.changes,
+            prompt_slots: Arc::new(self.lua_handle.collect_prompt_slots(self.config)),
+            prompt_profiles: Arc::clone(self.prompt_profiles),
+            default_task_prompt_profile_name: Arc::clone(&self.task_prompt_profile_name),
+            active_prompt_profile_name: Some(self.task_prompt_profile_name),
             subagent_cancels: Arc::new(CancelMap::new()),
-            subagent_history: spawn.subagent_history.clone(),
+            subagent_history: self.subagent_history.clone(),
             registry: Arc::clone(ToolRegistry::global_arc()),
             audience: ToolAudience::MAIN,
             tool_ceiling,
             profile_tool_policy,
             tool_filter,
-            model_policy: Arc::clone(spawn.model_policy),
+            model_policy: Arc::clone(self.model_policy),
             workflow: None,
             background: None,
-            jobs: spawn.background.as_ref().map(BackgroundTasks::main_scope),
+            jobs: self.background.as_ref().map(BackgroundTasks::main_scope),
             task_id: None,
         };
         drop(slot);
         let mode_resolver: ModeResolver = Arc::new({
-            let mode = Arc::clone(spawn.execution_mode);
+            let mode = Arc::clone(self.execution_mode);
             move || AgentMode::clone(&mode.load())
         });
         let model_resolver: ModelResolver = Arc::new({
-            let model_slot = Arc::clone(spawn.effective_model_slot);
+            let model_slot = Arc::clone(self.effective_model_slot);
             move || {
                 let slot = model_slot.load();
                 (Arc::clone(&slot.provider), Arc::new(slot.model.clone()))
@@ -202,15 +185,15 @@ impl WorkflowSession {
         // The runtime's own registrations, separate from the per-generation
         // map the agent loop's cancel sweep clears.
         let subagent_cancels = Arc::new(CancelMap::new());
-        let mcp = spawn.mcp_handle.map(|handle| {
+        let mcp = self.mcp_handle.map(|handle| {
             McpSession::new(handle.clone())
-                .with_disabled_tools(&spawn.config.disabled_tools)
+                .with_disabled_tools(&self.config.disabled_tools)
                 .with_elicitors(Some(Arc::new(QuestionForms)))
         });
         let started = Instant::now();
-        let loaded_instructions = spawn.remote_project_context.as_ref().map_or_else(
+        let loaded_instructions = self.remote_project_context.as_ref().map_or_else(
             || agent::load_instructions(&cwd.to_string_lossy()).loaded,
-            |context| agent::load_remote_instructions(context, spawn.host_cwd.as_deref()).loaded,
+            |context| agent::load_remote_instructions(context, self.host_cwd.as_deref()).loaded,
         );
         let instructions_ms = started.elapsed().as_millis() as u64;
         let runtime_start = Instant::now();
@@ -219,90 +202,32 @@ impl WorkflowSession {
             HostExtras {
                 mcp,
                 loaded_instructions,
-                answers: Some(Arc::clone(&spawn.answer)),
+                answers: Some(Arc::clone(&self.answer)),
             },
             model_resolver,
             Arc::clone(&mode_resolver),
             Arc::clone(&subagent_cancels),
         );
-        let host_ms = runtime_start.elapsed().as_millis() as u64;
-        let block_on_start = Instant::now();
-        let runtime = smol::block_on(WorkflowRuntime::spawn(RuntimeDeps {
-            state_dir: spawn.state_dir,
-            session_id: spawn.session_id,
-            cwd,
-            user_config_dir: None,
-            remote_project_context: spawn.remote_project_context,
-            runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
-            events: spawn.events,
-            mode: mode_resolver,
-            subagent_cancels,
-            features: spawn.config.features,
-        }, spawn.permissions.decisions()))
-        .map_err(|error| {
-            warn!(%error, session_id = %spawn.session_id, "workflow runtime unavailable for this session")
-        })
-        .ok()?;
-        if let Some(background) = spawn.background
-            && let Err(error) = smol::block_on(runtime.handle().bind_background(background))
-        {
-            warn!(%error, session_id = %spawn.session_id, "workflow background admission binding failed");
-            smol::block_on(runtime.shutdown());
-            return None;
-        }
         info!(
-            session_id = %spawn.session_id,
+            session_id = %self.session_id,
             instructions_ms,
-            host_ms,
-            block_on_ms = block_on_start.elapsed().as_millis() as u64,
-            runtime_spawn_ms = runtime_start.elapsed().as_millis() as u64,
-            "workflow runtime started"
+            host_ms = runtime_start.elapsed().as_millis() as u64,
+            "workflow runtime prepared"
         );
-        Some(Self {
-            session_id: spawn.session_id,
-            handle: runtime.handle(),
-            runtime,
-            answer: spawn.answer,
+        Some(WorkflowStart {
+            deps: RuntimeDeps {
+                state_dir: self.state_dir,
+                session_id: self.session_id,
+                cwd,
+                user_config_dir: None,
+                remote_project_context: self.remote_project_context,
+                runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
+                events: self.events,
+                mode: mode_resolver,
+                subagent_cancels,
+                features: self.config.features,
+            },
+            decisions: self.permissions.decisions(),
         })
-    }
-
-    pub(crate) fn session_id(&self) -> CaudraId {
-        self.session_id
-    }
-
-    pub(crate) fn answer_channel(&self) -> AnswerChannel {
-        Arc::clone(&self.answer)
-    }
-
-    pub(crate) fn handle(&self) -> WorkflowHandle {
-        self.handle.clone()
-    }
-
-    /// Runs whose script is executing right now, which no agent turn owns.
-    pub(crate) fn active_runs(&self) -> usize {
-        self.handle.active_count()
-    }
-
-    /// Interrupts every run and waits for its agents and store to close, so
-    /// nothing of this session's runtime survives into the next one.
-    pub(crate) fn shutdown(self) {
-        info!(session_id = %self.session_id, "workflow runtime shutting down");
-        let closed = smol::block_on(future::or(
-            async {
-                self.runtime.shutdown().await;
-                true
-            },
-            async {
-                Timer::after(SHUTDOWN_TIMEOUT).await;
-                false
-            },
-        ));
-        if !closed {
-            warn!(
-                session_id = %self.session_id,
-                timeout = ?SHUTDOWN_TIMEOUT,
-                "workflow runtime did not close in time, abandoning it"
-            );
-        }
     }
 }

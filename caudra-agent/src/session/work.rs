@@ -12,9 +12,10 @@
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use caudra_automation::event::{SessionView, StartedBy};
+use caudra_automation::event::{SessionView, StartedBy, TurnOutcome};
 use caudra_automation::request::{AutomationError, OutboxClaim, SessionSignal};
 use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
+use caudra_providers::{AutomationEventOrigin, Message, PeerMessageOrigin};
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::add_cost;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -34,6 +35,7 @@ use crate::automation::workflows::Workflows;
 use crate::background::BackgroundTasks;
 use crate::decisions::Decisions;
 use crate::headless::billed_cost;
+use crate::peers::WorkReported;
 use crate::workflow::{RuntimeDeps as WorkflowDeps, WorkflowHandle, WorkflowRuntime};
 use crate::{AgentEvent, Envelope, GoalHandle, GoalSnapshot};
 
@@ -165,9 +167,11 @@ impl SessionRuntimes {
         self.0.subscribers.subscribe()
     }
 
-    /// Starts the workflow runtime, binds the background tasks to it, then starts the automation
-    /// runtime on it. A runtime that cannot start leaves the session without it. A binding that
-    /// fails stops the workflow runtime and fails the start, with nothing else started.
+    /// Takes the background tasks, starts the workflow runtime unless one runs, binds the
+    /// background tasks to a runtime it starts, then starts the automation runtime on it. A
+    /// runtime that cannot start leaves the session without it. A binding that fails stops the
+    /// workflow runtime and fails the start, with nothing else started. Automations that run
+    /// when a workflow runtime starts reach none, so they stop until started again on it.
     pub async fn start(&self, start: WorkStart) -> Result<(), WorkflowError> {
         let WorkStart {
             workflow,
@@ -175,7 +179,9 @@ impl SessionRuntimes {
             automations,
         } = start;
         self.owned().background.clone_from(&background);
-        if let Some(WorkflowStart { deps, decisions }) = workflow {
+        if let Some(WorkflowStart { deps, decisions }) = workflow
+            && self.workflow().is_none()
+        {
             let session_id = deps.session_id;
             let spawned = WorkflowRuntime::spawn(deps, decisions)
                 .await
@@ -191,6 +197,9 @@ impl SessionRuntimes {
                     stop_workflow(runtime).await;
                 }
                 return Err(error);
+            }
+            if spawned.is_some() && self.automations().is_some() {
+                self.stop_automations().await;
             }
             self.owned().workflow = spawned;
         }
@@ -267,19 +276,14 @@ impl SessionRuntimes {
         drain_work(background.as_ref(), workflow.as_ref()).await
     }
 
-    /// Stops everything the session runs, in one order: the automation runtime, so no firing
-    /// starts during the teardown and no run it interrupts reaches it; its events task, after it
-    /// took what was queued; then `interrupt`, the front end's own; the background tasks; and
-    /// the workflow runtime. The automation handles keep the final mirror for the save that
-    /// follows. The background tasks' failure to stop is the error.
-    pub async fn shutdown(&self, interrupt: impl FnOnce()) -> Result<(), String> {
-        let Owned {
-            workflow,
-            automation,
-            automations: _,
-            events,
-            background,
-        } = std::mem::take(&mut *self.owned());
+    /// Stops the automation runtime, then its events task once it took what was queued. The
+    /// subscribers stay for the runtime that starts next; the handles keep the final mirror.
+    pub async fn stop_automations(&self) {
+        let (automation, events) = {
+            let mut owned = self.owned();
+            owned.automations = None;
+            (owned.automation.take(), owned.events.take())
+        };
         if let Some(runtime) = automation {
             stop_runtime(runtime).await;
         }
@@ -287,6 +291,20 @@ impl SessionRuntimes {
             drop(stop);
             task.await;
         }
+    }
+
+    /// Stops everything the session runs, in one order: the automation runtime, so no firing
+    /// starts during the teardown and no run it interrupts reaches it; its events task, after it
+    /// took what was queued; then `interrupt`, the front end's own; the background tasks; and
+    /// the workflow runtime. The automation handles keep the final mirror for the save that
+    /// follows. The background tasks' failure to stop is the error.
+    pub async fn shutdown(&self, interrupt: impl FnOnce()) -> Result<(), String> {
+        self.stop_automations().await;
+        let Owned {
+            workflow,
+            background,
+            ..
+        } = std::mem::take(&mut *self.owned());
         self.0.subscribers.close();
         interrupt();
         let stopped = match &background {
@@ -367,14 +385,60 @@ impl SessionAutomations {
         }
     }
 
-    /// Main run `run_id` started, so the session is busy until its end is forwarded.
-    pub fn run_started(&self, run_id: u64, started_by: StartedBy) {
+    /// Main run `run_id` started with the session's spend at `cost`, so the session is busy
+    /// until its end.
+    pub fn run_started(&self, run_id: u64, started_by: StartedBy, cost: Option<f64>) {
         let mut tally = self.tally();
         tally.run = Some(run_id);
-        let cost = tally.cost;
         tally
             .signals
             .run_started(started_by, self.handle.now_ms(), cost);
+    }
+
+    /// The main run in flight ended with the session's spend at `cost`.
+    pub fn run_ended(&self, outcome: TurnOutcome, error: Option<String>, cost: Option<f64>) {
+        let signal = self.tally().signals.run_ended(outcome, error, cost);
+        self.handle.signal(signal);
+    }
+
+    /// The main run in flight took in an automation message.
+    pub fn injected(&self, origin: &AutomationEventOrigin) {
+        self.tally().signals.injected(origin);
+    }
+
+    /// The main run in flight took in a peer message, which may name who started the busy
+    /// period.
+    pub fn peer_injected(&self, origin: &PeerMessageOrigin) {
+        self.tally().signals.busy.peer_injected(origin);
+    }
+
+    /// What became of the session's group work, for the busy period.
+    pub fn work_reported(&self, report: WorkReported) {
+        self.tally().signals.busy.work_reported(report);
+    }
+
+    /// The main run in flight completed a turn with `message`.
+    pub fn turn_complete(&self, message: &Message) {
+        self.tally().signals.turn_complete(message);
+    }
+
+    /// The goal was cleared after an error.
+    pub fn goal_cleared(&self, condition: &str, message: &str, autopilot_owned: bool) {
+        let signal = self
+            .tally()
+            .signals
+            .goal_cleared(condition, message, autopilot_owned);
+        self.handle.signal(signal);
+    }
+
+    /// What the runtime last heard the session waits on a person for.
+    pub fn input(&self) -> Option<InputWait> {
+        self.tally().signals.input().cloned()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn signals<R>(&self, read: impl FnOnce(&mut SessionSignals) -> R) -> R {
+        read(&mut self.tally().signals)
     }
 
     /// Follows a forwarded event: the session's spend, the goal's end, and for the main run in
