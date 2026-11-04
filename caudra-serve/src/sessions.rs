@@ -174,6 +174,16 @@ impl IntoResponse for SessionsRefusal {
     }
 }
 
+/// What a search found, and whether the message index still had sessions to
+/// catch up with, so a client asks again rather than reading the answer as
+/// the last word.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub(crate) struct SearchAnswer {
+    matches: Vec<SessionMatch>,
+    indexing: bool,
+}
+
 /// One session that matched a search, by its best match.
 #[derive(Debug, PartialEq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
@@ -396,16 +406,18 @@ impl SearchRequest {
         })
     }
 
-    /// Catches the index up with the scope first, as the TUI's search does,
-    /// then searches on a read-only connection. Only the sessions
-    /// `session/list` lists answer, each with the directory it lists them
-    /// in, so a page opens a match where it opens a listed session. A local
-    /// session's hit names that directory as its project. Blocks.
+    /// Catches the index up with the scope for up to `budget` first, as the
+    /// TUI's search does, then searches on a read-only connection, and says
+    /// whether sessions were left to index. Only the sessions `session/list`
+    /// lists answer, each with the directory it lists them in, so a page
+    /// opens a match where it opens a listed session. A local session's hit
+    /// names that directory as its project. Blocks.
     fn run(
         self,
         state_dir: &StateDir,
         visible: &SessionVisibility,
-    ) -> Result<Vec<SessionMatch>, SessionError> {
+        budget: Duration,
+    ) -> Result<SearchAnswer, SessionError> {
         let scope = match &self.project {
             Some(project) => {
                 let (_, scope) = ProjectScope::local(project);
@@ -413,12 +425,15 @@ impl SearchRequest {
             }
             None => HistoryScope::All,
         };
-        let caught_up = SessionDatabase::open_state(state_dir).and_then(|database| {
-            database.catch_up_history(&scope, Instant::now() + CATCH_UP_BUDGET)
-        });
-        if let Err(error) = caught_up {
-            tracing::warn!(%error, "session search could not catch the index up");
-        }
+        let caught_up = SessionDatabase::open_state(state_dir)
+            .and_then(|database| database.catch_up_history(&scope, Instant::now() + budget));
+        let indexing = match caught_up {
+            Ok(caught_up) => caught_up.pending_sessions > 0,
+            Err(error) => {
+                tracing::warn!(%error, "session search could not catch the index up");
+                false
+            }
+        };
         let query = HistoryQuery {
             limit: SEARCH_LIMIT,
             per_session_cap: Some(MATCHES_PER_SESSION),
@@ -432,7 +447,7 @@ impl SearchRequest {
             .search_history_where(&query, |session| visible.contains(session))?
             .hits;
         let mut arrangements = database.arrangements()?;
-        Ok(hits
+        let matches = hits
             .into_iter()
             .map(|hit| {
                 let arrangement = arrangements
@@ -440,7 +455,8 @@ impl SearchRequest {
                     .unwrap_or_default();
                 session_match(hit, arrangement)
             })
-            .collect())
+            .collect();
+        Ok(SearchAnswer { matches, indexing })
     }
 }
 
@@ -474,18 +490,19 @@ fn listed_projects(
 
 /// `GET /api/n/<node>/sessions/search?q=&project=`: the listed sessions whose
 /// history matches `q`, best first, one row each, in the local project
-/// `project` is in, or in every project without it.
+/// `project` is in, or in every project without it, and whether the index
+/// was still catching up.
 pub(crate) async fn search(
     State(state): State<Arc<NodeState>>,
     RawQuery(query): RawQuery,
-) -> Result<Json<Vec<SessionMatch>>, SessionsRefusal> {
+) -> Result<Json<SearchAnswer>, SessionsRefusal> {
     let request = SearchRequest::parse(query.as_deref().unwrap_or_default())?;
-    let matches = spawn_blocking(move || {
+    let answer = spawn_blocking(move || {
         let visible = state.host.session_visibility().snapshot(&state.state_dir)?;
-        request.run(&state.state_dir, &visible)
+        request.run(&state.state_dir, &visible, CATCH_UP_BUDGET)
     })
     .await??;
-    Ok(Json(matches))
+    Ok(Json(answer))
 }
 
 /// `PATCH /api/n/<node>/sessions/{id}`: pins, unpins or moves a saved session among
@@ -710,6 +727,9 @@ pub(crate) mod tests {
     const SESSIONS_FIELD: &str = "sessions";
     const NEXT_CURSOR_FIELD: &str = "nextCursor";
     const PRIVATE_ID: &str = "<session>";
+    /// More prompts than one catch-up batch indexes.
+    const PAST_A_BATCH: usize = 300;
+    const ALL_THE_TIME: Duration = Duration::from_secs(60);
 
     /// A stored message the index reads as it reads the agent's own.
     #[derive(Clone, Serialize, Deserialize)]
@@ -731,16 +751,32 @@ pub(crate) mod tests {
     /// Saves `session` with the one prompt `prompt`, and returns its id.
     fn save(
         state_dir: &StateDir,
-        mut session: Session<Message, Value, Value>,
+        session: Session<Message, Value, Value>,
         prompt: &str,
     ) -> CaudraId {
+        save_prompts(state_dir, session, prompt, 1)
+    }
+
+    /// Saves `session` with `prompt` sent `count` times, and returns its id.
+    fn save_prompts(
+        state_dir: &StateDir,
+        mut session: Session<Message, Value, Value>,
+        prompt: &str,
+        count: usize,
+    ) -> CaudraId {
         session.set_title(prompt.to_owned());
-        session.replace_messages(vec![Message(json!({
-            "id": CaudraId::generate().to_string(),
-            "type": "user",
-            "text": prompt,
-            "origin": "turn",
-        }))]);
+        session.replace_messages(
+            (0..count)
+                .map(|_| {
+                    Message(json!({
+                        "id": CaudraId::generate().to_string(),
+                        "type": "user",
+                        "text": prompt,
+                        "origin": "turn",
+                    }))
+                })
+                .collect(),
+        );
         SessionDatabase::open_state(state_dir)
             .unwrap()
             .save(&session, None)
@@ -767,8 +803,12 @@ pub(crate) mod tests {
         serde_json::from_str(&reply.body).unwrap()
     }
 
+    fn search_matches(server: &TestServer, path: &str) -> Vec<SessionMatch> {
+        get_ok::<SearchAnswer>(server, path).matches
+    }
+
     fn search_ids(server: &TestServer, words: &str, project: Option<&str>) -> Vec<CaudraId> {
-        get_ok::<Vec<SessionMatch>>(server, &search_path(words, project))
+        search_matches(server, &search_path(words, project))
             .into_iter()
             .map(|found| found.id)
             .collect()
@@ -796,7 +836,7 @@ pub(crate) mod tests {
     }
 
     fn arrangement_of(server: &TestServer, id: CaudraId) -> Arrangement {
-        get_ok::<Vec<SessionMatch>>(server, &search_path(SEARCHED, None))
+        search_matches(server, &search_path(SEARCHED, None))
             .into_iter()
             .find(|found| found.id == id)
             .unwrap()
@@ -866,7 +906,13 @@ pub(crate) mod tests {
                 archived_at: Some(FIXTURE_ARCHIVED_AT),
             },
         };
-        web_fixture("session-matches", &json!([found]));
+        web_fixture(
+            "session-search",
+            &json!(SearchAnswer {
+                matches: vec![found],
+                indexing: true,
+            }),
+        );
         let page = SessionPage {
             sessions: vec![GroupedSession {
                 id: SessionRef::from(id).to_string(),
@@ -911,7 +957,7 @@ pub(crate) mod tests {
 
         assert!(placement.arrangement.archived_at.is_some());
         assert_eq!(search_ids(&server, SEARCHED, None), [kept]);
-        let found: Vec<SessionMatch> = get_ok(&server, &archived_search_path(ARCHIVED_ONLY));
+        let found = search_matches(&server, &archived_search_path(ARCHIVED_ONLY));
         assert_eq!(
             found.iter().map(|found| found.id).collect::<Vec<_>>(),
             [archived]
@@ -923,6 +969,30 @@ pub(crate) mod tests {
         let mut expected = [kept, archived];
         expected.sort();
         assert_eq!(both, expected);
+    }
+
+    #[test]
+    fn a_search_the_index_has_not_caught_up_with_says_it_is_indexing() {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let session = Session::<Message, Value, Value>::new(MODEL, &cwd.to_string_lossy());
+        save_prompts(&server.state_dir, session, BEST, PAST_A_BATCH);
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair(QUERY_FIELD, SEARCHED)
+            .finish();
+        let search = |budget| {
+            SearchRequest::parse(&query)
+                .unwrap()
+                .run(&server.state_dir, &SessionVisibility::All, budget)
+                .unwrap()
+        };
+
+        let cut_short = search(Duration::ZERO);
+        let caught_up = search(ALL_THE_TIME);
+
+        assert!(cut_short.indexing);
+        assert!(!caught_up.indexing);
+        assert_eq!(caught_up.matches.len(), 1);
     }
 
     /// The TUI's session picker lists a closed session by the title stored
@@ -1014,7 +1084,7 @@ pub(crate) mod tests {
         let (_dir, cwd) = project();
         let id = seed(&server.state_dir, &cwd, BEST);
 
-        let found: Vec<SessionMatch> = get_ok(&server, &search_path(SEARCHED, None));
+        let found = search_matches(&server, &search_path(SEARCHED, None));
 
         let [found] = found.as_slice() else {
             panic!("{found:?}");
@@ -1099,7 +1169,7 @@ pub(crate) mod tests {
         save(&server.state_dir, remote_session(), BEST);
         seed(&server.state_dir, Path::new(RELATIVE), BEST);
 
-        let found: Vec<SessionMatch> = get_ok(&server, &search_path(SEARCHED, None));
+        let found = search_matches(&server, &search_path(SEARCHED, None));
 
         let found: Vec<(CaudraId, &str)> = found
             .iter()
@@ -1145,7 +1215,7 @@ pub(crate) mod tests {
             database.set_archived(listed, true).unwrap();
         }
 
-        let found: Vec<SessionMatch> = get_ok(
+        let found = search_matches(
             &server,
             &archived_search_path(if archived {
                 ARCHIVED_ONLY
@@ -1263,7 +1333,7 @@ pub(crate) mod tests {
         } else {
             UNARCHIVED_ONLY
         };
-        let found: Vec<SessionMatch> = get_ok(&server, &archived_search_path(query));
+        let found = search_matches(&server, &archived_search_path(query));
         assert_eq!(found.iter().map(|hit| hit.id).collect::<Vec<_>>(), [listed]);
         let projects: Value = get_ok(&server, projects::PROJECTS_PATH);
         let [project] = projects.as_array().unwrap().as_slice() else {
@@ -1282,7 +1352,7 @@ pub(crate) mod tests {
         let hidden = leases[0].id();
         leases[0].set_private(false).unwrap();
         assert!(
-            get_ok::<Vec<SessionMatch>>(&server, &archived_search_path(query))
+            search_matches(&server, &archived_search_path(query))
                 .iter()
                 .any(|hit| hit.id == hidden)
         );

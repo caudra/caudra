@@ -24,6 +24,7 @@ export const SHOW_MORE = "Show more"
 export const SEARCH_LABEL = "Search"
 export const SESSIONS_LABEL = "Sessions"
 const SEARCHING = "Searching…"
+export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
 
 export function noMatches(words: string): string {
@@ -127,7 +128,11 @@ function Matches() {
     return <Note text={search.error} testId="search-error" />
   }
   if (search.matches.length === 0) {
-    return <Note text={noMatches(search.words)} testId="no-matches" />
+    return search.indexing ? (
+      <Note text={INDEXING} testId="indexing" />
+    ) : (
+      <Note text={noMatches(search.words)} testId="no-matches" />
+    )
   }
   return (
     <SidebarMenu data-testid="matches">

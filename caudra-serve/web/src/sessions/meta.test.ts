@@ -7,7 +7,7 @@ import {
   FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptEchoSchema,
   promptMetaSchema, queueAdmissionSchema, queueChangedSchema, queueDeliverySchema, queueEditSchema, queueListSchema,
   queueMoveSchema, queueMutationSchema, queueRemoveSchema, queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
-  sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionMatchSchema, sessionPageSchema,
+  sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionPageSchema, sessionSearchSchema,
   sessionPlacementSchema, taskGuideResultSchema, taskGuideSchema, taskListResultSchema, taskListSchema,
   taskTranscriptResultSchema, taskTranscriptSavedSchema, taskTranscriptSchema,
 } from "./meta"
@@ -44,9 +44,9 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/task-transcript-saved.json": taskTranscriptSavedSchema,
   "acp/task-transcript.json": taskTranscriptSchema,
   "serve/session-change.json": sessionChangeSchema,
-  "serve/session-matches.json": sessionMatchSchema.array(),
   "serve/session-page.json": sessionPageSchema,
   "serve/session-placement.json": sessionPlacementSchema,
+  "serve/session-search.json": sessionSearchSchema,
 }
 
 describe("Rust session payload contract", () => {

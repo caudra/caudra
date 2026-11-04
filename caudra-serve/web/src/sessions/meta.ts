@@ -107,10 +107,13 @@ export const sessionListSchema = z.strictObject({
   sessions: z.array(listedSessionSchema), nextCursor: z.string().nullish(),
 })
 
-export const sessionMatchSchema = z.strictObject({
+const sessionMatchSchema = z.strictObject({
   id: z.string(), title: z.string(), cwd: z.string(),
   snippet: z.array(z.strictObject({ text: z.string(), matched: z.boolean() })),
   time: z.string(), ...arrangement,
+})
+export const sessionSearchSchema = z.strictObject({
+  matches: z.array(sessionMatchSchema), indexing: z.boolean(),
 })
 
 /** `agentCapabilities._meta.caudra` of the `initialize` answer. `features`

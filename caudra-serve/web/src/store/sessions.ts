@@ -16,10 +16,12 @@ import { renameSession } from "@/sessions/rename"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
-/** The words searched for, and what matched them once the server answers. */
+/** The words searched for, what matched them once the server answers, and
+ * whether its message index was still catching up. */
 export interface Search {
   words: string
   matches: SessionMatch[] | null
+  indexing: boolean
   error: string | null
 }
 
@@ -342,15 +344,20 @@ export function createSessionsSlice(
           return clearSearch()
         }
         const attempt = ++searching
-        set({ search: { words: trimmed, matches: null, error: null } })
+        set({ search: { words: trimmed, matches: null, indexing: false, error: null } })
         try {
-          const matches = await api().search(trimmed, get().group?.root ?? null)
-          if (attempt === searching) {
-            set({ search: { words: trimmed, matches, error: null } })
+          // Asks again after each answer the index was still catching up for,
+          // until one is complete or a newer search or a clear replaces it.
+          let indexing = true
+          while (indexing) {
+            const answer = await api().search(trimmed, get().group?.root ?? null)
+            if (attempt !== searching) return
+            indexing = answer.indexing
+            set({ search: { words: trimmed, ...answer, error: null } })
           }
         } catch (error) {
           if (attempt === searching) {
-            set({ search: { words: trimmed, matches: [], error: message(error) } })
+            set({ search: { words: trimmed, matches: [], indexing: false, error: message(error) } })
           }
         }
       },

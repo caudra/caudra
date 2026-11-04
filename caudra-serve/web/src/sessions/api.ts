@@ -99,6 +99,13 @@ export interface SessionMatch extends Partial<SessionArrangement> {
   instance?: string
 }
 
+/** What a search found, and whether the server's message index was still
+ * catching up, so the same search can find more when asked again. */
+export interface SessionSearch {
+  matches: SessionMatch[]
+  indexing: boolean
+}
+
 /** Where the server has a saved session working, and whether that is a
  * remote workspace, which no worktree removal moves. */
 export interface SessionDirectory {
@@ -114,7 +121,7 @@ export interface SessionsApi {
   /** A page of the sessions a project's or a worktree's row groups, newest
    * first, from where `cursor` says the last one ended. */
   grouped: (path: string, cursor?: string, archived?: boolean) => Promise<SessionPage>
-  search: (words: string, project: string | null, archived?: boolean) => Promise<SessionMatch[]>
+  search: (words: string, project: string | null, archived?: boolean) => Promise<SessionSearch>
   patch: (id: string, patch: SessionPatch) => Promise<SessionPlacement>
   /** Asks the terminal holding a session to let go of it as `when` says,
    * and waits until the server may load it. */
@@ -150,7 +157,8 @@ export function sessionsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, i
         query.set("project", project)
       }
       if (archived) query.set("archived", "true")
-      return placed(await get<SessionMatch[]>(`${searchPath(node)}?${query}`))
+      const answer = await get<SessionSearch>(`${searchPath(node)}?${query}`)
+      return { ...answer, matches: placed(answer.matches) }
     },
     patch: async (id, patch) => {
       return sessionPlacementSchema.parse(

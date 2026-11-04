@@ -76,6 +76,9 @@ impl SessionDatabase {
     }
 }
 
+/// The first batch runs even once `deadline` has passed, so a catch-up that
+/// waited on a slow commit or a full rebuild still makes progress; the
+/// batches after it stop at `deadline`.
 fn catch_up(
     connection: &Connection,
     scope: &HistoryScope,
@@ -85,8 +88,22 @@ fn catch_up(
     let mut queue = VecDeque::new();
     let mut indexed_items = 0;
     let outcome = (|| {
-        ensure_index_version(connection, &retry)?;
-        queue = changed_streams(connection, scope)?;
+        let current = index_current(connection)?;
+        queue = changed_streams(connection, scope, !current)?;
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let first_deadline = || deadline.max(Instant::now() + BATCH_TIME);
+        let first_retry = RuntimeRetry::new(Some(first_deadline()), &|| false);
+        let (items, finished) = immediate(connection, &first_retry, |transaction| {
+            if !index_current(transaction)? {
+                reset_index(transaction)?;
+            }
+            queue = changed_streams(transaction, scope, false)?;
+            batch(transaction, &queue, first_deadline())
+        })?;
+        indexed_items += items;
+        queue.drain(..finished);
         while !queue.is_empty() && Instant::now() < deadline {
             let (items, finished) = immediate(connection, &retry, |transaction| {
                 batch(transaction, &queue, deadline)
@@ -127,11 +144,8 @@ fn immediate<T>(
     })
 }
 
-fn ensure_index_version(
-    connection: &Connection,
-    retry: &RuntimeRetry<'_>,
-) -> Result<(), SessionError> {
-    let version = INDEX_VERSION.to_string();
+/// Whether the index was built by this [`INDEX_VERSION`].
+fn index_current(connection: &Connection) -> Result<bool, SessionError> {
     let current: Option<String> = connection
         .query_row(
             "SELECT value FROM state WHERE scope = ?1 AND key = ?2",
@@ -139,28 +153,30 @@ fn ensure_index_version(
             |row| row.get(0),
         )
         .optional()?;
-    if current.as_deref() == Some(version.as_str()) {
-        return Ok(());
-    }
-    immediate(connection, retry, |transaction| {
-        transaction.execute_batch(
-            "DELETE FROM history_search_docs; DELETE FROM history_search_cursors;",
-        )?;
-        transaction.execute(
-            "INSERT INTO state (scope, key, value, updated_at) VALUES (?1, ?2, ?3, unixepoch()) \
-             ON CONFLICT(scope, key) DO UPDATE SET \
-                 value = excluded.value, updated_at = excluded.updated_at",
-            params![STATE_SCOPE, INDEX_VERSION_KEY, version],
-        )?;
-        Ok(())
-    })
+    Ok(current == Some(INDEX_VERSION.to_string()))
+}
+
+/// Empties the index and stamps it with this [`INDEX_VERSION`], inside the
+/// transaction that indexes its first batch.
+fn reset_index(transaction: &Transaction<'_>) -> Result<(), SessionError> {
+    transaction
+        .execute_batch("DELETE FROM history_search_docs; DELETE FROM history_search_cursors;")?;
+    transaction.execute(
+        "INSERT INTO state (scope, key, value, updated_at) VALUES (?1, ?2, ?3, unixepoch()) \
+         ON CONFLICT(scope, key) DO UPDATE SET \
+             value = excluded.value, updated_at = excluded.updated_at",
+        params![STATE_SCOPE, INDEX_VERSION_KEY, INDEX_VERSION.to_string()],
+    )?;
+    Ok(())
 }
 
 /// Streams in scope whose items differ from their cursor, newest session
-/// first, plus indexed subagent streams a full save removed.
+/// first, plus indexed subagent streams a full save removed. `rebuild`
+/// ignores the cursors, as a reset of the index is about to.
 fn changed_streams(
     connection: &Connection,
     scope: &HistoryScope,
+    rebuild: bool,
 ) -> Result<VecDeque<StreamKey>, SessionError> {
     let (filter, values) = scope.filter();
     let sql = format!(
@@ -200,7 +216,7 @@ fn changed_streams(
         let indexed: Option<i64> = row.get(4)?;
         let last_bytes: Option<i64> = row.get(5)?;
         let current_bytes: Option<i64> = row.get(6)?;
-        let indexed = indexed.unwrap_or(0);
+        let indexed = if rebuild { 0 } else { indexed.unwrap_or(0) };
         if count.unwrap_or(0) != indexed || (indexed > 0 && current_bytes != last_bytes) {
             changed.push_back(StreamKey {
                 session: id_from_row(row, 0)?,
@@ -495,6 +511,7 @@ mod tests {
     const TERM_ROWS: &str =
         "SELECT count(*) FROM history_search WHERE history_search MATCH 'zebra'";
     const AGENT: &str = "toolu_agent";
+    const UNINDEXED_SESSIONS: usize = 3;
     const MIN_SQLITE: (u32, u32) = (3, 43);
     const SYNTHETIC_ITEMS: usize = 100_000;
     const SYNTHETIC_SESSIONS: usize = 100;
@@ -627,25 +644,34 @@ mod tests {
         assert_eq!(count(&database, TERM_ROWS), 1);
     }
 
-    #[test]
-    fn a_passed_deadline_leaves_sessions_pending() {
+    #[test_case(false; "new_index")]
+    #[test_case(true; "built_index")]
+    fn a_passed_deadline_still_indexes_a_first_batch(built: bool) {
         let (_temp, mut database) = database();
-        for _ in 0..2 {
+        if built {
+            database
+                .save(&session_with(PROJECT, "t", vec![user("zebra")]), None)
+                .unwrap();
+            catch_up(&database, &HistoryScope::All);
+        }
+        for _ in 0..UNINDEXED_SESSIONS {
             database
                 .save(&session_with(PROJECT, "t", vec![user("zebra")]), None)
                 .unwrap();
         }
-        catch_up(&database, &HistoryScope::All);
-        database
-            .save(&session_with(PROJECT, "t", vec![user("zebra")]), None)
-            .unwrap();
 
         let progress = database
             .catch_up_history(&HistoryScope::All, Instant::now())
             .unwrap();
 
-        assert_eq!(progress.indexed_items, 0);
-        assert_eq!(progress.pending_sessions, 1);
+        assert!(progress.indexed_items > 0);
+        assert_eq!(
+            progress.indexed_items + progress.pending_sessions,
+            UNINDEXED_SESSIONS
+        );
+        let left = changed_streams(database.connection(), &HistoryScope::All, false).unwrap();
+        assert_eq!(left.len(), progress.pending_sessions);
+        assert!(index_current(database.connection()).unwrap());
     }
 
     #[test_case(true; "same_batch")]

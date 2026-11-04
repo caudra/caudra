@@ -14,6 +14,7 @@ import {
 } from "@/sessions/api"
 import {
   IN_A_TERMINAL,
+  INDEXING,
   NO_SESSIONS,
   noMatches,
   SEARCH_LABEL,
@@ -104,7 +105,8 @@ function sessionsStore(answer: Answer, listSessions: ListSessions) {
 }
 
 function answering(matches: SessionMatch[] = []): Answer {
-  return (path) => Response.json(path === HELD_PATH ? [{ id: "s2", pid: HOLDER_PID }] : matches)
+  return (path) =>
+    Response.json(path === HELD_PATH ? [{ id: "s2", pid: HOLDER_PID }] : { matches, indexing: false })
 }
 
 const heldAnswer = answering()
@@ -260,8 +262,24 @@ test("a search that matches nothing says so, within the picked project", async (
   await store.getState().searchSessions(` ${UNMATCHED} `)
 
   expect(fetched).toEqual([`${SEARCH_PATH}?${new URLSearchParams({ q: UNMATCHED, project: APP })}`])
-  expect(store.getState().search).toEqual({ words: UNMATCHED, matches: [], error: null })
+  expect(store.getState().search).toEqual({ words: UNMATCHED, matches: [], indexing: false, error: null })
   expect(sessionList(store)).toContain(noMatches(UNMATCHED))
+})
+
+test("a search the index is still catching up for says so, and asks again until it has caught up", async () => {
+  const answers = [{ matches: [], indexing: true }, { matches: [MATCH], indexing: false }]
+  const { store, fetched } = sessionsStore(() => Response.json(answers.shift()), async () => onePage([]))
+  const shown: string[] = []
+  store.subscribe(({ search }) => {
+    if (search?.matches?.length === 0) shown.push(sessionList(store))
+  })
+
+  await store.getState().searchSessions(UNMATCHED)
+
+  expect(fetched).toEqual(Array(2).fill(`${SEARCH_PATH}?${new URLSearchParams({ q: UNMATCHED })}`))
+  expect(shown.some((markup) => markup.includes(INDEXING))).toBe(true)
+  expect(shown.some((markup) => markup.includes(noMatches(UNMATCHED)))).toBe(false)
+  expect(store.getState().search).toEqual({ words: UNMATCHED, matches: [MATCH], indexing: false, error: null })
 })
 
 test("a search the server cannot answer says why", async () => {

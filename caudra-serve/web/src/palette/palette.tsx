@@ -11,13 +11,14 @@ import { Input } from "@/components/ui/input"
 import { SELF_NODE } from "@/lib/node"
 import { rankSessions, readVisits } from "@/palette/ranking"
 import { usePanel } from "@/router"
-import { sessionsApi, type ListedSession, type SessionMatch } from "@/sessions/api"
-import { Snippet } from "@/sessions/session-list"
+import { sessionsApi, type ListedSession, type SessionMatch, type SessionSearch } from "@/sessions/api"
+import { INDEXING, Snippet } from "@/sessions/session-list"
 import { useApp } from "@/store"
 import { useWorkbenchClient, useWorktree } from "@/workbench/use-worktree"
 
 const SEARCH_DELAY = 180
 const GROUP_LIMIT = 20
+export const NO_RESULTS = "No results. Try another search."
 export interface PaletteAction {
   id: string
   label: string
@@ -45,6 +46,7 @@ export default function Palette({
   const [paths, setPaths] = useState<string[]>([])
   const [errors, setErrors] = useState<string[]>([])
   const [searching, setSearching] = useState(false)
+  const [indexing, setIndexing] = useState(false)
   const results = useRef<HTMLDivElement>(null)
   const trigger = useRef(document.activeElement)
   const visits = useMemo(() => readVisits(localStorage), [])
@@ -69,15 +71,26 @@ export default function Palette({
     setPaths([])
     setErrors([])
     setSelection(0)
+    setIndexing(false)
     setSearching(!actionQuery && query.trim().length > 0)
     if (actionQuery) return
+    const words = query.trim()
+    const failed = (error: unknown) => {
+      if (disposed) return
+      setIndexing(false)
+      setErrors((previous) => [...previous, String(error)])
+    }
+    // While the server's index is still catching up, each answer asks for
+    // the next, until one comes back complete or the query or palette goes.
+    const shown = (answer: SessionSearch) => {
+      if (disposed) return
+      setMatches(answer.matches)
+      setIndexing(answer.indexing)
+      if (answer.indexing) void api.search(words, null).then(shown, failed)
+    }
     const timer = setTimeout(() => {
       const requests = [
-        query.trim()
-          ? api.search(query.trim(), null).then((rows) => {
-              if (!disposed) setMatches(rows)
-            })
-          : Promise.resolve(),
+        words ? api.search(words, null).then(shown) : Promise.resolve(),
         worktree
           ? client.quickOpen(query).then((files) => {
               if (!disposed) setPaths(files.slice(0, GROUP_LIMIT))
@@ -244,12 +257,13 @@ export default function Palette({
             ))}
           {flat.length === 0 && (
             <p className="p-3 text-sm text-muted-foreground">
-              {searching ? "Searching…" : "No results. Try another search."}
+              {searching ? "Searching…" : indexing ? INDEXING : NO_RESULTS}
             </p>
           )}
         </div>
         <div className="text-xs text-muted-foreground" role="status">
           {searching ? "Searching messages…" : `${flat.length} results`}
+          {!searching && indexing && ` · ${INDEXING}`}
           {!worktree && !actionQuery && " · Open a session in a Git worktree to search files."}
         </div>
         {errors.map((error, index) => (
