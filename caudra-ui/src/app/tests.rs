@@ -695,7 +695,7 @@ pub(crate) fn agent_msg(event: AgentEvent) -> Msg {
     agent_msg_with_run_id(event, 1)
 }
 
-pub(crate) fn agent_msg_with_run_id(event: AgentEvent, run_id: u64) -> Msg {
+fn agent_msg_with_run_id(event: AgentEvent, run_id: u64) -> Msg {
     Msg::Agent(Box::new(Envelope {
         task: None,
         event,

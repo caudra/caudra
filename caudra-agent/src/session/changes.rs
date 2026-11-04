@@ -257,14 +257,10 @@ struct Preview {
     conversation_source: Option<CaudraId>,
     target_head: Option<CaudraId>,
     mode: RestoreMode,
+    /// The session's run count when it was previewed.
+    runs: Option<u64>,
     service: Arc<dyn WorkspaceChangeService>,
     prepared: PreparedChangeOperation,
-}
-
-impl Preview {
-    fn asked(&self) -> (Option<CaudraId>, RestoreMode) {
-        (self.target_head, self.mode)
-    }
 }
 
 #[derive(Default)]
@@ -284,9 +280,6 @@ pub struct SessionChanges {
     /// record left open belongs to a process that stopped.
     pub first: bool,
     preview: Option<Preview>,
-    /// The target and mode of a preview a run started after, which the next
-    /// revert asking for them refuses.
-    outrun: Option<(Option<CaudraId>, RestoreMode)>,
 }
 
 /// The applied records made after `boundary`, or every applied record when
@@ -797,7 +790,6 @@ impl SessionChanges {
             local,
             first: holder.as_ref().is_some_and(|holder| stores.claim(holder)),
             preview: None,
-            outrun: None,
         }
     }
 
@@ -853,20 +845,15 @@ impl SessionChanges {
         config: &SnapshotsConfig,
     ) -> FileRevert {
         if let Some(preview) = self.preview.take() {
-            if preview.conversation_source == conversation_source
-                && preview.target_head == target.head
-                && preview.mode == mode
-            {
+            let asked_again = preview.target_head == target.head && preview.mode == mode;
+            let outrun = preview.runs != self.runs();
+            if asked_again && !outrun && preview.conversation_source == conversation_source {
                 return Self::confirm(session, preview).await;
             }
             release(preview.service.as_ref(), &preview.prepared).await;
-        }
-        if self
-            .outrun
-            .take()
-            .is_some_and(|asked| asked == (target.head, mode))
-        {
-            return FileRevert::Refused(PREVIEW_OUTRUN.to_owned());
+            if asked_again && outrun {
+                return FileRevert::Refused(PREVIEW_OUTRUN.to_owned());
+            }
         }
         if !config.enabled {
             return FileRevert::Blocked(RECORDING_OFF.to_owned());
@@ -900,6 +887,7 @@ impl SessionChanges {
             conversation_source,
             target_head: target.head,
             mode,
+            runs: self.runs(),
             service,
             prepared,
         });
@@ -913,6 +901,7 @@ impl SessionChanges {
             mode,
             service,
             prepared,
+            ..
         } = preview;
         let Some(holder) = holder_of(session.id) else {
             release(service.as_ref(), &prepared).await;
@@ -1140,24 +1129,18 @@ impl SessionChanges {
             .map_err(|error| error.to_string())
     }
 
-    /// A run starts: the revert previewed before it is dropped, so confirming
-    /// it refuses.
-    pub async fn outrun_preview(&mut self) {
-        if let Some(preview) = self.preview.take() {
-            self.outrun = Some(preview.asked());
-            release(preview.service.as_ref(), &preview.prepared).await;
-        }
+    /// How many runs the session has started, when it records.
+    fn runs(&self) -> Option<u64> {
+        self.recorder.as_ref().map(ChangeRecorder::runs)
     }
 
-    /// A run starts in `session`: the revert previewed before it is dropped,
-    /// so confirming it refuses, and reverted files its work keeps are
+    /// A run starts in `session`: the reverted files its work keeps are
     /// settled.
     pub async fn run_started(
-        &mut self,
+        &self,
         session: &StoredSession,
         workspace: Option<&WorkspaceSession>,
     ) -> Result<(), String> {
-        self.outrun_preview().await;
         if session
             .meta
             .pending_revert

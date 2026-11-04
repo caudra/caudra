@@ -806,6 +806,9 @@ impl TurnAssembler {
             selected,
             effective,
         } = turn.route;
+        if let Some(changes) = &self.base().changes {
+            changes.count_run();
+        }
         let params = self.agent_params(&effective, &selected, turn.slots, turn.tool_filter);
         let environment = Some(agent::environment_block(self.vars(), &effective.model));
         let loaded = self.instructions.loaded().clone();
