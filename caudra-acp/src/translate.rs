@@ -441,8 +441,8 @@ pub fn cancel_open_calls(open: &mut OpenCalls) -> Vec<SessionUpdate> {
 }
 
 /// A shell's streams and exit code as the structured output a client reads,
-/// any other output as the text the model read.
-fn raw_output(output: &ToolOutput) -> Option<Value> {
+/// any other output as the text the model read, its paths named from `cwd`.
+fn raw_output(output: &ToolOutput, cwd: &Path) -> Option<Value> {
     if let ToolOutput::Shell(shell) = output {
         return Some(json!({
             RAW_STDOUT: shell.stdout,
@@ -450,7 +450,7 @@ fn raw_output(output: &ToolOutput) -> Option<Value> {
             RAW_EXIT_CODE: shell.exit_code,
         }));
     }
-    let text = output.as_text();
+    let text = output.as_text_in(cwd);
     (!text.is_empty()).then_some(Value::String(text))
 }
 
@@ -476,7 +476,7 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
             vec![ToolCallContent::Diff(diff)]
         }
         _ => {
-            let text = event.output.as_text();
+            let text = event.output.as_text_in(cwd);
             if text.is_empty() {
                 vec![]
             } else {
@@ -488,7 +488,7 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
     };
 
     let mut fields = ToolCallUpdateFields::new().status(status).content(content);
-    if let Some(raw) = raw_output(&event.output) {
+    if let Some(raw) = raw_output(&event.output, cwd) {
         fields = fields.raw_output(raw);
     }
 
@@ -1658,6 +1658,26 @@ mod tests {
         );
         let json = serde_json::to_value(tool_done(&event, Path::new(CWD), None)).unwrap();
         assert_eq!(json["rawOutput"], SHELL_STDOUT);
+    }
+
+    const WRITTEN_PATH: &str = "/home/user/project/src/new.rs";
+    const WRITTEN_TEXT: &str = "wrote 1 line to src/new.rs";
+
+    #[test]
+    fn a_write_names_its_file_from_the_session_directory() {
+        let event = done_event(
+            "file_write",
+            ToolOutput::WriteCode {
+                path: WRITTEN_PATH.into(),
+                byte_count: 3,
+                lines: vec!["new".into()],
+            },
+            false,
+            Some(WRITTEN_PATH),
+        );
+        let json = serde_json::to_value(tool_done(&event, Path::new(CWD), None)).unwrap();
+        assert_eq!(json["rawOutput"], WRITTEN_TEXT);
+        assert_eq!(json["content"][0]["content"]["text"], fenced(WRITTEN_TEXT));
     }
 
     #[test]

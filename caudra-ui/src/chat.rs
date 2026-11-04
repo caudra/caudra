@@ -1696,7 +1696,7 @@ pub fn interleaved_history_to_display(
                     .as_ref()
                     .and_then(|output| output.state().cloned());
                 let rust_rendered = reconstructed.as_ref().is_some_and(|output| {
-                    output.structured_display_text().is_some()
+                    output.structured_display_text(None).is_some()
                         || (static_name == BATCH_TOOL_NAME
                             && matches!(output.as_ref(), ToolOutput::Batch { .. }))
                 });
@@ -1894,7 +1894,7 @@ pub(crate) fn restore_item_for(
     };
     let input = msg.tool_raw_input.as_deref()?;
     let stored = msg.tool_output.as_deref()?;
-    if stored.structured_display_text().is_some() {
+    if stored.structured_display_text(None).is_some() {
         return None;
     }
     let output = stored.as_text();
@@ -2880,7 +2880,7 @@ mod tests {
             .tool_output
             .as_deref()
             .unwrap()
-            .structured_display_text()
+            .structured_display_text(None)
             .unwrap();
         assert!(!copied.contains(PEER_MODEL_JSON));
         assert!(!copied.contains("session_id"));

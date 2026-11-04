@@ -2315,6 +2315,15 @@ fn wrote(byte_count: usize, lines: &[String], path: &str) -> String {
     format!("wrote {} to {path}", written_size(byte_count, lines))
 }
 
+/// `path` named from `root` when the reader's directory is known, else as
+/// it was written.
+fn named(path: &str, root: Option<&Path>) -> String {
+    root.map_or_else(
+        || path.to_owned(),
+        |root| crate::tools::relative_path(path, root),
+    )
+}
+
 fn written_size(byte_count: usize, lines: &[String]) -> String {
     match (lines.len(), byte_count) {
         (0, 0) => EMPTY_LABEL.to_owned(),
@@ -2328,18 +2337,7 @@ impl ToolOutput {
     /// path named from `root`, the session's directory. `None` for every
     /// output whose text names no path of its own.
     pub fn rooted_text(&self, root: &Path) -> Option<String> {
-        match self {
-            Self::WriteCode {
-                path,
-                byte_count,
-                lines,
-            } => Some(wrote(
-                *byte_count,
-                lines,
-                &crate::tools::relative_path(path, root),
-            )),
-            _ => None,
-        }
+        matches!(self, Self::WriteCode { .. }).then(|| self.as_text_in(root))
     }
 
     /// How long the call took by its own measure, stored with the output so a restored card keeps
@@ -2581,7 +2579,8 @@ impl ToolOutput {
         }
     }
 
-    pub fn structured_display_text(&self) -> Option<String> {
+    /// The display text of an output Rust draws, its paths named from `root`.
+    pub fn structured_display_text(&self, root: Option<&Path>) -> Option<String> {
         match self {
             Self::Diff { .. }
             | Self::ReadCode { .. }
@@ -2600,7 +2599,7 @@ impl ToolOutput {
             | Self::WorkflowRun(_)
             | Self::Mcp(_)
             | Self::Code(_)
-            | Self::Tasks(_) => Some(self.as_display_text()),
+            | Self::Tasks(_) => Some(self.display_text(root)),
             _ => None,
         }
     }
@@ -2624,7 +2623,31 @@ impl ToolOutput {
         }
     }
 
+    /// The text a model reads, a written file named by the path it was
+    /// written to.
     pub fn as_text(&self) -> String {
+        self.text(None)
+    }
+
+    /// [`Self::as_text`] with a written file named from `root`, the
+    /// session's directory.
+    pub fn as_text_in(&self, root: &Path) -> String {
+        self.text(Some(root))
+    }
+
+    /// The text a reader sees, a written file named by the path it was
+    /// written to.
+    pub fn as_display_text(&self) -> String {
+        self.display_text(None)
+    }
+
+    /// [`Self::as_display_text`] with a written file named from `root`, the
+    /// session's directory.
+    pub fn as_display_text_in(&self, root: &Path) -> String {
+        self.display_text(Some(root))
+    }
+
+    fn text(&self, root: Option<&Path>) -> String {
         match self {
             Self::Tasks(cards) => {
                 json!(cards.iter().map(TaskCard::model_value).collect::<Vec<_>>()).to_string()
@@ -2644,7 +2667,7 @@ impl ToolOutput {
                 out
             }
             Self::ReadCode { instructions, .. } => {
-                let mut out = self.as_display_text();
+                let mut out = self.display_text(root);
                 if let Some(blocks) = instructions {
                     append_instructions(&mut out, blocks);
                 }
@@ -2652,17 +2675,17 @@ impl ToolOutput {
             }
             Self::Index(IndexOutput::File { instructions, .. })
             | Self::Index(IndexOutput::Directory { instructions, .. }) => {
-                let mut out = self.as_display_text();
+                let mut out = self.display_text(root);
                 if let Some(blocks) = instructions {
                     append_instructions(&mut out, blocks);
                 }
                 out
             }
-            _ => self.as_display_text(),
+            _ => self.display_text(root),
         }
     }
 
-    pub fn as_display_text(&self) -> String {
+    fn display_text(&self, root: Option<&Path>) -> String {
         match self {
             Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => t.text.clone(),
             Self::Mcp(output) => output.display_text(),
@@ -2756,12 +2779,7 @@ impl ToolOutput {
                 before,
                 after,
                 summary,
-            } => crate::diff::unified_text(
-                before,
-                after,
-                summary,
-                &crate::tools::launch_relative_path(path),
-            ),
+            } => crate::diff::unified_text(before, after, summary, &named(path, root)),
             Self::Patch { files } => files
                 .iter()
                 .map(|f| f.patch.as_str())
@@ -2800,11 +2818,7 @@ impl ToolOutput {
                 path,
                 byte_count,
                 lines,
-            } => wrote(
-                *byte_count,
-                lines,
-                &crate::tools::launch_relative_path(path),
-            ),
+            } => wrote(*byte_count, lines, &named(path, root)),
             Self::GrepResult { entries, .. } => {
                 let mut out = String::new();
                 for (i, entry) in entries.iter().enumerate() {
@@ -5329,7 +5343,7 @@ mod tests {
             output.annotation(TokenScale::UNIT)
         );
         assert_eq!(
-            restored.structured_display_text(),
+            restored.structured_display_text(None),
             Some(output.as_display_text())
         );
     }
@@ -5450,7 +5464,7 @@ mod tests {
     #[test]
     fn a_skill_displays_its_body_as_written() {
         assert_eq!(
-            skill().structured_display_text(),
+            skill().structured_display_text(None),
             Some(format!("{SKILL_LOCATION}\n{SKILL_BODY}"))
         );
     }
@@ -5811,6 +5825,20 @@ mod tests {
         assert!(display.contains("- old"));
         assert!(display.contains("+ new"));
         assert_eq!(output.as_text(), "Updated value");
+    }
+
+    const SESSION_ROOT: &str = "/elsewhere/project";
+    const WRITTEN_FILE: &str = "/elsewhere/project/src/main.rs";
+
+    #[test_case(ToolOutput::WriteCode { path: WRITTEN_FILE.into(), byte_count: 5, lines: vec!["keep".into()] }, "wrote 1 line to src/main.rs" ; "write")]
+    #[test_case(ToolOutput::Diff { path: WRITTEN_FILE.into(), before: "old\n".into(), after: "new\n".into(), summary: String::new() }, "--- src/main.rs" ; "diff")]
+    fn a_written_file_is_named_from_the_session_directory(output: ToolOutput, expected: &str) {
+        assert!(
+            output
+                .as_display_text_in(Path::new(SESSION_ROOT))
+                .contains(expected)
+        );
+        assert!(output.as_display_text().contains(WRITTEN_FILE));
     }
 
     #[test]

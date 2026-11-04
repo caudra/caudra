@@ -340,7 +340,9 @@ async fn call_tool(
     // Workcell tools answer the model with a structured record, which is the
     // wrong thing to show a reader. The display form comes off the same
     // output the transcript renders a standalone call from.
-    let display = done.output.as_display_text();
+    let display = done
+        .output
+        .as_display_text_in(&tctx.permissions.project_cwd());
     match done.text_result() {
         Ok(mut text) => {
             if let Some(suffix) = suffix {

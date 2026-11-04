@@ -36,7 +36,6 @@ pub use report::{ToolReport, ToolState, builtin_report};
 
 use crate::AnswerBroker;
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -716,10 +715,6 @@ pub fn resolve_path(path: &str, cwd: &Path) -> Result<String, String> {
 }
 
 static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(caudra_storage::paths::home);
-/// The directory Caudra started in. Only the display text of a stored output
-/// names a path from it, because nothing there says which session it ran in.
-/// Everything a model reads names its paths from the session's own directory.
-static LAUNCH_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok());
 
 /// The directory a test session works in, for calls that name no path.
 #[cfg(test)]
@@ -728,19 +723,8 @@ pub(crate) const TEST_ROOT: &str = "/project";
 /// `path` as a session's tool output names it: relative under `root`, the
 /// session's directory, then under `~`, else absolute.
 pub fn relative_path(path: &str, root: &Path) -> String {
-    relative_to(path, Some(root))
-}
-
-/// [`relative_path`] from [`LAUNCH_DIR`], for display text only.
-pub(crate) fn launch_relative_path(path: &str) -> String {
-    relative_to(path, LAUNCH_DIR.as_deref())
-}
-
-fn relative_to(path: &str, root: Option<&Path>) -> String {
     let p = Path::new(path);
-    if let Some(root) = root
-        && let Ok(rel) = p.strip_prefix(root)
-    {
+    if let Ok(rel) = p.strip_prefix(root) {
         return format_rel("", ".", rel);
     }
     if let Some(home) = HOME.as_deref()
@@ -1203,6 +1187,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::fs::{self, File};
 
     use tempfile::TempDir;

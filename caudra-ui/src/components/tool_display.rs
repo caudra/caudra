@@ -2103,7 +2103,9 @@ impl ToolLineBuilder {
         if let Some(ToolInput::Code { code, .. } | ToolInput::Script { code, .. }) = input {
             self.push_search_text(code.trim_end());
         }
-        if let Some(text) = output.and_then(|o| o.structured_display_text()) {
+        if let Some(text) =
+            output.and_then(|o| o.structured_display_text(self.limits.cwd.as_deref()))
+        {
             self.push_search_text(&text);
         }
         if let Some(ToolOutput::Batch { text, .. }) = output {
