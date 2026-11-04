@@ -4,6 +4,7 @@ import { toast } from "sonner"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
 import {
+  BTW_STILL_ANSWERING,
   BTW_STOPPED,
   btwRunning,
   EMPTY_THREAD,
@@ -221,6 +222,11 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           className="max-h-40 text-base md:text-sm"
           data-testid="btw-input"
         />
+        {running && question.trim() && (
+          <p className="text-xs text-muted-foreground" role="status" data-testid="btw-busy">
+            {BTW_STILL_ANSWERING}
+          </p>
+        )}
         <div className="flex flex-wrap justify-end gap-2">
           {!native && (
             <Button

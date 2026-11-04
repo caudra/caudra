@@ -96,6 +96,7 @@ test("side questions answer beside the conversation in every tab and never join 
   await side.fill(BTW_FOLLOWUP)
   await side.press("Enter")
   await expect(panel.getByText(BTW_FOLLOWUP_ANSWER, { exact: true })).toBeVisible()
+  await expect(exchanges.last()).toHaveAttribute("data-outcome", "answered")
   expect(sent.filter((frame) => frame.method === "_caudra/btw/ask").map(({ params }) => [params?.question, params?.newThread ?? false])).toEqual([
     [BTW_QUESTION, false], [BTW_QUESTION, true], [BTW_FOLLOWUP, false]
   ])

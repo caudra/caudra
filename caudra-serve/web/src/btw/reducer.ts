@@ -45,6 +45,8 @@ export const UNSEEN_QUESTION = "Asked before this tab joined"
 /** Who asked a question the session's own terminal asked. */
 export const TERMINAL_ASKER = "the terminal"
 export const BTW_STOPPED = "Stopped."
+/** Why a question typed while another is answered waits. */
+export const BTW_STILL_ANSWERING = "Still answering. Send this once it finishes."
 export const EMPTY_THREAD: BtwThread = { exchanges: [], fresh: false }
 
 export function btwRunning(thread: BtwThread): boolean {
