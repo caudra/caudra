@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
 use caudra_agent::mcp::McpHandle;
-use caudra_agent::session::control::{ControlError, SessionCommand};
+use caudra_agent::session::control::{ControlError, Leave, SessionCommand};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
@@ -28,8 +28,8 @@ use crate::adopting::{Created, NewSessionHandoff, SessionOwnership};
 use crate::asks::ClientProfile;
 use crate::auth::AuthOutcome;
 use crate::claims::{
-    Activity, ClaimedRoot, Claims, IdleClose, SESSION_CLOSED_METHOD, Vacated, WorktreeClaim,
-    asked_activity,
+    Activity, Agreement, ClaimedRoot, ClaimedRoots, Claims, IdleClose, Left, SESSION_CLOSED_METHOD,
+    Vacated, WorktreeClaim, asked_activity,
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
 use crate::errors::{LINE_TOO_LONG, invalid_request};
@@ -128,8 +128,11 @@ pub(crate) enum Incoming {
         sessions: Vec<SessionId>,
         reply: Sender<IdleClose>,
     },
-    /// The owners of a removal's sessions answered whether they left.
+    /// The owners of a removal's adopted sessions answered whether they
+    /// agree to leave.
     Vacated(Box<Vacated>),
+    /// The owners told to leave for a removal answered whether they left.
+    Left(Box<Left>),
     /// Closes `session` while it is idle and unclaimed since `opener` opened
     /// it, answering whether it does.
     CloseUnclaimed {
@@ -380,6 +383,7 @@ pub(crate) async fn serve_on(
 /// Dropping the host stops it as [`AcpHost::shutdown`] does, without waiting.
 pub struct AcpHost {
     events: Sender<Incoming>,
+    claimed: ClaimedRoots,
     /// `None` once it stopped.
     served: Option<Task<(Option<Stop>, Vec<FailedRuntime>)>>,
     /// Runs as a claim resolves its worktree's path.
@@ -476,6 +480,7 @@ impl AcpHost {
         server.ownership = ownership;
         Self {
             events,
+            claimed: server.claims.published(),
             served: Some(smol::spawn(server.serve(inbox))),
             #[cfg(any(test, feature = "test-support"))]
             resolving: None,
@@ -575,6 +580,7 @@ impl AcpHost {
     pub fn adopter(&self) -> Adopter {
         Adopter {
             events: self.events.downgrade(),
+            claimed: self.claimed.clone(),
         }
     }
 
@@ -937,6 +943,7 @@ impl Server {
                 reply,
             } => self.close_idle(claim, sessions, reply),
             Incoming::Vacated(vacated) => self.settle_vacated(*vacated),
+            Incoming::Left(left) => self.settle_left(*left),
             Incoming::CloseUnclaimed {
                 session,
                 opener,
@@ -1267,11 +1274,11 @@ impl Server {
     }
 
     /// Has each of `sessions` leave the worktree the removal holding `claim`
-    /// takes, so no prompt it has not taken yet runs there: none when one is
-    /// busy or still stopping, which the removal hears instead. Each owner
-    /// is told to leave it. One this host runs closes in this one step, each
-    /// connection attached to it hearing why; an adopted one closes once
-    /// its owner left, as [`Self::settle_vacated`] says. The removal hears
+    /// takes, so no prompt it has not taken yet runs there, or none of them
+    /// when one is busy or still stopping, which the removal hears instead.
+    /// The owner of each adopted one is asked first, as
+    /// [`Self::settle_vacated`] says. Those this host runs close in one
+    /// step, each connection attached to one hearing why. The removal hears
     /// back once each has closed, or one is still stopping, and not at all
     /// once its claim is gone.
     fn close_idle(&mut self, claim: u64, sessions: Vec<SessionId>, reply: Sender<IdleClose>) {
@@ -1279,7 +1286,62 @@ impl Server {
             return;
         };
         let root = claimed.root().to_path_buf();
-        let worktree = root.to_string_lossy().into_owned();
+        if let Some(busy) = self.busy_among(&sessions) {
+            let _ = reply.send(busy);
+            return;
+        }
+        let (answered, answering) = flume::unbounded();
+        for session in &sessions {
+            let Some(SessionSlot::Active(state)) = self.sessions.get(session) else {
+                continue;
+            };
+            if state.owner.spawned().is_some() {
+                continue;
+            }
+            let (order, leave) = Leave::pair();
+            let root = root.clone();
+            let agreeing =
+                state
+                    .owner
+                    .command(|reply| SessionCommand::Vacate { root, leave, reply });
+            let answered = answered.clone();
+            let session = session.clone();
+            state.owner.dispatch(async move {
+                let answer = agreeing.await;
+                let _ = answered.send(Agreement {
+                    session,
+                    order,
+                    answer,
+                });
+            });
+        }
+        drop(answered);
+        if answering.is_disconnected() {
+            let closing = self.close_spawned(&root, sessions, &events);
+            self.claims.wait(claim, closing, reply);
+            return;
+        }
+        let events = self.events.clone();
+        smol::spawn(async move {
+            let mut agreements = Vec::new();
+            while let Ok(agreement) = answering.recv_async().await {
+                agreements.push(agreement);
+            }
+            if let Some(events) = events.upgrade() {
+                let _ = events.send(Incoming::Vacated(Box::new(Vacated {
+                    claim,
+                    sessions,
+                    agreements,
+                    reply,
+                })));
+            }
+        })
+        .detach();
+    }
+
+    /// What a removal hears when any of `sessions` still runs: busy, or
+    /// closed but still stopping.
+    fn busy_among(&self, sessions: &[SessionId]) -> Option<IdleClose> {
         let held = |holding: fn(&SessionSlot) -> bool| -> Option<Vec<CaudraId>> {
             let mut held = sessions
                 .iter()
@@ -1289,62 +1351,113 @@ impl Server {
             Some(held.filter_map(|session| session.0.parse().ok()).collect())
         };
         let (working, stopping) = (held(SessionSlot::busy), held(SessionSlot::stopping));
-        if working.is_some() || stopping.is_some() {
-            let _ = reply.send(IdleClose::Busy {
-                working: working.unwrap_or_default(),
-                stopping: stopping.unwrap_or_default(),
-            });
-            return;
-        }
+        (working.is_some() || stopping.is_some()).then(|| IdleClose::Busy {
+            working: working.unwrap_or_default(),
+            stopping: stopping.unwrap_or_default(),
+        })
+    }
+
+    /// Closes each of `sessions` this host runs, told to leave `root`
+    /// first, and returns those of them still closing, an adopted one among
+    /// them until its owner withdraws it.
+    fn close_spawned(
+        &mut self,
+        root: &Path,
+        sessions: Vec<SessionId>,
+        events: &Sender<Incoming>,
+    ) -> HashSet<SessionId> {
+        let worktree = root.to_string_lossy();
         let mut closing = HashSet::new();
-        let (answered, answering) = flume::unbounded();
-        let mut asked = false;
         for session in sessions {
-            let Some(SessionSlot::Active(state)) = self.sessions.get(&session) else {
-                if self.sessions.contains_key(&session) {
-                    closing.insert(session);
+            if let Some(SessionSlot::Active(state)) = self.sessions.get(&session)
+                && state.owner.spawned().is_some()
+            {
+                // The owner this host runs takes the command at once and is
+                // told to go with it, so it takes no prompt until it stops.
+                let (order, leave) = Leave::pair();
+                let root = root.to_path_buf();
+                drop(
+                    state
+                        .owner
+                        .command(|reply| SessionCommand::Vacate { root, leave, reply }),
+                );
+                drop(order.go());
+                if let Some(SessionSlot::Active(state)) = self.sessions.remove(&session) {
+                    let notice = json!({"sessionId": session, "worktree": worktree});
+                    state.outbound.notify_ext(SESSION_CLOSED_METHOD, notice);
+                    self.close_quietly(session.clone(), *state, events.clone());
                 }
-                continue;
-            };
-            let root = root.clone();
-            let vacated = state
-                .owner
-                .command(|reply| SessionCommand::Vacate { root, reply });
-            if state.owner.spawned().is_none() {
-                let answered = answered.clone();
-                let leaving = session.clone();
-                state.owner.dispatch(async move {
-                    let _ = answered.send((leaving, vacated.await));
-                });
-                asked = true;
-                closing.insert(session);
-                continue;
-            }
-            // The owner this host runs took the command already, and stops
-            // after it whatever it answers.
-            drop(vacated);
-            if let Some(SessionSlot::Active(state)) = self.sessions.remove(&session) {
-                let notice = json!({"sessionId": session, "worktree": worktree});
-                state.outbound.notify_ext(SESSION_CLOSED_METHOD, notice);
-                self.close_quietly(session.clone(), *state, events.clone());
             }
             if self.sessions.contains_key(&session) {
                 closing.insert(session);
             }
         }
-        if !asked {
-            self.claims.wait(claim, closing, reply);
+        closing
+    }
+
+    /// Goes on with a removal once the owners of its adopted sessions have
+    /// answered. Should one say it is busy or leaving for another removal,
+    /// or one this host runs have become busy meanwhile, the removal hears
+    /// the session works there, nothing closes, and each owner that agreed
+    /// stays, its order dropped. Otherwise those this host runs close, and
+    /// each owner is told to go, as [`Self::settle_left`] goes on.
+    fn settle_vacated(&mut self, vacated: Vacated) {
+        let Vacated {
+            claim,
+            sessions,
+            agreements,
+            reply,
+        } = vacated;
+        let (Some(claimed), Some(events)) = (self.claims.get(claim), self.events.upgrade()) else {
+            return;
+        };
+        let root = claimed.root().to_path_buf();
+        let mut orders = Vec::new();
+        let mut working = Vec::new();
+        let mut refused = false;
+        for Agreement {
+            session,
+            order,
+            answer,
+        } in agreements
+        {
+            match answer {
+                Ok(()) => orders.push((session, order)),
+                Err(ControlError::Closed) => {}
+                Err(ControlError::Busy { session_id }) => {
+                    refused = true;
+                    working.push(session_id);
+                }
+                Err(_) => {
+                    refused = true;
+                    working.extend(session.0.parse::<CaudraId>().ok());
+                }
+            }
+        }
+        if refused {
+            let _ = reply.send(IdleClose::Busy {
+                working,
+                stopping: Vec::new(),
+            });
             return;
         }
-        drop(answered);
+        if let Some(busy) = self.busy_among(&sessions) {
+            let _ = reply.send(busy);
+            return;
+        }
+        let closing = self.close_spawned(&root, sessions, &events);
+        let going: Vec<_> = orders
+            .into_iter()
+            .map(|(session, order)| (session, order.go()))
+            .collect();
         let events = self.events.clone();
         smol::spawn(async move {
             let mut answers = Vec::new();
-            while let Ok(answer) = answering.recv_async().await {
-                answers.push(answer);
+            for (session, gone) in going {
+                answers.push((session, gone.await));
             }
             if let Some(events) = events.upgrade() {
-                let _ = events.send(Incoming::Vacated(Box::new(Vacated {
+                let _ = events.send(Incoming::Left(Box::new(Left {
                     claim,
                     closing,
                     answers,
@@ -1355,28 +1468,29 @@ impl Server {
         .detach();
     }
 
-    /// The removal holding `claim` hears that a session is busy when its
-    /// owner said so, and otherwise waits for the sessions still closing,
-    /// an adopted one closing once its owner withdrew it.
-    fn settle_vacated(&mut self, vacated: Vacated) {
-        let Vacated {
+    /// The removal holding `claim` hears that a session works there when
+    /// its owner, told to go, could not, and otherwise waits for the
+    /// sessions still closing.
+    fn settle_left(&mut self, left: Left) {
+        let Left {
             claim,
             mut closing,
             answers,
             reply,
-        } = vacated;
+        } = left;
         if self.claims.get(claim).is_none() {
             return;
         }
-        let working: Vec<CaudraId> = answers
+        let failed: Vec<SessionId> = answers
             .into_iter()
-            .filter_map(|(session, answer)| match answer {
-                Ok(()) | Err(ControlError::Closed) => None,
-                Err(ControlError::Busy { session_id }) => Some(session_id),
-                Err(_) => session.0.parse().ok(),
-            })
+            .filter(|(_, answer)| !matches!(answer, Ok(()) | Err(ControlError::Closed)))
+            .map(|(session, _)| session)
             .collect();
-        if !working.is_empty() {
+        if !failed.is_empty() {
+            let working = failed
+                .iter()
+                .filter_map(|session| session.0.parse().ok())
+                .collect();
             let _ = reply.send(IdleClose::Busy {
                 working,
                 stopping: Vec::new(),
@@ -1519,7 +1633,7 @@ mod tests {
     use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
     use caudra_agent::session::control::{
         ControlCapabilities, ControlError, ControlReply, SessionCommand, SessionControl,
-        SessionController, SessionRequest,
+        SessionController, SessionRequest, Verdict,
     };
     use caudra_agent::session::{
         SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
@@ -1538,10 +1652,13 @@ mod tests {
         AcpHost, CUT_OFF, Discovery, Hosting, Inbound, Incoming, SessionSlot, shutdown_result,
     };
     use crate::activity::ActivityChange;
+    use crate::adopting::{NewSessionError, NewSessionHandoff, SessionOwnership};
     use crate::catalog::{MODELS_CHANGED, MODELS_LIST};
     use crate::claims::{Activity, ClaimedRoot, IdleClose, SESSION_CLOSED_METHOD, WorktreeClaim};
     use crate::commands::COMPACT_COMMAND;
-    use crate::errors::{DATA_DETAILS, SHUTTING_DOWN, START_FAILED, STILL_STOPPING, internal};
+    use crate::errors::{
+        BEING_REMOVED, DATA_DETAILS, SHUTTING_DOWN, START_FAILED, STILL_STOPPING, internal,
+    };
     use crate::lifecycle::{
         CloseOf, CloseOutcome, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, StartStep,
         Started, close_session,
@@ -1577,6 +1694,11 @@ mod tests {
     const SESSION_PROMPT: &str = "session/prompt";
     const NOT_CLOSING: &str = "an idle session must be closing once the loop took the request";
     const VACATE_EXPECTED: &str = "a removal must ask an adopted session's owner to leave";
+    const GO_EXPECTED: &str = "an owner that agreed must be told to go once every owner agreed";
+    const STAY_EXPECTED: &str = "an owner that agreed must be told to stay once another refused";
+    const SPAWNED_CLOSED: &str =
+        "a session this host runs must stay open while a removal is refused";
+    const OPENED_WHILE_REMOVED: &str = "no tab may open in a worktree being removed";
     const CLOSED_BESIDE_BUSY: &str = "a busy session must keep the idle ones beside it open";
     const FAILED_HOLDS_LEASE: &str =
         "a runtime that would not stop must not keep the session lease";
@@ -1935,7 +2057,7 @@ mod tests {
         let id: CaudraId = sid.0.parse().unwrap();
 
         let (_claim, answer) = close_for_removal(&mut test, &[&sid]);
-        let SessionRequest::Command(SessionCommand::Vacate { root, reply }) =
+        let SessionRequest::Command(SessionCommand::Vacate { root, reply, .. }) =
             control_request(&requests)
         else {
             panic!("{VACATE_EXPECTED}");
@@ -1958,8 +2080,9 @@ mod tests {
         );
     }
 
-    /// An adopted session's owner leaving the worktree answers before it
-    /// withdrew the session, which the removal waits for.
+    /// An adopted session's owner that agreed to leave is told to go once
+    /// every owner agreed, and the removal waits for it to withdraw the
+    /// session and answer.
     #[test]
     fn an_adopted_session_closes_for_a_removal_once_its_owner_withdrew_it() {
         let mut test = TestServer::with_session();
@@ -1968,14 +2091,16 @@ mod tests {
 
         let (_claim, answer) = close_for_removal(&mut test, &[&sid]);
         let mut answer = Box::pin(answer);
-        let SessionRequest::Command(SessionCommand::Vacate { reply, .. }) =
+        let SessionRequest::Command(SessionCommand::Vacate { leave, reply, .. }) =
             control_request(&requests)
         else {
             panic!("{VACATE_EXPECTED}");
         };
         reply.send(Ok(()));
         test.settle_next();
-        let before_withdrawn = future::block_on(future::poll_once(&mut answer));
+        let Verdict::Go(gone) = leave.verdict() else {
+            panic!("{GO_EXPECTED}");
+        };
         let outbound = test.session().outbound.clone();
         assert!(
             test.server
@@ -1985,13 +2110,133 @@ mod tests {
                 })
                 .is_continue()
         );
+        let before_gone = future::block_on(future::poll_once(&mut answer));
+        gone.send(Ok(()));
+        test.settle_next();
 
-        assert_eq!(before_withdrawn, None);
+        assert_eq!(before_gone, None);
         assert!(!test.server.sessions.contains_key(&sid));
         assert_eq!(
             future::block_on(future::poll_once(&mut answer)),
             Some(IdleClose::Closed)
         );
+    }
+
+    /// A removal asks the owner of each adopted session first, so one that
+    /// is busy refuses it before a session this host runs in the same
+    /// worktree closes, and that session stays open.
+    #[test]
+    fn a_busy_adopted_session_keeps_a_spawned_one_open() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        let adopted = test.sid.clone();
+        let id: CaudraId = adopted.0.parse().unwrap();
+        let spawned = test.add_session();
+
+        let (_claim, answer) = close_for_removal(&mut test, &[&adopted, &spawned]);
+        let open_while_asking = matches!(
+            test.server.sessions.get(&spawned),
+            Some(SessionSlot::Active(_))
+        );
+        let SessionRequest::Command(SessionCommand::Vacate { reply, .. }) =
+            control_request(&requests)
+        else {
+            panic!("{VACATE_EXPECTED}");
+        };
+        reply.send(Err(ControlError::Busy { session_id: id }));
+        test.settle_next();
+
+        assert!(open_while_asking, "{SPAWNED_CLOSED}");
+        assert!(
+            matches!(
+                test.server.sessions.get(&spawned),
+                Some(SessionSlot::Active(_))
+            ),
+            "{SPAWNED_CLOSED}"
+        );
+        assert_eq!(
+            future::block_on(answer),
+            IdleClose::Busy {
+                working: vec![id],
+                stopping: Vec::new(),
+            }
+        );
+    }
+
+    /// An owner that agreed to leave is told to stay once another owner
+    /// refuses the removal, so neither session closes.
+    #[test]
+    fn an_owner_that_agreed_stays_when_another_refuses() {
+        let mut test = TestServer::with_session();
+        let agreeing_requests = test.adopt_session_control();
+        let agreeing = test.sid.clone();
+        let refusing = test.add_session();
+        test.sid = refusing.clone();
+        let refusing_requests = test.adopt_session_control();
+        let refusing_id: CaudraId = refusing.0.parse().unwrap();
+
+        let (_claim, answer) = close_for_removal(&mut test, &[&agreeing, &refusing]);
+        let SessionRequest::Command(SessionCommand::Vacate { leave, reply, .. }) =
+            control_request(&agreeing_requests)
+        else {
+            panic!("{VACATE_EXPECTED}");
+        };
+        reply.send(Ok(()));
+        let SessionRequest::Command(SessionCommand::Vacate { reply, .. }) =
+            control_request(&refusing_requests)
+        else {
+            panic!("{VACATE_EXPECTED}");
+        };
+        reply.send(Err(ControlError::BeingRemoved));
+        test.settle_next();
+
+        assert!(matches!(leave.verdict(), Verdict::Stay), "{STAY_EXPECTED}");
+        assert!(test.server.sessions.contains_key(&agreeing));
+        assert!(test.server.sessions.contains_key(&refusing));
+        assert_eq!(
+            future::block_on(answer),
+            IdleClose::Busy {
+                working: vec![refusing_id],
+                stopping: Vec::new(),
+            }
+        );
+    }
+
+    /// A hub asking an adopting host for a new session inside a worktree a
+    /// removal holds is refused as being removed, and its owner never
+    /// opens a tab there.
+    #[test]
+    fn a_new_tab_where_a_removal_holds_never_reaches_the_owner() {
+        let mut test = TestServer::initialized();
+        let (opened, opening) = flume::bounded(1);
+        test.server.ownership = SessionOwnership::Adopted(Some(NewSessionHandoff {
+            model: Arc::new(|| Box::pin(async { Ok(Model::from_spec(OFFLINE_SPEC).unwrap()) })),
+            open: Arc::new(move |request, _adoption| {
+                let _ = opened.send(request.session);
+                Box::pin(async { Err(NewSessionError::Failed(OPENED_WHILE_REMOVED.into())) })
+            }),
+        }));
+        let events = test.server.events.clone();
+        let _claim = test
+            .server
+            .claims
+            .insert(ClaimedRoot::new(Path::new(project_dir())), events);
+
+        test.server
+            .handle_message(json!({"id": PROMPT_ID, "method": "session/new", "params": {
+                "cwd": project_dir(), "mcpServers": [],
+            }}));
+        let response = loop {
+            let message = test.awaited_message();
+            if message["id"] == PROMPT_ID {
+                break message;
+            }
+        };
+
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.ends_with(BEING_REMOVED), "{response}");
+        assert!(opening.is_empty(), "{OPENED_WHILE_REMOVED}");
+        assert!(test.server.sessions.is_empty());
     }
 
     /// A session opened for a take-over closes once its opener left only

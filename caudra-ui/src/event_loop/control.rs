@@ -566,7 +566,7 @@ impl SessionRuntime {
                 self.handles.send_mcp(command);
                 reply.send(Ok(()));
             }
-            SessionCommand::Vacate { root, reply } => self.vacate(root, reply, ctx),
+            SessionCommand::Vacate { root, leave, reply } => self.vacate(root, leave, reply, ctx),
         }
     }
 
@@ -1212,7 +1212,7 @@ mod tests {
     use caudra_agent::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlError, ControlReply, Controller,
-        GoalAdmission, GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueItem,
+        GoalAdmission, GoalRequest, Leave, LiveCommand, QueueAdmission, QueueControl, QueueItem,
         QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
         QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, SessionCommand,
         SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState, TaskOperation,
@@ -1337,9 +1337,12 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    fn vacate(reply: ControlReply<()>) -> SessionCommand {
-        SessionCommand::Vacate {
+    /// A removal asking the session to leave, which `leave` then tells to
+    /// go or stay.
+    fn vacate(leave: Leave) -> impl FnOnce(ControlReply<()>) -> SessionCommand {
+        move |reply| SessionCommand::Vacate {
             root: PathBuf::from(VACATED_ROOT),
+            leave,
             reply,
         }
     }
@@ -1350,8 +1353,9 @@ mod tests {
     fn a_removal_while_the_session_works_is_busy_and_fences_nothing() {
         let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.status = Status::Streaming;
+        let (_order, leave) = Leave::pair();
 
-        let refused = runtime.control(vacate, &ctx);
+        let refused = runtime.control(vacate(leave), &ctx);
 
         let id = runtime.id();
         assert!(
@@ -1364,17 +1368,22 @@ mod tests {
     }
 
     /// A session leaving for a removal refuses a prompt typed here, a
-    /// controller's work, and a second removal, and answers the first only
-    /// once its tab closed.
+    /// controller's work, a `/new`, and a second removal, and answers the
+    /// first only once the loop finds its save stored.
     #[test]
     fn a_session_leaving_for_a_removal_refuses_prompts_and_a_second_removal() {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (reply, first) = ControlReply::channel();
-        runtime.handles.request(vacate(reply).into()).unwrap();
+        let (_order, leave) = Leave::pair();
+        runtime
+            .handles
+            .request(vacate(leave)(reply).into())
+            .unwrap();
         runtime.drain_pending_control(&ctx).unwrap();
         let run_id = runtime.app.run_id;
+        let (_second_order, second_leave) = Leave::pair();
 
-        let second = runtime.control(vacate, &ctx);
+        let second = runtime.control(vacate(second_leave), &ctx);
         let compact = runtime.control(|reply| SessionCommand::Compact { reply }, &ctx);
         runtime.app.input_box.set_input(LOCAL_PROMPT.into());
         let actions = runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx);
@@ -1391,6 +1400,10 @@ mod tests {
         assert_eq!(runtime.app.run_id, run_id);
         assert_eq!(runtime.app.status, Status::Idle);
         assert_eq!(runtime.app.check_run_admission(), Err(BEING_REMOVED.into()));
+        assert_eq!(
+            runtime.app.prepare_session_reset().err(),
+            Some(BEING_REMOVED.into())
+        );
         assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
         runtime.handles.cancel();
     }

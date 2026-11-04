@@ -5,13 +5,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::SessionId;
-use caudra_agent::session::control::ControlError;
+use caudra_agent::session::control::{ControlError, LeaveOrder};
 use caudra_storage::id::CaudraId;
 use caudra_storage::paths::incremental_canonicalize;
 use flume::{Sender, WeakSender};
 
+use crate::locked;
 use crate::server::Incoming;
 
 /// Tells each connection attached to a session that a worktree removal
@@ -67,17 +69,50 @@ pub enum Activity {
 #[derive(Default)]
 pub(crate) struct Claims {
     held: HashMap<u64, ClaimedRoot>,
+    published: ClaimedRoots,
     next_id: u64,
     waiting: Vec<Waiter>,
 }
 
-/// What the owners of a removal's adopted sessions answered when asked to
-/// leave its worktree, with the sessions closing for it.
+/// What the owner of an adopted session answered a removal asking it to
+/// leave the worktree, with the order that tells it to go or, dropped, to
+/// stay.
+pub(crate) struct Agreement {
+    pub(crate) session: SessionId,
+    pub(crate) order: LeaveOrder,
+    pub(crate) answer: Result<(), ControlError>,
+}
+
+/// What the owners of a removal's adopted sessions answered, with every
+/// session the removal asked about.
 pub(crate) struct Vacated {
+    pub(crate) claim: u64,
+    pub(crate) sessions: Vec<SessionId>,
+    pub(crate) agreements: Vec<Agreement>,
+    pub(crate) reply: Sender<IdleClose>,
+}
+
+/// What the owners told to go answered once gone, with the sessions still
+/// closing for the removal.
+pub(crate) struct Left {
     pub(crate) claim: u64,
     pub(crate) closing: HashSet<SessionId>,
     pub(crate) answers: Vec<(SessionId, Result<(), ControlError>)>,
     pub(crate) reply: Sender<IdleClose>,
+}
+
+/// The worktrees claimed, for an owner outside the host's loop to check a
+/// directory it would start a session in against.
+#[derive(Clone, Default)]
+pub(crate) struct ClaimedRoots(Arc<Mutex<Vec<ClaimedRoot>>>);
+
+impl ClaimedRoots {
+    /// Whether `cwd`, with each symlink in it resolved, is inside a claimed
+    /// worktree.
+    pub(crate) fn hold(&self, cwd: &Path) -> bool {
+        let roots = locked(&self.0).clone();
+        resolved_holder(&roots, cwd).is_some()
+    }
 }
 
 /// A removal, by the ID of its claim, waiting on the sessions still closing.
@@ -180,6 +215,7 @@ impl Claims {
         let id = self.next_id;
         self.next_id += 1;
         self.held.insert(id, root);
+        self.publish();
         WorktreeClaim { id, events }
     }
 
@@ -187,7 +223,17 @@ impl Claims {
     /// longer listens. The sessions it waited on close all the same.
     pub(crate) fn remove(&mut self, id: u64) {
         self.held.remove(&id);
+        self.publish();
         self.waiting.retain(|waiter| waiter.claim != id);
+    }
+
+    fn publish(&self) {
+        *locked(&self.published.0) = self.held.values().cloned().collect();
+    }
+
+    /// The worktrees claimed from now on, as they change.
+    pub(crate) fn published(&self) -> ClaimedRoots {
+        self.published.clone()
     }
 
     #[cfg(test)]

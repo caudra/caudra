@@ -14,7 +14,7 @@ use caudra_agent::peers::{
     ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, bound_label,
     handle_address, literal,
 };
-use caudra_agent::session::control::{ControlError, ControlReply};
+use caudra_agent::session::control::{ControlError, ControlReply, Leave, Verdict};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_automation::event::StartedBy;
@@ -28,6 +28,7 @@ use tracing::{debug, warn};
 
 use super::{
     EventLoop, SessionRuntime, SessionStatus, SpawnCtx, cwd_change_blocker, let_go_off_loop,
+    remove_tab,
 };
 use crate::AppSession;
 use crate::app::background_delivery::DeliveryFailure;
@@ -95,11 +96,10 @@ const RELEASE_RESET_TIMED_OUT: &str =
     "A new session to take this tab's place could not be reserved in time";
 const RELEASE_RESET_GONE: &str = "Reserving a new session to take this tab's place stopped";
 const RELEASE_UNREPLACED: &str = "No new session was reserved to take this tab's place";
-const VACATED: &str = "Closed for the removal of its worktree:";
+const VACATED: &str = "Closed so its worktree could be removed:";
 const VACATE_SAVE_TIMED_OUT: &str =
-    "The session was not saved in time to leave the worktree being removed";
-const VACATE_ONLY_TAB: &str =
-    "The worktree stays: its session is this terminal's only tab, which cannot close";
+    "The session did not save in time, so its worktree is not removed";
+const VACATE_ONLY_TAB: &str = "The worktree is not removed, because closing this tab would leave the terminal with no open tab";
 /// The longest a session letting go of its only tab waits for the fresh
 /// session that takes its place.
 const RELEASE_RESET_LIMIT: Duration = Duration::from_secs(2);
@@ -1386,12 +1386,31 @@ pub(super) struct Replacement {
     lease: SessionLease,
 }
 
-/// A session leaving `root` for its removal, its tab closing once the save
-/// it left with is stored.
+/// A session leaving `root` for its removal, with the save it last started.
 pub(super) struct Vacating {
     root: PathBuf,
     saving: ReleaseSave,
-    reply: ControlReply<()>,
+    stage: VacateStage,
+}
+
+/// How far a session leaving for a removal has got.
+enum VacateStage {
+    /// Saving, to answer `reply` once stored, then wait on `leave`.
+    Agreeing {
+        reply: ControlReply<()>,
+        leave: Leave,
+    },
+    /// Agreed with its save stored, waiting on the removal's word.
+    Agreed(Leave),
+    /// Told to go: its tab closes once anything changed since is stored,
+    /// answering `gone` once its lease is free.
+    Going(ControlReply<()>),
+}
+
+/// A session whose tab may close now for the removal of `root`.
+struct Departing {
+    root: PathBuf,
+    gone: ControlReply<()>,
 }
 
 /// Where a take-over stands after one more step.
@@ -1681,11 +1700,18 @@ impl SessionRuntime {
         let_go_off_loop(lease);
     }
 
-    /// Leaves `root` for its removal: refused while the session is busy by
-    /// the rules a directory change follows, or leaves already. Otherwise
-    /// no run starts here from now on, and what the session holds is saved,
-    /// its tab closing once [`Self::settled_vacate`] finds it stored.
-    pub(super) fn vacate(&mut self, root: PathBuf, reply: ControlReply<()>, ctx: &SpawnCtx) {
+    /// Agrees to leave `root` for its removal: refused while the session is
+    /// busy by the rules a directory change follows, or leaves already.
+    /// Otherwise no run starts here from now on, and what the session holds
+    /// is saved, the removal hearing once [`Self::settled_vacate`] finds it
+    /// stored, then told by `leave` whether the tab closes.
+    pub(super) fn vacate(
+        &mut self,
+        root: PathBuf,
+        leave: Leave,
+        reply: ControlReply<()>,
+        ctx: &SpawnCtx,
+    ) {
         if self.vacating.is_some() {
             return reply.send(Err(ControlError::BeingRemoved));
         }
@@ -1700,44 +1726,120 @@ impl SessionRuntime {
         self.vacating = Some(Vacating {
             root,
             saving,
-            reply,
+            stage: VacateStage::Agreeing { reply, leave },
         });
     }
 
-    /// The leaving this session may finish now: its save stored, and
-    /// nothing changed since. It saves again when something did, and stays
-    /// when the save failed or it is the `only_tab`, answering why.
-    fn settled_vacate(&mut self, only_tab: bool, ctx: &SpawnCtx) -> Option<Vacating> {
-        let vacating = self.vacating.take()?;
-        let stored = match vacating.saving.done.try_recv() {
-            Err(TryRecvError::Empty) if Instant::now() < vacating.saving.until => {
-                self.vacating = Some(vacating);
+    /// Moves the leaving of this session one step: its save stored, it
+    /// agrees, then heeds the removal's word, and once told to go, departs.
+    /// Whenever its save is stored but the session changed since, it saves
+    /// again first. It stays when a save failed or, being `alone`, no other
+    /// tab would stay open, answering why.
+    fn settled_vacate(&mut self, alone: bool, ctx: &SpawnCtx) -> Option<Departing> {
+        let Vacating {
+            root,
+            saving,
+            stage,
+        } = self.vacating.take()?;
+        let stage = match stage {
+            VacateStage::Agreed(leave) => match leave.verdict() {
+                Verdict::Undecided => {
+                    self.vacating = Some(Vacating {
+                        root,
+                        saving,
+                        stage: VacateStage::Agreed(leave),
+                    });
+                    return None;
+                }
+                Verdict::Stay => {
+                    self.stay(ctx);
+                    return None;
+                }
+                Verdict::Go(gone) => {
+                    return self.depart_once_saved(
+                        root,
+                        saving,
+                        VacateStage::Going(gone),
+                        alone,
+                        ctx,
+                    );
+                }
+            },
+            stage => stage,
+        };
+        let stored = match saving.done.try_recv() {
+            Err(TryRecvError::Empty) if Instant::now() < saving.until => {
+                self.vacating = Some(Vacating {
+                    root,
+                    saving,
+                    stage,
+                });
                 return None;
             }
             Err(TryRecvError::Empty) => Err(VACATE_SAVE_TIMED_OUT.to_owned()),
             Err(TryRecvError::Disconnected) => Err(RELEASE_WRITER_GONE.to_owned()),
             Ok(stored) => stored.map_err(|error| error.to_string()),
         };
-        let refusal = match stored {
-            Err(error) => error,
-            Ok(()) if only_tab => VACATE_ONLY_TAB.to_owned(),
-            Ok(()) => {
-                self.app.checkpoint_now();
-                if Arc::ptr_eq(&vacating.saving.saved, &self.app.state.session) {
-                    return Some(vacating);
-                }
-                self.vacating = Some(Vacating {
-                    saving: self.save_for_release(&ctx.storage_writer),
-                    ..vacating
-                });
-                return None;
+        match stored {
+            Ok(()) => self.depart_once_saved(root, saving, stage, alone, ctx),
+            Err(error) => {
+                self.refuse_vacate(stage, error, ctx);
+                None
             }
+        }
+    }
+
+    /// With `saving` stored: saves again should the session have changed
+    /// since, else agrees, or departs once told to go.
+    fn depart_once_saved(
+        &mut self,
+        root: PathBuf,
+        saving: ReleaseSave,
+        stage: VacateStage,
+        alone: bool,
+        ctx: &SpawnCtx,
+    ) -> Option<Departing> {
+        if alone {
+            self.refuse_vacate(stage, VACATE_ONLY_TAB.to_owned(), ctx);
+            return None;
+        }
+        self.app.checkpoint_now();
+        let (saving, stage) = if Arc::ptr_eq(&saving.saved, &self.app.state.session) {
+            match stage {
+                VacateStage::Going(gone) => return Some(Departing { root, gone }),
+                VacateStage::Agreeing { reply, leave } => {
+                    reply.send(Ok(()));
+                    (saving, VacateStage::Agreed(leave))
+                }
+                agreed @ VacateStage::Agreed(_) => (saving, agreed),
+            }
+        } else {
+            (self.save_for_release(&ctx.storage_writer), stage)
         };
+        self.vacating = Some(Vacating {
+            root,
+            saving,
+            stage,
+        });
+        None
+    }
+
+    /// Stays after all, `refusal` saying why to the removal and here.
+    fn refuse_vacate(&mut self, stage: VacateStage, refusal: String, ctx: &SpawnCtx) {
+        self.stay(ctx);
+        self.app.flash(refusal.clone());
+        let refused = Err(ControlError::Failed(refusal));
+        match stage {
+            VacateStage::Agreeing { reply, .. } | VacateStage::Going(reply) => reply.send(refused),
+            VacateStage::Agreed(_) => {}
+        }
+    }
+
+    /// Takes prompts again, the removal it agreed to leave for not going
+    /// ahead.
+    fn stay(&mut self, ctx: &SpawnCtx) {
         self.app.being_removed = false;
         self.install_peer(ctx);
-        self.app.flash(refusal.clone());
-        vacating.reply.send(Err(ControlError::Failed(refusal)));
-        None
     }
 }
 
@@ -1823,42 +1925,51 @@ impl EventLoop<'_> {
         Ok(())
     }
 
-    /// Closes each tab whose session left the worktree being removed, as
-    /// [`SessionRuntime::settled_vacate`] says, answering the removal once
-    /// the session's lease is free.
+    /// Moves each session leaving a worktree being removed one step, as
+    /// [`vacate_tabs`] says.
     pub(super) fn advance_vacates(&mut self) -> Dirty {
-        let mut dirty = Dirty::NO;
-        for index in (0..self.sessions.len()).rev() {
-            if self.sessions[index].vacating.is_none() {
-                continue;
-            }
-            let only_tab = self.sessions.len() == 1;
-            let settled = self.sessions[index].settled_vacate(only_tab, &self.ctx);
-            dirty |= Dirty::from(self.sessions[index].vacating.is_none());
-            let Some(Vacating { root, reply, .. }) = settled else {
-                continue;
-            };
-            let label = self.sessions[index].release_label();
-            if let Departure::Focused { next } = departure(index, self.focused, self.sessions.len())
-            {
-                self.focused = next;
-            }
-            self.sessions[index].vacate_link(&root);
-            let runtime = self.remove_runtime(index);
-            let released = runtime.lease.released();
-            runtime.retire();
-            self.focused_app().main_chat().push(DisplayMessage::new(
-                DisplayRole::Notice,
-                format!("{VACATED} “{label}”"),
-            ));
-            smol::spawn(async move {
-                let _ = released.recv_async().await;
-                reply.send(Ok(()));
-            })
-            .detach();
-        }
-        dirty
+        vacate_tabs(&mut self.sessions, &mut self.focused, &self.ctx)
     }
+}
+
+/// Moves each of `sessions` leaving a worktree being removed one step, as
+/// [`SessionRuntime::settled_vacate`] says, judging a tab `alone` when no
+/// other tab stays, and closes the tabs told to go, answering the removal
+/// once each session's lease is free.
+fn vacate_tabs(sessions: &mut Vec<SessionRuntime>, focused: &mut usize, ctx: &SpawnCtx) -> Dirty {
+    let mut dirty = Dirty::NO;
+    for index in (0..sessions.len()).rev() {
+        if sessions[index].vacating.is_none() {
+            continue;
+        }
+        let alone = !sessions
+            .iter()
+            .enumerate()
+            .any(|(other, runtime)| other != index && runtime.vacating.is_none());
+        let departing = sessions[index].settled_vacate(alone, ctx);
+        dirty |= Dirty::from(sessions[index].vacating.is_none());
+        let Some(Departing { root, gone }) = departing else {
+            continue;
+        };
+        let label = sessions[index].release_label();
+        if let Departure::Focused { next } = departure(index, *focused, sessions.len()) {
+            *focused = next;
+        }
+        sessions[index].vacate_link(&root);
+        let runtime = remove_tab(sessions, focused, index);
+        let released = runtime.lease.released();
+        runtime.retire();
+        sessions[*focused].app.main_chat().push(DisplayMessage::new(
+            DisplayRole::Notice,
+            format!("{VACATED} “{label}”"),
+        ));
+        smol::spawn(async move {
+            let _ = released.recv_async().await;
+            gone.send(Ok(()));
+        })
+        .detach();
+    }
+    dirty
 }
 
 /// Tells the process taking a session over that it may, with the write
@@ -2883,6 +2994,116 @@ mod tests {
             assert!(ended_within < LET_GO_PROMPTLY, "{BLOCKED_ON_LET_GO}");
             assert!(freed(&storage, replacement), "{LEASE_KEPT}");
             runtime.handles.cancel();
+        }
+    }
+
+    mod vacate {
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        use caudra_agent::session::control::{ControlError, ControlReply, Leave, LeaveOrder};
+        use caudra_storage::sessions::SessionLease;
+        use flume::Receiver;
+
+        use super::super::super::tests::idle_runtime_with_context;
+        use super::super::super::{SessionRuntime, SpawnCtx};
+        use super::super::{VACATE_ONLY_TAB, VACATED, vacate_tabs};
+
+        const ROOT: &str = "/projects/removed";
+        const WAIT: Duration = Duration::from_secs(5);
+        const NOT_STORED: &str = "the save of a session leaving its worktree never landed";
+        const NOT_AGREED: &str = "a stored session leaving its worktree must agree";
+        const NOT_CLOSED: &str = "a tab told to go must close";
+        const NOT_FREED: &str = "a closed tab's lease must be free once the removal hears it left";
+
+        type Agreed = Receiver<Result<(), ControlError>>;
+
+        /// The tabs `ctx` runs, the first asked to leave `ROOT` for a removal
+        /// with the second focused, once the first's save has landed.
+        fn leaving(tabs: usize) -> (Vec<SessionRuntime>, SpawnCtx, LeaveOrder, Agreed) {
+            let (first, ctx) = idle_runtime_with_context();
+            let mut sessions = vec![first];
+            while sessions.len() < tabs {
+                let session = &sessions[0].app.state.session;
+                sessions.push(ctx.spawn_fresh_runtime(session, None).unwrap());
+            }
+            let (order, leave) = Leave::pair();
+            let (reply, agreed) = ControlReply::channel();
+            sessions[0].vacate(PathBuf::from(ROOT), leave, reply, &ctx);
+            let stored = ctx.storage_writer.flushed().recv_timeout(WAIT);
+            assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
+            (sessions, ctx, order, agreed)
+        }
+
+        fn stop(sessions: Vec<SessionRuntime>) {
+            for runtime in sessions {
+                runtime.handles.cancel();
+            }
+        }
+
+        /// A tab that agreed to leave closes once told to go, the tab in
+        /// front saying so, and the removal hears it left once its lease is
+        /// free.
+        #[test]
+        fn a_tab_told_to_go_closes_and_frees_its_lease() {
+            let (mut sessions, ctx, order, agreed) = leaving(2);
+            let id = sessions[0].id();
+            let mut focused = 1;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let agreed = agreed.try_recv();
+            let gone = order.go();
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let gone = smol::block_on(gone);
+
+            assert!(matches!(agreed, Ok(Ok(()))), "{NOT_AGREED}");
+            assert!(gone.is_ok(), "{gone:?}");
+            assert_eq!(sessions.len(), 1, "{NOT_CLOSED}");
+            assert_eq!(focused, 0);
+            assert_ne!(sessions[0].id(), id);
+            let notice = sessions[0].app.main_chat().last_message_text().to_owned();
+            assert!(notice.starts_with(VACATED), "{notice}");
+            assert!(
+                SessionLease::acquire(&ctx.storage, id).is_ok(),
+                "{NOT_FREED}"
+            );
+            stop(sessions);
+        }
+
+        /// A tab that agreed to leave stays, taking prompts again, once the
+        /// removal drops its order untold.
+        #[test]
+        fn a_tab_whose_removal_went_no_further_stays_and_takes_prompts() {
+            let (mut sessions, ctx, order, agreed) = leaving(2);
+            let mut focused = 1;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            drop(order);
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+
+            assert!(matches!(agreed.try_recv(), Ok(Ok(()))), "{NOT_AGREED}");
+            assert_eq!(sessions.len(), 2);
+            assert!(sessions[0].vacating.is_none());
+            assert_eq!(sessions[0].app.check_run_admission(), Ok(()));
+            stop(sessions);
+        }
+
+        /// The only tab refuses to leave, since the terminal would be left in
+        /// a directory about to be deleted, and takes prompts again.
+        #[test]
+        fn the_only_tab_refuses_to_leave() {
+            let (mut sessions, ctx, _order, agreed) = leaving(1);
+            let mut focused = 0;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+
+            assert!(
+                matches!(agreed.try_recv(), Ok(Err(ControlError::Failed(refusal))) if refusal == VACATE_ONLY_TAB)
+            );
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions[0].vacating.is_none());
+            assert_eq!(sessions[0].app.check_run_admission(), Ok(()));
+            stop(sessions);
         }
     }
 }

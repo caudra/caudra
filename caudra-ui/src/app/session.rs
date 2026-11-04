@@ -30,7 +30,9 @@ use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
 use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
-use caudra_agent::session::control::{RestoreOutcome, RestoreRefusal, TransitionReceipt};
+use caudra_agent::session::control::{
+    BEING_REMOVED, RestoreOutcome, RestoreRefusal, TransitionReceipt,
+};
 use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{before_prompt, history_output_ids, last_prompt};
 use caudra_agent::worktree::ClosePlan;
@@ -1182,6 +1184,9 @@ impl App {
     /// The fresh session a reset puts in place, refused while a change that
     /// a reset would cut short is under way.
     fn replacement_session(&self) -> Result<AppSession, String> {
+        if self.being_removed {
+            return Err(BEING_REMOVED.into());
+        }
         if self.permission_mutation_pending() {
             return Err(PERMISSION_WORKER_BUSY.into());
         }

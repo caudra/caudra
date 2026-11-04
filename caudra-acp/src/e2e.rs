@@ -1143,6 +1143,7 @@ mod tests {
     const PROJECT: &str = "project";
     const OTHER_PROJECT: &str = "other";
     const LINKED_PROJECT: &str = "linked";
+    const NESTED_DIR: &str = "src/nested";
     const RAN_AFTER_CLOSE: &str = "a prompt the host got after the close must never run";
     const LEASE_KEPT: &str = "a session closed for a removal must let go of its lease";
     const CLAIMED_WHILE_STOPPING: &str = "a stopping host must refuse a new claim";
@@ -4257,6 +4258,30 @@ mod tests {
             let message = refused["error"]["message"].as_str().unwrap_or_default();
             assert!(message.ends_with(BEING_REMOVED), "{refused}");
             assert!(started["result"]["sessionId"].is_string(), "{started}");
+            host.shutdown();
+        });
+    }
+
+    /// An owner outside the host's loop, such as the TUI opening a tab,
+    /// finds a claimed worktree being removed, anywhere inside it, until
+    /// the claim is dropped.
+    #[test]
+    fn an_adopter_finds_a_claimed_worktree_being_removed_until_the_claim_goes() {
+        isolated(|| {
+            let host = Host::start();
+            let client = host.connect();
+            let (cwd, _script) = client.project(PROJECT);
+            let inside = cwd.join(NESTED_DIR);
+            let adopter = host.host.adopter();
+            let claim = smol::block_on(host.host.claim(&cwd)).unwrap();
+
+            let while_claimed = (adopter.being_removed(&cwd), adopter.being_removed(&inside));
+            drop(claim);
+            smol::block_on(host.host.sessions());
+            let after = adopter.being_removed(&cwd);
+
+            assert_eq!(while_claimed, (true, true));
+            assert!(!after);
             host.shutdown();
         });
     }

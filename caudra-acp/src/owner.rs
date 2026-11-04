@@ -30,6 +30,7 @@ use flume::{Receiver, WeakSender};
 use serde_json::json;
 use smol::Task;
 
+use crate::claims::ClaimedRoots;
 use crate::errors::{control_error, invalid_request};
 use crate::locked;
 use crate::outbound::Outbound;
@@ -65,9 +66,16 @@ pub struct Adoption {
 #[derive(Clone)]
 pub struct Adopter {
     pub(crate) events: WeakSender<Incoming>,
+    pub(crate) claimed: ClaimedRoots,
 }
 
 impl Adopter {
+    /// Whether a removal holds the worktree `cwd` is in, so no session may
+    /// start there. Resolves `cwd` on the caller's thread.
+    pub fn being_removed(&self, cwd: &Path) -> bool {
+        self.claimed.hold(cwd)
+    }
+
     pub fn adopt(
         &self,
         session: AdoptedSession,

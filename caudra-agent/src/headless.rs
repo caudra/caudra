@@ -111,10 +111,10 @@ use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, GoalRequest,
-    LearnerControl, LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl,
-    SessionCommand, SessionControl, SessionModel, SessionRequest, TaskControl, TaskFuture,
-    TaskGuideReceipt, TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl,
-    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    LearnerControl, Leave, LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
+    RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest, TaskControl,
+    TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition, TransitionReceipt,
+    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
@@ -3795,7 +3795,7 @@ impl InteractiveHandle {
                 })
                 .detach();
             }
-            SessionCommand::Vacate { reply, .. } => self.vacate(reply),
+            SessionCommand::Vacate { leave, reply, .. } => self.vacate(leave, reply),
             command @ (SessionCommand::Fork { .. }
             | SessionCommand::Aside(_)
             | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
@@ -3804,8 +3804,9 @@ impl InteractiveHandle {
 
     /// Fences the queue before judging the session, so no prompt slips in
     /// between, then answers once everything the session queued to its
-    /// writer is stored. The host closes the session after.
-    fn vacate(&self, reply: ControlReply<()>) {
+    /// writer is stored. Told to go, it stays fenced for the host to close
+    /// it; told to stay, it takes prompts again.
+    fn vacate(&self, leave: Leave, reply: ControlReply<()>) {
         if !self.queue.fence() {
             reply.send(Err(ControlError::BeingRemoved));
             return;
@@ -3825,9 +3826,14 @@ impl InteractiveHandle {
             return;
         }
         let written = self.written();
+        let queue = self.queue.clone();
         smol::spawn(async move {
             written.await;
             reply.send(Ok(()));
+            match leave.decided().await {
+                Some(gone) => gone.send(Ok(())),
+                None => queue.lift_fence(),
+            }
         })
         .detach();
     }
@@ -7252,8 +7258,8 @@ mod tests {
     use crate::session::changes::ChangeServiceFactory;
     use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL};
     use crate::session::control::{
-        AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LiveCommand,
-        QueueLane, QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
+        AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LeaveOrder,
+        LiveCommand, QueueLane, QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
     };
     use crate::session::control::{Controller, SessionSettings};
     use crate::session::turn::refreshed_environment;
@@ -8032,18 +8038,23 @@ mod tests {
         ));
     }
 
-    fn vacate(handle: &InteractiveHandle) -> Result<(), ControlError> {
+    /// What the session answers a removal asking it to leave, with the
+    /// order the removal tells it to go with or, dropped, to stay.
+    fn vacate(handle: &InteractiveHandle) -> (Result<(), ControlError>, LeaveOrder) {
         let (reply, response) = ControlReply::channel();
+        let (order, leave) = Leave::pair();
         handle
             .request(
                 SessionCommand::Vacate {
                     root: PathBuf::from(VACATED_ROOT),
+                    leave,
                     reply,
                 }
                 .into(),
             )
             .unwrap();
-        smol::block_on(response.recv_async()).expect(VACATE_UNANSWERED)
+        let answer = smol::block_on(response.recv_async()).expect(VACATE_UNANSWERED);
+        (answer, order)
     }
 
     fn send_input(handle: &InteractiveHandle) -> Result<(), ControlError> {
@@ -8068,7 +8079,7 @@ mod tests {
         let queue = handle.take_queue();
         handle.queue.prompt(prompt(CHANGE_PROMPT)).unwrap();
 
-        let refused = vacate(&handle);
+        let (refused, _order) = vacate(&handle);
 
         assert!(
             matches!(refused, Err(ControlError::Busy { .. })),
@@ -8081,20 +8092,27 @@ mod tests {
         );
     }
 
-    /// Once a session left for one removal, a prompt and a second removal
-    /// are both refused as being removed.
+    /// Once a session agreed to leave for one removal, a prompt and a
+    /// second removal are both refused as being removed, and still are
+    /// once it was told to go, until the host closes it.
     #[test]
     fn a_vacated_session_refuses_prompts_and_a_second_removal() {
         let (_temp, mut handle, _cancel) = control_handle();
         let queue = handle.take_queue();
 
-        vacate(&handle).unwrap();
+        let (agreed, order) = vacate(&handle);
+        let prompted = send_input(&handle);
+        let (second, _second_order) = vacate(&handle);
+        let gone = smol::block_on(order.go());
 
+        assert!(agreed.is_ok(), "{agreed:?}");
+        assert!(matches!(prompted, Err(ControlError::BeingRemoved)));
+        assert!(matches!(second, Err(ControlError::BeingRemoved)));
+        assert!(gone.is_ok(), "{gone:?}");
         assert!(matches!(
             send_input(&handle),
             Err(ControlError::BeingRemoved)
         ));
-        assert!(matches!(vacate(&handle), Err(ControlError::BeingRemoved)));
         assert!(claimed_texts(&queue).is_empty());
     }
 

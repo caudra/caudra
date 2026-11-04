@@ -15,6 +15,7 @@ use caudra_storage::sessions::{SessionLease, StoredMode};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
+use flume::TryRecvError;
 use serde::Serialize;
 use strum::{EnumIter, IntoEnumIterator};
 
@@ -377,6 +378,56 @@ impl<T> ControlReply<T> {
     }
 }
 
+/// What a removal tells a session that agreed to leave its worktree: to
+/// go, answering once it has, or, dropped untold, to stay.
+pub struct Leave(flume::Receiver<ControlReply<()>>);
+
+/// The removal's side of a [`Leave`].
+pub struct LeaveOrder(flume::Sender<ControlReply<()>>);
+
+/// What a session waiting on its [`Leave`] has been told so far.
+pub enum Verdict {
+    Undecided,
+    /// Go, answering on this once gone.
+    Go(ControlReply<()>),
+    Stay,
+}
+
+impl Leave {
+    pub fn pair() -> (LeaveOrder, Self) {
+        let (order, leave) = flume::bounded(1);
+        (LeaveOrder(order), Self(leave))
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        match self.0.try_recv() {
+            Ok(answer) => Verdict::Go(answer),
+            Err(TryRecvError::Empty) => Verdict::Undecided,
+            Err(TryRecvError::Disconnected) => Verdict::Stay,
+        }
+    }
+
+    /// The removal's word once it comes: how to answer having gone, or
+    /// `None` to stay.
+    pub async fn decided(self) -> Option<ControlReply<()>> {
+        self.0.recv_async().await.ok()
+    }
+}
+
+impl LeaveOrder {
+    /// Tells the session to go, the answer coming once it has.
+    pub fn go(self) -> impl Future<Output = Result<(), ControlError>> + Send + use<> {
+        let (reply, answer) = ControlReply::channel();
+        let _ = self.0.send(reply);
+        async move {
+            answer
+                .recv_async()
+                .await
+                .unwrap_or(Err(ControlError::Closed))
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum GoalAdmission {
     Started { run_id: u64 },
@@ -682,12 +733,13 @@ pub enum SessionCommand {
         signal: SessionSignal,
         reply: ControlReply<()>,
     },
-    /// Leaves the worktree at `root`, which a removal is about to delete:
-    /// refused while the session, or another of its host's sessions there,
-    /// is busy. Otherwise the session takes no new prompt, saves, and
-    /// retires, and the reply comes once its lease is free.
+    /// Agrees to leave the worktree at `root`, which a removal is about to
+    /// delete: refused while the session, or another of its host's sessions
+    /// there, is busy. Otherwise the session takes no new prompt and saves,
+    /// the reply coming once it is stored, then does as `leave` says.
     Vacate {
         root: PathBuf,
+        leave: Leave,
         reply: ControlReply<()>,
     },
 }

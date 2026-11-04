@@ -57,9 +57,9 @@ use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
 use caudra_agent::session::control::{
-    AsidePrompt, ControlError, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest,
-    RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest, Transition,
-    WorkspaceRebindTarget,
+    AsidePrompt, BEING_REMOVED, ControlError, QueueControl, QueueOutcome, QueuePrompt,
+    QueueRefusal, QueueRequest, RunControl, SessionCommand as ControlRequest,
+    SessionRequest as RuntimeRequest, Transition, WorkspaceRebindTarget,
 };
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
@@ -3769,9 +3769,13 @@ impl<'t> EventLoop<'t> {
                 let _ = reply_tx.send(Ok(json!(self.sessions[self.focused].id())));
             }
             SessionRequest::New { prompt, focus } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+                if let Err(error) = self.admit_new_session(&cwd) {
+                    let _ = reply_tx.send(Err(error));
+                    return;
+                }
                 let session = {
                     let slot = self.ctx.model_slot.load();
-                    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
                     AppSession::new(&slot.model.spec(), &cwd.to_string_lossy())
                 };
                 let lease = match SessionLease::acquire(&self.ctx.storage, session.id) {
@@ -4062,18 +4066,8 @@ impl<'t> EventLoop<'t> {
         self.sessions.iter().position(|rt| rt.id() == id)
     }
 
-    /// The single place that removes a runtime: keeps `focused` pointing at
-    /// the same session afterwards. The focused runtime itself is never
-    /// removable, so `sessions` stays non-empty.
     fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
-        debug_assert_ne!(idx, self.focused);
-        let mut rt = self.sessions.remove(idx);
-        rt.withdraw_link();
-        rt.close_peer();
-        if idx < self.focused {
-            self.focused -= 1;
-        }
-        rt
+        remove_tab(&mut self.sessions, &mut self.focused, idx)
     }
 
     fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
@@ -4367,7 +4361,25 @@ impl<'t> EventLoop<'t> {
         let _ = self.sync_peers();
     }
 
+    /// Refuses a new session in `cwd` while a removal holds the worktree it
+    /// is in.
+    fn admit_new_session(&self, cwd: &Path) -> Result<(), String> {
+        if self
+            .linked
+            .as_ref()
+            .is_some_and(|linked| linked.being_removed(cwd))
+        {
+            return Err(BEING_REMOVED.into());
+        }
+        Ok(())
+    }
+
     fn request_new_session(&mut self, idx: usize) -> bool {
+        let cwd = Path::new(&self.sessions[idx].app.state.session.cwd);
+        if let Err(error) = self.admit_new_session(cwd) {
+            self.sessions[idx].app.flash(error);
+            return false;
+        }
         if !self.sessions[idx].work_quiescent() {
             let runtime = match self
                 .ctx
@@ -5822,6 +5834,24 @@ fn background_flash(title: &str, previous: SessionStatus, status: SessionStatus)
         _ => return None,
     };
     Some(format!("{mark} {title} · {SESSIONS_COMMAND}"))
+}
+
+/// The single place that removes a tab from `sessions`: keeps `focused`
+/// pointing at the same session afterwards. The focused tab itself is never
+/// removable, so `sessions` stays non-empty.
+fn remove_tab(
+    sessions: &mut Vec<SessionRuntime>,
+    focused: &mut usize,
+    idx: usize,
+) -> SessionRuntime {
+    debug_assert_ne!(idx, *focused);
+    let mut rt = sessions.remove(idx);
+    rt.withdraw_link();
+    rt.close_peer();
+    if idx < *focused {
+        *focused -= 1;
+    }
+    rt
 }
 
 #[cfg(test)]

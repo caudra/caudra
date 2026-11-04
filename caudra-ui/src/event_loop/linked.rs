@@ -200,6 +200,11 @@ impl LinkedTabs {
             .as_ref()
             .map_or(Ok(()), |update| update(cwd))
     }
+
+    /// Whether a removal holds the worktree `cwd` is in.
+    pub(super) fn being_removed(&self, cwd: &Path) -> bool {
+        self.adopter.being_removed(cwd)
+    }
 }
 
 pub(super) enum TabRequest {
