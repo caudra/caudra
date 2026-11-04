@@ -38,8 +38,6 @@ const PROFILE_FIXED: &str = "System prompt is fixed by --system-prompt-profile f
 const PROFILE_BUSY: &str =
     "Cannot switch system prompt while the session has active or queued work";
 const GOAL_QUEUE_OUTCOME: &str = "A prompt returned a deferred goal outcome";
-const WORKSPACE_HOST_REQUIRED: &str =
-    "cd: the host must change the process directory before rebinding sessions";
 const WORKSPACE_CURSOR_CHANGED: &str = "cd: workspace cursor changed while resolving the directory";
 const WORKSPACE_ACQUIRED_WORK: &str =
     "cd: session acquired active or queued work while resolving the directory";
@@ -245,16 +243,20 @@ fn starts_work(request: &SessionRequest) -> bool {
     )
 }
 
+/// Holds the sessions at `moving` still for a change of directory, refused
+/// while any of them works or holds a revert.
 pub(super) fn prepare_workspace_rebind(
     sessions: &mut [SessionRuntime],
+    moving: &[usize],
     ctx: &SpawnCtx,
 ) -> Result<Vec<SessionTransition>, ControlError> {
     let mut controls = SessionControls { sessions, ctx };
-    for index in 0..controls.sessions.len() {
+    for &index in moving {
         controls.drain_pending(index)?;
     }
     let sessions = controls.sessions;
-    if let Some(error) = cwd_change_blocker(sessions.iter().map(|runtime| {
+    if let Some(error) = cwd_change_blocker(moving.iter().map(|&index| {
+        let runtime = &sessions[index];
         (
             runtime.quiescent(),
             runtime.app.state.session.meta.pending_revert.is_some(),
@@ -262,9 +264,11 @@ pub(super) fn prepare_workspace_rebind(
     })) {
         return Err(ControlError::Failed(error.into()));
     }
-    sessions
+    moving
         .iter()
-        .map(|runtime| SessionTransition::reserve(&runtime.handles).map_err(ControlError::Failed))
+        .map(|&index| {
+            SessionTransition::reserve(&sessions[index].handles).map_err(ControlError::Failed)
+        })
         .collect()
 }
 
@@ -597,7 +601,7 @@ impl SessionRuntime {
         ctx: &SpawnCtx,
     ) -> Result<(), String> {
         let (new_model, provider) = ctx.resolve_model(spec)?;
-        let replaced = ctx.model_slot.load().model.spec();
+        let replaced = self.handles.model_slot.load().model.spec();
         let app = &mut self.app;
         let thinking = app.state.thinking.clone();
         select(app, &new_model);
@@ -610,7 +614,7 @@ impl SessionRuntime {
                 thinking: (app.state.thinking != thinking).then(|| app.state.thinking.clone()),
             },
         );
-        ctx.model_slot.store(Arc::new(ModelSlot {
+        self.handles.model_slot.store(Arc::new(ModelSlot {
             model: new_model,
             provider,
             home: None,
@@ -940,7 +944,7 @@ impl SessionRuntime {
         loaded: LoadedSession,
         ctx: &SpawnCtx,
     ) -> Result<TransitionReceipt, ControlError> {
-        let model = if loaded.model_spec != ctx.model_slot.load().model.spec()
+        let model = if loaded.model_spec != self.handles.model_slot.load().model.spec()
             && ctx.model_policy.allows(&loaded.model_spec)
             && let Ok(mut model) = Model::from_spec(&loaded.model_spec)
             && let Ok(provider) = from_model(&mut model, ctx.timeouts)
@@ -1050,7 +1054,7 @@ impl SessionRuntime {
         }
         if !self.handles.runs_session(self.app.state.session.id) {
             if let Some(slot) = model {
-                ctx.model_slot.store(slot);
+                self.handles.model_slot.store(slot);
             }
             return Ok(self.open_session(history, ctx));
         }
@@ -1072,11 +1076,6 @@ impl SessionRuntime {
                 )]) {
                     return Err(ControlError::Failed(error.into()));
                 }
-                let current = std::env::current_dir()
-                    .map_err(|error| ControlError::Failed(error.to_string()))?;
-                if cwd.canonicalize().ok().as_ref() != Some(&current) {
-                    return Err(ControlError::Failed(WORKSPACE_HOST_REQUIRED.into()));
-                }
                 let _reservation = self
                     .handles
                     .background
@@ -1086,7 +1085,7 @@ impl SessionRuntime {
                     .map_err(ControlError::Failed)?;
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
-                self.take_transition(Swap::Local, ctx)
+                self.take_transition(Swap::Local(cwd), ctx)
             }
             WorkspaceRebindTarget::Remote { previous, change } => {
                 let current =
@@ -1176,7 +1175,6 @@ impl SessionRuntime {
         let permissions = Arc::clone(&self.app.permissions);
         let receipt = self.handles.open_session(
             history,
-            &ctx.model_slot,
             ctx.config.clone(),
             ctx.ui_config.tool_output_lines,
             &permissions,
@@ -1198,7 +1196,7 @@ mod reverts;
 #[cfg(test)]
 mod tests {
     use std::env;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -1246,7 +1244,7 @@ mod tests {
 
     use super::{
         PROFILE_BUSY, PROFILE_FIXED, SessionControls, WORKSPACE_ACQUIRED_WORK,
-        WORKSPACE_CURSOR_CHANGED, WORKSPACE_HOST_REQUIRED, prepare_workspace_rebind,
+        WORKSPACE_CURSOR_CHANGED, prepare_workspace_rebind,
     };
     use crate::agent::shared_queue;
     use crate::app::mode::{Mode, PlanState};
@@ -1576,7 +1574,15 @@ mod tests {
         assert_eq!(selected.fast, sessions[1].app.state.fast);
         assert_eq!(sessions[0].app.model_state(), focused_model);
         assert_eq!(sessions[0].app.input_box.buffer.value(), LOCAL_PROMPT);
-        assert_eq!(ctx.model_slot.load().model.spec(), CONTROLLED_MODEL);
+        assert_eq!(
+            sessions[1].handles.model_slot.load().model.spec(),
+            CONTROLLED_MODEL
+        );
+        assert_ne!(
+            sessions[0].handles.model_slot.load().model.spec(),
+            CONTROLLED_MODEL
+        );
+        assert_ne!(ctx.model_slot.load().model.spec(), CONTROLLED_MODEL);
         assert_eq!(
             caudra_storage::model::read_model(&ctx.storage, StoredMode::Plan).as_deref(),
             Some(CONTROLLED_MODEL)
@@ -2131,7 +2137,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(prepare_workspace_rebind(&mut sessions, &ctx).is_err());
+        assert!(prepare_workspace_rebind(&mut sessions, &[0, 1], &ctx).is_err());
 
         assert!(matches!(
             pushed.try_recv().unwrap().unwrap().outcome,
@@ -2150,7 +2156,7 @@ mod tests {
     fn workspace_rebind_preserves_push_received_during_transition_for_new_runtime() {
         let (runtime, ctx) = idle_runtime_with_context();
         let mut sessions = vec![runtime];
-        let transitions = prepare_workspace_rebind(&mut sessions, &ctx).unwrap();
+        let transitions = prepare_workspace_rebind(&mut sessions, &[0], &ctx).unwrap();
         let runtime = &mut sessions[0];
         let run_id = runtime.app.run_id;
         let controller = runtime.handles.session_control.clone();
@@ -2201,7 +2207,7 @@ mod tests {
         runtime.handling_control = true;
         let mut sessions = vec![runtime];
         assert!(matches!(
-            prepare_workspace_rebind(&mut sessions, &ctx),
+            prepare_workspace_rebind(&mut sessions, &[0], &ctx),
             Err(ControlError::Reentrant)
         ));
         assert!(matches!(response.try_recv(), Err(TryRecvError::Empty)));
@@ -2214,26 +2220,31 @@ mod tests {
     }
 
     #[test]
-    fn workspace_rebind_does_not_change_process_cwd_on_its_own() {
+    fn a_workspace_rebind_moves_its_tab_and_leaves_the_process_where_it_is() {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let destination = tempfile::tempdir().unwrap();
-        let before = runtime.app.state.session.cwd.clone();
-        let epoch = runtime.handles.events.snapshot().epoch;
-        assert!(matches!(
-            runtime.control(
+        let process_cwd = env::current_dir().unwrap();
+        runtime
+            .control(
                 |reply| SessionCommand::Transition {
                     transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
                         cwd: destination.path().to_path_buf(),
-                        permissions: PermissionsConfig::default()
+                        permissions: PermissionsConfig::default(),
                     })),
-                    reply
+                    reply,
                 },
-                &ctx
-            ),
-            Err(ControlError::Failed(reason)) if reason == WORKSPACE_HOST_REQUIRED
-        ));
-        assert_eq!(runtime.app.state.session.cwd, before);
-        assert_eq!(runtime.handles.events.snapshot().epoch, epoch);
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            Path::new(&runtime.app.state.session.cwd),
+            destination.path()
+        );
+        assert_eq!(
+            runtime.app.permissions.project_cwd(),
+            destination.path().canonicalize().unwrap()
+        );
+        assert_eq!(env::current_dir().unwrap(), process_cwd);
         runtime.handles.cancel();
     }
 
@@ -3049,7 +3060,7 @@ mod tests {
             let (runtime, mut ctx) = idle_runtime_with_context();
             let mut runtime = Box::new(runtime);
             let (provider, script) = gated_provider();
-            ctx.model_slot.store(Arc::new(ModelSlot {
+            runtime.handles.model_slot.store(Arc::new(ModelSlot {
                 model: runtime.app.state.model.clone(),
                 provider,
                 home: None,
@@ -3691,7 +3702,6 @@ mod tests {
 
         fn rebind() -> Transition {
             let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
-            std::env::set_current_dir(&cwd).unwrap();
             Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
                 cwd,
                 permissions: PermissionsConfig::default(),
@@ -3961,8 +3971,7 @@ mod tests {
                     .unwrap();
                 assert!(runtime.handles.workflow_handle().is_some());
                 let destination = tempfile::tempdir().unwrap();
-                std::env::set_current_dir(destination.path()).unwrap();
-                let cwd = std::env::current_dir().unwrap();
+                let cwd = destination.path().canonicalize().unwrap();
                 runtime
                     .control(
                         |reply| SessionCommand::Transition {

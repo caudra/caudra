@@ -1,7 +1,6 @@
 //! What a TUI session's automation runtime starts from. The session's
 //! [`SessionRuntimes`](caudra_agent::session::SessionRuntimes) runs it beside the workflow runtime.
 
-use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -54,7 +53,7 @@ impl AutomationSpawn<'_> {
                     return None;
                 }
             },
-            None => env::current_dir().unwrap_or(self.project_cwd),
+            None => self.project_cwd,
         };
         Some(RuntimeDeps {
             state_dir: self.state_dir,

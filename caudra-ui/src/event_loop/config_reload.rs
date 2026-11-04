@@ -28,7 +28,7 @@ use caudra_workcell::WebsearchControl;
 use toml::Table;
 use tracing::{debug, info, warn};
 
-use super::EventLoop;
+use super::{EventLoop, SessionRuntime, same_directory};
 use crate::agent::Settings;
 use crate::app::decisions::rebuilt_decisions;
 
@@ -36,7 +36,7 @@ const SEPARATOR: &str = " · ";
 const LIST_SEPARATOR: &str = ", ";
 const RELOADED: &str = "Reloaded";
 const SETTINGS_FILE: &str = "caudra.toml";
-const PERMISSIONS_FILE: &str = "permissions.toml";
+pub(super) const PERMISSIONS_FILE: &str = "permissions.toml";
 const PROVIDERS_FILE: &str = "providers.toml";
 const MCP_FILE: &str = "mcp.toml";
 const SKILLS_LABEL: &str = "skills";
@@ -46,7 +46,8 @@ const SETTINGS_KEPT: &str = "keeping the last valid settings";
 const PROVIDERS_KEPT: &str = "keeping the last valid providers";
 const MCP_KEPT: &str = "keeping the running servers";
 const PROFILES_KEPT: &str = "a session using one keeps the version it loaded";
-const PERMISSIONS_FAILED_CLOSED: &str = "every tool call is denied until the file loads again";
+pub(super) const PERMISSIONS_FAILED_CLOSED: &str =
+    "every tool call is denied until the file loads again";
 const PERMISSIONS_REVIEW: &str = "project rules wait for review in /permissions";
 const MCP_ERROR_PREFIX: &str = "MCP config error: ";
 const DECISION_ENGINE: &str = "decision engine";
@@ -829,7 +830,10 @@ impl EventLoop<'_> {
             let settings = Box::new(Settings {
                 config: self.ctx.config.clone(),
                 prompt_profiles: Arc::clone(&self.ctx.prompt_profiles),
-                mcp: self.ctx.mcp_handle.clone(),
+                mcp: self.sessions[index]
+                    .root_mcp
+                    .as_ref()
+                    .map_or_else(|| self.ctx.mcp_handle.clone(), |root| root.handle.clone()),
             });
             if let Err(error) = self.session_control(index, |reply| {
                 SessionCommand::ReloadSettings { settings, reply }
@@ -857,12 +861,22 @@ impl EventLoop<'_> {
         self.ctx
             .permissions
             .set_project_with_config(cwd, permissions.clone());
-        for runtime in &mut self.sessions {
+        for runtime in self.sessions_in(cwd) {
             runtime.app.reload_permissions(cwd, permissions.clone());
         }
         if self.ctx.permissions.needs_project_permission_config_trust() {
             report.note(PERMISSIONS_REVIEW);
         }
+    }
+
+    /// The tabs working in `root`, which take its project files.
+    fn sessions_in<'a>(
+        &'a mut self,
+        root: &'a Path,
+    ) -> impl Iterator<Item = &'a mut SessionRuntime> {
+        self.sessions
+            .iter_mut()
+            .filter(move |runtime| same_directory(Path::new(&runtime.app.state.session.cwd), root))
     }
 
     fn reload_commands(&mut self, cwd: &Path) {
@@ -874,7 +888,7 @@ impl EventLoop<'_> {
                 &self.ctx.config.builtin_skills.packs(),
             ))
         };
-        for runtime in &mut self.sessions {
+        for runtime in self.sessions_in(cwd) {
             runtime.app.reload_commands(Arc::clone(&commands));
         }
         self.ctx.custom_commands = commands;
@@ -910,7 +924,7 @@ impl EventLoop<'_> {
         let Some(handle) = start_with_config(config) else {
             return false;
         };
-        for runtime in &mut self.sessions {
+        for runtime in self.process_root_sessions() {
             runtime.app.adopt_mcp_reader(handle.reader());
         }
         self.ctx.mcp_handle = Some(handle);
@@ -918,8 +932,15 @@ impl EventLoop<'_> {
         true
     }
 
+    /// The tabs on the process's own servers, which its `mcp.toml` drives.
+    fn process_root_sessions(&mut self) -> impl Iterator<Item = &mut SessionRuntime> {
+        self.sessions
+            .iter_mut()
+            .filter(|runtime| runtime.root_mcp.is_none())
+    }
+
     fn show_mcp_errors(&mut self, errors: McpConfigErrors) {
-        for runtime in &mut self.sessions {
+        for runtime in self.process_root_sessions() {
             runtime.app.set_mcp_config_errors(errors.clone());
         }
         self.ctx.mcp_config_errors = errors;

@@ -164,6 +164,9 @@ pub(crate) struct AgentHandles {
     pub(crate) btw_prompt: SharedBtwPrompt,
     pub(crate) context_store: ContextStore,
     tools_preview_source: Arc<ToolsPreviewSource>,
+    /// The model this tab chose. Tab-lifetime: a session loaded into the tab
+    /// keeps the slot and swaps what it holds.
+    pub(crate) model_slot: Arc<ArcSwap<ModelSlot>>,
     /// Resolved for the active lane without replacing the selected Chat slot.
     pub(crate) effective_model_slot: Arc<ArcSwap<ModelSlot>>,
     /// The main runs' cancels, picks and backoff wake. The app holds a clone
@@ -321,7 +324,7 @@ impl AgentHandles {
             }),
             None,
             None,
-            model_slot,
+            Arc::clone(model_slot),
             Arc::new(ArcSwap::new(model_slot.load_full())),
             Arc::new(ArcSwap::from_pointee(AgentMode::default())),
             initial_history,
@@ -646,7 +649,7 @@ impl AgentHandles {
         deps: &TransitionDeps,
         app: &mut App,
     ) -> Result<TransitionReceipt, ControlError> {
-        let runtimes = self.start_owed_runtimes(matches!(swap, Swap::Local), deps, app);
+        let runtimes = self.start_owed_runtimes(matches!(swap, Swap::Local(_)), deps, app);
         self.cancels.issue(app.run_id);
         let boundary = self.cancels.open_boundary();
         self.transitions
@@ -769,7 +772,6 @@ impl AgentHandles {
     pub(crate) fn open_session(
         &mut self,
         history: Vec<HistoryItem>,
-        model_slot: &Arc<ArcSwap<ModelSlot>>,
         config: AgentConfig,
         tool_output_lines: ToolOutputLines,
         permissions: &Arc<PermissionManager>,
@@ -784,7 +786,7 @@ impl AgentHandles {
             boundary_run_id: self.cancels.open_boundary(),
             rewrite_generation: app.state.session.meta.rewrite_generation,
         };
-        let slot = model_slot.load();
+        let slot = self.model_slot.load();
         if let Err(e) = smol::block_on(slot.provider.reload_auth()) {
             warn!(error = %e, "failed to reload auth, continuing with existing credentials");
         }
@@ -816,8 +818,8 @@ impl AgentHandles {
             ),
             None,
             Some(receipt.boundary_run_id),
-            model_slot,
-            Arc::new(ArcSwap::new(model_slot.load_full())),
+            Arc::clone(&self.model_slot),
+            Arc::new(ArcSwap::new(self.model_slot.load_full())),
             Arc::new(ArcSwap::from_pointee(app.execution_agent_mode())),
             history,
             app.state.session.meta.rewrite_generation,
@@ -946,7 +948,7 @@ fn spawn_agent_internal(
     (agent_tx, events, agent_rx): (EnvelopeSender, SessionEvents, NativeSubscription),
     read_resources: Option<SessionResourceSlot>,
     boundary: Option<u64>,
-    model_slot: &Arc<ArcSwap<ModelSlot>>,
+    model_slot: Arc<ArcSwap<ModelSlot>>,
     effective_model_slot: Arc<ArcSwap<ModelSlot>>,
     execution_mode: SharedMode,
     initial_history: Vec<HistoryItem>,
@@ -1075,7 +1077,7 @@ fn spawn_agent_internal(
     let settings = LiveSettings::default();
     let agent_loop = AgentLoop::new(
         Arc::clone(&registry),
-        Arc::clone(model_slot),
+        Arc::clone(&model_slot),
         Arc::clone(&effective_model_slot),
         config,
         settings.clone(),
@@ -1171,6 +1173,7 @@ fn spawn_agent_internal(
         btw_prompt,
         context_store,
         tools_preview_source,
+        model_slot,
         effective_model_slot,
         cancels,
         execution_mode,
@@ -2026,7 +2029,7 @@ mod tests {
         const SESSION_TOOL: &str = "session_scoped";
         const INJECTED_IGNORED: &str = "the turn declared tools from another registry";
         let (requests, received) = flume::unbounded();
-        let (mut handles, model_slot, permissions) = spawn_with_provider(
+        let (mut handles, _, permissions) = spawn_with_provider(
             Arc::new(PrefixRecorder(requests)),
             Vec::new(),
             None,
@@ -2042,7 +2045,7 @@ mod tests {
             .unwrap();
         handles.registry = registry;
         let mut app = test_app();
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
 
         let request = ask(&handles, &received, app.run_id);
         assert_eq!(
@@ -2105,7 +2108,7 @@ mod tests {
         let loaded = reread_profiles(dir, Some(LOADED_PROFILE));
         app.state.system_prompt_profile = loaded.get(PROFILE_NAME);
         reload_profiles(&mut handles, &mut app, loaded);
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         (handles, model_slot, permissions, app, received)
     }
 
@@ -2154,8 +2157,7 @@ mod tests {
     #[test]
     fn a_respawned_agent_builds_from_the_profile_as_last_reloaded() {
         let dir = TempDir::new().unwrap();
-        let (mut handles, model_slot, permissions, mut app, received) =
-            running_loaded_profile(&dir);
+        let (mut handles, _, permissions, mut app, received) = running_loaded_profile(&dir);
         let loaded = ask(&handles, &received, app.run_id);
         assert!(loaded.system.contains(LOADED_PROFILE));
 
@@ -2164,7 +2166,7 @@ mod tests {
             &mut app,
             reread_profiles(&dir, Some(EDITED_PROFILE)),
         );
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
 
         let respawned = ask(&handles, &received, app.run_id);
         assert!(respawned.system.contains(EDITED_PROFILE), "{STALE_PROFILE}");
@@ -2182,13 +2184,12 @@ mod tests {
     #[test_case(Some(BROKEN_PROFILE) ; "broken")]
     fn a_session_runs_on_the_profile_it_loaded_once_the_file_is_lost(saved: Option<&str>) {
         let dir = TempDir::new().unwrap();
-        let (mut handles, model_slot, permissions, mut app, received) =
-            running_loaded_profile(&dir);
+        let (mut handles, _, permissions, mut app, received) = running_loaded_profile(&dir);
         ask(&handles, &received, app.run_id);
 
         reload_profiles(&mut handles, &mut app, reread_profiles(&dir, saved));
         let adopted = ask(&handles, &received, app.run_id);
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         let respawned = ask(&handles, &received, app.run_id);
 
         assert!(adopted.system.contains(LOADED_PROFILE), "{PROFILE_DROPPED}");
@@ -2321,12 +2322,7 @@ mod tests {
         }
     }
 
-    fn respawn(
-        handles: &mut AgentHandles,
-        model_slot: &Arc<ArcSwap<ModelSlot>>,
-        permissions: &Arc<PermissionManager>,
-        app: &mut App,
-    ) {
+    fn respawn(handles: &mut AgentHandles, permissions: &Arc<PermissionManager>, app: &mut App) {
         if handles.runs_session(app.state.session.id) {
             let events = handles.events.subscribe();
             let rewrite_generation = app.state.session.meta.rewrite_generation;
@@ -2346,7 +2342,6 @@ mod tests {
         }
         handles.open_session(
             Vec::new(),
-            model_slot,
             turns_only(),
             ToolOutputLines::default(),
             permissions,
@@ -2382,13 +2377,13 @@ mod tests {
     /// the freshly wired queue, not the one that just died.
     #[test]
     fn respawn_twice_keeps_channel_and_delivers_restored_queue() {
-        let (mut handles, model_slot, permissions) = stub_spawn();
+        let (mut handles, _, permissions) = stub_spawn();
         let pre_gen1_sender =
             caudra_agent::EventSender::new(handles.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
 
         let mut app = crate::app::tests::test_app();
         let run_id_before = app.run_id;
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         assert_eq!(app.run_id, run_id_before + 1);
 
         app.state.session_mut().meta.queued_messages =
@@ -2398,7 +2393,7 @@ mod tests {
                 images: Vec::new(),
                 paste_ranges: Vec::new(),
             }];
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         assert_eq!(
             app.run_id,
             run_id_before + 2,
@@ -2449,20 +2444,20 @@ mod tests {
     /// starts its own, so both have to queue on the same locks.
     #[test]
     fn respawn_keeps_the_lock_domain() {
-        let (mut handles, model_slot, permissions) = stub_spawn();
+        let (mut handles, _, permissions) = stub_spawn();
         let before = Arc::clone(&handles.path_locks);
         let mut app = crate::app::tests::test_app();
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         assert!(Arc::ptr_eq(&handles.path_locks, &before));
     }
 
     #[test]
     fn native_subscriber_survives_respawn_with_the_same_run_fence() {
-        let (mut handles, model_slot, permissions) = stub_spawn();
+        let (mut handles, _, permissions) = stub_spawn();
         let subscriber = handles.events.subscribe();
         let sender = handles.agent_tx.clone();
         let mut app = crate::app::tests::test_app();
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         let attached = handles.events.subscribe();
         assert_eq!(attached.snapshot.first_run_id, app.agent_first_run_id);
         assert_eq!(attached.snapshot.run_id, app.run_id);
@@ -2515,7 +2510,7 @@ mod tests {
         } else {
             CaudraId::generate()
         };
-        let (mut handles, model_slot, permissions) =
+        let (mut handles, _, permissions) =
             stub_spawn_with_session(Vec::new(), Some(session.into()), None, None);
         handles.apply_to_app(&mut app);
         app.state.session_mut().meta.rewrite_generation = stored;
@@ -2526,7 +2521,7 @@ mod tests {
         if reloaded {
             app.shared_history = None;
         }
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         assert_eq!(handles.history.load().rewrite_generation, expected);
         assert_eq!(app.agent_rewrite_generation, expected);
     }
@@ -2560,7 +2555,7 @@ mod tests {
         assert_eq!((host.mode)(), mode);
         assert_eq!((host.model)().1.id, COMMITTED_MODEL);
 
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         let replacement = handles.task_host.as_ref().unwrap();
         assert!(!Arc::ptr_eq(replacement, &host));
         assert!(Arc::ptr_eq(app.task_host.as_ref().unwrap(), replacement));
@@ -2644,7 +2639,7 @@ mod tests {
         app.state.plan = PlanState::Drafting(PLAN_PATH.into());
         app.execution_mode = None;
 
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
 
         assert!(handles.workflow_handle().is_none());
         assert!(Arc::ptr_eq(&handles.execution_mode, &execution_mode));
@@ -2659,7 +2654,7 @@ mod tests {
     #[test_case(false; "build_session")]
     #[test_case(true; "plan_session")]
     fn new_session_replaces_execution_mode_and_route(planning: bool) {
-        let (mut handles, model_slot, permissions) = stub_spawn();
+        let (mut handles, _, permissions) = stub_spawn();
         let old_mode = Arc::clone(&handles.execution_mode);
         let old_route = Arc::clone(&handles.effective_model_slot);
         let mut app = crate::app::tests::test_app();
@@ -2668,7 +2663,7 @@ mod tests {
         app.state.plan = PlanState::Drafting(PLAN_PATH.into());
         let expected = app.execution_agent_mode();
 
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
 
         assert!(!Arc::ptr_eq(&handles.execution_mode, &old_mode));
         assert!(!Arc::ptr_eq(&handles.effective_model_slot, &old_route));
@@ -2681,7 +2676,7 @@ mod tests {
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
             .unwrap();
-        let (mut handles, model_slot, permissions) = stub_spawn_with_session(
+        let (mut handles, _, permissions) = stub_spawn_with_session(
             Vec::new(),
             Some(SessionRef::from(app.state.session.id)),
             None,
@@ -2693,7 +2688,7 @@ mod tests {
             caudra_agent::types::QuestionEvent::default(),
         ));
 
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
 
         assert!(
             app.answers
@@ -2745,7 +2740,7 @@ mod tests {
             provider,
             home: None,
         }));
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         if workflow {
             permissions.set_session_mode(Some(PermissionMode::Yolo));
             let response = smol::block_on(handles.workflow_handle().unwrap().request(
@@ -2826,11 +2821,10 @@ mod tests {
 
     #[test]
     fn respawn_publishes_the_new_history_into_the_app_mirror() {
-        let (mut handles, model_slot, permissions) = stub_spawn();
+        let (mut handles, _model_slot, permissions) = stub_spawn();
         let mut app = crate::app::tests::test_app();
         handles.open_session(
             crate::history_items(&[Message::user(RESUMED_HISTORY_TEXT.into())]),
-            &model_slot,
             AgentConfig {
                 summarize_memory: false,
                 ..AgentConfig::default()
@@ -2865,7 +2859,7 @@ mod tests {
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
             .unwrap();
-        let (handles, model_slot, permissions) = stub_spawn_with_session(
+        let (handles, _, permissions) = stub_spawn_with_session(
             Vec::new(),
             Some(SessionRef::from(app.state.session.id)),
             None,
@@ -2876,14 +2870,14 @@ mod tests {
         let events = handles.events.subscribe();
         assert!(reader.load().background.is_none());
         handles.background_enabled = true;
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         assert!(matches!(
             events.try_recv_event().unwrap(),
             SessionEvent::Boundary(_)
         ));
         let recovered = reader.load().background.clone().unwrap();
         assert!(recovered.same_runtime(handles.background.as_ref().unwrap()));
-        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        respawn(&mut handles, &permissions, &mut app);
         assert!(recovered.same_runtime(reader.load().background.as_ref().unwrap()));
         smol::block_on(recovered.shutdown()).unwrap();
         handles.cancel();

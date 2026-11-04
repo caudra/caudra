@@ -3,6 +3,7 @@
 //! runs: the runs before it end at a boundary, and the queue, the questions
 //! waiting, the session's work and every host's link carry over.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use caudra_storage::id::CaudraId;
@@ -30,8 +31,8 @@ pub enum Swap {
     Profile(Option<Arc<SystemPromptProfile>>),
     /// A remote session's host moved its workspace cursor.
     Remote(WorkspaceRebind),
-    /// A local session's host moved the process directory it follows.
-    Local,
+    /// A local session moved to another directory.
+    Local(PathBuf),
 }
 
 /// The parts of a live session a transition changes, borrowed from the loop
@@ -69,7 +70,7 @@ impl LiveSession<'_> {
         swap: Swap,
         install: impl FnOnce(),
     ) -> TransitionReceipt {
-        let relocated = matches!(swap, Swap::Remote(_) | Swap::Local);
+        let relocated = matches!(swap, Swap::Remote(_) | Swap::Local(_));
         match swap {
             Swap::History { history, model } => {
                 if let Some(slot) = model {
@@ -83,7 +84,7 @@ impl LiveSession<'_> {
                 context,
                 cwd,
             }) => self.assembler.rebind_remote(workspace, context, cwd),
-            Swap::Local => {}
+            Swap::Local(cwd) => self.assembler.rebind_local(&cwd),
         }
         *self.code = CodeSession::new(self.history.as_slice());
         let restarted = self.assembler.restart(self.history).await;

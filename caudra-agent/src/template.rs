@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use caudra_storage::checkout::{self, Checkout};
 use jiff::Timestamp;
@@ -8,19 +8,22 @@ use jiff::Timestamp;
 use crate::prompt::CHECKOUT_SLOT;
 
 const DETACHED_HEAD: &str = "detached HEAD";
+const CURRENT_DIR: &str = ".";
 
 pub fn env_vars() -> Vars {
-    let cwd = env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ".".into());
+    env_vars_at(&env::current_dir().unwrap_or_else(|_| PathBuf::from(CURRENT_DIR)))
+}
+
+/// [`env_vars`] for a session working in `cwd`, wherever the process is.
+pub fn env_vars_at(cwd: &Path) -> Vars {
     let date = Timestamp::now().strftime("%Y-%m-%d").to_string();
     let checkout = if crate::scratch::tools_run_locally() {
-        checkout_section(Path::new(&cwd))
+        checkout_section(cwd)
     } else {
         String::new()
     };
     Vars::new()
-        .set("{cwd}", cwd)
+        .set("{cwd}", cwd.to_string_lossy().into_owned())
         .set("{platform}", env::consts::OS)
         .set("{date}", date)
         .set(CHECKOUT_SLOT, checkout)

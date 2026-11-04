@@ -25,12 +25,14 @@ mod control;
 mod fork_tab;
 mod linked;
 mod peers;
+mod root_mcp;
 
-use config_reload::ConfigReload;
 pub use config_reload::SettingsReloader;
+use config_reload::{ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{TabLink, TabRequest};
+use root_mcp::{RootMcp, RootMcps};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
@@ -82,7 +84,7 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_config::sandbox::SandboxName;
 use caudra_config::{
     AutomationsConfig, AutopilotConfig, Feature, FeatureMode, ModelPolicy, SnapshotsConfig,
-    UiConfig, fail_closed_permissions,
+    UiConfig, fail_closed_permissions, try_load_permissions,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
@@ -696,6 +698,9 @@ struct SessionRuntime {
     /// apply is not asked for again every tick.
     requested_adoption: Option<(AgentMode, String)>,
     vacating: Option<Vacating>,
+    /// The servers of the directory the tab opened in, when that is not the
+    /// process's.
+    root_mcp: Option<Arc<RootMcp>>,
 }
 
 impl SessionRuntime {
@@ -1267,24 +1272,36 @@ fn validate_session_focus(
     }
     StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)
         .map_err(|error| error.to_string())?;
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    validate_session_cwd(session, &canonical_cwd(&cwd)?)
+    validate_session_cwd(session)
 }
 
-fn validate_session_cwd(session: &AppSession, process_cwd: &Path) -> Result<(), String> {
+/// A local session opens wherever it works, as long as that directory is
+/// still there.
+fn validate_session_cwd(session: &AppSession) -> Result<(), String> {
     StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)
         .map_err(|error| error.to_string())?;
-    let session_cwd = canonical_cwd(Path::new(&session.cwd))?;
-    if session_cwd == process_cwd {
-        return Ok(());
-    }
-    Err(format!(
-        "Session {} belongs to {}; current working directory is {}. Use /cd {} before opening it",
-        session.id,
-        session_cwd.display(),
-        process_cwd.display(),
-        session_cwd.display()
-    ))
+    canonical_cwd(Path::new(&session.cwd)).map(drop)
+}
+
+fn same_directory(first: &Path, second: &Path) -> bool {
+    canonical_cwd(first)
+        .is_ok_and(|first| canonical_cwd(second).is_ok_and(|second| first == second))
+}
+
+/// The tabs `/cd` from tab `asking` moves: that one, and every tab still in
+/// `process_root`. A tab another root opened stays where it is.
+fn tabs_moving_with_cd<'a>(
+    tab_roots: impl Iterator<Item = &'a Path>,
+    asking: usize,
+    process_root: &Path,
+) -> Vec<usize> {
+    tab_roots
+        .enumerate()
+        .filter(|&(index, root)| {
+            index == asking || canonical_cwd(root).is_ok_and(|root| root == process_root)
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Blocking, and deliberately so: both halves are disk work. Reported together
@@ -1357,11 +1374,7 @@ fn prepare_session_for_runtime(
             .map_err(|error| error.to_string())?;
         return Ok(session);
     }
-    let process_cwd = canonical_cwd(
-        &std::env::current_dir()
-            .map_err(|error| format!("failed to read current directory: {error}"))?,
-    )?;
-    validate_session_cwd(&session, &process_cwd)?;
+    validate_session_cwd(&session)?;
     if !allow_workspace_recovery && session.meta.pending_revert.is_some() {
         return Err(format!(
             "Session {} has a pending revert; resolve it before moving sessions",
@@ -1410,6 +1423,8 @@ struct SpawnCtx {
     lua_event_handle: EventHandle,
     mcp_handle: Option<McpHandle>,
     mcp_config_errors: McpConfigErrors,
+    root_mcps: RootMcps,
+    /// The model a new tab starts on.
     model_slot: Arc<ArcSwap<ModelSlot>>,
     available_models: Arc<ArcSwapOption<Vec<String>>>,
     storage_writer: Arc<SessionWriter>,
@@ -1521,6 +1536,33 @@ impl SpawnCtx {
         Ok(profile)
     }
 
+    /// The process's permissions forked for `session`, with the project and
+    /// its permissions file taken from the directory the session works in.
+    /// A file that fails to load denies every tool call there until it loads.
+    fn session_permissions(&self, session: &AppSession) -> PermissionManager {
+        let permissions = self.permissions.fork_session(session.id);
+        let Some(root) = self.foreign_root(session) else {
+            return permissions;
+        };
+        let config = try_load_permissions(root).unwrap_or_else(|error| {
+            warn!(%error, root = %root.display(), "permissions failed closed");
+            self.config_problems
+                .set(PERMISSIONS_FILE, error, PERMISSIONS_FAILED_CLOSED);
+            fail_closed_permissions()
+        });
+        permissions.set_project_with_config(root, config);
+        permissions
+    }
+
+    /// The directory `session` works in, when it is a local one other than
+    /// the process's, whose files it then reads on its own.
+    fn foreign_root<'a>(&self, session: &'a AppSession) -> Option<&'a Path> {
+        let root = Path::new(&session.cwd);
+        (self.workspace_session.is_none()
+            && canonical_cwd(root).is_ok_and(|root| root != self.permissions.project_cwd()))
+        .then_some(root)
+    }
+
     /// `automations` are `--automation` entries, which only the session focused at launch takes.
     fn spawn_runtime(
         &self,
@@ -1621,7 +1663,7 @@ impl SpawnCtx {
         let (system_prompt_profile_name, system_prompt_profile) =
             self.resolve_prompt_profile(&session)?;
         progress.phase(LoadPhase::Permissions);
-        let permissions = Arc::new(self.permissions.fork_session(session.id));
+        let permissions = Arc::new(self.session_permissions(&session));
         // Publishing writes the session out so a conversation grant has a row
         // to be fenced against. A session holding nothing has nothing to keep,
         // so it earns its row at its first run instead of at startup.
@@ -1642,8 +1684,17 @@ impl SpawnCtx {
         let subagent_history = crate::agent::stored_subagent_history(&session);
         let subagent_history_ms = lap();
         progress.phase(LoadPhase::Agent);
+        let root_mcp = self
+            .foreign_root(&session)
+            .and_then(|root| canonical_cwd(root).ok())
+            .map(|root| self.root_mcps.acquire(&root, RootMcp::start));
+        let (mcp_handle, mcp_config_errors) = root_mcp.as_ref().map_or_else(
+            || (self.mcp_handle.clone(), self.mcp_config_errors.clone()),
+            |root| (root.handle.clone(), root.errors.clone()),
+        );
+        let model_slot = Arc::new(ArcSwap::new(self.model_slot.load_full()));
         let mut handles = AgentHandles::spawn(
-            &self.model_slot,
+            &model_slot,
             initial_history,
             session.meta.rewrite_generation,
             archived_history,
@@ -1655,8 +1706,8 @@ impl SpawnCtx {
             Some(Arc::clone(&lease)),
             self.timeouts,
             self.lua_event_handle.clone(),
-            self.mcp_handle.clone(),
-            self.mcp_config_errors.clone(),
+            mcp_handle,
+            mcp_config_errors,
             Arc::clone(&self.model_policy),
             goal,
             subagent_history,
@@ -1671,8 +1722,23 @@ impl SpawnCtx {
             self.background_enabled,
         );
         let agent_spawn_ms = lap();
+        let commands = if self.no_commands {
+            Arc::from([])
+        } else if let Some(context) = &remote_project_context {
+            Arc::from(caudra_agent::command::discover_remote_commands(
+                context,
+                &self.config.builtin_skills.packs(),
+            ))
+        } else if let Some(root) = self.foreign_root(&session) {
+            Arc::from(caudra_agent::command::discover_commands(
+                root,
+                &self.config.builtin_skills.packs(),
+            ))
+        } else {
+            Arc::clone(&self.custom_commands)
+        };
         let mut app = App::new(
-            &self.model_slot.load().model,
+            &model_slot.load().model,
             session,
             self.storage.clone(),
             Arc::clone(&self.available_models),
@@ -1688,16 +1754,7 @@ impl SpawnCtx {
             self.docs,
             self.release_notes,
             permissions,
-            if self.no_commands {
-                Arc::from([])
-            } else if let Some(context) = &remote_project_context {
-                Arc::from(caudra_agent::command::discover_remote_commands(
-                    context,
-                    &self.config.builtin_skills.packs(),
-                ))
-            } else {
-                Arc::clone(&self.custom_commands)
-            },
+            commands,
             self.lua_event_handle.clone(),
             Arc::clone(&self.model_policy),
             Arc::clone(&self.prompt_profiles),
@@ -1785,6 +1842,7 @@ impl SpawnCtx {
             restore_transitions: Vec::new(),
             requested_adoption: None,
             vacating: None,
+            root_mcp,
         })
     }
 }
@@ -1898,6 +1956,7 @@ pub(crate) struct EventLoop<'t> {
     worktrees: Backend,
     host_workspaces: Option<Arc<dyn Workspaces>>,
     _model_fetch_task: smol::Task<()>,
+    models_discovered: flume::Receiver<()>,
     relocation: Option<PendingRelocation>,
     sandbox: Option<SandboxAttachment>,
     sandbox_control: Option<SandboxControl>,
@@ -2036,40 +2095,43 @@ fn merge_batch(
     available.store(Some(Arc::new(merged)));
 }
 
-fn spawn_model_fetch(
-    model_slot: &Arc<ArcSwap<ModelSlot>>,
-    timeouts: Timeouts,
-    policy: Arc<ModelPolicy>,
-) -> BackgroundModels {
+/// Resolves the model `slot` holds again, with the provider built anew, as
+/// discovery or a provider's new credentials describe it now.
+fn reresolve_model_slot(slot: &ArcSwap<ModelSlot>, timeouts: Timeouts) {
+    let current = slot.load_full();
+    let spec = current.model.spec();
+    let mut resolved = match Model::from_spec(&spec) {
+        Ok(model) => model,
+        Err(error) => {
+            warn!(%spec, %error, "failed to resolve model again");
+            return;
+        }
+    };
+    let provider = match from_model(&mut resolved, timeouts) {
+        Ok(provider) => provider,
+        Err(error) => {
+            warn!(%spec, %error, "failed to create provider again");
+            return;
+        }
+    };
+    slot.store(Arc::new(ModelSlot {
+        model: resolved,
+        provider: Arc::from(provider),
+        home: current.home.clone(),
+    }));
+}
+
+/// `discovered` hears once every provider has answered, for the loop to
+/// resolve each tab's model again.
+fn spawn_model_fetch(policy: Arc<ModelPolicy>, discovered: flume::Sender<()>) -> BackgroundModels {
     let available: Arc<ArcSwapOption<Vec<String>>> = Arc::new(ArcSwapOption::empty());
     let bg = Arc::clone(&available);
     let (warn_tx, warn_rx) = flume::unbounded::<String>();
     let warn_tx_bg = warn_tx.clone();
-    let model_slot = Arc::clone(model_slot);
     let task = smol::spawn(async move {
         let warn_tx = warn_tx_bg;
         let done = Box::new(move || {
-            let current = model_slot.load_full();
-            let spec = current.model.spec();
-            let mut resolved = match Model::from_spec(&spec) {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!(spec = %spec, error = %e, "failed to resolve model after discovery");
-                    return;
-                }
-            };
-            let provider = match from_model(&mut resolved, timeouts) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(spec = %spec, error = %e, "failed to create provider after discovery");
-                    return;
-                }
-            };
-            model_slot.store(Arc::new(ModelSlot {
-                model: resolved,
-                provider: Arc::from(provider),
-                home: current.home.clone(),
-            }));
+            let _ = discovered.send(());
         });
         fetch_all_models(
             &policy,
@@ -2230,7 +2292,8 @@ impl<'t> EventLoop<'t> {
             provider,
             home: None,
         }));
-        let bg = spawn_model_fetch(&model_slot, timeouts, Arc::clone(&model_policy));
+        let (discovered, models_discovered) = flume::bounded(1);
+        let bg = spawn_model_fetch(Arc::clone(&model_policy), discovered);
         let storage_writer = session_writer(&storage, bg.warn_tx.clone());
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
@@ -2290,6 +2353,7 @@ impl<'t> EventLoop<'t> {
             lua_event_handle,
             mcp_handle,
             mcp_config_errors,
+            root_mcps: RootMcps::default(),
             model_slot,
             available_models: bg.available,
             storage_writer,
@@ -2404,6 +2468,7 @@ impl<'t> EventLoop<'t> {
             worktrees,
             host_workspaces,
             _model_fetch_task: bg.task,
+            models_discovered,
             relocation: None,
             sandbox: None,
             sandbox_control: None,
@@ -2420,6 +2485,36 @@ impl<'t> EventLoop<'t> {
 
     fn focused_app(&mut self) -> &mut App {
         &mut self.sessions[self.focused].app
+    }
+
+    /// The new-tab default and every tab's chosen model.
+    fn model_slots(&self) -> impl Iterator<Item = &ArcSwap<ModelSlot>> {
+        std::iter::once(self.ctx.model_slot.as_ref()).chain(
+            self.sessions
+                .iter()
+                .map(|runtime| runtime.handles.model_slot.as_ref()),
+        )
+    }
+
+    /// Each root's servers the tabs hold, once.
+    fn root_mcps(&self) -> Vec<Arc<RootMcp>> {
+        let mut roots: Vec<Arc<RootMcp>> = Vec::new();
+        for root in self
+            .sessions
+            .iter()
+            .filter_map(|runtime| runtime.root_mcp.as_ref())
+        {
+            if !roots.iter().any(|held| Arc::ptr_eq(held, root)) {
+                roots.push(Arc::clone(root));
+            }
+        }
+        roots
+    }
+
+    fn refresh_model_slots(&self) {
+        for slot in self.model_slots() {
+            reresolve_model_slot(slot, self.ctx.timeouts);
+        }
     }
 
     /// Records the release this start runs, and shows the notes owed for an
@@ -3211,17 +3306,18 @@ impl<'t> EventLoop<'t> {
             }
         }
 
-        let slot_model = self.ctx.model_slot.load();
-        let spec = slot_model.model.spec();
+        if self.models_discovered.try_recv().is_ok() {
+            self.refresh_model_slots();
+        }
         for rt in &mut self.sessions {
-            if rt.app.state.session.model != spec
-                || rt.app.state.model.context_window != slot_model.model.context_window
+            let slot = rt.handles.model_slot.load();
+            if rt.app.state.session.model != slot.model.spec()
+                || rt.app.state.model.context_window != slot.model.context_window
             {
-                rt.app.update_model(&slot_model.model);
+                rt.app.update_model(&slot.model);
                 dirty = Dirty::YES;
             }
         }
-        drop(slot_model);
 
         dirty |= self.advance_releases();
         dirty |= self.advance_vacates();
@@ -4125,7 +4221,11 @@ impl<'t> EventLoop<'t> {
         let focused = &mut self.sessions[self.focused];
         let reuses_tab = focused.quiescent()
             && !focused.app.has_content()
-            && self.ctx.workspace_session.is_none();
+            && self.ctx.workspace_session.is_none()
+            && same_directory(
+                Path::new(&focused.app.state.session.cwd),
+                Path::new(&session.cwd),
+            );
         if reuses_tab {
             let model = focused.app.state.model.clone();
             let loaded = focused.replace_session(
@@ -4589,21 +4689,30 @@ impl<'t> EventLoop<'t> {
         })
     }
 
-    /// Whether the process moved to `cwd`; a refusal is flashed.
+    /// Whether the process moved to `cwd`, with the tabs [`tabs_moving_with_cd`]
+    /// picks; a refusal is flashed.
     fn change_working_directory(&mut self, idx: usize, cwd: PathBuf) -> bool {
-        let _transitions = match control::prepare_workspace_rebind(&mut self.sessions, &self.ctx) {
-            Ok(transitions) => transitions,
-            Err(error) => {
-                self.sessions[idx].app.flash(error.to_string());
-                return false;
-            }
-        };
-        for runtime in &mut self.sessions {
-            runtime.close_peer();
+        let moving = tabs_moving_with_cd(
+            self.sessions
+                .iter()
+                .map(|runtime| Path::new(&runtime.app.state.session.cwd)),
+            idx,
+            &self.ctx.permissions.project_cwd(),
+        );
+        let _transitions =
+            match control::prepare_workspace_rebind(&mut self.sessions, &moving, &self.ctx) {
+                Ok(transitions) => transitions,
+                Err(error) => {
+                    self.sessions[idx].app.flash(error.to_string());
+                    return false;
+                }
+            };
+        for &index in &moving {
+            self.sessions[index].close_peer();
         }
         if let Err(error) = std::env::set_current_dir(&cwd) {
-            for runtime in &mut self.sessions {
-                runtime.install_peer(&self.ctx);
+            for &index in &moving {
+                self.sessions[index].install_peer(&self.ctx);
             }
             self.sessions[idx].app.flash(format!("cd: {error}"));
             return false;
@@ -4620,8 +4729,8 @@ impl<'t> EventLoop<'t> {
             .set_project_with_config(&cwd, permissions.clone());
         self.config_reload.rewatch(&cwd);
         let mut rebind_error = None;
-        for runtime in &mut self.sessions {
-            if let Err(error) = runtime.apply_prepared_workspace_rebind(
+        for &index in &moving {
+            if let Err(error) = self.sessions[index].apply_prepared_workspace_rebind(
                 WorkspaceRebindTarget::Local {
                     cwd: cwd.clone(),
                     permissions: permissions.clone(),
@@ -4635,7 +4744,8 @@ impl<'t> EventLoop<'t> {
             .app
             .open_awaiting_permission_config_trust(false);
         let mut save_error = None;
-        for runtime in &self.sessions {
+        for &index in &moving {
+            let runtime = &self.sessions[index];
             if runtime.app.has_content()
                 && let Err(error) = self
                     .ctx
@@ -4666,31 +4776,15 @@ impl<'t> EventLoop<'t> {
 
     /// Opens a session that works in another checkout of this repository.
     /// Inside a host that manages worktrees it resumes in that checkout's
-    /// workspace; otherwise this process changes directory there first, as
-    /// `/cd` would, and a session another Caudra has open is refused before
-    /// anything moves.
+    /// workspace; otherwise it opens in a tab of its own, working there.
     fn open_session_elsewhere(&mut self, idx: usize, id: CaudraId, cwd: &Path) {
-        if let Some(host) = self.worktrees.host() {
-            let outcome = resume_in_host(host, &self.ctx.storage, id, cwd);
-            self.sessions[idx]
-                .app
-                .flash(outcome.unwrap_or_else(|error| error));
-            return;
-        }
-        let opened = SessionLease::acquire(&self.ctx.storage, id)
-            .map_err(|error| format!("Failed to open session: {error}"))
-            .and_then(|_| cwd.canonicalize().map_err(|error| format!("cd: {error}")));
-        let cwd = match opened {
-            Ok(cwd) => cwd,
-            Err(error) => {
-                self.sessions[idx].app.flash(error);
-                return;
-            }
+        let outcome = match self.worktrees.host() {
+            Some(host) => resume_in_host(host, &self.ctx.storage, id, cwd).map(Some),
+            None => self.focus_session(id).map(|()| None),
         };
-        if self.change_working_directory(idx, cwd)
-            && let Err(error) = self.focus_session(id)
-        {
-            self.sessions[idx].app.flash(error);
+        match outcome {
+            Ok(None) => {}
+            Ok(Some(message)) | Err(message) => self.sessions[idx].app.flash(message),
         }
     }
 
@@ -5116,10 +5210,9 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::ChangeModel(spec) => {
-                if let Err(error) =
-                    self.session_control(idx, |reply| ControlRequest::SetModel { spec, reply })
-                {
-                    self.sessions[idx].app.flash(error.to_string());
+                match self.session_control(idx, |reply| ControlRequest::SetModel { spec, reply }) {
+                    Ok(_) => self.adopt_default_model(idx),
+                    Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }
             }
             Action::SwitchTaskModel { task_id, spec } => match self.resolve_model(&spec) {
@@ -5130,10 +5223,13 @@ impl<'t> EventLoop<'t> {
             },
             Action::AdoptLiveSwitch(spec) => self.adopt_live_switch(idx, &spec),
             Action::CompleteProviderSetup(spec) => {
-                if let Err(error) =
-                    self.sessions[idx].change_model_with(&spec, App::select_setup_model, &self.ctx)
-                {
-                    self.sessions[idx].app.flash(error);
+                match self.sessions[idx].change_model_with(
+                    &spec,
+                    App::select_setup_model,
+                    &self.ctx,
+                ) {
+                    Ok(()) => self.adopt_default_model(idx),
+                    Err(error) => self.sessions[idx].app.flash(error),
                 }
             }
             Action::ChangeSystemPromptProfile(name) => {
@@ -5197,6 +5293,9 @@ impl<'t> EventLoop<'t> {
                             App::select_setup_model,
                             &self.ctx,
                         );
+                        if activated.is_ok() {
+                            self.adopt_default_model(idx);
+                        }
                         self.refresh_models();
                         self.sessions[idx].app.flash(match activated {
                             Ok(()) => format!(
@@ -5353,7 +5452,7 @@ impl<'t> EventLoop<'t> {
                 self.start_controlled_aside(idx, AsidePrompt::CatchUp(focus));
             }
             Action::Extract => {
-                let chat = self.ctx.model_slot.load_full();
+                let chat = self.sessions[idx].handles.model_slot.load_full();
                 self.sessions[idx]
                     .app
                     .start_extract(self.ctx.timeouts, &chat);
@@ -5440,8 +5539,17 @@ impl<'t> EventLoop<'t> {
             spec: spec.to_owned(),
             reply,
         })
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        self.adopt_default_model(self.focused);
+        Ok(())
+    }
+
+    /// A model picked here is also the one the next new tab starts on. A
+    /// hub's pick for its own tab leaves that default alone.
+    fn adopt_default_model(&self, idx: usize) {
+        self.ctx
+            .model_slot
+            .store(self.sessions[idx].handles.model_slot.load_full());
     }
 
     /// Checked as a pick is made, so a model that cannot run is refused here
@@ -5453,11 +5561,11 @@ impl<'t> EventLoop<'t> {
     /// The main run took a pick mid-run, so automatic continuations start
     /// from the model it moved to rather than the one it started on.
     fn adopt_live_switch(&mut self, idx: usize, spec: &str) {
-        let selected = self.ctx.model_slot.load_full();
+        let runtime = &mut self.sessions[idx];
+        let selected = runtime.handles.model_slot.load_full();
         if selected.model.spec() != spec {
             return;
         }
-        let runtime = &mut self.sessions[idx];
         runtime.handles.effective_model_slot.store(selected);
         runtime.app.sync_execution_mode();
     }
@@ -5510,7 +5618,13 @@ impl<'t> EventLoop<'t> {
     }
 
     fn fetch_usage(&mut self, previous: Option<&UsageFetchState>) {
-        let provider = Arc::clone(&self.ctx.model_slot.load().provider);
+        let provider = Arc::clone(
+            &self.sessions[self.focused]
+                .handles
+                .model_slot
+                .load()
+                .provider,
+        );
         let slot = Arc::clone(&self.focused_app().usage_slot);
         let last = previous.and_then(UsageFetchState::last_good).cloned();
         slot.store(Some(Arc::new(UsageFetchState::Loading {
@@ -5542,7 +5656,8 @@ impl<'t> EventLoop<'t> {
 
     /// Moving back to the model the user chose drops the record of it.
     fn follow_reroute(&mut self, idx: usize, reroute: &Reroute) {
-        let current = self.ctx.model_slot.load_full();
+        let chosen = &self.sessions[idx].handles.model_slot;
+        let current = chosen.load_full();
         if current.model.spec() != reroute.from {
             return;
         }
@@ -5570,26 +5685,22 @@ impl<'t> EventLoop<'t> {
             model,
             provider: Arc::from(provider),
         });
-        let effective = &self.sessions[idx].handles.effective_model_slot;
+        let handles = &self.sessions[idx].handles;
+        let effective = &handles.effective_model_slot;
         if effective.load().model.spec() == reroute.from {
             effective.store(Arc::clone(&followed));
         }
-        self.ctx.model_slot.store(followed);
+        handles.model_slot.store(followed);
     }
 
     fn refresh_provider(&mut self, slug: String) {
-        let current = self.ctx.model_slot.load_full();
-        let mut model = current.model.clone();
-        if model.provider.to_string() == slug {
-            if let Ok(provider) =
-                caudra_providers::provider::from_model(&mut model, self.ctx.timeouts)
-            {
-                self.focused_app().usage_slot.store(None);
-                self.ctx.model_slot.store(Arc::new(ModelSlot {
-                    model,
-                    provider: Arc::from(provider),
-                    home: current.home.clone(),
-                }));
+        let current = self.sessions[self.focused].handles.model_slot.load_full();
+        if current.model.provider.to_string() == slug {
+            self.focused_app().usage_slot.store(None);
+            for slot in self.model_slots() {
+                if slot.load().model.provider.to_string() == slug {
+                    reresolve_model_slot(slot, self.ctx.timeouts);
+                }
             }
         } else if let Some(builtin) = caudra_config::providers::builtin_provider(&slug)
             && let Err(e) = self.change_model(builtin.default_model)
@@ -5627,6 +5738,10 @@ impl<'t> EventLoop<'t> {
         let exit = self.sessions[self.focused].app.exit_request;
         if let Some(ref h) = self.ctx.mcp_handle {
             mcp::kill_process_groups(&h.reader().load().pids);
+        }
+        let root_mcps = self.root_mcps();
+        for root in &root_mcps {
+            root.kill_process_groups();
         }
         // The order headless closes a session in, ending in one final save:
         // automations; runs, subagents, background tasks and workflows, whose
@@ -5742,6 +5857,9 @@ impl<'t> EventLoop<'t> {
         let save_sessions_ms = lap();
         if let Some(ref h) = self.ctx.mcp_handle {
             smol::block_on(h.shutdown());
+        }
+        for root in &root_mcps {
+            root.shutdown();
         }
         let mcp_shutdown_ms = lap();
         // The writer is the process's for this state dir and outlives the
@@ -6069,7 +6187,7 @@ mod tests {
     fn plan_spawn_context(source: &mut App) -> SpawnCtx {
         let path = Path::new(&source.state.session.cwd).join(source.state.plan.path().unwrap());
         source.state.plan = PlanState::Ready(path);
-        source.state.session_mut().cwd = std::env::current_dir().unwrap().to_str().unwrap().into();
+        source.state.session_mut().cwd = source.permissions.project_cwd().to_string_lossy().into();
         SpawnCtx {
             peer_host: None,
             status_host: None,
@@ -6109,6 +6227,7 @@ mod tests {
             lua_event_handle: EventHandle::disconnected_for_test(),
             mcp_handle: None,
             mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
+            root_mcps: RootMcps::default(),
             model_slot: Arc::new(ArcSwap::from_pointee(ModelSlot {
                 model: test_model(),
                 provider: Arc::new(PlanProvider),
@@ -7299,16 +7418,52 @@ mod tests {
     }
 
     #[test]
-    fn focus_validation_rejects_a_stored_session_from_another_cwd() {
-        let current = TempDir::new().unwrap();
+    fn focus_validation_admits_a_stored_session_from_another_cwd_while_it_exists() {
         let other = TempDir::new().unwrap();
         let session = AppSession::new("test-model", &other.path().to_string_lossy());
 
-        let error =
-            validate_session_cwd(&session, &canonical_cwd(current.path()).unwrap()).unwrap_err();
+        validate_session_cwd(&session).unwrap();
+        drop(other);
+        assert!(validate_session_cwd(&session).is_err());
+    }
 
-        assert!(error.contains("Use /cd"), "{error}");
-        assert!(error.contains(&session.id.to_string()), "{error}");
+    #[test]
+    fn a_tab_in_another_root_takes_its_project_and_servers_from_that_root() {
+        let (process_tab, ctx) = idle_runtime_with_context();
+        let process_root = ctx.permissions.project_cwd();
+        let other = TempDir::new().unwrap();
+        let session = AppSession::new(
+            &process_tab.app.state.session.model,
+            &other.path().to_string_lossy(),
+        );
+
+        let other_tab = ctx.spawn_fresh_runtime(&session, None).unwrap();
+
+        assert_eq!(
+            other_tab.app.permissions.project_cwd(),
+            canonical_cwd(other.path()).unwrap()
+        );
+        assert_eq!(process_tab.app.permissions.project_cwd(), process_root);
+        assert_eq!(ctx.permissions.project_cwd(), process_root);
+        assert!(other_tab.root_mcp.is_some());
+        assert!(process_tab.root_mcp.is_none());
+        for runtime in [process_tab, other_tab] {
+            runtime.handles.cancel();
+        }
+    }
+
+    #[test_case(0, &[0, 2] ; "from_a_tab_in_the_process_root")]
+    #[test_case(1, &[0, 1, 2] ; "from_a_hub_tab_in_another_root")]
+    fn cd_leaves_a_hub_tab_in_another_root_where_it_is(asking: usize, expected: &[usize]) {
+        let process = TempDir::new().unwrap();
+        let hub = TempDir::new().unwrap();
+        let process_root = canonical_cwd(process.path()).unwrap();
+        let roots = [process.path(), hub.path(), process.path(), hub.path()];
+
+        assert_eq!(
+            tabs_moving_with_cd(roots.into_iter(), asking, &process_root),
+            expected
+        );
     }
 
     #[test_case(3, 1, &[0, 1, 0] ; "the_focused_tab")]

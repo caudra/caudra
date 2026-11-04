@@ -99,7 +99,7 @@ impl PromptSlotSource for ResolvedSlots {
 /// How `{cwd}` moves between turns.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SessionCwd {
-    /// Follows the process directory, or the remote workspace's cursor.
+    /// Follows the remote workspace's cursor.
     Follow,
     /// Stays where the session opened until its host rebinds it.
     Pinned,
@@ -517,6 +517,11 @@ impl TurnAssembler {
         self.base.workspace_session = Some(workspace);
         self.base.remote_project_context = Some(context);
         self.set_cwd(cwd);
+    }
+
+    /// Moves a local session to `cwd`, which its host already transitioned to.
+    pub fn rebind_local(&mut self, cwd: &Path) {
+        self.base.task_environment = template::env_vars_at(cwd);
     }
 
     /// Builds the session's turns from `profile` from now on.

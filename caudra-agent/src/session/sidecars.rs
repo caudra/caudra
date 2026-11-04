@@ -2,7 +2,7 @@
 //! memory pump, the continual learner, the cache warmer, the prefix a side
 //! question continues, the context gauge and the tools preview.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -552,7 +552,7 @@ impl ToolsPreviewSource {
         );
         let definitions = self.definitions(
             model,
-            &template::env_vars().set(CWD_VAR, cwd),
+            &template::env_vars_at(Path::new(cwd)),
             mode,
             session_plan,
             &bindings,

@@ -4,7 +4,6 @@
 
 use caudra_agent::AnswerBroker;
 use caudra_agent::session::{EnvelopeSender, WorkflowStart};
-use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -106,7 +105,7 @@ impl WorkflowSpawn<'_> {
                     return None;
                 }
             },
-            None => env::current_dir().unwrap_or_else(|_| self.permissions.project_cwd()),
+            None => self.permissions.project_cwd(),
         };
         let slot = self.effective_model_slot.load();
         let tool_filter = ToolFilter::from_config(self.config, &slot.model, &[]);

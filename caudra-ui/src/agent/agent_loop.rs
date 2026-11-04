@@ -181,6 +181,13 @@ impl AgentLoop {
                 .map_or(BUILTIN_PROFILE_NAME, SystemPromptProfile::name),
         );
         let initial = effective_model_slot.load_full();
+        let (cwd, task_environment) = match &workspace_session {
+            Some(_) => (SessionCwd::Follow, template::env_vars()),
+            None => (
+                SessionCwd::Pinned,
+                template::env_vars_at(&permissions.project_cwd()),
+            ),
+        };
         let base = AgentParams {
             provider: Arc::clone(&initial.provider),
             model: initial.model.clone(),
@@ -204,7 +211,7 @@ impl AgentLoop {
             remote_project_context,
             host_cwd,
             local_documents,
-            task_environment: template::env_vars(),
+            task_environment,
             root_tool_use_id: None,
             mailbox,
             context_publisher: Some(context.publisher(ContextKey::Main)),
@@ -229,7 +236,7 @@ impl AgentLoop {
         };
         let assembler = TurnAssembler::new(TurnSession {
             base,
-            cwd: SessionCwd::Follow,
+            cwd,
             profile: system_prompt_profile,
             mcp,
             elicitors: Some(Arc::new(QuestionForms)),
