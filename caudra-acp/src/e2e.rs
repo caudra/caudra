@@ -22,9 +22,9 @@ use caudra_agent::tools::native::task::TaskTool;
 use caudra_agent::tools::native::view_image::ViewImage;
 use caudra_agent::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, NamedMock};
 use caudra_agent::tools::{
-    DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, TASK_TOOL_NAME,
-    TODOWRITE_TOOL_NAME, Tool, ToolContext, ToolEffect, ToolExecResult, ToolInvocation,
-    ToolRegistry, VIEW_IMAGE_TOOL_NAME,
+    DescriptionContext, ExecFuture, FILE_WRITE_TOOL_NAME, HeaderFuture, HeaderResult, ParseError,
+    TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, Tool, ToolContext, ToolEffect, ToolExecResult,
+    ToolInvocation, ToolRegistry, VIEW_IMAGE_TOOL_NAME,
 };
 use caudra_agent::{AgentConfig, ToolOutput};
 use caudra_config::{ModelPolicy, ResumeInterrupted};
@@ -51,6 +51,7 @@ use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 mod automations;
 mod reverts;
 mod start_stack;
+mod tool_paths;
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
 const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
@@ -176,6 +177,13 @@ enum Reply {
         id: &'static str,
         path: &'static str,
     },
+    /// Calls the `file_write` tool with `content` for `path`, as the model
+    /// wrote them.
+    FileWrite {
+        id: &'static str,
+        path: &'static str,
+        content: &'static str,
+    },
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
@@ -221,6 +229,12 @@ impl Provider for ScriptedModel {
                 Reply::Write { id, path } => {
                     call(event_tx, id, WRITING_TOOL_NAME, json!({ "path": path }))
                 }
+                Reply::FileWrite { id, path, content } => call(
+                    event_tx,
+                    id,
+                    FILE_WRITE_TOOL_NAME,
+                    json!({ "filePath": path, "content": content }),
+                ),
                 Reply::Task { id } => call(
                     event_tx,
                     id,
