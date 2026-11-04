@@ -31053,17 +31053,20 @@ pub(crate) mod automation_runtime {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use caudra_agent::AgentEvent;
     use caudra_agent::automation::handle::AutomationHandle;
     use caudra_agent::automation::manager::{GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, RuntimeDeps};
-    use caudra_agent::automation::testing::{AutomationFixture, until};
+    use caudra_agent::automation::store::AutomationStore;
+    use caudra_agent::automation::testing::AutomationFixture;
+    use caudra_agent::session::persist::WriterPause;
     use caudra_agent::session::{PlanEntry, SaveResponder, SessionRuntimes};
     use caudra_automation::event::{InputKind, SessionStatus};
     use caudra_automation::request::{AutomationError, AutomationRequest, GoalClaim, OutboxClaim};
     use caudra_automation::snapshot::{
-        AutomationEvent, AutomationState, ErrorView, FiringStatus, FiringSummary, PauseSource,
-        SettleBlocker,
+        ArmOrigin, AutomationEvent, AutomationState, ErrorView, FiringStatus, FiringSummary,
+        PauseSource, SettleBlocker,
     };
     use caudra_config::ToolKey;
     use caudra_providers::AutomationEventOrigin;
@@ -31123,12 +31126,23 @@ pub(crate) mod automation_runtime {
     const CONTROLS_SAVED: &str = "a session its runtime serves must save the runtime's controls";
     const OPENING_ANSWERED: &str =
         "the opening must ask for other sessions' automations and the script it opens on";
+    const EVENT_WAIT: Duration = Duration::from_secs(30);
+    const FIRING_LIMIT: usize = 16;
+    const SAVE_ASKED: &str = "an arming in an unsaved session must ask for a save";
+    const SAVED_FIRST: &str = "an arming must wait until the save it asked for is on disk";
+    const SAVED_ELSEWHERE: &str =
+        "a save for the session the tab left must never reach the runtime of the one it joined";
+    const NOTHING_AFTER_EXIT: &str =
+        "a save that lands after the exit stopped the runtime must arm nothing and fire nothing";
 
     /// A runtime of an app's session in the app's state directory, with a fixture's scripts and
     /// clock, linked the way `AgentHandles::start_automations` links it.
     pub(crate) struct LinkedAutomations {
         handle: AutomationHandle,
         work: SessionRuntimes,
+        /// Every event from the start, beside the app's own: the handle's feed is the one the
+        /// session serves, so a second reader of it would take events from the session.
+        events: flume::Receiver<AutomationEvent>,
         _fixture: AutomationFixture,
     }
 
@@ -31151,6 +31165,7 @@ pub(crate) mod automation_runtime {
                 PlanEntry::Keep,
                 SaveResponder::Subscribers,
             );
+            let events = work.subscribe();
             let automations = smol::block_on(work.start_automations(RuntimeDeps {
                 state_dir: app.storage.clone(),
                 facts: app.automation_facts(false, None, STATUS_SINCE),
@@ -31162,6 +31177,7 @@ pub(crate) mod automation_runtime {
             Self {
                 handle,
                 work,
+                events,
                 _fixture: fixture,
             }
         }
@@ -31173,12 +31189,18 @@ pub(crate) mod automation_runtime {
         /// Armed from the command line with a courier whose `next` message already waits.
         pub(crate) fn courier(app: &mut App) -> Self {
             let linked = Self::new(app, courier_fixture(), &[COURIER]);
-            smol::block_on(until(&linked.handle, |state| {
-                state
-                    .recent
-                    .iter()
-                    .any(|firing| !firing.status.is_pending())
-            }));
+            while !linked
+                .handle
+                .state()
+                .recent
+                .iter()
+                .any(|firing| !firing.status.is_pending())
+            {
+                linked
+                    .events
+                    .recv_timeout(EVENT_WAIT)
+                    .expect(COURIER_QUEUED);
+            }
             assert_eq!(linked.handle.state().outbox.len(), 1, "{COURIER_QUEUED}");
             linked
         }
@@ -31554,6 +31576,109 @@ pub(crate) mod automation_runtime {
             Some(format!("{COURIER}{ARMS_ONCE_SAVED}").as_str())
         );
         linked.stop();
+    }
+
+    fn arm_courier() -> AutomationRequest {
+        AutomationRequest::Arm {
+            name: COURIER.into(),
+            args: None,
+            origin: ArmOrigin::Manual,
+        }
+    }
+
+    /// Arms the courier in a session with no record yet and hands the app the save the runtime
+    /// asks for, with the writer held so the save is still on its way.
+    fn save_pending(
+        app: &mut App,
+        linked: &LinkedAutomations,
+    ) -> (WriterPause, flume::Receiver<AutomationEvent>) {
+        let events = linked.work.subscribe();
+        let pause = app.storage_writer.pause();
+        smol::block_on(linked.handle.request(arm_courier())).unwrap();
+        while !matches!(
+            events.recv_timeout(EVENT_WAIT).expect(SAVE_ASKED),
+            AutomationEvent::SaveSession
+        ) {}
+        let _ = app.handle_automation_event(AutomationEvent::SaveSession);
+        (pause, events)
+    }
+
+    /// Lets the held writer go, and lands the save once it is on disk.
+    fn land_save(app: &mut App, pause: WriterPause) {
+        drop(pause);
+        app.storage_writer.flushed().recv().unwrap().unwrap();
+        let _ = app.poll_automations();
+    }
+
+    /// A `Saved` the runtime heard before the record was on disk would leave the arming waiting
+    /// and asking for a save again.
+    #[test]
+    fn an_arming_waits_until_the_save_it_asked_for_is_on_disk() {
+        let mut app = test_app();
+        let linked = LinkedAutomations::unsaved(&mut app);
+        let (pause, events) = save_pending(&mut app, &linked);
+
+        let _ = app.poll_automations();
+        let held = linked
+            .state()
+            .find(COURIER)
+            .and_then(|courier| courier.armed);
+        land_save(&mut app, pause);
+        let asked_again = loop {
+            match events.recv_timeout(EVENT_WAIT).expect(SAVED_FIRST) {
+                AutomationEvent::SaveSession => break true,
+                AutomationEvent::Automation(courier)
+                    if courier.name == COURIER && courier.armed.is_some() =>
+                {
+                    break false;
+                }
+                _ => {}
+            }
+        };
+
+        assert_eq!((held, asked_again), (None, false), "{SAVED_FIRST}");
+        linked.stop();
+    }
+
+    /// The tab moved to another session, whose arming waits on a save of its own, before the
+    /// first session's save landed.
+    #[test]
+    fn a_save_that_lands_after_a_session_switch_never_reaches_the_new_runtime() {
+        let mut app = test_app();
+        let left = LinkedAutomations::unsaved(&mut app);
+        let (pause, _) = save_pending(&mut app, &left);
+        app.state.session_mut().id = CaudraId::generate();
+        let joined = LinkedAutomations::unsaved(&mut app);
+        smol::block_on(joined.handle.request(arm_courier())).unwrap();
+        left.stop();
+
+        land_save(&mut app, pause);
+
+        let courier = joined.state().find(COURIER).cloned();
+        assert!(
+            courier.is_some_and(|courier| courier.armed.is_none()),
+            "{SAVED_ELSEWHERE}"
+        );
+        joined.stop();
+    }
+
+    #[test]
+    fn an_exit_while_a_save_is_pending_writes_no_arming_after_shutdown() {
+        let mut app = test_app();
+        let linked = LinkedAutomations::unsaved(&mut app);
+        let (pause, _) = save_pending(&mut app, &linked);
+        linked.stop();
+
+        land_save(&mut app, pause);
+
+        let store = AutomationStore::spawn(app.storage.clone(), app.state.session.id).unwrap();
+        let binding = smol::block_on(store.load_binding(COURIER.into())).unwrap();
+        let firings = smol::block_on(store.load_firings(Some(COURIER.into()), FIRING_LIMIT));
+        smol::block_on(store.shutdown());
+        assert!(
+            binding.is_none() && firings.unwrap().is_empty(),
+            "{NOTHING_AFTER_EXIT}"
+        );
     }
 
     #[test]

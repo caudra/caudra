@@ -1286,6 +1286,8 @@ mod tests {
     const RUN_REACHED: &str = "the start reached the session's workflow runtime";
     const NO_FIRING_FOR_TEARDOWN: &str =
         "a run interrupted by the shutdown must not reach automations that are going away";
+    const WORK_STARTED: &str = "the session's work started with its workflow runtime";
+    const PLAN_KEEPS_WORK: &str = "a TUI session entering plan must keep its workflow runs going";
     const ANSWER_TEXT: &str = "answered";
     const NO_REQUEST: &str = "the turn never reached the provider";
     /// The run a loop admits until a respawn moves it on.
@@ -2863,6 +2865,37 @@ mod tests {
         let firings = smol::block_on(store.load_firings(Some(WATCHER.into()), FIRING_LIMIT));
         smol::block_on(store.shutdown());
         assert_eq!(firings.unwrap(), [], "{NO_FIRING_FOR_TEARDOWN}");
+        smol::block_on(handles.into_task().cancel());
+    }
+
+    /// The TUI's session work enters plan as `PlanEntry::Keep` says, where headless drains it.
+    #[test]
+    fn entering_plan_keeps_the_sessions_running_workflow() {
+        let (mut app, mut handles, _fixture) = automated_session(true);
+        let (requests, received) = flume::unbounded();
+        handles.effective_model_slot.store(Arc::new(ModelSlot {
+            model: crate::components::test_model(),
+            provider: Arc::new(StubProvider(Some(requests))),
+            home: None,
+        }));
+        let workflow = handles.workflow_handle().unwrap();
+        let response = smol::block_on(workflow.request(WorkflowRequest::Start(LaunchRequest {
+            name: REVIEW_WORKFLOW.into(),
+            args: serde_json::json!({"scope": PROBE_TEXT}),
+            agent_budget: Some(WORKFLOW_BUDGET),
+        })))
+        .unwrap();
+        assert!(matches!(response, WorkflowResponse::Started(_)));
+        received
+            .recv_timeout(LONG_TIMEOUT)
+            .expect(ROUTE_REQUEST_MISSING);
+
+        app.enter_plan();
+        let entered = smol::block_on(handles.work.as_ref().expect(WORK_STARTED).enter_plan());
+
+        assert_eq!((entered, app.state.mode), (Ok(()), Mode::Plan));
+        assert_eq!(workflow.active_count(), 1, "{PLAN_KEEPS_WORK}");
+        handles.shutdown_workflow();
         smol::block_on(handles.into_task().cancel());
     }
 

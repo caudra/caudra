@@ -647,32 +647,312 @@ pub(crate) async fn drain_work(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+
     use caudra_automation::request::AutomationRequest;
-    use caudra_automation::snapshot::{FiringStatus, PauseSource};
+    use caudra_automation::snapshot::{ArmOrigin, FiringStatus, PauseSource};
+    use caudra_config::FeatureFlags;
+    use caudra_providers::{WorkflowEventOrigin, expand_message};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_workflow::{LaunchRequest, RunSnapshot, WorkflowEvent};
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::agent::subagent::{CANCELLED, TaskIdentity};
+    use crate::agent::task_runner::{TaskFuture, TaskOutcome, TaskRequest, TaskRunner};
     use crate::automation::frontend::saved_controls;
+    use crate::automation::http::{
+        HttpAnswer, HttpCall, HttpClient, HttpError, HttpErrorKind, HttpFuture,
+    };
     use crate::automation::testing::AutomationFixture;
+    use crate::cancel::{CancelMap, CancelToken};
+    use crate::subagent_history::{SubagentHistoryLease, SubagentHistoryStore};
+    use crate::{AgentMode, EventSender, StoredSession};
 
+    const MODEL: &str = "test/model";
     const GREETER: &str = "greeter";
     const ARMED_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
     const LOG_BODY: &str = r#"await log("seen");"#;
+    const GATED: &str = "gated";
+    const WORKFLOWS_DIR: &str = "workflows";
+    const WORKFLOW_EXTENSION: &str = "ts";
+    const WORKFLOW_SOURCE: &str = r#"export const meta = { name: "gated", description: "Waits on its gate" };
+const first = await agent("one", { label: "gate" });
+return first.output;
+"#;
+    const STARTER: &str = "starter";
+    const STARTER_FIELDS: &str = r#"triggers: [{ kind: "armed" }], workflows: ["gated"]"#;
+    const START_BODY: &str = r#"await start_workflow("gated", {});"#;
+    const FETCHER: &str = "fetcher";
+    const FETCHER_FIELDS: &str =
+        r#"triggers: [{ kind: "armed" }], network: ["https://api.example.com"]"#;
+    const FETCH_THEN_DELIVER: &str = r#"await http({ method: "GET", url: "https://api.example.com/v1/items" });
+await notify("late");
+await message("late");"#;
+    const OK_STATUS: u16 = 200;
+    const REPORT: &str = "the run finished";
+    const UNANSWERED: &str = "the request was never answered";
     const NO_AUTOMATIONS: &str = "the session must start its automation runtime";
+    const NO_WORKFLOWS: &str = "the session must start its workflow runtime";
     const EVENTS_CLOSED: &str = "the subscription must stay open while the runtime serves";
+    const RUNNER_STOPPED: &str = "the gated runner must announce every agent it starts";
+    const NOT_SENT: &str = "the firing must send its request";
     const STOPPED_FIRST: &str =
         "the automation runtime and its events must stop before the front end interrupts its work";
     const STOPPED_FOR_GOOD: &str = "a stopped runtime must take no request and fire nothing";
     const CONTROLS_KEPT: &str = "the final save must keep the stopped runtime's last controls";
+    const SAME_RUNTIMES: &str =
+        "a start for the session it serves must keep its running workflow and automation runtimes";
+    const REBOUND: &str =
+        "automations running when a workflow runtime starts must restart on that runtime";
+    const DELIVERED_ONCE: &str =
+        "a run that ended while no front end was attached must be delivered once, to the next one";
+    const NOTHING_AFTER_DISARM: &str =
+        "a disarm from one front end must end its firing for every front end, with nothing after";
+    const SAME_FEED: &str = "every front end must see the same events, none dropped";
+    const ONE_ARMING: &str =
+        "two front ends arming one automation must make one arming, which both see";
+    const NOTHING_AFTER_SHUTDOWN: &str =
+        "a save that lands after the shutdown began must arm nothing and fire nothing";
 
     async fn completed(events: &Receiver<AutomationEvent>, name: &str) {
+        until_event(events, |event| {
+            matches!(event, AutomationEvent::Firing { firing, .. }
+                if firing.automation == name && firing.status == FiringStatus::Completed)
+        })
+        .await;
+    }
+
+    /// Every event up to and including the first that matches `wanted`.
+    async fn until_event(
+        events: &Receiver<AutomationEvent>,
+        wanted: impl Fn(&AutomationEvent) -> bool,
+    ) -> Vec<AutomationEvent> {
+        let mut seen = Vec::new();
         loop {
-            if let AutomationEvent::Firing { firing, .. } =
-                events.recv_async().await.expect(EVENTS_CLOSED)
-                && firing.automation == name
-                && firing.status == FiringStatus::Completed
-            {
-                return;
+            let event = events.recv_async().await.expect(EVENTS_CLOSED);
+            let found = wanted(&event);
+            seen.push(event);
+            if found {
+                return seen;
             }
+        }
+    }
+
+    fn firing_ids(events: &[AutomationEvent], name: &str) -> HashSet<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AutomationEvent::Firing { firing, .. } if firing.automation == name => {
+                    Some(firing.fire_id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Answers each agent once the test releases it, and announces each start, so a test can
+    /// hold a run in flight without sleeping.
+    struct GatedRunner {
+        history: SubagentHistoryStore,
+        entered: flume::Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl TaskRunner for GatedRunner {
+        fn reserve_task(
+            &self,
+            _task_id: Option<&str>,
+            label: &str,
+        ) -> Result<SubagentHistoryLease, String> {
+            self.history.reserve_generated(label, |_| Ok(false))
+        }
+
+        fn run(&self, request: TaskRequest, cancel: CancelToken, _: EventSender) -> TaskFuture<'_> {
+            Box::pin(async move {
+                let task_id = request.task.requested().map(str::to_owned);
+                let _ = self.entered.send(());
+                let released = matches!(cancel.race(self.release.recv_async()).await, Ok(Ok(())));
+                if let TaskIdentity::Reserved(lease) = request.task {
+                    lease.complete(Vec::new());
+                }
+                TaskOutcome {
+                    task_id,
+                    mode: None,
+                    model: None,
+                    thinking: None,
+                    success: released,
+                    cancelled: !released,
+                    output: Value::Null,
+                    error: (!released).then(|| CANCELLED.to_owned()),
+                    tokens_used: 0,
+                    duration_ms: 0,
+                    undelivered_guidance: Vec::new(),
+                }
+            })
+        }
+    }
+
+    /// Holds every request until the test answers it through the sender it hands over.
+    struct HeldHttp(flume::Sender<flume::Sender<Result<HttpAnswer, HttpError>>>);
+
+    impl HttpClient for HeldHttp {
+        fn send(&self, _: HttpCall) -> HttpFuture {
+            let (reply, answered) = flume::bounded(1);
+            let _ = self.0.send(reply);
+            Box::pin(async move {
+                answered
+                    .recv_async()
+                    .await
+                    .unwrap_or_else(|_| Err(HttpError::new(HttpErrorKind::Transport, UNANSWERED)))
+            })
+        }
+    }
+
+    /// A saved session with [`GATED`] in its user workflows, whose one agent waits on the gate.
+    struct Fixture {
+        automations: AutomationFixture,
+        runner: Arc<GatedRunner>,
+        entered: Receiver<()>,
+        release: flume::Sender<()>,
+        events: Receiver<Envelope>,
+        events_tx: flume::Sender<Envelope>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let automations = AutomationFixture::default();
+            let workflows = automations.config_dir().join(WORKFLOWS_DIR);
+            fs::create_dir_all(&workflows).unwrap();
+            fs::write(
+                workflows.join(GATED).with_extension(WORKFLOW_EXTENSION),
+                WORKFLOW_SOURCE,
+            )
+            .unwrap();
+            let (entered_tx, entered) = flume::unbounded();
+            let (release, released) = flume::unbounded();
+            let (events_tx, events) = flume::unbounded();
+            Self {
+                automations,
+                runner: Arc::new(GatedRunner {
+                    history: SubagentHistoryStore::default(),
+                    entered: entered_tx,
+                    release: released,
+                }),
+                entered,
+                release,
+                events,
+                events_tx,
+            }
+        }
+
+        fn session_id(&self) -> CaudraId {
+            self.automations.session_id()
+        }
+
+        fn script(&self, name: &str, fields: &str, body: &str) {
+            self.automations
+                .script(&self.automations.user_scripts(), name, fields, body);
+        }
+
+        fn workflow(&self) -> WorkflowStart {
+            WorkflowStart {
+                deps: WorkflowDeps {
+                    state_dir: self.automations.state_dir().clone(),
+                    session_id: self.session_id(),
+                    cwd: self.automations.project(),
+                    user_config_dir: Some(self.automations.config_dir()),
+                    remote_project_context: None,
+                    runner: Arc::clone(&self.runner) as Arc<dyn TaskRunner>,
+                    events: self.events_tx.clone().into(),
+                    mode: Arc::new(|| AgentMode::Build),
+                    subagent_cancels: Arc::new(CancelMap::new()),
+                    features: FeatureFlags::all(),
+                },
+                decisions: None,
+            }
+        }
+
+        fn start(&self, workflow: bool, launch: &[&str]) -> WorkStart {
+            WorkStart {
+                workflow: workflow.then(|| self.workflow()),
+                background: None,
+                automations: Some(self.automations.deps(self.session_id(), launch)),
+            }
+        }
+
+        async fn entered(&self) {
+            self.entered.recv_async().await.expect(RUNNER_STOPPED);
+        }
+
+        fn release(&self) {
+            self.release.send(()).unwrap();
+        }
+
+        /// The next published snapshot of `run_id` in `status`.
+        async fn settled(&self, run_id: &str, status: RunStatus) -> RunSnapshot {
+            loop {
+                let envelope = self.events.recv_async().await.expect(EVENTS_CLOSED);
+                if let AgentEvent::Workflow(event) = &envelope.event
+                    && let WorkflowEvent::Snapshot(snapshot) = event.as_ref()
+                    && snapshot.run_id == run_id
+                    && snapshot.status == status
+                {
+                    return *snapshot.clone();
+                }
+            }
+        }
+
+        /// Saves the run's report in the session's transcript, as a front end that delivered it
+        /// does before acknowledging it.
+        fn save_report(&self, origin: &WorkflowEventOrigin) {
+            let mut database = SessionDatabase::open(self.automations.state_dir()).unwrap();
+            let mut session: StoredSession = database.load(self.session_id()).unwrap();
+            let message = Message::workflow_observation(REPORT.into(), origin.clone());
+            for item in expand_message(&message, session.messages().last().map(|item| item.id)) {
+                session.push_message(item);
+            }
+            database.save(&session, None).unwrap();
+        }
+    }
+
+    async fn start_gated(workflow: &WorkflowHandle) -> RunSnapshot {
+        match workflow
+            .request(WorkflowRequest::Start(LaunchRequest {
+                name: GATED.into(),
+                args: json!({}),
+                agent_budget: None,
+            }))
+            .await
+        {
+            Ok(WorkflowResponse::Started(run)) => *run,
+            other => panic!("expected a started run, got {other:?}"),
+        }
+    }
+
+    fn undelivered(workflow: &WorkflowHandle) -> Vec<WorkflowEventOrigin> {
+        workflow
+            .state()
+            .runs
+            .iter()
+            .filter(|run| run.outbox_pending)
+            .map(|run| WorkflowEventOrigin {
+                run_id: run.run_id.clone(),
+                revision: run.revision,
+            })
+            .collect()
+    }
+
+    fn unsaved(fixture: &AutomationFixture) -> StoredSession {
+        StoredSession::new(MODEL, &fixture.project().to_string_lossy())
+    }
+
+    fn arm(name: &str) -> AutomationRequest {
+        AutomationRequest::Arm {
+            name: name.into(),
+            args: None,
+            origin: ArmOrigin::Manual,
         }
     }
 
@@ -727,6 +1007,304 @@ mod tests {
                 (controls.armed, controls.pause.is_some()),
                 (vec![GREETER.to_owned()], true),
                 "{CONTROLS_KEPT}"
+            );
+        });
+    }
+
+    /// A same-session respawn starts the session's work again: the run in flight finishes on
+    /// the runtime it started on, which a second runtime would have marked interrupted.
+    #[test]
+    fn a_second_start_for_the_same_session_keeps_its_runs_and_automations() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(GREETER, ARMED_FIELDS, LOG_BODY);
+            let work = SessionRuntimes::new(
+                fixture.session_id(),
+                PlanEntry::Keep,
+                SaveResponder::Subscribers,
+            );
+            work.start(fixture.start(true, &[GREETER])).await.unwrap();
+            let automations = work.automations().expect(NO_AUTOMATIONS);
+            let run = start_gated(&work.workflow().expect(NO_WORKFLOWS)).await;
+            fixture.entered().await;
+
+            work.start(fixture.start(true, &[GREETER])).await.unwrap();
+            fixture.release();
+            fixture.settled(&run.run_id, RunStatus::Completed).await;
+
+            let kept = work.automations().expect(NO_AUTOMATIONS);
+            let statuses: Vec<_> = work
+                .workflow()
+                .expect(NO_WORKFLOWS)
+                .state()
+                .runs
+                .iter()
+                .map(|run| run.status)
+                .collect();
+            assert!(Arc::ptr_eq(&automations, &kept), "{SAME_RUNTIMES}");
+            assert_eq!(statuses, [RunStatus::Completed], "{SAME_RUNTIMES}");
+            work.shutdown(|| ()).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn automations_running_when_the_workflow_runtime_starts_restart_on_it() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(STARTER, STARTER_FIELDS, START_BODY);
+            let work = SessionRuntimes::new(
+                fixture.session_id(),
+                PlanEntry::Keep,
+                SaveResponder::Subscribers,
+            );
+            let events = work.subscribe();
+            work.start(fixture.start(false, &[])).await.unwrap();
+            let unbound = work.automations().expect(NO_AUTOMATIONS);
+
+            work.start(fixture.start(true, &[STARTER])).await.unwrap();
+            completed(&events, STARTER).await;
+            fixture.entered().await;
+
+            let rebound = work.automations().expect(NO_AUTOMATIONS);
+            let runs = work.workflow().expect(NO_WORKFLOWS).state().runs.len();
+            assert!(!Arc::ptr_eq(&unbound, &rebound), "{REBOUND}");
+            assert!(
+                matches!(
+                    unbound.handle().request(AutomationRequest::List).await,
+                    Err(AutomationError::Unavailable)
+                ),
+                "{REBOUND}"
+            );
+            assert_eq!(runs, 1, "{REBOUND}");
+            fixture.release();
+            work.shutdown(|| ()).await.unwrap();
+        });
+    }
+
+    /// The tab's handles go with it; the session's work does not. A respawn reattaches.
+    #[test]
+    fn a_run_that_ends_while_its_tab_is_retired_is_delivered_once_on_reopen() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            let work = SessionRuntimes::new(
+                fixture.session_id(),
+                PlanEntry::Keep,
+                SaveResponder::Subscribers,
+            );
+            work.start(fixture.start(true, &[])).await.unwrap();
+            let tab = (work.workflow().expect(NO_WORKFLOWS), work.subscribe());
+            let run = start_gated(&tab.0).await;
+            fixture.entered().await;
+
+            drop(tab);
+            fixture.release();
+            let done = fixture.settled(&run.run_id, RunStatus::Completed).await;
+            work.start(fixture.start(true, &[])).await.unwrap();
+            let reopened = work.workflow().expect(NO_WORKFLOWS);
+            let delivered = undelivered(&reopened);
+            for origin in &delivered {
+                fixture.save_report(origin);
+                reopened
+                    .request(WorkflowRequest::AckCompletion {
+                        run_id: origin.run_id.clone(),
+                        revision: origin.revision,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let again = undelivered(&work.workflow().expect(NO_WORKFLOWS));
+
+            assert_eq!(
+                delivered,
+                [WorkflowEventOrigin {
+                    run_id: done.run_id,
+                    revision: done.revision,
+                }],
+                "{DELIVERED_ONCE}"
+            );
+            assert_eq!(again, [], "{DELIVERED_ONCE}");
+            work.shutdown(|| ()).await.unwrap();
+        });
+    }
+
+    /// The answer the firing waited on arrives right after the disarm's ack.
+    #[test]
+    fn a_disarm_from_one_front_end_during_a_firing_leaves_nothing_of_it_for_either() {
+        smol::block_on(async {
+            let fixture = AutomationFixture::default();
+            fixture.script(
+                &fixture.user_scripts(),
+                FETCHER,
+                FETCHER_FIELDS,
+                FETCH_THEN_DELIVER,
+            );
+            let session_id = fixture.session_id();
+            let work =
+                SessionRuntimes::new(session_id, PlanEntry::Keep, SaveResponder::Subscribers);
+            let (tui, ade) = (work.subscribe(), work.subscribe());
+            let (sent, requests) = flume::unbounded();
+            work.start(WorkStart {
+                workflow: None,
+                background: None,
+                automations: Some(AutomationDeps {
+                    http: Some(Arc::new(HeldHttp(sent))),
+                    ..fixture.deps(session_id, &[FETCHER])
+                }),
+            })
+            .await
+            .unwrap();
+            let automations = work.automations().expect(NO_AUTOMATIONS);
+            let reply = requests.recv_async().await.expect(NOT_SENT);
+
+            automations
+                .handle()
+                .request(AutomationRequest::Disarm {
+                    name: FETCHER.into(),
+                })
+                .await
+                .unwrap();
+            let _ = reply.send(Ok(HttpAnswer {
+                status: OK_STATUS,
+                body: Vec::new(),
+                truncated: false,
+            }));
+            automations
+                .handle()
+                .request(AutomationRequest::List)
+                .await
+                .unwrap();
+            work.shutdown(|| ()).await.unwrap();
+            let (seen_by_tui, seen_by_ade): (Vec<_>, Vec<_>) =
+                (tui.drain().collect(), ade.drain().collect());
+
+            let after_disarm = seen_by_tui.iter().any(|event| match event {
+                AutomationEvent::Notice { .. } => true,
+                AutomationEvent::Outbox(items) => !items.is_empty(),
+                AutomationEvent::Firing { firing, .. } => firing.status == FiringStatus::Completed,
+                _ => false,
+            });
+            let ended: Vec<_> = seen_by_tui
+                .iter()
+                .filter_map(|event| match event {
+                    AutomationEvent::Firing { firing, .. } if !firing.status.is_pending() => {
+                        Some(firing.status)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!after_disarm, "{NOTHING_AFTER_DISARM}");
+            assert_eq!(ended, [FiringStatus::Cancelled], "{NOTHING_AFTER_DISARM}");
+            assert!(
+                automations.handle().state().outbox.is_empty(),
+                "{NOTHING_AFTER_DISARM}"
+            );
+            assert_eq!(seen_by_tui, seen_by_ade, "{SAME_FEED}");
+        });
+    }
+
+    /// Both armings wait on the session's record, so the race lands on one save and one arming.
+    #[test]
+    fn two_front_ends_arming_one_automation_make_one_arming_both_see() {
+        smol::block_on(async {
+            let fixture = AutomationFixture::default();
+            fixture.script(&fixture.user_scripts(), GREETER, ARMED_FIELDS, LOG_BODY);
+            let mut session = unsaved(&fixture);
+            let work =
+                SessionRuntimes::new(session.id, PlanEntry::Keep, SaveResponder::Subscribers);
+            let (tui, ade) = (work.subscribe(), work.subscribe());
+            work.start(WorkStart {
+                workflow: None,
+                background: None,
+                automations: Some(fixture.deps(session.id, &[])),
+            })
+            .await
+            .unwrap();
+            let handle = work.automations().expect(NO_AUTOMATIONS).handle().clone();
+
+            let (from_tui, from_ade) =
+                future::zip(handle.request(arm(GREETER)), handle.request(arm(GREETER))).await;
+            let mut seen_by_tui =
+                until_event(&tui, |event| matches!(event, AutomationEvent::SaveSession)).await;
+            session.save(fixture.state_dir()).unwrap();
+            handle.signal(SessionSignal::Saved);
+            seen_by_tui.extend(
+                until_event(&tui, |event| {
+                    matches!(event, AutomationEvent::Firing { firing, .. }
+                        if firing.automation == GREETER && !firing.status.is_pending())
+                })
+                .await,
+            );
+            work.shutdown(|| ()).await.unwrap();
+            seen_by_tui.extend(tui.drain());
+            let seen_by_ade: Vec<_> = ade.drain().collect();
+
+            let saves = seen_by_tui
+                .iter()
+                .filter(|event| matches!(event, AutomationEvent::SaveSession))
+                .count();
+            assert!(from_tui.is_ok() && from_ade.is_ok(), "{ONE_ARMING}");
+            assert_eq!(saves, 1, "{ONE_ARMING}");
+            assert_eq!(firing_ids(&seen_by_tui, GREETER).len(), 1, "{ONE_ARMING}");
+            assert_eq!(saved_controls(&handle).armed, [GREETER], "{ONE_ARMING}");
+            assert_eq!(seen_by_tui, seen_by_ade, "{SAME_FEED}");
+        });
+    }
+
+    /// The exit begins while the events task waits on the save: the runtime hears the stop
+    /// before the `Saved` that save leads to.
+    #[test]
+    fn an_exit_while_an_arming_waits_on_its_save_writes_nothing_after_shutdown() {
+        smol::block_on(async {
+            let fixture = AutomationFixture::default();
+            fixture.script(&fixture.user_scripts(), GREETER, ARMED_FIELDS, LOG_BODY);
+            let session = unsaved(&fixture);
+            let session_id = session.id;
+            let (entered_tx, entered) = flume::bounded(1);
+            let (release, released) = flume::bounded::<()>(1);
+            let (wrote, writes) = flume::unbounded();
+            let state_dir = fixture.state_dir().clone();
+            let save: SessionSave = Arc::new(move |_| {
+                let (mut session, state_dir) = (session.clone(), state_dir.clone());
+                let (entered, released, wrote) =
+                    (entered_tx.clone(), released.clone(), wrote.clone());
+                Box::pin(async move {
+                    let _ = entered.send(());
+                    let _ = released.recv_async().await;
+                    session.save(&state_dir).unwrap();
+                    let _ = wrote.send(());
+                    true
+                })
+            });
+            let work =
+                SessionRuntimes::new(session_id, PlanEntry::Drain, SaveResponder::Await(save));
+            work.start(WorkStart {
+                workflow: None,
+                background: None,
+                automations: Some(fixture.deps(session_id, &[])),
+            })
+            .await
+            .unwrap();
+            let automations = work.automations().expect(NO_AUTOMATIONS);
+            automations.handle().request(arm(GREETER)).await.unwrap();
+            entered.recv_async().await.unwrap();
+
+            let (stopped, ()) = future::zip(work.shutdown(|| ()), async {
+                release.send(()).unwrap();
+            })
+            .await;
+            stopped.unwrap();
+            let writes_by_shutdown = writes.drain().count();
+            let reopened = fixture.spawn_session(session_id, &[]).await;
+            let state = reopened.handle().state();
+            reopened.shutdown().await;
+
+            assert_eq!(writes_by_shutdown, 1, "{NOTHING_AFTER_SHUTDOWN}");
+            assert!(
+                state
+                    .find(GREETER)
+                    .is_some_and(|greeter| greeter.armed.is_none())
+                    && state.recent.is_empty(),
+                "{NOTHING_AFTER_SHUTDOWN}"
             );
         });
     }

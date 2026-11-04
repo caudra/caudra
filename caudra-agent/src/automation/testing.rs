@@ -604,7 +604,9 @@ impl AutomationFixture {
             .expect(SPAWNS)
     }
 
-    fn config_dir(&self) -> PathBuf {
+    /// The user's config directory, whose `automations/` and `workflows/` scopes the runtimes
+    /// scan.
+    pub fn config_dir(&self) -> PathBuf {
         self.temp.path().join(CONFIG_DIR)
     }
 }
