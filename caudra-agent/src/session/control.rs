@@ -380,16 +380,25 @@ impl<T> ControlReply<T> {
 
 /// What a removal tells a session that agreed to leave its worktree: to
 /// go, answering once it has, or, dropped untold, to stay.
-pub struct Leave(flume::Receiver<ControlReply<()>>);
+pub struct Leave(flume::Receiver<ControlReply<Departed>>);
 
 /// The removal's side of a [`Leave`].
-pub struct LeaveOrder(flume::Sender<ControlReply<()>>);
+pub struct LeaveOrder(flume::Sender<ControlReply<Departed>>);
+
+/// How a session told to go left the worktree being removed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Departed {
+    /// It works on in this directory, its move stored.
+    Moved(PathBuf),
+    /// It closed, its lease free.
+    Closed,
+}
 
 /// What a session waiting on its [`Leave`] has been told so far.
 pub enum Verdict {
     Undecided,
     /// Go, answering on this once gone.
-    Go(ControlReply<()>),
+    Go(ControlReply<Departed>),
     Stay,
 }
 
@@ -409,14 +418,14 @@ impl Leave {
 
     /// The removal's word once it comes: how to answer having gone, or
     /// `None` to stay.
-    pub async fn decided(self) -> Option<ControlReply<()>> {
+    pub async fn decided(self) -> Option<ControlReply<Departed>> {
         self.0.recv_async().await.ok()
     }
 }
 
 impl LeaveOrder {
     /// Tells the session to go, the answer coming once it has.
-    pub fn go(self) -> impl Future<Output = Result<(), ControlError>> + Send + use<> {
+    pub fn go(self) -> impl Future<Output = Result<Departed, ControlError>> + Send + use<> {
         let (reply, answer) = ControlReply::channel();
         let _ = self.0.send(reply);
         async move {
@@ -736,9 +745,12 @@ pub enum SessionCommand {
     /// Agrees to leave the worktree at `root`, which a removal is about to
     /// delete: refused while the session, or another of its host's sessions
     /// there, is busy. Otherwise the session takes no new prompt and saves,
-    /// the reply coming once it is stored, then does as `leave` says.
+    /// the reply coming once it is stored, then does as `leave` says: a tab
+    /// moves in place to its counterpart under `destination`, the main
+    /// checkout, and closes when there is none.
     Vacate {
         root: PathBuf,
+        destination: Option<PathBuf>,
         leave: Leave,
         reply: ControlReply<()>,
     },

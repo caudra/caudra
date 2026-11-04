@@ -985,7 +985,8 @@ impl Projects {
         {
             return Err(ProjectError::UnknownWorktree(worktree_id.to_owned()));
         }
-        let holding = self.hold(&name, &worktree.root, leaving, &claim)?;
+        let destination = (!bare).then_some(project.root.as_path());
+        let holding = self.hold(&name, &worktree.root, destination, leaving, &claim)?;
         removing.moving(holding.moves.iter().map(|moving| moving.lease.id()));
         #[cfg(test)]
         self.paused(Step::Changing, &worktree.root);
@@ -1163,18 +1164,21 @@ impl Projects {
         }
     }
 
-    /// Has the ACP host close its sessions inside `root`, then leases every
-    /// session in `leaving`. Refused when the host has one there busy or
-    /// starting, which keeps the rest open, when one closed but has not
-    /// stopped, when one is still open once [`CLOSING_WITHIN`] runs out, when
-    /// another process has one open, or when the host is stopping. Any answer
-    /// but closed holds it, naming the sessions asked about when the host
-    /// named none. The host is asked once its claim is in place, so the
-    /// sessions it has there can only close meanwhile.
+    /// Has the ACP host close its sessions inside `root`, or move those
+    /// another process owns to `destination`, the main checkout, then leases
+    /// every session in `leaving` that did not move. Refused when the host
+    /// has one there busy or starting, which keeps the rest open, when one
+    /// closed but has not stopped, when one is still open once
+    /// [`CLOSING_WITHIN`] runs out, when another process has one open, or
+    /// when the host is stopping. Any answer but closed or moved holds it,
+    /// naming the sessions asked about when the host named none. The host is
+    /// asked once its claim is in place, so the sessions it has there can
+    /// only leave meanwhile.
     fn hold(
         &self,
         name: &str,
         root: &Path,
+        destination: Option<&Path>,
         leaving: Vec<Leaving>,
         claim: &HostClaim,
     ) -> Result<Holding, ProjectError> {
@@ -1184,12 +1188,15 @@ impl Projects {
                 .ok_or(ProjectError::ServerStopping)?,
             root,
         );
-        let holders = match claim.close_idle(&hosted) {
-            IdleClose::Closed => None,
+        let (holders, moved) = match claim.close_idle(&hosted, destination) {
+            IdleClose::Closed => (None, Vec::new()),
+            IdleClose::Moved(moved) => (None, moved),
             IdleClose::Busy(holders) | IdleClose::StillClosing(holders) if holders.is_empty() => {
-                Some(Holders::open(hosted.clone()))
+                (Some(Holders::open(hosted.clone())), Vec::new())
             }
-            IdleClose::Busy(holders) | IdleClose::StillClosing(holders) => Some(holders),
+            IdleClose::Busy(holders) | IdleClose::StillClosing(holders) => {
+                (Some(holders), Vec::new())
+            }
             IdleClose::Stopping => return Err(ProjectError::ServerStopping),
         };
         let held = holders.is_some();
@@ -1220,7 +1227,7 @@ impl Projects {
         let mut kept = Vec::new();
         for leaving in leaving {
             let session = leaving.session();
-            if held && hosted.contains(&session.id) {
+            if held && hosted.contains(&session.id) || moved.contains(&session.id) {
                 continue;
             }
             let state_dir = match &leaving {
@@ -2586,6 +2593,38 @@ mod tests {
         if saved {
             assert_eq!(fixture.cwd_of(id), main);
         }
+    }
+
+    /// A session whose owner moved its tab to the main checkout keeps its
+    /// lease, and the removal goes ahead without closing or moving it, the
+    /// host told where the main checkout is.
+    #[test]
+    fn a_session_its_owner_moved_in_place_lets_the_removal_go_ahead() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        fixture.hosting(id, &created.root, false, true);
+        fixture.host.answers(IdleClose::Moved(vec![id]));
+
+        fixture.projects.remove(&created.id).unwrap();
+
+        assert!(!created.root.exists());
+        assert!(fixture.host.closed().is_empty());
+        assert_eq!(fixture.host.destinations(), [Some(main)]);
+        assert_eq!(fixture.cwd_of(id), created.root);
+    }
+
+    /// A bare repository has no checkout for a tab to move into, so the
+    /// host is asked to close every session instead.
+    #[test]
+    fn a_bare_repositorys_removal_moves_no_tab() {
+        let fixture = Fixture::new();
+        let (_bare, linked) = fixture.bare_with_worktree();
+
+        fixture.projects.remove(&path_id(&linked)).unwrap();
+
+        assert_eq!(fixture.host.destinations(), [None]);
     }
 
     /// A session of the host's still there once the removal stops waiting

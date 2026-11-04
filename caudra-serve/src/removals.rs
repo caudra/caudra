@@ -21,8 +21,9 @@ use tokio::time::{Instant, timeout_at};
 
 pub(crate) const WORKTREE_WAIT: Duration = Duration::from_secs(5);
 
-/// Closes the given sessions, all at once unless one is busy.
-type CloseIdle = Box<dyn Fn(&[CaudraId]) -> IdleClose + Send>;
+/// Closes the given sessions, all at once unless one is busy, or moves the
+/// tabs of those another process owns to the main checkout given.
+type CloseIdle = Box<dyn Fn(&[CaudraId], Option<&Path>) -> IdleClose + Send>;
 
 #[derive(Default)]
 pub(crate) struct Removals {
@@ -151,6 +152,10 @@ pub enum IdleClose {
     StillClosing(Holders),
     /// The host is stopping, and keeps every session until it has stopped.
     Stopping,
+    /// Each left the worktree: these by their owner moving their tab out of
+    /// it in place, so they keep their lease and save where they moved to,
+    /// and the rest by closing.
+    Moved(Vec<CaudraId>),
 }
 
 /// The sessions asked about that the host still has open in the worktree.
@@ -422,16 +427,19 @@ fn overlaps(left: &Path, right: &Path) -> bool {
 
 impl HostClaim {
     /// A claim the host keeps while `close_idle` lives, which closes the
-    /// sessions it is given, all at once unless one is busy, and answers once
-    /// each has closed.
-    pub fn new(close_idle: impl Fn(&[CaudraId]) -> IdleClose + Send + 'static) -> Self {
+    /// sessions it is given, all at once unless one is busy, or moves the
+    /// tabs their owners have to the main checkout given, and answers once
+    /// each has left.
+    pub fn new(
+        close_idle: impl Fn(&[CaudraId], Option<&Path>) -> IdleClose + Send + 'static,
+    ) -> Self {
         Self {
             close_idle: Box::new(close_idle),
         }
     }
 
-    pub fn close_idle(&self, sessions: &[CaudraId]) -> IdleClose {
-        (self.close_idle)(sessions)
+    pub fn close_idle(&self, sessions: &[CaudraId], destination: Option<&Path>) -> IdleClose {
+        (self.close_idle)(sessions, destination)
     }
 }
 

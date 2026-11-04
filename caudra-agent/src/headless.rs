@@ -111,11 +111,11 @@ use crate::session::changes::{ChangeStores, RestoreStep, SessionChanges};
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, GoalRequest,
-    LearnerControl, Leave, LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
-    RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest, TaskControl,
-    TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition, TransitionReceipt,
-    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, Departed,
+    GoalRequest, LearnerControl, Leave, LiveControl, RemoteDirectoryChange, RestoreMode,
+    RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
+    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
@@ -3904,7 +3904,7 @@ impl InteractiveHandle {
             written.await;
             reply.send(Ok(()));
             match leave.decided().await {
-                Some(gone) => gone.send(Ok(())),
+                Some(gone) => gone.send(Ok(Departed::Closed)),
                 None => queue.lift_fence(),
             }
         })
@@ -8279,6 +8279,7 @@ mod tests {
             .request(
                 SessionCommand::Vacate {
                     root: PathBuf::from(VACATED_ROOT),
+                    destination: None,
                     leave,
                     reply,
                 }

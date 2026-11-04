@@ -4,11 +4,12 @@
 //! them idle closes them first.
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::SessionId;
-use caudra_agent::session::control::{ControlError, LeaveOrder};
+use caudra_agent::session::control::{ControlError, Departed, LeaveOrder};
 use caudra_storage::id::CaudraId;
 use caudra_storage::paths::incremental_canonicalize;
 use flume::{Sender, WeakSender};
@@ -49,8 +50,8 @@ pub enum IdleClose {
     },
     /// The host is stopping, and keeps every session until it has stopped.
     Stopping,
-    /// Each session asked about left the worktree, these by moving their
-    /// tab out of it in place, and the rest by closing.
+    /// Each session asked about left the worktree, these by their owner
+    /// moving their tab out of it in place, and the rest by closing.
     Moved(Vec<CaudraId>),
 }
 
@@ -97,7 +98,7 @@ pub(crate) struct Vacated {
 pub(crate) struct Left {
     pub(crate) claim: u64,
     pub(crate) closing: HashSet<SessionId>,
-    pub(crate) answers: Vec<(SessionId, Result<(), ControlError>)>,
+    pub(crate) answers: Vec<(SessionId, Result<Departed, ControlError>)>,
     pub(crate) reply: Sender<IdleClose>,
 }
 
@@ -119,6 +120,7 @@ impl ClaimedRoots {
 struct Waiter {
     claim: u64,
     closing: HashSet<SessionId>,
+    moved: Vec<CaudraId>,
     reply: Sender<IdleClose>,
 }
 
@@ -148,11 +150,14 @@ impl WorktreeClaim {
     }
 
     /// Closes each of `sessions` the host has open, in one step of its loop,
-    /// unless one is busy, then answers once each has closed. A request the
-    /// host takes later finds them closed.
+    /// unless one is busy, then answers once each has closed. The owner of
+    /// an adopted one moves its tab to `destination`, the main checkout,
+    /// instead when it can. A request the host takes later finds them
+    /// closed or moved.
     pub fn close_idle(
         &self,
         sessions: &[CaudraId],
+        destination: Option<&Path>,
     ) -> impl Future<Output = IdleClose> + Send + use<> {
         let (reply, answer) = flume::bounded(1);
         if let Some(events) = self.events.upgrade() {
@@ -160,6 +165,7 @@ impl WorktreeClaim {
             let _ = events.send(Incoming::CloseIdle {
                 claim: self.id,
                 sessions,
+                destination: destination.map(Path::to_path_buf),
                 reply,
             });
         }
@@ -265,19 +271,22 @@ impl Claims {
     }
 
     /// Answers `reply`, for the removal holding `claim`, once each of
-    /// `closing` has closed, at once when none is closing.
+    /// `closing` has closed, at once when none is closing, naming the
+    /// sessions that `moved` out in place.
     pub(crate) fn wait(
         &mut self,
         claim: u64,
         closing: HashSet<SessionId>,
+        moved: Vec<CaudraId>,
         reply: Sender<IdleClose>,
     ) {
         if closing.is_empty() {
-            let _ = reply.send(IdleClose::Closed);
+            let _ = reply.send(left(moved));
         } else {
             self.waiting.push(Waiter {
                 claim,
                 closing,
+                moved,
                 reply,
             });
         }
@@ -304,10 +313,20 @@ impl Claims {
             waiter.closing.remove(session);
             let settled = waiter.closing.is_empty();
             if settled {
-                let _ = waiter.reply.send(IdleClose::Closed);
+                let _ = waiter.reply.send(left(mem::take(&mut waiter.moved)));
             }
             !settled
         });
+    }
+}
+
+/// What a removal hears once every session it asked about left, `moved`
+/// naming those that moved out in place.
+fn left(moved: Vec<CaudraId>) -> IdleClose {
+    if moved.is_empty() {
+        IdleClose::Closed
+    } else {
+        IdleClose::Moved(moved)
     }
 }
 

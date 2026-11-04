@@ -570,7 +570,12 @@ impl SessionRuntime {
                 self.handles.send_mcp(command);
                 reply.send(Ok(()));
             }
-            SessionCommand::Vacate { root, leave, reply } => self.vacate(root, leave, reply, ctx),
+            SessionCommand::Vacate {
+                root,
+                destination,
+                leave,
+                reply,
+            } => self.vacate(root, destination, leave, reply, ctx),
         }
     }
 
@@ -1353,6 +1358,7 @@ mod tests {
     fn vacate(leave: Leave) -> impl FnOnce(ControlReply<()>) -> SessionCommand {
         move |reply| SessionCommand::Vacate {
             root: PathBuf::from(VACATED_ROOT),
+            destination: None,
             leave,
             reply,
         }

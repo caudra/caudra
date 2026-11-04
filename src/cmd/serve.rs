@@ -148,12 +148,12 @@ impl HostSessions for SharedHost {
         let asked = self.host().as_ref().map(|host| host.claim(root));
         let claim = smol::block_on(asked?)?;
         let stopping = Arc::clone(&self.stopping);
-        Some(HostClaim::new(move |sessions| {
+        Some(HostClaim::new(move |sessions, destination| {
             if stopping.load(Ordering::SeqCst) {
                 return IdleClose::Stopping;
             }
             closed_within(
-                claim.close_idle(sessions),
+                claim.close_idle(sessions, destination),
                 || claim.activity(sessions),
                 sessions,
                 CLOSING_WITHIN,
@@ -194,7 +194,8 @@ where
         Err(said)
     };
     match smol::block_on(future::or(answered, said)) {
-        Ok(HostClose::Closed | HostClose::Moved(_)) => IdleClose::Closed,
+        Ok(HostClose::Closed) => IdleClose::Closed,
+        Ok(HostClose::Moved(moved)) => IdleClose::Moved(moved),
         Ok(HostClose::Busy { working, stopping }) => IdleClose::Busy(Holders {
             working,
             stopping,
@@ -587,7 +588,7 @@ mod tests {
             "{CLAIMED_WHILE_STOPPING}"
         );
         assert_eq!(
-            claim.close_idle(&[]),
+            claim.close_idle(&[], None),
             IdleClose::Stopping,
             "{CLOSED_WHILE_STOPPING}"
         );
@@ -747,6 +748,22 @@ mod tests {
     }
 
     #[test]
+    fn a_move_answered_in_time_names_the_sessions_that_moved() {
+        let moved = CaudraId::generate();
+        let closed = CaudraId::generate();
+
+        let heard = closed_within(
+            future::ready(HostClose::Moved(vec![moved])),
+            future::pending,
+            &[moved, closed],
+            HEARD_WITHIN,
+            HEARD_WITHIN,
+        );
+
+        assert_eq!(heard, IdleClose::Moved(vec![moved]));
+    }
+
+    #[test]
     fn a_busy_answer_in_time_names_who_holds_the_worktree() {
         let (working, stopping) = (CaudraId::generate(), CaudraId::generate());
         let busy = HostClose::Busy {
@@ -783,7 +800,7 @@ mod tests {
         }
 
         fn claim(&self, _: &Path) -> Option<HostClaim> {
-            Some(HostClaim::new(|_| IdleClose::Closed))
+            Some(HostClaim::new(|_, _| IdleClose::Closed))
         }
     }
 

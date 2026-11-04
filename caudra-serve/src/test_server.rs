@@ -521,7 +521,7 @@ impl HostSessions for Echo {
     }
 
     fn claim(&self, _: &Path) -> Option<HostClaim> {
-        Some(HostClaim::new(|_| IdleClose::Closed))
+        Some(HostClaim::new(|_, _| IdleClose::Closed))
     }
 
     fn stopping(&self, sessions: &[CaudraId]) -> Vec<CaudraId> {
@@ -573,7 +573,7 @@ impl HostSessions for Stops {
     }
 
     fn claim(&self, _: &Path) -> Option<HostClaim> {
-        Some(HostClaim::new(|_| IdleClose::Closed))
+        Some(HostClaim::new(|_, _| IdleClose::Closed))
     }
 
     fn stopping(&self, _: &[CaudraId]) -> Vec<CaudraId> {
@@ -618,6 +618,7 @@ struct FakeState {
     taken: AtomicBool,
     claimed: Mutex<Vec<PathBuf>>,
     claims_made: AtomicUsize,
+    destinations: Mutex<Vec<Option<PathBuf>>>,
 }
 
 /// A session a [`FakeHost`] has open, and the lease it holds for it.
@@ -677,11 +678,22 @@ impl FakeHost {
     pub(crate) fn closed(&self) -> Vec<CaudraId> {
         self.state.closed.lock().unwrap().clone()
     }
+
+    /// Where each removal asked it to move the tabs other processes own, in
+    /// order.
+    pub(crate) fn destinations(&self) -> Vec<Option<PathBuf>> {
+        self.state.destinations.lock().unwrap().clone()
+    }
 }
 
 impl FakeClaim {
-    fn close_idle(&self, sessions: &[CaudraId]) -> IdleClose {
+    fn close_idle(&self, sessions: &[CaudraId], destination: Option<&Path>) -> IdleClose {
         let state = &self.state;
+        state
+            .destinations
+            .lock()
+            .unwrap()
+            .push(destination.map(Path::to_path_buf));
         if state.stops_when_asked.load(Ordering::SeqCst) {
             state.stopping.store(true, Ordering::SeqCst);
         }
@@ -754,7 +766,9 @@ impl HostSessions for FakeHost {
             state: Arc::clone(&self.state),
             root: root.to_path_buf(),
         };
-        Some(HostClaim::new(move |sessions| held.close_idle(sessions)))
+        Some(HostClaim::new(move |sessions, destination| {
+            held.close_idle(sessions, destination)
+        }))
     }
 }
 

@@ -866,7 +866,7 @@ mod tests {
         }
 
         fn claim(&self, _: &FilePath) -> Option<HostClaim> {
-            Some(HostClaim::new(|_| IdleClose::Closed))
+            Some(HostClaim::new(|_, _| IdleClose::Closed))
         }
 
         fn close_unclaimed(&self, session: CaudraId, opener: u64) -> bool {

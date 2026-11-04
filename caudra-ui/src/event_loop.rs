@@ -83,8 +83,8 @@ use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::sandbox::SandboxName;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureMode, ModelPolicy, SnapshotsConfig,
-    UiConfig, fail_closed_permissions, try_load_permissions,
+    AutomationsConfig, AutopilotConfig, Feature, FeatureMode, ModelPolicy, PermissionsConfig,
+    SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
@@ -1546,14 +1546,19 @@ impl SpawnCtx {
         let Some(root) = self.foreign_root(session) else {
             return permissions;
         };
-        let config = try_load_permissions(root).unwrap_or_else(|error| {
+        permissions.set_project_with_config(root, self.permissions_in(root));
+        permissions
+    }
+
+    /// The permissions file in `root`, every tool call there denied while it
+    /// fails to load.
+    fn permissions_in(&self, root: &Path) -> PermissionsConfig {
+        try_load_permissions(root).unwrap_or_else(|error| {
             warn!(%error, root = %root.display(), "permissions failed closed");
             self.config_problems
                 .set(PERMISSIONS_FILE, error, PERMISSIONS_FAILED_CLOSED);
             fail_closed_permissions()
-        });
-        permissions.set_project_with_config(root, config);
-        permissions
+        })
     }
 
     /// The directory `session` works in, when it is a local one other than

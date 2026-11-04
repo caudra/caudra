@@ -1008,7 +1008,7 @@ mod tests {
         }
 
         fn claim(&self, _: &Path) -> Option<HostClaim> {
-            Some(HostClaim::new(|_| IdleClose::Closed))
+            Some(HostClaim::new(|_, _| IdleClose::Closed))
         }
     }
 
