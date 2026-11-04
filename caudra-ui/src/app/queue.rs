@@ -2190,6 +2190,7 @@ impl App {
             input.preamble.insert(0, nudge);
         }
         self.open_run(started_by == StartedBy::Resume);
+        smol::block_on(self.changes.outrun_preview());
         self.background_delivery.invalidate();
         if !input.message.is_empty() || !input.images.is_empty() || input.resume {
             self.rearm_background();

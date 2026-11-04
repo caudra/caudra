@@ -1140,6 +1140,15 @@ impl SessionChanges {
             .map_err(|error| error.to_string())
     }
 
+    /// A run starts: the revert previewed before it is dropped, so confirming
+    /// it refuses.
+    pub async fn outrun_preview(&mut self) {
+        if let Some(preview) = self.preview.take() {
+            self.outrun = Some(preview.asked());
+            release(preview.service.as_ref(), &preview.prepared).await;
+        }
+    }
+
     /// A run starts in `session`: the revert previewed before it is dropped,
     /// so confirming it refuses, and reverted files its work keeps are
     /// settled.
@@ -1148,10 +1157,7 @@ impl SessionChanges {
         session: &StoredSession,
         workspace: Option<&WorkspaceSession>,
     ) -> Result<(), String> {
-        if let Some(preview) = self.preview.take() {
-            self.outrun = Some(preview.asked());
-            release(preview.service.as_ref(), &preview.prepared).await;
-        }
+        self.outrun_preview().await;
         if session
             .meta
             .pending_revert

@@ -212,9 +212,11 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use async_trait::async_trait;
-    use caudra_agent::{History, HistorySnapshot, SharedHistory};
+    use caudra_agent::session::control::{RestoreOutcome, RestoreRefusal};
+    use caudra_agent::{AgentEvent, DoneReason, History, HistorySnapshot, SharedHistory};
+    use caudra_automation::event::StartedBy;
     use caudra_config::PermissionsConfig;
-    use caudra_providers::{ContentBlock, Message, Role, expand_message};
+    use caudra_providers::{ContentBlock, Message, Role, TokenUsage, expand_message};
     use caudra_storage::StateDir;
     use caudra_storage::sessions::RecordCoverage;
     use caudra_workcell::WorkcellHost;
@@ -231,9 +233,9 @@ mod tests {
     use caudra_agent::agent::change_recording::RecordClient;
     use caudra_agent::session::changes::{
         ChangeServiceFactory, ChangeStores, Gaps, INTERRUPTED_RECORD, LEGACY_RESTORE_CLEARED,
-        LISTED_CONFLICTS, NO_RECORDED_CHANGES, PARTIAL, RECORDS_EVICTED, RECORDS_UNREACHABLE,
-        REPEAT_TO_CONFIRM, REVERT_ADOPTED, REVERT_CONFLICTS, Reconciled, RecordMark,
-        UNKNOWN_BOUNDARY, UNREVERT_CONFLICTS, files_pending, list_conflicts,
+        LISTED_CONFLICTS, NO_RECORDED_CHANGES, PARTIAL, PREVIEW_OUTRUN, RECORDS_EVICTED,
+        RECORDS_UNREACHABLE, REPEAT_TO_CONFIRM, REVERT_ADOPTED, REVERT_CONFLICTS, Reconciled,
+        RecordMark, UNKNOWN_BOUNDARY, UNREVERT_CONFLICTS, files_pending, list_conflicts,
         reconcile_pending_revert, revert_preview,
     };
     use caudra_config::SnapshotsConfig;
@@ -255,7 +257,7 @@ mod tests {
 
     use super::*;
     use crate::AppSession;
-    use crate::app::tests::{remote_workspace_session, test_app};
+    use crate::app::tests::{agent_msg_with_run_id, remote_workspace_session, test_app};
     use crate::components::message_actions::MessageActionKind;
     use crate::components::{Action, RestoreMode};
 
@@ -1589,6 +1591,42 @@ mod tests {
 
     fn written(texts: &[&str]) -> Vec<Option<String>> {
         texts.iter().map(|text| Some((*text).to_owned())).collect()
+    }
+
+    #[test]
+    fn a_run_between_preview_and_confirm_refuses_the_confirm() {
+        let mut recorded = Recorded::new();
+        recorded.write(CHANGED, BEFORE);
+        let mut items = Vec::new();
+        let prompt = push(&mut items, Message::user(PROMPT.into()));
+        recorded.record(paths(&[CHANGED]), || recorded.write(CHANGED, AFTER));
+        push(&mut items, reply());
+        recorded.app.state.session_mut().replace_messages(items);
+
+        let previewed = recorded.app.control_revert(prompt, RestoreMode::Files).0;
+        let started = recorded.app.start_mailbox_run(
+            vec![Message::observation(NEW_WORK.into())],
+            StartedBy::Mailbox,
+        );
+        recorded.app.update(agent_msg_with_run_id(
+            AgentEvent::Done {
+                usage: TokenUsage::default(),
+                num_turns: 1,
+                reason: DoneReason::EndTurn,
+            },
+            recorded.app.run_id,
+        ));
+        let confirmed = recorded.app.control_revert(prompt, RestoreMode::Files).0;
+
+        assert!(!started.is_empty());
+        assert_eq!(
+            [previewed, confirmed],
+            [
+                RestoreOutcome::Preview,
+                RestoreOutcome::Refused(RestoreRefusal::Files(PREVIEW_OUTRUN.into()))
+            ]
+        );
+        assert_eq!(recorded.read(CHANGED).as_deref(), Some(AFTER));
     }
 
     #[test]

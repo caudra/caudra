@@ -160,7 +160,7 @@ An ACP host can expose an existing native session through its own controller. Cl
 
 Read `_meta.caudra.features` on the session's new, load, resume, or fork response before offering a control. It lists the controls that session supports, rather than everything the ACP server knows. An unsupported control fails with `invalid_request`, not a successful no-op. A control can also be refused because the session is busy, its target ended, or its runtime is unavailable.
 
-Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`. They offer `workflow` when `experimental.workflows` is on and `automation` when `experimental.automations` is on, and run workflows and automations as [SDK sessions](/docs/headless/#automations) do. A finished workflow's report reaches the model with the session's next prompt, so until then `ack` answers `{kind: "acked", detail: false}`. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
+Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`, `session/revert`, and `session/unrevert`. They offer `workflow` when `experimental.workflows` is on and `automation` when `experimental.automations` is on, and run workflows and automations as [SDK sessions](/docs/headless/#automations) do. A finished workflow's report reaches the model with the session's next prompt, so until then `ack` answers `{kind: "acked", detail: false}`. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
 
 Every request below takes `sessionId`. A `?` marks an optional field. Workflow, automation, goal, and autopilot actions go inside a `request` object.
 
@@ -170,7 +170,7 @@ Every request below takes `sessionId`. A `?` marks an optional field. Workflow, 
 | `_caudra/automation/control` | `request: {action, ...}` from the automation table below | `{kind, detail?}`, with `kind` such as `automations`, `validation`, `automation`, `detail`, `state`, `firings`, or `controls` |
 | `_caudra/goal/control` | `request: {action: "set", condition}`, `{action: "clear"}`, or `{action: "setContinuationLimit", limit}` | Set returns `{status: "started", runId}`, `{status: "pending"}`, or `{status: "refused", reason, detail}`. Clear returns `{cleared}`, the previous condition or `null`. Setting the limit returns `{}` |
 | `_caudra/autopilot/control` | `request: {action: "engage", goal?}` or `{action: "stop"}` | `{engaged, goal}`, where `goal` is a goal-admission result or `null` |
-| `_caudra/session/revert` | `itemId`, `mode: "conversation" \| "files" \| "both"` | `{status}`, one of `applied`, `rewound`, `preview`, `unchanged`, or `refused`. A preview is not an applied revert |
+| `_caudra/session/revert` | `itemId`, `mode: "conversation" \| "files" \| "both"` | `{status}`, one of `applied`, `rewound`, `preview`, `unchanged`, or `refused`. A preview is not an applied revert. A refusal is `{status: "refused", reason, detail}`, as [Revert and unrevert](#revert-and-unrevert) describes |
 | `_caudra/session/unrevert` | None | The same status shape as revert |
 | `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation |
 | `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
@@ -208,6 +208,20 @@ The owner runs one side question at a time. An ask while one runs fails with `in
 These action objects reject unknown fields. Automation inspection stays within the attached session, arming uses a manual origin, and these controls cannot grant script trust or shut down a runtime. Response `detail` keeps the native snapshot's field names, such as `run_id`. Workflow and automation errors retain their typed error in `error.data.error`.
 
 A native fork is offered only when the owner can create and retain the child session. It uses the owner's live history, not a saved copy of the parent. Keep the same `cwd` and pass no new MCP servers or additional directories. The fork response supplies the child's id. Its `_meta.caudra.fork` holds `{draft, warning, loadRequired: true}`, so load the child before prompting. Detaching the parent does not detach the child.
+
+#### Revert and unrevert
+
+`_caudra/session/revert` works as a [conversation revert](/docs/sessions/#conversation-revert) or a [file revert](/docs/sessions/#file-revert) does in the TUI. A revert with `mode` `files` or `both` first answers `preview` and changes nothing. Send the same revert again to run it. The preview belongs to the session, so any attached client, or the TUI that owns the session, can confirm it. Only the first confirm runs. The next confirm finds nothing to run and is refused.
+
+A turn that starts after the preview drops it, and the next confirm is refused with reason `files`. Another revert, an unrevert, or a rewind also drops the preview. Asking for the same revert after that previews it again.
+
+A refusal leaves the conversation where it was, and only an `unsettled` one can have changed files. `detail` explains the refusal in words, or is `null`. `reason` is one of:
+
+- `busy`: a turn runs, a permission prompt or a question waits for an answer, or a cancel is still stopping a turn.
+- `target`: the conversation cannot go back to `itemId`.
+- `files`: the file half changed nothing, for example because of a conflict or missing records.
+- `unsettled`: a file operation stopped part way. The session keeps the revert pending, and `_caudra/session/unrevert` puts back what it changed.
+- `history`: Caudra could not read the stored conversation.
 
 ### Shared native queues and boundaries
 
