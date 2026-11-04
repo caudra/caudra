@@ -26,6 +26,7 @@ mod fork_tab;
 mod linked;
 mod peers;
 mod root_mcp;
+mod worktree_removal;
 
 pub use config_reload::SettingsReloader;
 use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
@@ -33,6 +34,9 @@ use fork_tab::ForkLaunch;
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{TabLink, TabRequest};
 use root_mcp::{RootMcp, RootMcps};
+use worktree_removal::{
+    LocalRemoval, Progress as RemovalProgress, REMOVAL_UNDER_WAY, refuse_open_elsewhere, works_in,
+};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
@@ -1986,6 +1990,7 @@ pub(crate) struct EventLoop<'t> {
     config_reload: ConfigReload,
     release_rx: Option<flume::Receiver<ReleaseRequest>>,
     releases: Vec<Release>,
+    local_removal: Option<LocalRemoval>,
 }
 
 struct SessionTransition {
@@ -2501,6 +2506,7 @@ impl<'t> EventLoop<'t> {
             config_reload: ConfigReload::new(settings_reloader, &cwd),
             release_rx,
             releases: Vec::new(),
+            local_removal: None,
         };
         event_loop.check_config_files(&cwd);
         event_loop.sync_linked_tabs();
@@ -3344,6 +3350,7 @@ impl<'t> EventLoop<'t> {
 
         dirty |= self.advance_releases();
         dirty |= self.advance_vacates();
+        dirty |= self.advance_local_removal();
         // `emit_focus_change` and `emit_status_changes` only fire Lua
         // autocmds. Anything a handler does comes back as a `UiAction` on the
         // next wake, which repaints then.
@@ -4927,11 +4934,74 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Checks what `/cd` and relocation check, since the UI restarts around
-    /// every worktree change, and reserves each session's workflows until
-    /// then. The sessions a change moves must be free to, which is asked
-    /// before anything is created, merged or stashed.
+    /// Runs a worktree change from the tab at `idx`. The other tabs working
+    /// in a worktree being removed or closed leave it first, as
+    /// [`LocalRemoval`] says, and the UI restarts for the change only once
+    /// they have.
+    fn run_worktree(&mut self, idx: usize, request: WorktreeRequest) {
+        if self.local_removal.is_some() {
+            self.sessions[idx].app.flash(REMOVAL_UNDER_WAY.to_owned());
+            return;
+        }
+        match self.check_worktree(&request) {
+            Ok(()) => {
+                let progress = LocalRemoval::start(request, idx, &mut self.sessions, &self.ctx);
+                self.settle_local_removal(progress);
+            }
+            Err(error) => self.sessions[idx].app.flash(error),
+        }
+    }
+
+    /// Moves a local removal waiting for tabs to leave its worktree one step.
+    fn advance_local_removal(&mut self) -> Dirty {
+        let Some(removal) = self.local_removal.take() else {
+            return Dirty::NO;
+        };
+        let progress = removal.advance();
+        let settled = !matches!(progress, RemovalProgress::Waiting(_));
+        self.settle_local_removal(progress);
+        Dirty::from(settled)
+    }
+
+    fn settle_local_removal(&mut self, progress: RemovalProgress) {
+        match progress {
+            RemovalProgress::Waiting(removal) => self.local_removal = Some(removal),
+            RemovalProgress::Vacated { request, requester } => {
+                let idx = self.position(requester).unwrap_or(self.focused);
+                match self.prepare_worktree(request) {
+                    Ok(pending) => {
+                        self.focused = idx;
+                        self.relocation = Some(pending);
+                    }
+                    Err(error) => self.sessions[idx].app.flash(error),
+                }
+            }
+            RemovalProgress::Kept { requester, reason } => {
+                let idx = self.position(requester).unwrap_or(self.focused);
+                self.sessions[idx].app.flash(reason);
+            }
+        }
+    }
+
+    /// Checks the change as [`Self::check_worktree`] does, and reserves each
+    /// session's workflows until the UI restarts around it.
     fn prepare_worktree(&self, request: WorktreeRequest) -> Result<PendingRelocation, String> {
+        self.check_worktree(&request)?;
+        let mut workflows = Vec::with_capacity(self.sessions.len());
+        for runtime in &self.sessions {
+            workflows.push(SessionTransition::reserve(&runtime.handles)?);
+        }
+        Ok(PendingRelocation {
+            handoff: Handoff::Worktree(request),
+            _workflows: workflows,
+        })
+    }
+
+    /// Checks what `/cd` and relocation check, since the UI restarts around
+    /// every worktree change. The sessions a change moves must be free to,
+    /// which is asked before anything is created, merged or stashed, and no
+    /// other process may have a session open in a worktree being removed.
+    fn check_worktree(&self, request: &WorktreeRequest) -> Result<(), String> {
         self.relocation_available()?;
         if let Some(error) = cwd_change_blocker(self.sessions.iter().map(|runtime| {
             (
@@ -4948,21 +5018,20 @@ impl<'t> EventLoop<'t> {
         {
             return Err(RELOCATION_WORKBENCH_ERR.into());
         }
-        let moving: Vec<_> = match &request {
+        let moving: Vec<_> = match request {
             WorktreeRequest::Create(create) => self
                 .sessions
                 .iter()
                 .filter(|runtime| runtime.id() == create.session)
                 .collect(),
             WorktreeRequest::Remove(RemoveRequest { root, .. })
-            | WorktreeRequest::Close(CloseRequest { root, .. }) => self
-                .sessions
-                .iter()
-                .filter(|runtime| {
-                    canonical_cwd(Path::new(&runtime.app.state.session.cwd))
-                        .is_ok_and(|cwd| cwd.starts_with(root))
-                })
-                .collect(),
+            | WorktreeRequest::Close(CloseRequest { root, .. }) => {
+                refuse_open_elsewhere(&self.ctx.storage, root)?;
+                self.sessions
+                    .iter()
+                    .filter(|runtime| works_in(runtime, root))
+                    .collect()
+            }
         };
         if !moving.is_empty() {
             let database = SessionDatabase::open_state(&self.ctx.storage)
@@ -4973,14 +5042,7 @@ impl<'t> EventLoop<'t> {
                 refuse_pending_source_revert(&database, &runtime.app.state.session.cwd, &ids)?;
             }
         }
-        let mut workflows = Vec::with_capacity(self.sessions.len());
-        for runtime in &self.sessions {
-            workflows.push(SessionTransition::reserve(&runtime.handles)?);
-        }
-        Ok(PendingRelocation {
-            handoff: Handoff::Worktree(request),
-            _workflows: workflows,
-        })
+        Ok(())
     }
 
     fn handle_action(&mut self, idx: usize, action: Action) {
@@ -5164,13 +5226,7 @@ impl<'t> EventLoop<'t> {
             Action::OpenWorktrees(view) => self.open_worktrees(idx, view),
             Action::OpenWorktree(root) => self.open_worktree(idx, &root),
             Action::InspectWorktreeRemoval(root) => self.inspect_worktree_removal(idx, root),
-            Action::RunWorktree(request) => match self.prepare_worktree(request) {
-                Ok(pending) => {
-                    self.focused = idx;
-                    self.relocation = Some(pending);
-                }
-                Err(error) => self.sessions[idx].app.flash(error),
-            },
+            Action::RunWorktree(request) => self.run_worktree(idx, request),
             Action::Link(command) => self.link_command(idx, command),
             Action::RemoteControl(args) => {
                 if matches!(

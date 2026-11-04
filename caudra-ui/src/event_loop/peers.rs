@@ -1674,7 +1674,7 @@ impl SessionRuntime {
         stays
     }
 
-    fn release_label(&self) -> String {
+    pub(super) fn release_label(&self) -> String {
         let session = &self.app.state.session;
         if session.title.is_empty() {
             session.id.to_string()
@@ -2006,7 +2006,11 @@ impl EventLoop<'_> {
 /// the main checkout, answering the removal once the move is stored, and
 /// closes when it cannot, answering once its lease is free. The only tab
 /// stays instead of closing, refusing the removal.
-fn vacate_tabs(sessions: &mut Vec<SessionRuntime>, focused: &mut usize, ctx: &SpawnCtx) -> Dirty {
+pub(super) fn vacate_tabs(
+    sessions: &mut Vec<SessionRuntime>,
+    focused: &mut usize,
+    ctx: &SpawnCtx,
+) -> Dirty {
     let mut dirty = Dirty::NO;
     for index in (0..sessions.len()).rev() {
         if sessions[index].vacating.is_none() {

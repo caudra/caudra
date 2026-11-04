@@ -83,6 +83,8 @@ Removal keeps the branch, except [inside Orca](#orca-integration). When the work
 
 Sessions that work in the worktree move back before it goes. They go to the same subdirectory of the main checkout when it exists, and otherwise to the main checkout root. If they cannot move, the worktree is kept and Caudra says why.
 
+Other tabs of the same Caudra that work in the worktree leave it first. Each one saves, then moves to the same place in the main checkout and keeps its session. A tab that cannot move closes. If one of those tabs is running a turn, Caudra keeps the worktree and stashes or removes nothing. Caudra also keeps the worktree while another Caudra process has a session open in it, and names that session.
+
 Caudra checks that every session working in the worktree can [move](/docs/sessions/#moving-sessions-to-another-directory) before it stashes, merges or removes anything, as it does when it creates a worktree.
 
 Inside Herdr, closing or removing a worktree also closes its workspace. When the current pane is in that workspace, every session open in Caudra continues in a tab of its own in the repository's workspace, or in a new workspace when the repository has none open. Each tab is labelled with its session's title, and the focused session's tab opens last, so it keeps the focus. Caudra then exits, and the removal runs in its own process, because Herdr closes the pane that started it. If a session cannot start in its tab, the worktree is kept and Caudra shows the command that resumes it.
