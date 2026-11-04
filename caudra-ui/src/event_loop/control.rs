@@ -1022,6 +1022,7 @@ impl SessionRuntime {
         model: Option<Arc<ModelSlot>>,
         ctx: &SpawnCtx,
     ) -> Result<TransitionReceipt, ControlError> {
+        self.app.release_revert_confirmation();
         if model.is_some() {
             self.app.usage_slot.store(None);
         }
@@ -1168,6 +1169,9 @@ impl SessionRuntime {
         receipt
     }
 }
+
+#[cfg(test)]
+mod reverts;
 
 #[cfg(test)]
 mod tests {

@@ -29,10 +29,8 @@ use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
-use caudra_agent::session::changes::{
-    FileRevert, RevertTarget, files_pending, resolve_revert_target,
-};
-use caudra_agent::session::control::{RestoreOutcome, TransitionReceipt};
+use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
+use caudra_agent::session::control::{RestoreOutcome, RestoreRefusal, TransitionReceipt};
 use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{before_prompt, history_output_ids, last_prompt};
 use caudra_agent::worktree::ClosePlan;
@@ -44,10 +42,9 @@ use caudra_providers::{
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
-    PendingConversationRevert, SessionArrangement, SessionDatabase, SessionError, SessionLease,
-    SessionLocation, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget,
-    StoredQueuedDraft, StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec,
-    private_sessions,
+    SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation, SessionMeta,
+    StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
+    StoredSubagentOutcome, StoredSubagentTaskSpec, private_sessions,
 };
 use caudra_storage::worktrees::{self, CheckoutSessions};
 use flume::{Receiver, TryRecvError};
@@ -1348,67 +1345,18 @@ impl App {
     ) -> (RestoreOutcome, Vec<Action>) {
         if self.is_reverting_blocked() {
             self.status_bar.flash(REVERT_BUSY_MSG.into());
-            return (RestoreOutcome::Refused, Vec::new());
+            return (RestoreOutcome::Refused(RestoreRefusal::Busy), Vec::new());
         }
         self.checkpoint_now();
-        let conversation_source = crate::session_history_head(&self.state.session);
-        let target = match resolve_revert_target(
-            self.state.session.messages(),
-            conversation_source,
+        let previous_head = crate::session_history_head(&self.state.session);
+        let step = smol::block_on(self.changes.revert_session(
+            self.state.session_mut(),
+            self.workspace_session.as_ref(),
             item_id,
-        ) {
-            Ok(target) => target,
-            Err(error) => {
-                self.status_bar.flash(error);
-                return (RestoreOutcome::Refused, Vec::new());
-            }
-        };
-        let mut blocked = None;
-        if mode.restores_files() {
-            match self.revert_files(conversation_source, &target, mode) {
-                FileRevert::Reverted if mode.restores_conversation() => {
-                    return (
-                        RestoreOutcome::Applied,
-                        self.finish_conversation_restore(conversation_source, target),
-                    );
-                }
-                FileRevert::Reverted => return (RestoreOutcome::Applied, Vec::new()),
-                FileRevert::Previewed(_) | FileRevert::Refused(_) | FileRevert::Unsettled(_) => {
-                    return (
-                        if self.changes.has_preview() {
-                            RestoreOutcome::Preview
-                        } else {
-                            RestoreOutcome::Refused
-                        },
-                        Vec::new(),
-                    );
-                }
-                FileRevert::Blocked(reason) if mode.restores_conversation() => {
-                    blocked = Some(reason);
-                }
-                FileRevert::Blocked(reason) => {
-                    self.status_bar.flash(reason);
-                    return (RestoreOutcome::Refused, Vec::new());
-                }
-            }
-        }
-        self.release_revert_confirmation();
-        let previous = self.state.session.meta.pending_revert.clone();
-        let pending = PendingConversationRevert {
-            original_head: previous
-                .as_ref()
-                .map_or(conversation_source, |pending| pending.original_head),
-            target_head: target.head,
-            file_status: previous.and_then(|pending| pending.file_status),
-        };
-        self.state
-            .session_mut()
-            .set_conversation_state(target.head, Some(pending));
-        let actions = self.finish_conversation_restore(conversation_source, target);
-        if let Some(reason) = blocked {
-            self.status_bar.flash(reason);
-        }
-        (RestoreOutcome::Applied, actions)
+            mode,
+            &self.snapshots_config,
+        ));
+        self.finish_restore(step, previous_head, false)
     }
 
     fn is_reverting_blocked(&self) -> bool {
@@ -1422,41 +1370,53 @@ impl App {
     pub(crate) fn control_unrevert(&mut self) -> (RestoreOutcome, Vec<Action>) {
         if self.is_reverting_blocked() {
             self.status_bar.flash(REVERT_BUSY_MSG.into());
-            return (RestoreOutcome::Refused, Vec::new());
+            return (RestoreOutcome::Refused(RestoreRefusal::Busy), Vec::new());
         }
-        let Some(pending) = self.state.session.meta.pending_revert.clone() else {
-            return (RestoreOutcome::Unchanged, Vec::new());
-        };
-        self.release_revert_confirmation();
-        if let Err(error) =
-            active_history_items(self.state.session.messages(), pending.original_head)
-        {
-            self.status_bar
-                .flash(format!("Failed to read session history: {error}"));
-            return (RestoreOutcome::Refused, Vec::new());
+        let previous_head = crate::session_history_head(&self.state.session);
+        let step = smol::block_on(
+            self.changes
+                .unrevert_session(self.state.session_mut(), self.workspace_session.as_ref()),
+        );
+        self.finish_restore(step, previous_head, true)
+    }
+
+    /// Saves what a revert or unrevert moved, takes the conversation where
+    /// it goes, and tells the user. An unrevert saves the conversation at
+    /// once, since nothing after it would.
+    fn finish_restore(
+        &mut self,
+        step: RestoreStep,
+        previous_head: Option<CaudraId>,
+        save_conversation: bool,
+    ) -> (RestoreOutcome, Vec<Action>) {
+        if step.files_moved {
+            self.save_reverted_state();
         }
-        if files_pending(&pending) && !self.unrevert_files() {
-            return (RestoreOutcome::Refused, Vec::new());
+        let actions = step.conversation.map_or_else(Vec::new, |conversation| {
+            self.state
+                .session_mut()
+                .set_conversation_state(conversation.head, conversation.pending);
+            if save_conversation {
+                self.update_context_for_head(previous_head);
+                if let Err(error) = self.save_session_barrier() {
+                    self.status_bar
+                        .flash(format!("Failed to save the unreverted session: {error}"));
+                }
+                self.refresh_record_index();
+                self.reset_ui_chrome();
+                self.restore_display();
+                self.input_box.discard();
+                let loaded = self.install_local_history();
+                self.checkpoint_now();
+                vec![Action::LoadSession(Box::new(loaded))]
+            } else {
+                self.finish_conversation_restore(previous_head, conversation.draft)
+            }
+        });
+        if let Some(notice) = step.notice {
+            self.status_bar.flash(notice);
         }
-        let current_head = crate::session_history_head(&self.state.session);
-        self.state
-            .session_mut()
-            .set_conversation_state(pending.original_head, None);
-        self.update_context_for_head(current_head);
-        if let Err(error) = self.save_session_barrier() {
-            self.status_bar
-                .flash(format!("Failed to save the unreverted session: {error}"));
-        }
-        self.refresh_record_index();
-        self.reset_ui_chrome();
-        self.restore_display();
-        self.input_box.discard();
-        let loaded = self.install_local_history();
-        self.checkpoint_now();
-        (
-            RestoreOutcome::Applied,
-            vec![Action::LoadSession(Box::new(loaded))],
-        )
+        (step.outcome, actions)
     }
 
     pub fn revert_at(&mut self, source: DisplaySource, mode: RestoreMode) -> Vec<Action> {
@@ -1466,13 +1426,13 @@ impl App {
     fn finish_conversation_restore(
         &mut self,
         previous_head: Option<CaudraId>,
-        target: RevertTarget,
+        draft: Option<(String, Vec<ImageSource>)>,
     ) -> Vec<Action> {
         self.update_context_for_head(previous_head);
         self.reset_ui_chrome();
         self.restore_display();
         self.input_box.discard();
-        if let Some((text, images)) = target.draft {
+        if let Some((text, images)) = draft {
             self.input_box.set_input(text);
             for image in images {
                 self.input_box.attach_image(image);

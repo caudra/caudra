@@ -29,7 +29,7 @@ use tracing::warn;
 
 use crate::StoredSession;
 use crate::agent::change_recording::{ChangeRecorder, ChangeSource, RecordClient, cover_records};
-use crate::session::control::RestoreMode;
+use crate::session::control::{RestoreMode, RestoreOutcome, RestoreRefusal};
 use crate::session_fork::before_prompt;
 
 pub const RECORDING_OFF: &str = "File revert is off because change recording is disabled";
@@ -70,6 +70,7 @@ const STILL_RUNNING: &str = "still running";
 const UNCONFIRMED: &str = "unconfirmed";
 const INDETERMINATE: &str = "indeterminate";
 pub const LISTED_CONFLICTS: usize = 5;
+const SESSION_HISTORY_UNREADABLE: &str = "Failed to read session history";
 
 /// The change records of a local session directory, `None` where the runtime
 /// keeps none. Doing no I/O, it is called whenever a session or its directory
@@ -198,6 +199,49 @@ pub enum FileUnrevert {
     /// It may have changed files and did not finish; the session's pending
     /// revert says how far.
     Unsettled(String),
+}
+
+/// What a revert or unrevert left the runtime that asked for it to do: save
+/// what moved, take the conversation where it goes, and tell the user.
+pub struct RestoreStep {
+    pub outcome: RestoreOutcome,
+    /// What the user is told, when the outcome alone does not say it all.
+    pub notice: Option<String>,
+    /// Files moved, so the session is saved whatever comes next.
+    pub files_moved: bool,
+    pub conversation: Option<ConversationMove>,
+}
+
+/// Where a revert or unrevert takes the conversation. The runtime saves it
+/// with the session's pending revert and takes it up at a boundary.
+pub struct ConversationMove {
+    pub head: Option<CaudraId>,
+    pub pending: Option<PendingConversationRevert>,
+    /// The prompt a revert before it hands back to the composer.
+    pub draft: Option<(String, Vec<ImageSource>)>,
+}
+
+impl RestoreStep {
+    fn answered(outcome: RestoreOutcome, notice: Option<String>) -> Self {
+        Self {
+            outcome,
+            notice,
+            files_moved: false,
+            conversation: None,
+        }
+    }
+
+    fn refused(refusal: RestoreRefusal) -> Self {
+        let notice = refusal.detail().map(str::to_owned);
+        Self::answered(RestoreOutcome::Refused(refusal), notice)
+    }
+
+    fn unsettled(reason: String) -> Self {
+        Self {
+            files_moved: true,
+            ..Self::refused(RestoreRefusal::Unsettled(reason))
+        }
+    }
 }
 
 enum Settled {
@@ -968,6 +1012,113 @@ impl SessionChanges {
                     "File unrevert is {state}; the conversation was not changed"
                 ))
             }
+        }
+    }
+
+    /// Reverts `session` to `item_id`: a file revert previews first and runs
+    /// when the same revert is asked again, and a conflict aborts both
+    /// halves. The conversation half is left to the runtime.
+    pub async fn revert_session(
+        &mut self,
+        session: &mut StoredSession,
+        workspace: Option<&WorkspaceSession>,
+        item_id: CaudraId,
+        mode: RestoreMode,
+        config: &SnapshotsConfig,
+    ) -> RestoreStep {
+        let source = history_head(session);
+        let target = match resolve_revert_target(session.messages(), source, item_id) {
+            Ok(target) => target,
+            Err(reason) => return RestoreStep::refused(RestoreRefusal::Target(reason)),
+        };
+        let mut notice = None;
+        if mode.restores_files() {
+            match self
+                .revert(session, workspace, source, &target, mode, config)
+                .await
+            {
+                FileRevert::Reverted => {
+                    return RestoreStep {
+                        outcome: RestoreOutcome::Applied,
+                        notice: None,
+                        files_moved: true,
+                        conversation: mode.restores_conversation().then(|| ConversationMove {
+                            head: target.head,
+                            pending: session.meta.pending_revert.clone(),
+                            draft: target.draft,
+                        }),
+                    };
+                }
+                FileRevert::Previewed(preview) => {
+                    return RestoreStep::answered(RestoreOutcome::Preview, Some(preview));
+                }
+                FileRevert::Refused(reason) => {
+                    return RestoreStep::refused(RestoreRefusal::Files(reason));
+                }
+                FileRevert::Unsettled(reason) => return RestoreStep::unsettled(reason),
+                FileRevert::Blocked(reason) if mode.restores_conversation() => {
+                    notice = Some(reason);
+                }
+                FileRevert::Blocked(reason) => {
+                    return RestoreStep::refused(RestoreRefusal::Files(reason));
+                }
+            }
+        }
+        self.release_preview().await;
+        let previous = session.meta.pending_revert.clone();
+        let pending = PendingConversationRevert {
+            original_head: previous
+                .as_ref()
+                .map_or(source, |pending| pending.original_head),
+            target_head: target.head,
+            file_status: previous.and_then(|pending| pending.file_status),
+        };
+        RestoreStep {
+            outcome: RestoreOutcome::Applied,
+            notice,
+            files_moved: false,
+            conversation: Some(ConversationMove {
+                head: target.head,
+                pending: Some(pending),
+                draft: target.draft,
+            }),
+        }
+    }
+
+    /// Undoes the session's pending revert: its files first, then the
+    /// conversation, which stays when the files cannot follow.
+    pub async fn unrevert_session(
+        &mut self,
+        session: &mut StoredSession,
+        workspace: Option<&WorkspaceSession>,
+    ) -> RestoreStep {
+        let Some(pending) = session.meta.pending_revert.clone() else {
+            return RestoreStep::answered(RestoreOutcome::Unchanged, None);
+        };
+        self.release_preview().await;
+        if let Err(error) = active_history_items(session.messages(), pending.original_head) {
+            return RestoreStep::refused(RestoreRefusal::History(format!(
+                "{SESSION_HISTORY_UNREADABLE}: {error}"
+            )));
+        }
+        if files_pending(&pending) {
+            match self.unrevert(session, workspace).await {
+                FileUnrevert::Done => {}
+                FileUnrevert::Refused(reason) => {
+                    return RestoreStep::refused(RestoreRefusal::Files(reason));
+                }
+                FileUnrevert::Unsettled(reason) => return RestoreStep::unsettled(reason),
+            }
+        }
+        RestoreStep {
+            outcome: RestoreOutcome::Applied,
+            notice: None,
+            files_moved: false,
+            conversation: Some(ConversationMove {
+                head: pending.original_head,
+                pending: None,
+                draft: None,
+            }),
         }
     }
 

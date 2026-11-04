@@ -7,8 +7,8 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use caudra_agent::agent::change_recording::ChangeRecorder;
 use caudra_agent::session::changes::{
-    FileRevert, FileUnrevert, NO_CHANGE_RECORDS, RECORDING_OFF, RecordIndex, RevertTarget,
-    SessionChanges, boundary_item, fetch_index, holder_of, resolve_revert_target, select,
+    NO_CHANGE_RECORDS, RECORDING_OFF, RecordIndex, SessionChanges, boundary_item, fetch_index,
+    holder_of, resolve_revert_target, select,
 };
 use caudra_storage::id::CaudraId;
 use caudra_workspace::WorkspaceChangeService;
@@ -18,11 +18,11 @@ use ratatui::text::Line;
 
 use super::App;
 use super::session::source_target_id;
+use crate::components::DisplaySource;
 use crate::components::message_actions::{
     ACTIONS_AFTER_SAVE, ACTIONS_MAIN_CHAT_ONLY, Offer, details_lines,
 };
 use crate::components::messages::MessageActionTarget;
-use crate::components::{DisplaySource, RestoreMode};
 use crate::repaint::Dirty;
 
 pub(crate) const SETTLE_FAILED: &str = "Failed to settle reverted files";
@@ -169,63 +169,13 @@ impl App {
             .map(str::to_owned)
     }
 
-    /// The file half of a revert at `target`, its outcome flashed. The first
-    /// call previews it and keeps it prepared; the same action again runs it.
-    pub(super) fn revert_files(
-        &mut self,
-        conversation_source: Option<CaudraId>,
-        target: &RevertTarget,
-        mode: RestoreMode,
-    ) -> FileRevert {
-        let reverted = smol::block_on(self.changes.revert(
-            self.state.session_mut(),
-            self.workspace_session.as_ref(),
-            conversation_source,
-            target,
-            mode,
-            &self.snapshots_config,
-        ));
-        match &reverted {
-            FileRevert::Previewed(text) | FileRevert::Refused(text) => {
-                self.status_bar.flash(text.clone());
-            }
-            FileRevert::Unsettled(text) => {
-                self.save_reverted_state();
-                self.status_bar.flash(text.clone());
-            }
-            FileRevert::Reverted => self.save_reverted_state(),
-            FileRevert::Blocked(_) => {}
-        }
-        reverted
-    }
-
-    fn save_reverted_state(&mut self) {
+    pub(super) fn save_reverted_state(&mut self) {
         if let Err(error) = self.save_session_barrier() {
             self.status_bar.flash(format!(
                 "Files were reverted, but saving the session failed: {error}"
             ));
         }
         self.refresh_record_index();
-    }
-
-    /// Puts back the files the session's pending reverts changed. Answers
-    /// whether the conversation may follow.
-    pub(super) fn unrevert_files(&mut self) -> bool {
-        match smol::block_on(
-            self.changes
-                .unrevert(self.state.session_mut(), self.workspace_session.as_ref()),
-        ) {
-            FileUnrevert::Done => true,
-            FileUnrevert::Refused(reason) => {
-                self.status_bar.flash(reason);
-                false
-            }
-            FileUnrevert::Unsettled(reason) => {
-                self.save_reverted_state();
-                self.status_bar.flash(reason);
-                false
-            }
-        }
     }
 
     /// New work keeps the reverted files as they are, so the store may
@@ -249,7 +199,7 @@ impl App {
         ));
     }
 
-    pub(super) fn release_revert_confirmation(&mut self) {
+    pub(crate) fn release_revert_confirmation(&mut self) {
         smol::block_on(self.changes.release_preview());
     }
 }
@@ -306,8 +256,8 @@ mod tests {
     use super::*;
     use crate::AppSession;
     use crate::app::tests::{remote_workspace_session, test_app};
-    use crate::components::Action;
     use crate::components::message_actions::MessageActionKind;
+    use crate::components::{Action, RestoreMode};
 
     const MODEL: &str = "test-model";
     const PROMPT: &str = "change the files";

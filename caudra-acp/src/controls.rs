@@ -1,7 +1,7 @@
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
 use caudra_agent::session::control::{
     AutopilotRequest, ControlError, GoalAdmission, GoalRequest, LiveCommand, QueueRefusal,
-    RestoreMode, RestoreOutcome, SessionCommand, SessionRequest,
+    RestoreMode, RestoreOutcome, RestoreRefusal, SessionCommand, SessionRequest,
 };
 use caudra_automation::request::AutomationRequest;
 use caudra_automation::snapshot::{ArmOrigin, PauseSource};
@@ -386,7 +386,16 @@ fn restore_outcome(outcome: RestoreOutcome) -> Value {
         RestoreOutcome::Rewound(_) => "rewound",
         RestoreOutcome::Preview => "preview",
         RestoreOutcome::Unchanged => "unchanged",
-        RestoreOutcome::Refused => "refused",
+        RestoreOutcome::Refused(refusal) => {
+            let reason = match refusal {
+                RestoreRefusal::Busy => "busy",
+                RestoreRefusal::Target(_) => "target",
+                RestoreRefusal::Files(_) => "files",
+                RestoreRefusal::Unsettled(_) => "unsettled",
+                RestoreRefusal::History(_) => "history",
+            };
+            return json!({"status": "refused", "reason": reason, "detail": refusal.detail()});
+        }
     };
     json!({"status": status})
 }
@@ -407,8 +416,8 @@ mod tests {
     };
     use super::{
         ArmOrigin, AutomationRequest, AutopilotRequest, ControlError, GoalAdmission, GoalRequest,
-        LaunchRequest, LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, SessionCommand,
-        SessionRequest, Value, WorkflowRequest, json,
+        LaunchRequest, LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, RestoreRefusal,
+        SessionCommand, SessionRequest, Value, WorkflowRequest, json,
     };
     use crate::dispatch::MODEL_NOT_ALLOWED;
     use crate::errors::INITIALIZE_FIRST;
@@ -422,6 +431,7 @@ mod tests {
     const TASK: &str = "selected-task";
     const CONDITION: &str = "the checks pass";
     const BLOCKED: &str = "finish choosing a plan first";
+    const EDITED: &str = "a reverted file changed since";
     const BUDGET: u32 = 4;
     const REVISION: u64 = 7;
 
@@ -622,6 +632,28 @@ mod tests {
             panic!("expected goal admission")
         };
         reply.send(Ok(GoalAdmission::Refused(refusal)));
+        assert_eq!(
+            test.awaited_message()["result"],
+            json!({"status": "refused", "reason": reason, "detail": detail})
+        );
+    }
+
+    #[test_case(RestoreRefusal::Busy, "busy", None; "busy")]
+    #[test_case(RestoreRefusal::Files(EDITED.into()), "files", Some(EDITED); "files_detail")]
+    fn refused_reverts_keep_the_owners_reason(
+        refusal: RestoreRefusal,
+        reason: &str,
+        detail: Option<&str>,
+    ) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(&mut test, SESSION_UNREVERT, json!({}));
+        let SessionRequest::Command(SessionCommand::Unrevert { reply }) =
+            control_request(&requests)
+        else {
+            panic!("expected unrevert request")
+        };
+        reply.send(Ok(RestoreOutcome::Refused(refusal)));
         assert_eq!(
             test.awaited_message()["result"],
             json!({"status": "refused", "reason": reason, "detail": detail})

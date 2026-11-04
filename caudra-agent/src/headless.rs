@@ -106,9 +106,7 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemP
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
 };
-use crate::session::changes::{
-    ChangeStores, FileRevert, FileUnrevert, SessionChanges, files_pending, resolve_revert_target,
-};
+use crate::session::changes::{ChangeStores, RestoreStep, SessionChanges};
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
@@ -779,6 +777,20 @@ impl SessionStore {
         model_spec: String,
         permissions: &PermissionManager,
     ) -> Result<Barrier, SessionError> {
+        self.stage(history, None, model_spec, permissions)?;
+        Ok(self.barrier())
+    }
+
+    /// Merges what the run left in `history` and the subagents' histories
+    /// into the record, with `pending` as the revert it stands in and no
+    /// save queued yet.
+    fn stage(
+        &mut self,
+        history: &History,
+        pending: Option<PendingConversationRevert>,
+        model_spec: String,
+        permissions: &PermissionManager,
+    ) -> Result<(), SessionError> {
         let merge = SessionRecord::new(&self.session)
             .merge(history.snapshot(), None)
             .map_err(|error| {
@@ -792,7 +804,7 @@ impl SessionStore {
             merge.apply(&mut self.session, history.snapshot());
         }
         self.session
-            .set_conversation_state(history.item_head(), None);
+            .set_conversation_state(history.item_head(), pending);
         self.session.set_model(model_spec);
         let snapshot = self.subagent_history.snapshot();
         if snapshot.revision() != self.persisted_subagent_history.revision() {
@@ -842,7 +854,7 @@ impl SessionStore {
         self.sync_permissions(permissions);
         self.session.update_title_if_default();
         self.persisted_subagent_history = snapshot;
-        Ok(self.barrier())
+        Ok(())
     }
 
     /// [`Self::stage_turn`] for a run `saved` fences: it learns the run is on
@@ -866,6 +878,7 @@ impl SessionStore {
         &mut self,
         history: &History,
         message: Option<CaudraId>,
+        saving: Saving<'_>,
     ) -> Result<(BeforePrompt, History), RewindError> {
         let message = message
             .or_else(|| last_prompt(history.active_items()))
@@ -878,40 +891,34 @@ impl SessionStore {
             target_head: before.head,
             file_status: kept_revert.and_then(|pending| pending.file_status.clone()),
         };
-        let rewound = self.restore_to(before.head, Some(pending)).await?;
+        let rewound = self.restore_at(before.head, Some(pending), saving).await?;
         Ok((before, rewound))
     }
 
-    /// Puts the conversation at `head`, with `pending` as its revert, and
-    /// returns the history that starts again from there once that is saved.
-    /// A failed save leaves the session as it was.
-    async fn restore_to(
+    /// [`Self::restore`] of the stored conversation at `head`, with `pending`
+    /// as the revert it stands in.
+    async fn restore_at(
         &mut self,
         head: Option<CaudraId>,
         pending: Option<PendingConversationRevert>,
+        saving: Saving<'_>,
     ) -> Result<History, RewindError> {
-        let restored = History::restored(active_history_items(self.session.messages(), head)?)?;
-        let kept_head = self.session.meta.history_head;
-        let kept_revert = self.session.meta.pending_revert.clone();
-        self.session.set_conversation_state(head, pending);
-        if let Err(error) = self.barrier().acked().await {
-            self.session.set_conversation_state(kept_head, kept_revert);
-            return Err(error.into());
-        }
-        Ok(restored
-            .with_todos(self.todos())
-            .with_rewrite_generation(self.session.meta.rewrite_generation))
+        let history = History::restored(active_history_items(self.session.messages(), head)?)?;
+        let rewrite_generation = self.session.meta.rewrite_generation;
+        Ok(self
+            .restore(history, rewrite_generation, pending, saving)
+            .await?)
     }
 
     /// Makes `history` the stored conversation, in `rewrite_generation`,
-    /// and returns it with the todo list it last committed. On failure the
-    /// record stays as it was.
+    /// with `pending` as the revert it stands in, and returns it with the
+    /// todo list it last committed. On failure the record stays as it was.
     async fn restore(
         &mut self,
         history: History,
         rewrite_generation: u64,
-        model_spec: String,
-        permissions: &PermissionManager,
+        pending: Option<PendingConversationRevert>,
+        saving: Saving<'_>,
     ) -> Result<History, SessionError> {
         let history = history.with_rewrite_generation(rewrite_generation);
         let previous = (
@@ -919,15 +926,17 @@ impl SessionStore {
             self.persisted_subagent_history.clone(),
         );
         self.session.meta.rewrite_generation = rewrite_generation;
-        let saved = match self.stage_turn(&history, model_spec, permissions) {
-            Ok(barrier) => barrier.acked().await,
+        let saved = match self.stage(&history, pending, saving.model_spec, saving.permissions) {
+            Ok(()) => self.barrier().acked().await,
             Err(error) => Err(error),
         };
         if let Err(error) = saved {
             (self.session, self.persisted_subagent_history) = previous;
             return Err(error);
         }
-        Ok(history.with_todos(self.todos()))
+        Ok(history
+            .with_todos(self.todos())
+            .with_rewrite_generation(self.session.meta.rewrite_generation))
     }
 
     /// Saves `name` as the session's system prompt profile. On failure the
@@ -942,14 +951,6 @@ impl SessionStore {
         saved
     }
 
-    fn history_head(&self) -> Option<CaudraId> {
-        resolve_history_head(
-            self.session.messages(),
-            self.session.meta.history_head,
-            self.session.meta.pending_revert.is_some(),
-        )
-    }
-
     /// Saves what a file revert or unrevert left in the session. The files
     /// moved whatever the save does, so a failure is only logged; the next
     /// save carries the session again.
@@ -959,86 +960,27 @@ impl SessionStore {
         }
     }
 
-    /// Reverts the conversation, its files or both to `item_id`, as the TUI
-    /// does: a file revert previews first and runs when asked again, and a
-    /// conflict aborts both halves.
+    /// Reverts the conversation, its files or both to `item_id` through the
+    /// session's change engine, then restores the conversation where it
+    /// goes.
     async fn revert(
         &mut self,
         changes: &mut SessionChanges,
         files: FileScope<'_>,
         item_id: CaudraId,
         mode: RestoreMode,
+        saving: Saving<'_>,
     ) -> Result<Reverted, RewindError> {
-        let source = self.history_head();
-        let target = match resolve_revert_target(self.session.messages(), source, item_id) {
-            Ok(target) => target,
-            Err(reason) => {
-                info!(%reason, "revert refused");
-                return Ok((RestoreOutcome::Refused, None));
-            }
-        };
-        let mut blocked = None;
-        if mode.restores_files() {
-            match changes
-                .revert(
-                    &mut self.session,
-                    files.workspace,
-                    source,
-                    &target,
-                    mode,
-                    files.config,
-                )
-                .await
-            {
-                FileRevert::Reverted => {
-                    self.save_file_state().await;
-                    if !mode.restores_conversation() {
-                        return Ok((RestoreOutcome::Applied, None));
-                    }
-                    let restored = History::restored(active_history_items(
-                        self.session.messages(),
-                        target.head,
-                    )?)?
-                    .with_todos(self.todos())
-                    .with_rewrite_generation(self.session.meta.rewrite_generation);
-                    return Ok((RestoreOutcome::Applied, Some(restored)));
-                }
-                FileRevert::Previewed(preview) => {
-                    info!(%preview, "file revert previewed");
-                    return Ok((RestoreOutcome::Preview, None));
-                }
-                FileRevert::Unsettled(reason) => {
-                    self.save_file_state().await;
-                    info!(%reason, "file revert did not finish");
-                    return Ok((RestoreOutcome::Refused, None));
-                }
-                FileRevert::Refused(reason) => {
-                    info!(%reason, "file revert refused");
-                    return Ok((RestoreOutcome::Refused, None));
-                }
-                FileRevert::Blocked(reason) if mode.restores_conversation() => {
-                    blocked = Some(reason);
-                }
-                FileRevert::Blocked(reason) => {
-                    info!(%reason, "file revert refused");
-                    return Ok((RestoreOutcome::Refused, None));
-                }
-            }
-        }
-        changes.release_preview().await;
-        let previous = self.session.meta.pending_revert.clone();
-        let pending = PendingConversationRevert {
-            original_head: previous
-                .as_ref()
-                .map_or(source, |pending| pending.original_head),
-            target_head: target.head,
-            file_status: previous.and_then(|pending| pending.file_status),
-        };
-        let restored = self.restore_to(target.head, Some(pending)).await?;
-        if let Some(reason) = blocked {
-            info!(%reason, "the conversation was reverted without its files");
-        }
-        Ok((RestoreOutcome::Applied, Some(restored)))
+        let step = changes
+            .revert_session(
+                &mut self.session,
+                files.workspace,
+                item_id,
+                mode,
+                files.config,
+            )
+            .await;
+        self.finish_restore(step, saving).await
     }
 
     /// Undoes the session's pending revert: its files first, then the
@@ -1047,28 +989,34 @@ impl SessionStore {
         &mut self,
         changes: &mut SessionChanges,
         files: FileScope<'_>,
+        saving: Saving<'_>,
     ) -> Result<Reverted, RewindError> {
-        let Some(pending) = self.session.meta.pending_revert.clone() else {
-            return Ok((RestoreOutcome::Unchanged, None));
-        };
-        changes.release_preview().await;
-        active_history_items(self.session.messages(), pending.original_head)?;
-        if files_pending(&pending) {
-            match changes.unrevert(&mut self.session, files.workspace).await {
-                FileUnrevert::Done => {}
-                FileUnrevert::Refused(reason) => {
-                    info!(%reason, "file unrevert refused");
-                    return Ok((RestoreOutcome::Refused, None));
-                }
-                FileUnrevert::Unsettled(reason) => {
-                    self.save_file_state().await;
-                    info!(%reason, "file unrevert did not finish");
-                    return Ok((RestoreOutcome::Refused, None));
-                }
-            }
+        let step = changes
+            .unrevert_session(&mut self.session, files.workspace)
+            .await;
+        self.finish_restore(step, saving).await
+    }
+
+    /// Saves what `step` moved and restores the conversation it moves.
+    async fn finish_restore(
+        &mut self,
+        step: RestoreStep,
+        saving: Saving<'_>,
+    ) -> Result<Reverted, RewindError> {
+        if step.files_moved {
+            self.save_file_state().await;
         }
-        let restored = self.restore_to(pending.original_head, None).await?;
-        Ok((RestoreOutcome::Applied, Some(restored)))
+        if let Some(notice) = &step.notice {
+            info!(%notice, outcome = ?step.outcome, "revert answered");
+        }
+        let restored = match step.conversation {
+            Some(conversation) => Some(
+                self.restore_at(conversation.head, conversation.pending, saving)
+                    .await?,
+            ),
+            None => None,
+        };
+        Ok((step.outcome, restored))
     }
 
     /// A cancelled turn never delivers the `ToolDone` that resolves a running
@@ -3499,6 +3447,13 @@ enum RevertAction {
 struct FileScope<'a> {
     workspace: Option<&'a WorkspaceSession>,
     config: &'a SnapshotsConfig,
+}
+
+/// What a restored conversation is saved under: the session's model and
+/// the permissions its record keeps.
+struct Saving<'a> {
+    model_spec: String,
+    permissions: &'a PermissionManager,
 }
 
 type LiveModel = (Arc<dyn Provider>, Arc<Model>);
@@ -6220,10 +6175,15 @@ async fn spawn_prepared_session(
                         };
                         let (transition, reply) = match request {
                             TransitionRequest::Rewind { message, response } => {
+                                let saving = Saving {
+                                    model_spec: live.assembler.model_slot().load().model.spec(),
+                                    permissions: &permissions,
+                                };
                                 let rewound = if !queue_rx.is_empty() {
                                     Err(RewindError::PromptsWaiting)
                                 } else if let Some(store) = &mut *store.lock().await {
-                                    store.rewind_before(live.history, message).await
+                                    changes.release_preview().await;
+                                    store.rewind_before(live.history, message, saving).await
                                 } else {
                                     Err(RewindError::Unstored)
                                 };
@@ -6249,12 +6209,18 @@ async fn spawn_prepared_session(
                                         workspace: live.assembler.base().workspace_session.as_ref(),
                                         config: &params.snapshots,
                                     };
+                                    let saving = Saving {
+                                        model_spec: live.assembler.model_slot().load().model.spec(),
+                                        permissions: &permissions,
+                                    };
                                     match action {
                                         RevertAction::Revert { item_id, mode } => {
-                                            store.revert(&mut changes, files, item_id, mode).await
+                                            store
+                                                .revert(&mut changes, files, item_id, mode, saving)
+                                                .await
                                         }
                                         RevertAction::Unrevert => {
-                                            store.unrevert(&mut changes, files).await
+                                            store.unrevert(&mut changes, files, saving).await
                                         }
                                     }
                                 } else {
@@ -6287,14 +6253,18 @@ async fn spawn_prepared_session(
                                     || live.assembler.model_slot().load().model.spec(),
                                     |slot| slot.model.spec(),
                                 );
+                                changes.release_preview().await;
                                 let restored = match History::restored(items) {
                                     Ok(restored) => match &mut *store.lock().await {
                                         Some(store) => store
                                             .restore(
                                                 restored,
                                                 rewrite_generation,
-                                                model_spec,
-                                                &permissions,
+                                                None,
+                                                Saving {
+                                                    model_spec,
+                                                    permissions: &permissions,
+                                                },
                                             )
                                             .await
                                             .map_err(|error| {

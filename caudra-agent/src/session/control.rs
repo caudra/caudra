@@ -530,7 +530,36 @@ pub enum RestoreOutcome {
     Rewound(Box<BeforePrompt>),
     Preview,
     Unchanged,
-    Refused,
+    Refused(RestoreRefusal),
+}
+
+/// Why a revert or unrevert left the session as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreRefusal {
+    /// A run, a question or a cancel is under way.
+    Busy,
+    /// The item is none the conversation can go back to.
+    Target(String),
+    /// The file half changed nothing, such as for a conflict or missing
+    /// records.
+    Files(String),
+    /// A file operation stopped part way. The session's pending revert says
+    /// how far, and Unrevert puts back what it changed.
+    Unsettled(String),
+    /// The stored conversation could not be read.
+    History(String),
+}
+
+impl RestoreRefusal {
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Busy => None,
+            Self::Target(detail)
+            | Self::Files(detail)
+            | Self::Unsettled(detail)
+            | Self::History(detail) => Some(detail),
+        }
+    }
 }
 
 pub struct ForkedSession {

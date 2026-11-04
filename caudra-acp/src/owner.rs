@@ -341,7 +341,7 @@ impl Owner {
                         RestoreOutcome::Applied
                         | RestoreOutcome::Preview
                         | RestoreOutcome::Unchanged
-                        | RestoreOutcome::Refused => Err(invalid_request(REWIND_NOT_APPLIED)),
+                        | RestoreOutcome::Refused(_) => Err(invalid_request(REWIND_NOT_APPLIED)),
                     }
                 })
             }
