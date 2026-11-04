@@ -214,23 +214,36 @@ pub(super) fn refuse_open_elsewhere(storage: &StateDir, root: &Path) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::env;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
     use caudra_agent::worktree::{Changes, RemoveRequest, Request as WorktreeRequest};
-    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::StateDir;
+    use caudra_storage::id::CaudraId;
+    use caudra_storage::sessions::{SessionDatabase, SessionLease, session_holders};
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::super::peers::vacate_tabs;
     use super::super::tests::idle_runtime_with_context;
     use super::super::{SessionRuntime, SpawnCtx};
-    use super::{LocalRemoval, Progress, TAB_STAYED};
+    use super::{LocalRemoval, OPEN_ELSEWHERE, Progress, TAB_STAYED, refuse_open_elsewhere};
     use crate::AppSession;
     use crate::components::Status;
 
     const WAIT: Duration = Duration::from_secs(5);
     const NOT_SETTLED: &str = "a local removal must settle once its tabs answered";
     const STAYED_IN_WORKTREE: &str = "a tab that refused must stay in the worktree";
+    const MODEL: &str = "test/model";
+    const SAVED_TITLE: &str = "Open in another process";
+    const HOLDER_TEST: &str = "event_loop::worktree_removal::tests::lease_holder_process";
+    const HOLDER_STATE_ENV: &str = "CAUDRA_UI_LEASE_HOLDER_STATE";
+    const HOLDER_ID_ENV: &str = "CAUDRA_UI_LEASE_HOLDER_ID";
+    const HOLDER_READY: &str = "lease-holder-ready";
+    const HOLDER_NEVER_HELD: &str = "the lease holder never held its lease";
 
     struct Layout {
         _directories: [TempDir; 2],
@@ -290,6 +303,115 @@ mod tests {
         for runtime in sessions {
             runtime.handles.cancel();
         }
+    }
+
+    /// Holds the lease on the session the environment names until its input
+    /// closes, when a test runs it as a child process. A no-op otherwise.
+    #[test]
+    fn lease_holder_process() {
+        let Some(state) = env::var_os(HOLDER_STATE_ENV) else {
+            return;
+        };
+        let storage = StateDir::from_path(PathBuf::from(state));
+        let id = env::var(HOLDER_ID_ENV).unwrap().parse().unwrap();
+        let _lease = SessionLease::acquire(&storage, id).unwrap();
+        println!("{HOLDER_READY}");
+        io::stdout().flush().unwrap();
+        io::stdin().read_line(&mut String::new()).unwrap();
+    }
+
+    /// Another live process holding the lease on a session until dropped.
+    struct LeaseHolder(Child);
+
+    impl LeaseHolder {
+        fn spawn(storage: &StateDir, id: CaudraId) -> Self {
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args(["--exact", HOLDER_TEST, "--nocapture"])
+                .env(HOLDER_STATE_ENV, storage.path())
+                .env(HOLDER_ID_ENV, id.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let ready = BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains(HOLDER_READY));
+            assert!(ready, "{HOLDER_NEVER_HELD}");
+            Self(child)
+        }
+    }
+
+    impl Drop for LeaseHolder {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+
+    enum Holder {
+        Nobody,
+        ThisProcess,
+        AnotherProcess,
+    }
+
+    /// A session saved in `cwd` in a state directory of its own.
+    fn saved_in(cwd: &Path) -> (TempDir, StateDir, CaudraId) {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let mut session = AppSession::new(MODEL, &cwd.to_string_lossy());
+        session.set_title(SAVED_TITLE.to_owned());
+        session.save(&storage).unwrap();
+        (state, storage, session.id)
+    }
+
+    fn is_held(storage: &StateDir, id: CaudraId) -> bool {
+        session_holders(storage).iter().any(|held| held.id == id)
+    }
+
+    /// A session saved in the worktree that another live process holds
+    /// keeps the worktree, named in the refusal, since this process cannot
+    /// move it out.
+    #[test]
+    fn a_session_another_process_holds_in_the_worktree_refuses_the_removal() {
+        let layout = layout();
+        let (_state, storage, id) = saved_in(&layout.worktree);
+        let _holder = LeaseHolder::spawn(&storage, id);
+
+        let refused = refuse_open_elsewhere(&storage, &layout.worktree);
+
+        assert_eq!(
+            refused,
+            Err(format!("{OPEN_ELSEWHERE} \"{SAVED_TITLE}\" ({id})"))
+        );
+    }
+
+    /// A session in the worktree nobody holds or this process holds, which
+    /// it moves out itself, and one another process holds outside the
+    /// worktree leave the removal to go on.
+    #[test_case(Holder::Nobody, true ; "unheld_in_the_worktree")]
+    #[test_case(Holder::ThisProcess, true ; "held_here_in_the_worktree")]
+    #[test_case(Holder::AnotherProcess, false ; "held_elsewhere_outside_the_worktree")]
+    fn a_session_no_other_process_holds_in_the_worktree_lets_the_removal_go_on(
+        holder: Holder,
+        in_worktree: bool,
+    ) {
+        let layout = layout();
+        let cwd = if in_worktree {
+            &layout.worktree
+        } else {
+            &layout.main
+        };
+        let (_state, storage, id) = saved_in(cwd);
+        let _lease = matches!(holder, Holder::ThisProcess)
+            .then(|| SessionLease::acquire(&storage, id).unwrap());
+        let _holder =
+            matches!(holder, Holder::AnotherProcess).then(|| LeaseHolder::spawn(&storage, id));
+
+        let refused = refuse_open_elsewhere(&storage, &layout.worktree);
+
+        assert_eq!(is_held(&storage, id), !matches!(holder, Holder::Nobody));
+        assert_eq!(refused, Ok(()));
     }
 
     /// Another idle tab in the worktree moves to the main checkout in place,
