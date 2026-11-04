@@ -567,8 +567,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         },
         permissionResolved: ({ sessionId, by }) =>
           deliver(sessionId, { type: "notice", text: answeredText(by, "permission") }),
-        boundary: ({ sessionId, runId }) => {
+        boundary: ({ sessionId, runId, cwd }) => {
           get().patchControls(sessionId, { runId: runId ?? null })
+          if (cwd !== undefined && get().sessions[sessionId]?.cwd !== cwd) {
+            patch(sessionId, { cwd })
+            void get().refreshSessions()
+          }
           const own = link(target)
           if (own.channel && get().sessions[sessionId]) void load(own.channel, own.number, sessionId, false)
         },

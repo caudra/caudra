@@ -825,7 +825,7 @@ impl EventPump {
             pending,
             permissions,
             registry,
-            cwd,
+            mut cwd,
             home,
             initial_cost,
             updates,
@@ -966,6 +966,15 @@ impl EventPump {
                 Err(Wake::Boundary(snapshot)) => {
                     if matches!(source, PumpSource::Spawned { .. }) {
                         continue;
+                    }
+                    if let Some(moved) = &snapshot.cwd {
+                        cwd.clone_from(moved);
+                        if let Some(server) = server.upgrade() {
+                            let _ = server.send(Incoming::Relocated {
+                                session: sid.clone(),
+                                cwd: cwd.clone(),
+                            });
+                        }
                     }
                     outbound.boundary(&sid, &snapshot);
                     first_run_id = snapshot.first_run_id;
@@ -1920,7 +1929,7 @@ mod tests {
                 background: Some(replacement.clone()),
                 ..(*resources.load()).clone()
             });
-            events.reset_with(Some(stored.id), PROMPTED_RUN, 0, || {
+            events.reset_with(Some(stored.id), PROMPTED_RUN, 0, None, || {
                 resources.replace(current)
             });
             let boundary = native_question_frame(&test.frames).await;

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use caudra_storage::id::CaudraId;
 
 /// State at a subscription's publication boundary. The first stream item follows `sequence`.
@@ -10,4 +12,6 @@ pub struct SessionSnapshot {
     pub epoch: u64,
     pub history_revision: u64,
     pub queue_revision: Option<u64>,
+    /// Where the last boundary moved the session to, when it moved it.
+    pub cwd: Option<PathBuf>,
 }

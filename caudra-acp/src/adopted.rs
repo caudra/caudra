@@ -152,6 +152,7 @@ pub(crate) fn reply_cancel(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use agent_client_protocol_schema::v1::RequestId;
@@ -199,6 +200,7 @@ mod tests {
     const COMPACT_FAILED: &str = "compaction provider failed";
     const END_TURN: &str = "end_turn";
     const CANCELLED: &str = "cancelled";
+    const MOVED_TO: &str = "/project/main";
     const OWNER_ANNOUNCES_REMOVALS: &str =
         "a withdrawn prompt is answered once its owner announces the removal";
 
@@ -257,6 +259,51 @@ mod tests {
         }
         let pending = locked(&test.session().pending);
         assert_eq!(pending.turns.prompts.len(), usize::from(!running));
+    }
+
+    /// A boundary its owner moved the session at, by `/cd` or a worktree
+    /// removal's move, names where it works now in the one notice each
+    /// attached client gets, and the session's slot follows it.
+    #[test_case(Some(MOVED_TO); "moved")]
+    #[test_case(None; "stayed")]
+    fn a_boundary_that_moved_the_session_tells_every_client_where_it_works(moved: Option<&str>) {
+        let mut test = TestServer::with_session();
+        test.adopt_session_control();
+        let (other, other_frames) = test.connect();
+        assert!(
+            test.session()
+                .outbound
+                .join(&test.server.connections[&other].outbound)
+                .is_empty()
+        );
+        let server = test.server.events.clone();
+        let pump = test.session_mut().event_pump(server, None);
+        let events = test.session().owner.events().clone();
+        events.reset_with(
+            events.snapshot().session_id,
+            NEXT_RUN,
+            QUEUE_REVISION,
+            moved.map(PathBuf::from),
+            || {},
+        );
+        pump.spawn();
+        let boundary = test.awaited_message();
+        let other_boundary = other_frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+        if moved.is_some() {
+            test.settle_next();
+        }
+        settled(&test);
+
+        for notice in [&boundary, &other_boundary] {
+            assert_eq!(notice["method"], BOUNDARY_METHOD);
+            assert_eq!(notice["params"].get("cwd").and_then(Value::as_str), moved);
+        }
+        assert!(test.frames.drain().next().is_none());
+        assert!(other_frames.drain().next().is_none());
+        assert_eq!(
+            test.session().cwd,
+            moved.map(PathBuf::from).unwrap_or_default()
+        );
     }
 
     fn accepted_compact(

@@ -92,6 +92,11 @@ pub(crate) enum Incoming {
     },
     /// The skills or MCP prompts a session offers may have changed.
     CommandsChanged(SessionId),
+    /// The owner moved the session to work in `cwd`.
+    Relocated {
+        session: SessionId,
+        cwd: PathBuf,
+    },
     Authenticated(Box<AuthOutcome>),
     /// A default with an account, resolved after the one named by `replaces`
     /// turned out to have none.
@@ -913,6 +918,11 @@ impl Server {
             Incoming::CommandsChanged(session) => {
                 if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
                     state.announce_commands();
+                }
+            }
+            Incoming::Relocated { session, cwd } => {
+                if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
+                    state.cwd = cwd;
                 }
             }
             Incoming::Authenticated(outcome) => self.settle_authenticate(*outcome),

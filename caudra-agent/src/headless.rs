@@ -7487,6 +7487,7 @@ mod tests {
     };
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::remote_project_context::tests::AssetService;
+    use crate::session::SessionEvent;
     use crate::session::changes::ChangeServiceFactory;
     use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL};
     use crate::session::control::{
@@ -11431,6 +11432,37 @@ return { report: first.output };
 
             assert_eq!(started.try_iter().collect::<Vec<_>>(), vec![other.clone()]);
             assert_eq!(servers, [server_name(&other)]);
+        });
+    }
+
+    /// The boundary a cd opens names where the session works now, so a
+    /// host showing it follows the move.
+    #[test]
+    fn a_local_cd_publishes_where_the_session_moved_at_its_boundary() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let other = session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(false).await;
+            let watcher = handle.events.subscribe();
+
+            transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other.clone(),
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await
+            .unwrap();
+            let boundary = loop {
+                if let SessionEvent::Boundary(snapshot) = watcher.try_recv_event().unwrap() {
+                    break snapshot;
+                }
+            };
+            shutdown_interactive(handle).await;
+
+            assert_eq!(boundary.cwd, Some(other));
         });
     }
 

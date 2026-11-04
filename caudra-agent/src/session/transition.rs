@@ -75,7 +75,11 @@ impl LiveSession<'_> {
         swap: Swap,
         install: impl FnOnce(),
     ) -> TransitionReceipt {
-        let relocated = matches!(swap, Swap::Remote(_) | Swap::Local { .. });
+        let relocated = match &swap {
+            Swap::Remote(rebind) => Some(PathBuf::from(&rebind.cwd)),
+            Swap::Local { cwd, .. } => Some(cwd.clone()),
+            Swap::History { .. } | Swap::Profile(_) => None,
+        };
         match swap {
             Swap::History { history, model } => {
                 if let Some(slot) = model {
@@ -93,7 +97,7 @@ impl LiveSession<'_> {
         }
         *self.code = CodeSession::new(self.history.as_slice());
         let restarted = self.assembler.restart(self.history).await;
-        if relocated {
+        if relocated.is_some() {
             self.sidecars.on_relocated(self.assembler).await;
         } else {
             self.sidecars.on_memory_changed(self.assembler);
@@ -104,8 +108,13 @@ impl LiveSession<'_> {
             &self.assembler.effective_model_slot().load_full(),
         );
         let rewrite_generation = self.history.rewrite_generation();
-        self.events
-            .reset_with(self.session_id, boundary, rewrite_generation, install);
+        self.events.reset_with(
+            self.session_id,
+            boundary,
+            rewrite_generation,
+            relocated,
+            install,
+        );
         if let Err(error) = restarted {
             warn!(%error, boundary, "session restarted without its instructions");
             let _ = EventSender::new(self.errors.clone(), boundary).send(AgentEvent::Error {

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -314,16 +315,18 @@ impl SessionEvents {
     }
 
     pub fn reset(&self, session_id: Option<CaudraId>, first_run_id: u64, history_revision: u64) {
-        self.reset_with(session_id, first_run_id, history_revision, || {});
+        self.reset_with(session_id, first_run_id, history_revision, None, || {});
     }
 
     /// Installs already-prepared read resources in the Boundary's publication
-    /// order. The callback must only swap pointers, never await or call this hub.
+    /// order, `cwd` naming where the session moved to when it moved. The
+    /// callback must only swap pointers, never await or call this hub.
     pub fn reset_with<T>(
         &self,
         session_id: Option<CaudraId>,
         first_run_id: u64,
         history_revision: u64,
+        cwd: Option<PathBuf>,
         install: impl FnOnce() -> T,
     ) -> T {
         let mut state = lock(&self.0);
@@ -333,6 +336,7 @@ impl SessionEvents {
         state.snapshot.first_run_id = first_run_id;
         state.snapshot.epoch = history_revision;
         state.snapshot.history_revision = history_revision;
+        state.snapshot.cwd = cwd;
         state.snapshot.sequence += 1;
         let event = SessionEvent::Boundary(state.snapshot());
         state.broadcast(event);

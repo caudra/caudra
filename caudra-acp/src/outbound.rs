@@ -995,15 +995,19 @@ impl Outbound {
     }
 
     pub(crate) fn boundary(&self, sid: &SessionId, snapshot: &SessionSnapshot) {
+        let mut params = json!({
+            "sessionId": sid,
+            "sequence": snapshot.sequence,
+            "epoch": snapshot.epoch,
+            "historyRevision": snapshot.history_revision,
+            "runId": snapshot.run_id,
+        });
+        if let Some(cwd) = &snapshot.cwd {
+            params["cwd"] = json!(cwd);
+        }
         let Some(notice) = frame(Notification {
             method: Arc::from(BOUNDARY_METHOD),
-            params: Some(json!({
-                "sessionId": sid,
-                "sequence": snapshot.sequence,
-                "epoch": snapshot.epoch,
-                "historyRevision": snapshot.history_revision,
-                "runId": snapshot.run_id,
-            })),
+            params: Some(params),
         }) else {
             return;
         };

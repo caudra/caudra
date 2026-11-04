@@ -30,6 +30,7 @@ const QUESTION_ID = "q-1"
 const ASKED = 41
 const PLAIN_CANCEL = "session/cancel"
 const HALF_WRITTEN = "half written"
+const MOVED_TO = "/projects/main"
 const CANCEL_REQUEST = "$/cancel_request"
 const ANSWERED_IN_TUI = "Question answered in the TUI."
 const CLOSED_UNANSWERED = "Question closed without an answer."
@@ -183,6 +184,16 @@ test("a boundary mutes controls, loads the session again, and keeps the draft", 
   expect(controlsOf(store.getState(), SESSION).runId).toBe(NEXT_RUN)
   expect(sessionFeatures(store.getState(), SESSION)).toEqual([QUEUE_LANES_FEATURE])
   expect(store.getState().drafts[SESSION]).toEqual(draft(HALF_WRITTEN))
+})
+
+test("a boundary that moved the session loads it again from where it works now", async () => {
+  const [store, agent] = await opened()
+
+  agent.push({ method: SESSION_BOUNDARY, params: { sessionId: SESSION, sequence: 4, runId: NEXT_RUN, cwd: MOVED_TO } })
+  await until(() => agent.requests("session/load").length === 1)
+
+  expect(agent.requests("session/load")[0]).toMatchObject({ sessionId: SESSION, cwd: MOVED_TO })
+  expect(store.getState().sessions[SESSION].cwd).toBe(MOVED_TO)
 })
 
 function draft(text: string) {

@@ -3122,14 +3122,18 @@ mod tests {
     }
 
     mod vacate {
+        use std::iter;
         use std::path::PathBuf;
         use std::time::Duration;
 
+        use caudra_agent::session::SessionEvent;
         use caudra_agent::session::control::{
             ControlError, ControlReply, Departed, Leave, LeaveOrder,
         };
         use caudra_storage::sessions::{SessionDatabase, SessionLease};
         use flume::Receiver;
+        use futures_lite::future;
+        use smol::Timer;
 
         use super::super::super::tests::idle_runtime_with_context;
         use super::super::super::{SessionRuntime, SpawnCtx};
@@ -3142,6 +3146,7 @@ mod tests {
         const NOT_CLOSED: &str = "a tab told to go must close";
         const NOT_FREED: &str = "a closed tab's lease must be free once the removal hears it left";
         const NOT_KEPT: &str = "a tab that moved keeps its session's lease";
+        const NO_BOUNDARY: &str = "a tab that moved never opened its boundary";
 
         type Agreed = Receiver<Result<(), ControlError>>;
 
@@ -3285,6 +3290,45 @@ mod tests {
             assert!(
                 SessionLease::acquire(&ctx.storage, id).is_err(),
                 "{NOT_KEPT}"
+            );
+            stop(sessions);
+        }
+
+        /// A tab's move opens one boundary, which names where it moved, so
+        /// a host showing the tab tells its clients once.
+        #[test]
+        fn a_tab_told_to_go_names_where_it_moved_at_one_boundary() {
+            let main = tempfile::tempdir().unwrap();
+            let destination = main.path().to_path_buf();
+            let (mut sessions, ctx, order, _agreed) = leaving_for(1, Some(destination.clone()));
+            let watcher = sessions[0].handles.events.subscribe();
+            let mut focused = 0;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let gone = order.go();
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let gone = smol::block_on(gone);
+            let boundary = smol::block_on(future::or(
+                async {
+                    loop {
+                        if let SessionEvent::Boundary(snapshot) =
+                            watcher.recv_event_async().await.expect(NO_BOUNDARY)
+                        {
+                            return snapshot;
+                        }
+                    }
+                },
+                async {
+                    Timer::after(WAIT).await;
+                    panic!("{NO_BOUNDARY}");
+                },
+            ));
+
+            assert!(matches!(gone, Ok(Departed::Moved(_))), "{gone:?}");
+            assert_eq!(boundary.cwd, Some(destination));
+            assert!(
+                iter::from_fn(|| watcher.try_recv_event().ok())
+                    .all(|event| !matches!(event, SessionEvent::Boundary(_)))
             );
             stop(sessions);
         }

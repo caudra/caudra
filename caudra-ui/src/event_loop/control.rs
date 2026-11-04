@@ -3102,6 +3102,17 @@ mod tests {
         ) -> (Adoption, Client, Value) {
             let adopting = host.adopt(adoptable(runtime, ctx, fork));
             let adoption = service(runtime, ctx, adopting).await.unwrap();
+            let (client, features) = join(runtime, ctx, host).await;
+            (adoption, client, features)
+        }
+
+        /// Connects a client to `host` that loads the runtime's session,
+        /// and returns it with the features the load offered.
+        async fn join(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            host: &AcpHost,
+        ) -> (Client, Value) {
             let mut client = Client::connect(host);
             client.send(json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})).await;
             assert!(
@@ -3113,11 +3124,8 @@ mod tests {
             client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
             let loaded = service(runtime, ctx, client.response(LOAD)).await;
             assert!(loaded.get("error").is_none(), "{loaded}");
-            (
-                adoption,
-                client,
-                loaded["result"]["_meta"]["caudra"]["features"].clone(),
-            )
+            let features = loaded["result"]["_meta"]["caudra"]["features"].clone();
+            (client, features)
         }
 
         fn scripted_runtime() -> (Box<SessionRuntime>, SpawnCtx, BtwScript) {
@@ -3724,6 +3732,72 @@ mod tests {
                 );
                 assert_eq!(client.frames.iter().filter(|frame| frame["params"]["update"]["content"]["text"] == LOCAL_PROMPT).count(), 1);
                 assert!(client.frames.iter().all(|frame| frame["params"]["update"]["content"]["text"] != AFTER_BOUNDARY));
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        /// A `/cd` of an adopted tab names where it works now in the one
+        /// boundary each attached client gets, and the host lists the
+        /// session there from then on.
+        #[test]
+        fn a_cd_of_an_adopted_tab_tells_every_attached_client_where_it_works() {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.status = Status::Idle;
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let (mut other, _) = join(&mut runtime, &ctx, &host).await;
+                let destination = tempfile::tempdir().unwrap();
+                let moved = destination.path().canonicalize().unwrap();
+                runtime
+                    .control(
+                        |reply| SessionCommand::Transition {
+                            transition: Transition::Rebind(Box::new(
+                                WorkspaceRebindTarget::Local {
+                                    cwd: moved.clone(),
+                                    permissions: PermissionsConfig::default(),
+                                },
+                            )),
+                            reply,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                let told = service(&mut runtime, &ctx, client.method(BOUNDARY)).await;
+                let other_told = service(&mut runtime, &ctx, other.method(BOUNDARY)).await;
+                let listed = service(&mut runtime, &ctx, host.sessions()).await;
+                client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": moved, "mcpServers": []}})).await;
+                let loaded = service(&mut runtime, &ctx, client.response(LOAD)).await;
+                emit(
+                    &runtime,
+                    AgentEvent::TextDelta {
+                        text: MARKER.into(),
+                    },
+                );
+                service(&mut runtime, &ctx, client.text(MARKER)).await;
+
+                for notice in [&told, &other_told] {
+                    assert_eq!(notice["params"]["cwd"], json!(moved));
+                }
+                assert!(loaded.get("error").is_none(), "{loaded}");
+                assert_eq!(
+                    client
+                        .frames
+                        .iter()
+                        .filter(|frame| frame["method"] == BOUNDARY)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    listed
+                        .iter()
+                        .find(|open| open.id == runtime.id())
+                        .and_then(|open| open.cwd.clone()),
+                    Some(moved)
+                );
                 drop(adoption);
                 service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
                 runtime.handles.cancel();

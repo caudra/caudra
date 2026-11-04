@@ -175,6 +175,7 @@ export const boundarySchema = z.object({
   epoch: count.optional(),
   historyRevision: count.optional(),
   runId: count.nullable().optional(),
+  cwd: z.string().optional(),
 })
 export type Boundary = z.infer<typeof boundarySchema>
 

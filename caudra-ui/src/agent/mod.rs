@@ -1146,6 +1146,7 @@ fn spawn_agent_internal(
             session_id.as_ref().map(SessionRef::id),
             first_run_id,
             rewrite_generation,
+            None,
             || slot.replace(resources),
         );
         slot
