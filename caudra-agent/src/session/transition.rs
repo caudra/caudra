@@ -53,6 +53,22 @@ impl LiveSession<'_> {
     /// with the instructions it had, and reports why under the boundary.
     pub async fn transition(&mut self, swap: Swap) -> TransitionReceipt {
         let boundary = self.cancels.open_boundary();
+        self.apply(boundary, swap).await
+    }
+
+    /// [`Self::transition`] at a `boundary` the caller already opened.
+    pub async fn apply(&mut self, boundary: u64, swap: Swap) -> TransitionReceipt {
+        self.apply_with(boundary, swap, || {}).await
+    }
+
+    /// [`Self::apply`], with `install` swapping in the read resources the
+    /// session's readers take from the boundary on.
+    pub async fn apply_with(
+        &mut self,
+        boundary: u64,
+        swap: Swap,
+        install: impl FnOnce(),
+    ) -> TransitionReceipt {
         let relocated = matches!(swap, Swap::Remote(_) | Swap::Local);
         match swap {
             Swap::History { history, model } => {
@@ -83,7 +99,7 @@ impl LiveSession<'_> {
         );
         let rewrite_generation = self.history.rewrite_generation();
         self.events
-            .reset(self.session_id, boundary, rewrite_generation);
+            .reset_with(self.session_id, boundary, rewrite_generation, install);
         if let Err(error) = restarted {
             warn!(%error, boundary, "session restarted without its instructions");
             let _ = EventSender::new(self.errors.clone(), boundary).send(AgentEvent::Error {

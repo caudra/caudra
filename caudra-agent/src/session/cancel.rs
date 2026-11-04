@@ -30,6 +30,11 @@ struct RunState {
     /// latest run started, which whatever starts next takes. With
     /// `min_run_id`, the last id a cancel may name.
     issued: u64,
+    /// The highest id a run was armed or issued under, or a boundary
+    /// opened at: the next boundary comes after it.
+    handed_out: u64,
+    /// The last boundary opened.
+    boundary: u64,
 }
 
 impl RunState {
@@ -66,6 +71,24 @@ impl RunCancels {
         state.current = Some(run_id);
         state.automatic = automatic;
         state.issued = state.issued.max(run_id + 1);
+        state.handed_out = state.handed_out.max(run_id);
+        drop(state);
+        ArmedRun {
+            cancels: Arc::clone(self),
+            run_id,
+            token,
+        }
+    }
+
+    /// Registers `run_id` for work that readies the session before its first
+    /// run: a cancel naming it, or every run, stops it, but a boundary never
+    /// does, so a transition waits for it instead.
+    pub fn arm_startup(self: &Arc<Self>, run_id: u64) -> ArmedRun {
+        let (trigger, token) = CancelToken::new();
+        let mut state = self.lock();
+        self.runs.insert(run_id, trigger);
+        state.issued = state.issued.max(run_id + 1);
+        state.handed_out = state.handed_out.max(run_id);
         drop(state);
         ArmedRun {
             cancels: Arc::clone(self),
@@ -79,6 +102,7 @@ impl RunCancels {
     pub fn issue(&self, run_id: u64) {
         let mut state = self.lock();
         state.issued = state.issued.max(run_id);
+        state.handed_out = state.handed_out.max(run_id);
     }
 
     /// Cancels the run `target` names, or marks an issued one not started
@@ -167,14 +191,22 @@ impl RunCancels {
     /// one of them is stale from now on.
     pub fn open_boundary(&self) -> u64 {
         let mut state = self.lock();
-        let boundary = state.last_issued() + 1;
-        state.issued = boundary;
+        let boundary = (state.handed_out + 1).max(state.min_run_id);
+        state.handed_out = boundary;
+        state.boundary = boundary;
+        state.issued = state.issued.max(boundary);
         state.min_run_id = boundary;
         if let Some(run_id) = state.current {
             self.runs.cancel_or_precancel(run_id);
         }
         self.runs.forget_pending(|pending| *pending < boundary);
         boundary
+    }
+
+    /// The last boundary opened, which whoever runs the session's turns
+    /// takes up before it starts another.
+    pub fn boundary(&self) -> u64 {
+        self.lock().boundary
     }
 
     fn lock(&self) -> MutexGuard<'_, RunState> {
@@ -444,5 +476,19 @@ mod tests {
 
         assert!(running.token().is_cancelled());
         assert_eq!(cancels.epoch(), epoch);
+    }
+
+    #[test]
+    fn a_boundary_leaves_startup_running_for_the_transition_to_wait_on() {
+        let cancels = cancels();
+        let startup = cancels.arm_startup(RUN);
+
+        let boundary = cancels.open_boundary();
+
+        assert!(!startup.token().is_cancelled());
+        assert_eq!(cancels.boundary(), boundary);
+        assert!(boundary > RUN);
+        cancels.cancel_all();
+        assert!(startup.token().is_cancelled());
     }
 }

@@ -4919,7 +4919,9 @@ impl<'t> EventLoop<'t> {
             },
             Action::NewSession(lease) => self.sessions[idx].start_new_session(lease, &self.ctx),
             Action::LoadSession(loaded) => {
-                self.sessions[idx].load_history(*loaded, &self.ctx);
+                if let Err(error) = self.sessions[idx].load_history(*loaded, &self.ctx) {
+                    self.sessions[idx].app.flash(error.to_string());
+                }
             }
             Action::RequestFork(item_id) => {
                 match self.session_control(idx, |reply| ControlRequest::Fork { item_id, reply }) {
@@ -5122,15 +5124,21 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::ChangeSystemPromptProfile(name) => {
-                let switched = self
-                    .ctx
-                    .resolve_bound_profile(Some(&name))
-                    .map_err(ControlError::Failed)
-                    .and_then(|profile| {
+                let switched = self.sessions[idx]
+                    .profile_switch_needed(&name, &self.ctx)
+                    .and_then(|needed| {
+                        if !needed {
+                            return Ok(());
+                        }
+                        let profile = self
+                            .ctx
+                            .resolve_bound_profile(Some(&name))
+                            .map_err(ControlError::Failed)?;
                         self.session_control(idx, |reply| ControlRequest::Transition {
                             transition: Transition::Profile { name, profile },
                             reply,
                         })
+                        .map(drop)
                     });
                 if let Err(error) = switched {
                     self.sessions[idx].app.flash(error.to_string());

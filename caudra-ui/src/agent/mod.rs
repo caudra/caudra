@@ -24,8 +24,10 @@ pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlCapabilities, ControlError, QueueControl,
     QueueRemoval, RunControl, RunController, SessionControl, SessionController, SessionRequest,
-    TaskControl, TaskFuture, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
+    TaskControl, TaskFuture, TaskOperation, TaskTarget, TransitionReceipt, WorkflowControl,
+    WorkflowFuture,
 };
+use caudra_agent::session::transition::Swap;
 use caudra_agent::session::turn::RemoteRefresh;
 use caudra_agent::session::{
     PlanEntry, RunCancels, SaveResponder, SessionAutomations, SessionReadResources,
@@ -35,16 +37,16 @@ use caudra_agent::tools::{PathLocks, ToolContext, ToolRegistry};
 use caudra_agent::types::TodoItem;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentEvent, AgentMode, CancelMap, CancelToken, EventSender, HistorySnapshot,
-    McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox, SharedHistory,
-    SubagentHistoryStore, ToolOutputLines,
+    AgentConfig, AgentEvent, AgentMode, CancelMap, CancelToken, EventSender, History,
+    HistorySnapshot, McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox,
+    SharedHistory, SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_automation::event::SessionView;
 use caudra_automation::request::{
     AutomationError, AutomationRequest, ProfileArming, SessionSignal,
 };
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_config::{AutomationsConfig, ModelPolicy};
+use caudra_config::{AutomationsConfig, Feature, ModelPolicy};
 use caudra_lua::EventHandle;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -67,9 +69,9 @@ use crate::app::background_delivery::DeliveryFence;
 use crate::app::file_revert::RecorderSlot;
 use crate::off_loop::LetGoOffLoop;
 
-use self::agent_loop::AgentLoop;
 #[cfg(test)]
 pub(crate) use self::agent_loop::tests::tools_preview_source;
+use self::agent_loop::{AgentLoop, LoopRuntimes, LoopTransition};
 use self::automation::AutomationSpawn;
 use self::command_router::spawn_command_router;
 pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
@@ -83,6 +85,7 @@ use caudra_agent::session::{LiveSettings, PrefixPublisher};
 /// Startup is cancelled like a run under this id, before any real run.
 const STARTUP_RUN_ID: u64 = 0;
 const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const HISTORY_RESTORE_FAILED: &str = "Failed to restore history";
 const BACKGROUND_TRANSITION_BUSY: &str =
     "Wait for background tasks to settle before changing the workspace";
 
@@ -131,13 +134,23 @@ pub(crate) async fn task_context(
     host.tool_context(cancel, events, call_id).await
 }
 
+/// What a transition starts the session's owed runtimes from: the parts of
+/// a spawn the handles do not keep.
+pub(crate) struct TransitionDeps<'a> {
+    pub(crate) config: &'a AgentConfig,
+    pub(crate) tool_output_lines: ToolOutputLines,
+    pub(crate) permissions: &'a Arc<PermissionManager>,
+    pub(crate) lua_handle: &'a EventHandle,
+}
+
 /// Input channels (`run_control`, `queue`) are per-agent, so an old
 /// loop can never steal new input. The output channel (`agent_tx`/`agent_rx`)
-/// is per-tab: `respawn` reuses it, so anyone still holding a sender (a Lua
-/// restore reply, a click, an old agent winding down) can always deliver.
-/// Stale events are filtered by `run_id`, not by killing the channel.
+/// is per-tab: [`Self::switch_session`] reuses it, so anyone still holding a
+/// sender (a Lua restore reply, a click, an old agent winding down) can always
+/// deliver. Stale events are filtered by `run_id`, not by killing the channel.
 pub(crate) struct AgentHandles {
     run_control: RunController,
+    transitions: flume::Sender<LoopTransition>,
     pub(crate) session_control: SessionController,
     pub(crate) control_rx: flume::Receiver<SessionRequest>,
     pub(crate) agent_rx: NativeSubscription,
@@ -167,7 +180,7 @@ pub(crate) struct AgentHandles {
     prompt_profiles: Arc<PromptProfileCatalog>,
     mailbox: Option<SessionMailbox>,
     /// The session's workflow and automation runtimes. Session-lifetime:
-    /// `respawn` carries it over and only a change of session id replaces it.
+    /// a transition keeps it and only a change of session id replaces it.
     /// The automations start once the app exists, by
     /// [`Self::start_automations`]: their launch facts come from the app.
     work: Option<SessionRuntimes>,
@@ -357,7 +370,7 @@ impl AgentHandles {
     }
 
     /// Settings the session's next turn starts with, and the next loop a
-    /// respawn starts.
+    /// session switch starts.
     pub(crate) fn publish_settings(&mut self, settings: Settings) {
         self.prompt_profiles = Arc::clone(&settings.prompt_profiles);
         if self.mcp_handle.is_none() {
@@ -535,14 +548,15 @@ impl AgentHandles {
         let _ = self.run_command(AgentCommand::CancelAll);
     }
 
-    pub(crate) fn rebind_workspace(
+    /// The workspace the session follows from now on, which its loop took
+    /// up through a transition.
+    pub(crate) fn follow_workspace(
         &mut self,
         workspace: WorkspaceSession,
         context: Arc<caudra_agent::remote_project_context::RemoteProjectContext>,
     ) {
         self.workspace_session = Some(workspace);
         self.remote_project_context = Some(context);
-        self.shutdown_workflow();
     }
 
     pub(crate) fn send_mcp(&self, cmd: McpCommand) {
@@ -576,8 +590,181 @@ impl AgentHandles {
             .map_or(0, |workflow| workflow.active_count())
     }
 
+    pub(crate) fn runs_session(&self, id: CaudraId) -> bool {
+        self.session_id == Some(id)
+    }
+
+    /// Takes up `history` in place, as the session saved it.
+    pub(crate) fn restore(
+        &mut self,
+        history: Vec<HistoryItem>,
+        rewrite_generation: u64,
+        model: Option<Arc<ModelSlot>>,
+        deps: &TransitionDeps,
+        app: &mut App,
+    ) -> Result<TransitionReceipt, ControlError> {
+        let session = &app.state.session;
+        let archived = crate::archived_session_history(session);
+        let todos = crate::session_todos(session, &archived, &history);
+        let rewrite_generation = rewrite_generation.max(
+            app.shared_history
+                .as_ref()
+                .map_or(0, |history| history.load().rewrite_generation),
+        );
+        let history = History::restored(history)
+            .map_err(|error| ControlError::Failed(format!("{HISTORY_RESTORE_FAILED}: {error}")))?
+            .with_rewrite_generation(rewrite_generation)
+            .with_archived(archived)
+            .with_todos(todos);
+        self.open_boundary(
+            Swap::History { history, model },
+            rewrite_generation,
+            deps,
+            app,
+        )
+    }
+
+    /// Hands `swap` to the loop to take up between runs. The queue, the
+    /// questions waiting, the session's work and every link carry over.
+    pub(crate) fn transition(
+        &mut self,
+        swap: Swap,
+        deps: &TransitionDeps,
+        app: &mut App,
+    ) -> Result<TransitionReceipt, ControlError> {
+        let rewrite_generation = self.history.load().rewrite_generation;
+        self.open_boundary(swap, rewrite_generation, deps, app)
+    }
+
+    /// Ends the app's runs at a new boundary and has the app follow it at
+    /// once, never waiting for the loop: it takes `swap` up before it starts
+    /// another run, and its Boundary event follows in the session's events.
+    fn open_boundary(
+        &mut self,
+        swap: Swap,
+        rewrite_generation: u64,
+        deps: &TransitionDeps,
+        app: &mut App,
+    ) -> Result<TransitionReceipt, ControlError> {
+        let runtimes = self.start_owed_runtimes(matches!(swap, Swap::Local), deps, app);
+        self.cancels.issue(app.run_id);
+        let boundary = self.cancels.open_boundary();
+        self.transitions
+            .send(LoopTransition {
+                boundary,
+                swap,
+                changes: app.change_recorder.load_full().as_deref().cloned(),
+                runtimes,
+            })
+            .map_err(|_| ControlError::Closed)?;
+        let receipt = TransitionReceipt {
+            boundary_run_id: boundary,
+            rewrite_generation,
+        };
+        app.execution_mode = Some(Arc::clone(&self.execution_mode));
+        self.apply_to_app(app);
+        app.refresh_workflow_cards();
+        app.mirror_boundary(&receipt);
+        Ok(receipt)
+    }
+
+    /// Starts through the session's owner what it owes the session at a
+    /// boundary: the background tasks that never started, and a workflow
+    /// runtime the config now enables, or, once the session `relocated`
+    /// with no run in flight, one restarted where it now is.
+    fn start_owed_runtimes(
+        &mut self,
+        relocated: bool,
+        deps: &TransitionDeps,
+        app: &mut App,
+    ) -> Option<LoopRuntimes> {
+        let work = self.work.clone()?;
+        let recovered = self.background_enabled && self.background.is_none();
+        if recovered {
+            self.background = smol::block_on(BackgroundTasks::spawn(
+                app.storage.clone(),
+                app.state.session.id,
+            ))
+            .map_err(|error| app.flash(error))
+            .ok();
+            (self.background_wake_rx, self._background_notifier) =
+                background_notifier(self.background.clone());
+        }
+        let retired = relocated && work.workflow().is_some();
+        if retired {
+            smol::block_on(work.retire_workflow());
+        }
+        let owed_workflow =
+            work.workflow().is_none() && deps.config.features.enabled(Feature::Workflows);
+        if !(recovered || retired || owed_workflow) {
+            return None;
+        }
+        let workflow = owed_workflow
+            .then(|| {
+                WorkflowSpawn {
+                    background: self.background.clone(),
+                    state_dir: app.storage.clone(),
+                    session_id: work.session_id(),
+                    effective_model_slot: &self.effective_model_slot,
+                    execution_mode: &self.execution_mode,
+                    config: deps.config,
+                    tool_output_lines: deps.tool_output_lines,
+                    permissions: deps.permissions,
+                    mcp_handle: self.mcp_handle.as_ref(),
+                    timeouts: self.timeouts,
+                    lua_handle: deps.lua_handle,
+                    model_policy: &self.model_policy,
+                    subagent_history: &self.subagent_history,
+                    prompt_profiles: &self.prompt_profiles,
+                    task_prompt_profile_name: Arc::from(
+                        app.state
+                            .system_prompt_profile
+                            .as_ref()
+                            .map_or(BUILTIN_PROFILE_NAME, |profile| profile.name()),
+                    ),
+                    context_publisher: self.context_store.publisher(ContextKey::Main),
+                    answer: Arc::clone(&self.answers),
+                    events: self.agent_tx.clone(),
+                    path_locks: Arc::clone(&self.path_locks),
+                    changes: app.change_recorder.load_full().as_deref().cloned(),
+                    workspace_session: self.workspace_session.clone(),
+                    remote_project_context: self.remote_project_context.clone(),
+                    host_cwd: self.host_cwd.clone(),
+                    local_documents: self.local_documents.clone(),
+                }
+                .start()
+            })
+            .flatten();
+        let started = smol::block_on(work.start(WorkStart {
+            workflow,
+            background: self.background.clone(),
+            automations: None,
+        }));
+        if let Err(error) = started {
+            warn!(%error, session_id = %work.session_id(), "session runs without workflows");
+        }
+        let workflow = work.workflow();
+        let resources = Arc::new(SessionReadResources {
+            history: Arc::clone(&self.history),
+            answers: Arc::clone(&self.answers),
+            background: self.background.clone(),
+            workflow: workflow.clone(),
+        });
+        let slot = self.read_resources.clone();
+        Some(LoopRuntimes {
+            workflow,
+            background: self.background.clone(),
+            install: Box::new(move || {
+                slot.replace(resources);
+            }),
+        })
+    }
+
+    /// Runs the session the app now holds, another than this loop's, on a
+    /// fresh loop, its own runtimes and queue, keeping only the tab's
+    /// output channel.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn respawn(
+    pub(crate) fn switch_session(
         &mut self,
         history: Vec<HistoryItem>,
         model_slot: &Arc<ArcSwap<ModelSlot>>,
@@ -588,27 +775,15 @@ impl AgentHandles {
         lua_handle: EventHandle,
         session_lease: Option<Arc<SessionLease>>,
     ) {
-        // The output channel survives the respawn, so this bump is the only
-        // thing that makes the old loop's in-flight envelopes stale. It lives
-        // here so no caller can respawn without it.
+        // The output channel survives the switch, so this bump is the only
+        // thing that makes the old loop's in-flight envelopes stale.
         app.run_id += 1;
         let slot = model_slot.load();
         if let Err(e) = smol::block_on(slot.provider.reload_auth()) {
             warn!(error = %e, "failed to reload auth, continuing with existing credentials");
         }
-        let same_session = self.session_id == Some(app.state.session.id);
-        let queue_input_losses = if same_session {
-            self.queue.unrestorable_inputs()
-        } else {
-            Vec::new()
-        };
-        let subagent_history = if same_session {
-            self.subagent_history.clone()
-        } else {
-            stored_subagent_history(&app.state.session)
-        };
-        // The runtimes follow the session, not the loop: a respawn under the
-        // same id keeps every run going, and a loaded or reset session gets
+        let subagent_history = stored_subagent_history(&app.state.session);
+        // The runtimes follow the session, not the loop: the new session gets
         // its own only once the previous ones have stopped and drained, the
         // automations first, so the app cannot reach them meanwhile.
         let work = match self.work.take() {
@@ -634,56 +809,33 @@ impl AgentHandles {
         } else {
             answer_channel()
         };
-        let background = if same_session && self.background.is_some() {
-            self.background.clone()
-        } else if !self.background_enabled {
-            None
-        } else {
+        let background = if self.background_enabled {
             smol::block_on(BackgroundTasks::spawn(
                 app.storage.clone(),
                 app.state.session.id,
             ))
             .map_err(|error| app.flash(error))
             .ok()
+        } else {
+            None
         };
         let mut history = history;
-        let interrupted = (!same_session)
-            .then(|| take_interrupted(background.as_ref(), &mut history, &subagent_history));
+        let interrupted = take_interrupted(background.as_ref(), &mut history, &subagent_history);
         let archived = crate::archived_session_history(&app.state.session);
         let todos = crate::session_todos(&app.state.session, &archived, &history);
-        let rewrite_generation = app
-            .state
-            .session
-            .meta
-            .rewrite_generation
-            .max(if same_session {
-                app.shared_history
-                    .as_ref()
-                    .map_or(0, |history| history.load().rewrite_generation)
-            } else {
-                0
-            });
         let mut new = spawn_agent_internal(
             (
                 self.agent_tx.clone(),
                 self.events.clone(),
                 NativeSubscription::closed(),
             ),
-            same_session.then(|| self.read_resources.clone()),
+            None,
             Some(app.run_id),
             model_slot,
-            if same_session {
-                Arc::clone(&self.effective_model_slot)
-            } else {
-                Arc::new(ArcSwap::new(model_slot.load_full()))
-            },
-            if same_session {
-                Arc::clone(&self.execution_mode)
-            } else {
-                Arc::new(ArcSwap::from_pointee(app.execution_agent_mode()))
-            },
+            Arc::new(ArcSwap::new(model_slot.load_full())),
+            Arc::new(ArcSwap::from_pointee(app.execution_agent_mode())),
             history,
-            rewrite_generation,
+            app.state.session.meta.rewrite_generation,
             archived,
             todos,
             config,
@@ -706,11 +858,7 @@ impl AgentHandles {
             answers,
             background,
             self.background_enabled,
-            if same_session {
-                Arc::clone(&self.delivery_fence)
-            } else {
-                Arc::default()
-            },
+            Arc::default(),
             Arc::clone(&self.path_locks),
             Arc::clone(&self.registry),
             Arc::clone(&app.change_recorder),
@@ -719,12 +867,8 @@ impl AgentHandles {
             self.host_cwd.clone(),
             self.local_documents.clone(),
         );
-        new.interrupted = interrupted;
+        new.interrupted = Some(interrupted);
         mem::swap(&mut new.agent_rx, &mut self.agent_rx);
-        if same_session {
-            mem::swap(&mut new.session_control, &mut self.session_control);
-            mem::swap(&mut new.control_rx, &mut self.control_rx);
-        }
         let mut old = mem::replace(self, new);
         if self.automations().is_some() {
             self.automation_events = old.automation_events.take();
@@ -733,22 +877,10 @@ impl AgentHandles {
         }
         // Repoint the app at the new queue before dropping `old`, otherwise the app keeps
         // the last old `QueueSender` alive and the old loop parks in `recv_notify` forever.
-        if same_session {
-            app.execution_mode = Some(Arc::clone(&self.execution_mode));
-        }
         self.apply_to_app(app);
         app.refresh_workflow_cards();
         app.flush_restored_queue();
-        for id in queue_input_losses {
-            app.warn_queue_input_loss(id);
-        }
-        if same_session {
-            let _ = old.run_command(AgentCommand::Cancel {
-                run_id: app.run_id - 1,
-            });
-        } else {
-            old.cancel();
-        }
+        old.cancel();
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -795,6 +927,25 @@ pub(crate) fn join_all(tasks: Vec<smol::Task<()>>, timeout: Duration) -> bool {
         }
         finished
     })
+}
+
+/// Wakes the app whenever `background` changes.
+fn background_notifier(
+    background: Option<BackgroundTasks>,
+) -> (flume::Receiver<()>, Option<smol::Task<()>>) {
+    let (wake_tx, wake_rx) = flume::bounded(1);
+    let notifier = background.map(|background| {
+        smol::spawn(async move {
+            loop {
+                let changed = background.listen();
+                if wake_tx.send_async(()).await.is_err() {
+                    break;
+                }
+                changed.await;
+            }
+        })
+    });
+    (wake_rx, notifier)
 }
 
 /// Stops the session's runtimes, with `interrupt` in its place in the order,
@@ -849,19 +1000,9 @@ fn spawn_agent_internal(
     host_cwd: Option<PathBuf>,
     local_documents: Option<Arc<LocalDocumentStore>>,
 ) -> AgentHandles {
-    let (background_wake_tx, background_wake_rx) = flume::bounded(1);
-    let background_notifier = background.clone().map(|background| {
-        smol::spawn(async move {
-            loop {
-                let changed = background.listen();
-                if background_wake_tx.send_async(()).await.is_err() {
-                    break;
-                }
-                changed.await;
-            }
-        })
-    });
+    let (background_wake_rx, background_notifier) = background_notifier(background.clone());
     let (run_control, cmd_rx) = RunController::channel();
+    let (transitions, transition_rx) = flume::unbounded();
     let (session_control, control_rx) = SessionController::channel(ControlCapabilities::all());
     let (queue_tx, queue_rx) = shared_queue::queue();
     queue_tx.announce_removals({
@@ -891,7 +1032,7 @@ fn spawn_agent_internal(
     );
     let context_store = ContextStore::new();
     let cancels = Arc::new(RunCancels::default());
-    let startup = cancels.arm(STARTUP_RUN_ID);
+    let startup = cancels.arm_startup(STARTUP_RUN_ID);
     let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
     let mailbox = session_id
         .as_ref()
@@ -966,6 +1107,7 @@ fn spawn_agent_internal(
         agent_tx.clone(),
         Arc::clone(&answers),
         queue_rx,
+        (transition_rx, events.clone()),
         Arc::clone(&cancels),
         session_id.clone(),
         mailbox.clone(),
@@ -1031,6 +1173,7 @@ fn spawn_agent_internal(
 
     AgentHandles {
         run_control,
+        transitions,
         session_control,
         control_rx,
         agent_rx,
@@ -1279,6 +1422,7 @@ mod tests {
     const EXECUTOR_DEADLINE: Duration = Duration::from_secs(10);
     const LEASE_POLL: Duration = Duration::from_millis(10);
     const EXECUTOR_STALLED: &str = "letting go of the lease stalled the executor";
+    const BOUNDARY_NOT_TAKEN_UP: &str = "the loop never took up the transition";
     const LEASE_KEPT: &str = "the agent task never let go of the session lease";
     const PROBE_TEXT: &str = "probe-through-old-sender";
     const SUBSCRIBER_STALLED: &str = "native subscriber lost the respawn probe";
@@ -2198,7 +2342,24 @@ mod tests {
         permissions: &Arc<PermissionManager>,
         app: &mut App,
     ) {
-        handles.respawn(
+        if handles.runs_session(app.state.session.id) {
+            let events = handles.events.subscribe();
+            let rewrite_generation = app.state.session.meta.rewrite_generation;
+            let config = turns_only();
+            let lua_handle = EventHandle::disconnected_for_test();
+            let deps = TransitionDeps {
+                config: &config,
+                tool_output_lines: ToolOutputLines::default(),
+                permissions,
+                lua_handle: &lua_handle,
+            };
+            let receipt = handles
+                .restore(Vec::new(), rewrite_generation, None, &deps, app)
+                .unwrap();
+            await_boundary(&events, receipt.boundary_run_id);
+            return;
+        }
+        handles.switch_session(
             Vec::new(),
             model_slot,
             turns_only(),
@@ -2208,6 +2369,27 @@ mod tests {
             EventHandle::disconnected_for_test(),
             None,
         );
+    }
+
+    /// Waits for the loop to take up the transition behind `boundary`.
+    fn await_boundary(events: &NativeSubscription, boundary: u64) {
+        let taken_up = smol::block_on(future::or(
+            async {
+                while let Ok(event) = events.recv_event_async().await {
+                    if let SessionEvent::Boundary(snapshot) = event
+                        && snapshot.first_run_id == boundary
+                    {
+                        return true;
+                    }
+                }
+                false
+            },
+            async {
+                Timer::after(LONG_TIMEOUT).await;
+                false
+            },
+        ));
+        assert!(taken_up, "{BOUNDARY_NOT_TAKEN_UP}");
     }
 
     /// Senders captured before any respawn (Lua restore replies, clicks) must
@@ -2237,6 +2419,7 @@ mod tests {
             run_id_before + 2,
             "each respawn must bump run_id exactly once"
         );
+        app.flush_restored_queue();
 
         pre_gen1_sender
             .send(AgentEvent::TextDelta {
@@ -2660,7 +2843,7 @@ mod tests {
     fn respawn_publishes_the_new_history_into_the_app_mirror() {
         let (mut handles, model_slot, permissions) = stub_spawn();
         let mut app = crate::app::tests::test_app();
-        handles.respawn(
+        handles.switch_session(
             crate::history_items(&[Message::user(RESUMED_HISTORY_TEXT.into())]),
             &model_slot,
             AgentConfig {

@@ -5,6 +5,7 @@ use crate::app::background_delivery::DeliveryFence;
 use crate::app::file_revert::RecorderSlot;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::agent::cache_warming::WarmerRef;
+use caudra_agent::agent::change_recording::ChangeRecorder;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::CodeSession;
@@ -20,13 +21,14 @@ use caudra_agent::prompt::profile::{
 use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::secrets::SecretVaults;
 use caudra_agent::session::sidecars::{slot_resolver, task_host};
+use caudra_agent::session::transition::{LiveSession, Swap};
 use caudra_agent::session::turn::{
     RunKind, SessionCwd, TurnAssembler, TurnSession, TurnWiring, is_automatic_input, is_peer_wake,
     run_inputs, spawn_mcp_oauth,
 };
 use caudra_agent::session::{
     ArmedRun, Compaction, EnvelopeSender, LiveSettings, PrefixPublisher, RunCancels, Selection,
-    SessionSidecars, SidecarDeps, compact_between_runs,
+    SessionEvents, SessionSidecars, SidecarDeps, compact_between_runs,
 };
 use caudra_agent::template;
 use caudra_agent::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter, ToolRegistry};
@@ -44,16 +46,41 @@ use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_workspace::WorkspaceSession;
+use futures_lite::future;
 use tracing::{error, warn};
 
 use super::shared_queue::{QueueItem, QueueReceiver};
 use super::workflow::SharedMode;
 use super::{ModelSlot, SharedBtwPrompt, ToolsPreviewSource};
 
+/// A transition for the loop to take up between runs, at the boundary the
+/// sender opened.
+pub(super) struct LoopTransition {
+    pub(super) boundary: u64,
+    pub(super) swap: Swap,
+    /// The recorder of the workspace the session is in now.
+    pub(super) changes: Option<ChangeRecorder>,
+    /// The session runtimes its owner started for the boundary.
+    pub(super) runtimes: Option<LoopRuntimes>,
+}
+
+/// Session runtimes the turns reach from a boundary on, and the read
+/// resources that name them, installed as the boundary is published.
+pub(super) struct LoopRuntimes {
+    pub(super) workflow: Option<WorkflowHandle>,
+    pub(super) background: Option<BackgroundTasks>,
+    pub(super) install: Box<dyn FnOnce() + Send>,
+}
+
+enum Wake {
+    Queue,
+    Transition(Box<LoopTransition>),
+}
+
 pub(super) struct AgentLoop {
     assembler: TurnAssembler,
-    /// Dropped with the loop, which a revert, a clear or a session switch
-    /// replaces, ending its warming episode.
+    /// Dropped with the loop, which a session switch replaces, ending its
+    /// warming episode.
     sidecars: SessionSidecars,
     code: CodeSession,
     history: History,
@@ -62,6 +89,11 @@ pub(super) struct AgentLoop {
     agent_tx: EnvelopeSender,
     answer_rx: Arc<AnswerBroker>,
     queue: Arc<QueueReceiver>,
+    transitions: flume::Receiver<LoopTransition>,
+    /// The last boundary taken up: until the one opened last is, no run
+    /// starts.
+    boundary: u64,
+    events: SessionEvents,
     goal: GoalHandle,
     delivery_fence: Arc<DeliveryFence>,
     /// Read when each run starts, so a run records for the session and
@@ -90,6 +122,7 @@ impl AgentLoop {
         agent_tx: impl Into<EnvelopeSender>,
         answer_rx: Arc<AnswerBroker>,
         queue: Arc<QueueReceiver>,
+        (transitions, events): (flume::Receiver<LoopTransition>, SessionEvents),
         cancels: Arc<RunCancels>,
         session_id: Option<SessionRef>,
         mailbox: Option<SessionMailbox>,
@@ -233,6 +266,9 @@ impl AgentLoop {
             agent_tx,
             answer_rx,
             queue,
+            transitions,
+            boundary: 0,
+            events,
             goal,
             delivery_fence,
             change_recorder,
@@ -261,13 +297,20 @@ impl AgentLoop {
             return;
         }
         drop(startup);
-
         let mut drain_run_id = None;
-        while let Ok(()) = self.queue.recv_notify().await {
+        while let Some(wake) = self.next_wake().await {
+            if let Wake::Transition(transition) = wake {
+                self.transition(*transition).await;
+                drain_run_id = None;
+            }
             self.adopt_pending().await;
             let mut last_run_id = None;
             let mut paused = false;
             loop {
+                if self.take_up_boundaries().await {
+                    last_run_id = None;
+                    drain_run_id = None;
+                }
                 let mut claimed = self.queue.claim_idle(self.cancels.min_run_id());
                 if claimed.is_empty() {
                     break;
@@ -305,6 +348,85 @@ impl AgentLoop {
                 continue;
             }
         }
+    }
+
+    /// `None` once both the queue and the transition channel have closed.
+    async fn next_wake(&self) -> Option<Wake> {
+        let transition = || async {
+            self.transitions
+                .recv_async()
+                .await
+                .ok()
+                .map(|transition| Wake::Transition(Box::new(transition)))
+        };
+        future::or(
+            async {
+                match transition().await {
+                    Some(wake) => Some(wake),
+                    None => future::pending().await,
+                }
+            },
+            async {
+                match self.queue.recv_notify().await {
+                    Ok(()) => Some(Wake::Queue),
+                    Err(_) => transition().await,
+                }
+            },
+        )
+        .await
+    }
+
+    /// Takes up every transition behind a boundary opened since the last
+    /// one taken up, so no run starts on what the session left behind.
+    async fn take_up_boundaries(&mut self) -> bool {
+        let mut took_up = false;
+        while self.cancels.boundary() > self.boundary {
+            let Ok(transition) = self.transitions.recv_async().await else {
+                break;
+            };
+            self.transition(transition).await;
+            took_up = true;
+        }
+        took_up
+    }
+
+    /// Takes up `transition` between runs and carries the waiting prompts
+    /// over its boundary, extras and all.
+    async fn transition(
+        &mut self,
+        LoopTransition {
+            boundary,
+            swap,
+            changes,
+            runtimes,
+        }: LoopTransition,
+    ) {
+        self.assembler.base_mut().changes = changes;
+        let install = runtimes.map(|runtimes| {
+            self.assembler.set_workflow(runtimes.workflow);
+            self.assembler.base_mut().background = runtimes.background;
+            runtimes.install
+        });
+        let session_id = self
+            .assembler
+            .base()
+            .session_id
+            .as_ref()
+            .map(SessionRef::id);
+        LiveSession {
+            session_id,
+            assembler: &mut self.assembler,
+            sidecars: &mut self.sidecars,
+            history: &mut self.history,
+            code: &mut self.code,
+            cancels: &self.cancels,
+            events: &self.events,
+            errors: self.agent_tx.clone(),
+        }
+        .apply_with(boundary, swap, || install.map_or((), |install| install()))
+        .await;
+        self.queue.carry_over(boundary);
+        self.boundary = boundary;
     }
 
     async fn process_entry(&mut self, id: caudra_agent::QueueItemId, entry: QueueItem) -> bool {

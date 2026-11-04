@@ -419,6 +419,14 @@ impl<T> EditableQueueReceiver<T> {
         self.claim(|_| false).pop()
     }
 
+    /// Changes every item, those being edited too, in a way no listing
+    /// shows, so the revision stays.
+    pub fn update_unlisted(&self, mut update: impl FnMut(&mut T)) {
+        for item in &mut lock(&self.state).items {
+            update(&mut item.value);
+        }
+    }
+
     pub fn claim(&self, eligible: impl Fn(&T) -> bool) -> Vec<(QueueItemId, T)> {
         self.claim_compatible(eligible, |_, _| true)
     }

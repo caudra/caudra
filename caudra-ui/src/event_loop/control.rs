@@ -4,7 +4,6 @@ use std::slice;
 use std::sync::Arc;
 
 use caudra_agent::headless::TitleError;
-use caudra_agent::prompt::profile::SystemPromptProfile;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, GoalAdmission,
@@ -14,6 +13,8 @@ use caudra_agent::session::control::{
     TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
     WorkspaceRebindTarget,
 };
+use caudra_agent::session::transition::{Swap, WorkspaceReservation};
+use caudra_agent::workflow::WorkspaceRebind;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
@@ -21,7 +22,7 @@ use caudra_storage::sessions::{MAX_TITLE_BYTES, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use flume::{Receiver, TryRecvError};
 
-use crate::agent::ModelSlot;
+use crate::agent::{AgentHandles, ModelSlot, TransitionDeps, reserve_background_transition};
 use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
 };
@@ -907,25 +908,31 @@ impl SessionRuntime {
             let Action::LoadSession(loaded) = action else {
                 return Err(ControlError::Failed(RESTORE_EFFECT_INVALID.into()));
             };
-            self.load_history(*loaded, ctx);
+            self.load_history(*loaded, ctx)?;
         }
         Ok(outcome)
     }
 
-    pub(super) fn load_history(&mut self, loaded: LoadedSession, ctx: &SpawnCtx) {
-        if loaded.model_spec != ctx.model_slot.load().model.spec()
+    pub(super) fn load_history(
+        &mut self,
+        loaded: LoadedSession,
+        ctx: &SpawnCtx,
+    ) -> Result<TransitionReceipt, ControlError> {
+        let model = if loaded.model_spec != ctx.model_slot.load().model.spec()
             && ctx.model_policy.allows(&loaded.model_spec)
             && let Ok(mut model) = Model::from_spec(&loaded.model_spec)
             && let Ok(provider) = from_model(&mut model, ctx.timeouts)
         {
-            self.app.usage_slot.store(None);
-            ctx.model_slot.store(Arc::new(ModelSlot {
+            Some(Arc::new(ModelSlot {
                 model,
                 provider: Arc::from(provider),
                 home: None,
-            }));
-        }
-        self.reset_history(loaded.messages, ctx);
+            }))
+        } else {
+            None
+        };
+        let rewrite_generation = self.app.state.session.meta.rewrite_generation;
+        self.restore(loaded.messages, rewrite_generation, model, ctx)
     }
 
     pub(super) fn apply_prepared_command<T>(
@@ -952,38 +959,90 @@ impl SessionRuntime {
         )
     }
 
+    /// Whether switching to the profile `name` changes anything, refused
+    /// while the profile is fixed or the session busy.
+    pub(super) fn profile_switch_needed(
+        &self,
+        name: &str,
+        ctx: &SpawnCtx,
+    ) -> Result<bool, ControlError> {
+        if self.app.state.system_prompt_profile_name == name {
+            return Ok(false);
+        }
+        if ctx.prompt_profile_override.is_some() {
+            return Err(ControlError::Failed(PROFILE_FIXED.into()));
+        }
+        if !self.quiescent() {
+            return Err(ControlError::Failed(PROFILE_BUSY.into()));
+        }
+        Ok(true)
+    }
+
     fn transition(
         &mut self,
         transition: Transition,
         ctx: &SpawnCtx,
     ) -> Result<TransitionReceipt, ControlError> {
         match transition {
-            Transition::Restore { history, model, .. } => {
-                if let Some(slot) = model {
-                    self.app.usage_slot.store(None);
-                    ctx.model_slot.store(slot);
+            Transition::Restore {
+                history,
+                rewrite_generation,
+                model,
+            } => self.restore(history, rewrite_generation, model, ctx),
+            Transition::Rebind(target) => self.rebind(*target, ctx),
+            Transition::Profile { name, profile } => {
+                if !self.profile_switch_needed(&name, ctx)? {
+                    return Ok(self.unchanged());
                 }
-                self.reset_history(history, ctx);
+                self.app.state.system_prompt_profile_name.clone_from(&name);
+                self.app.state.system_prompt_profile.clone_from(&profile);
+                self.app.invalidate_permission_authority();
+                self.app.checkpoint_now();
+                let receipt = self.take_transition(Swap::Profile(profile), ctx)?;
+                self.app.flash(format!("System prompt: {name}"));
+                self.app.sync_automation_profile();
+                Ok(receipt)
             }
-            Transition::Rebind(target) => self.rebind_workspace(*target, ctx)?,
-            Transition::Profile { name, profile } => self.switch_profile(&name, profile, ctx)?,
         }
-        Ok(TransitionReceipt {
+    }
+
+    fn unchanged(&self) -> TransitionReceipt {
+        TransitionReceipt {
             boundary_run_id: self.app.run_id,
-            rewrite_generation: self
-                .app
-                .shared_history
-                .as_ref()
-                .map_or(0, |history| history.load().rewrite_generation),
+            rewrite_generation: self.handles.history.load().rewrite_generation,
+        }
+    }
+
+    /// Takes up `history` in place, or runs the session the app switched to
+    /// on a loop of its own.
+    fn restore(
+        &mut self,
+        history: Vec<HistoryItem>,
+        rewrite_generation: u64,
+        model: Option<Arc<ModelSlot>>,
+        ctx: &SpawnCtx,
+    ) -> Result<TransitionReceipt, ControlError> {
+        if model.is_some() {
+            self.app.usage_slot.store(None);
+        }
+        if !self.handles.runs_session(self.app.state.session.id) {
+            if let Some(slot) = model {
+                ctx.model_slot.store(slot);
+            }
+            self.switch_session(history, ctx);
+            return Ok(self.unchanged());
+        }
+        self.open_transition(ctx, |handles, deps, app| {
+            handles.restore(history, rewrite_generation, model, deps, app)
         })
     }
 
-    fn rebind_workspace(
+    fn rebind(
         &mut self,
         target: WorkspaceRebindTarget,
         ctx: &SpawnCtx,
-    ) -> Result<(), ControlError> {
-        let _transition = match target {
+    ) -> Result<TransitionReceipt, ControlError> {
+        match target {
             WorkspaceRebindTarget::Local { cwd, permissions } => {
                 if let Some(error) = cwd_change_blocker([(
                     self.quiescent(),
@@ -996,10 +1055,16 @@ impl SessionRuntime {
                 if cwd.canonicalize().ok().as_ref() != Some(&current) {
                     return Err(ControlError::Failed(WORKSPACE_HOST_REQUIRED.into()));
                 }
-                self.handles.shutdown_workflow();
+                let _reservation = self
+                    .handles
+                    .background
+                    .as_ref()
+                    .map(reserve_background_transition)
+                    .transpose()
+                    .map_err(ControlError::Failed)?;
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
-                None
+                self.take_transition(Swap::Local, ctx)
             }
             WorkspaceRebindTarget::Remote { previous, change } => {
                 let current =
@@ -1015,33 +1080,73 @@ impl SessionRuntime {
                 if !self.quiescent() {
                     return Err(ControlError::Failed(WORKSPACE_ACQUIRED_WORK.into()));
                 }
-                let transition =
-                    SessionTransition::reserve(&self.handles).map_err(ControlError::Failed)?;
-                let workspace = change.workspace.clone();
-                let context = Arc::clone(&change.context);
+                let rebind = || WorkspaceRebind {
+                    workspace: change.workspace.clone(),
+                    context: Arc::clone(&change.context),
+                    cwd: change.display_path.clone(),
+                };
+                let reservation = smol::block_on(WorkspaceReservation::hold(
+                    self.handles.background.as_ref(),
+                    self.handles.workflow_handle().as_ref(),
+                    self.handles.active_background_tasks(),
+                    rebind(),
+                ))
+                .map_err(ControlError::Failed)?;
+                let swap = Swap::Remote(rebind());
+                let (workspace, context) = (change.workspace.clone(), Arc::clone(&change.context));
                 self.app
                     .install_remote_working_directory(*change)
                     .map_err(ControlError::Failed)?;
-                self.handles.rebind_workspace(workspace, context);
-                Some(transition)
+                self.handles.follow_workspace(workspace, context);
+                let receipt = self.take_transition(swap, ctx)?;
+                smol::block_on(reservation.commit()).map_err(ControlError::Failed)?;
+                Ok(receipt)
             }
-        };
-        let history = self
-            .app
-            .shared_history
-            .as_ref()
-            .map(|history| history.load().messages.as_ref().clone())
-            .unwrap_or_default();
-        self.reset_history(history, ctx);
-        Ok(())
+        }
     }
 
-    fn reset_history(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
+    fn take_transition(
+        &mut self,
+        swap: Swap,
+        ctx: &SpawnCtx,
+    ) -> Result<TransitionReceipt, ControlError> {
+        self.open_transition(ctx, |handles, deps, app| {
+            handles.transition(swap, deps, app)
+        })
+    }
+
+    /// Opens a transition's boundary through `open`, then serves the
+    /// session's automations again on whatever runtimes it started.
+    fn open_transition(
+        &mut self,
+        ctx: &SpawnCtx,
+        open: impl FnOnce(
+            &mut AgentHandles,
+            &TransitionDeps,
+            &mut App,
+        ) -> Result<TransitionReceipt, ControlError>,
+    ) -> Result<TransitionReceipt, ControlError> {
+        self.reset_run_notifications();
+        let permissions = Arc::clone(&self.app.permissions);
+        let lua_handle = self.app.lua_event_handle.clone();
+        let deps = TransitionDeps {
+            config: &ctx.config,
+            tool_output_lines: ctx.ui_config.tool_output_lines,
+            permissions: &permissions,
+            lua_handle: &lua_handle,
+        };
+        let receipt = open(&mut self.handles, &deps, &mut self.app)?;
+        self.handles
+            .start_automations(&mut self.app, &ctx.automations, Vec::new());
+        Ok(receipt)
+    }
+
+    fn switch_session(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
         self.close_peer();
         self.reset_run_notifications();
         let lua_handle = self.app.lua_event_handle.clone();
         let permissions = Arc::clone(&self.app.permissions);
-        self.handles.respawn(
+        self.handles.switch_session(
             history,
             &ctx.model_slot,
             ctx.config.clone(),
@@ -1054,37 +1159,6 @@ impl SessionRuntime {
         self.handles
             .start_automations(&mut self.app, &ctx.automations, Vec::new());
         self.install_peer(ctx);
-    }
-
-    fn switch_profile(
-        &mut self,
-        name: &str,
-        profile: Option<Arc<SystemPromptProfile>>,
-        ctx: &SpawnCtx,
-    ) -> Result<(), ControlError> {
-        if self.app.state.system_prompt_profile_name == name {
-            return Ok(());
-        }
-        if ctx.prompt_profile_override.is_some() {
-            return Err(ControlError::Failed(PROFILE_FIXED.into()));
-        }
-        if !self.quiescent() {
-            return Err(ControlError::Failed(PROFILE_BUSY.into()));
-        }
-        let history = self
-            .app
-            .shared_history
-            .as_ref()
-            .map(|history| history.load().messages.as_ref().clone())
-            .unwrap_or_default();
-        self.app.state.system_prompt_profile_name = name.to_owned();
-        self.app.state.system_prompt_profile = profile;
-        self.app.invalidate_permission_authority();
-        self.app.checkpoint_now();
-        self.app.flash(format!("System prompt: {name}"));
-        self.reset_history(history, ctx);
-        self.app.sync_automation_profile();
-        Ok(())
     }
 }
 
@@ -1142,7 +1216,6 @@ mod tests {
     };
     use crate::agent::shared_queue;
     use crate::app::mode::{Mode, PlanState};
-    use crate::app::queue::PREPARED_QUEUE_LOSS;
     use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
     use crate::app::{FAST_UNSUPPORTED_MSG, Msg, THINKING_UNSUPPORTED_MSG};
     use crate::components::{Action, DisplayRole, Status, key};
@@ -2403,6 +2476,7 @@ mod tests {
         use caudra_agent::session::control::{
             AsideRequest, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
             ForkedSession, QueueControl, QueueRequest, SessionCommand, Transition,
+            WorkspaceRebindTarget,
         };
         use caudra_agent::tools::PermissionScopes;
         use caudra_agent::types::{Answerer, AskedQuestion, QuestionEvent};
@@ -2410,7 +2484,7 @@ mod tests {
             AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, EventSender, History,
             SubagentInfo, steering_queue,
         };
-        use caudra_config::{Feature, ToolKey};
+        use caudra_config::{Feature, PermissionsConfig, ToolKey};
         use caudra_providers::{Message, Model};
         use caudra_storage::id::{CaudraId, SessionRef};
         use caudra_storage::sessions::PermissionMode;
@@ -2473,6 +2547,7 @@ mod tests {
         const AFTER_BOUNDARY: &str = "do not show this before a reload";
         const REVIEW_WORKFLOW: &str = "review-changes";
         const WORKFLOW_BUDGET: u32 = 1;
+        const WORKING_DIRECTORY: &str = "Working directory: ";
 
         enum Ending {
             Remove,
@@ -2667,12 +2742,16 @@ mod tests {
         }
 
         fn emit(runtime: &SessionRuntime, event: AgentEvent) {
+            emit_under(runtime, runtime.app.run_id, event);
+        }
+
+        fn emit_under(runtime: &SessionRuntime, run_id: u64, event: AgentEvent) {
             runtime
                 .handles
                 .events
                 .publish(Envelope {
                     event,
-                    run_id: runtime.app.run_id,
+                    run_id,
                     subagent: None,
                     workflow: None,
                     task: None,
@@ -2765,7 +2844,7 @@ mod tests {
             runtime.app.state.mode = Mode::Build;
             runtime.app.state.applied_mode = Mode::Build;
             ctx.config.generate_titles = false;
-            runtime.respawn_agent(Vec::new(), &ctx);
+            runtime.switch_session(Vec::new(), &ctx);
             (runtime, ctx, script)
         }
 
@@ -2887,7 +2966,7 @@ mod tests {
                 if respawn {
                     let retired = Arc::clone(&runtime.handles.answers);
                     respawn_and_reload(&mut runtime, &ctx, &mut client).await;
-                    assert!(!Arc::ptr_eq(&retired, &runtime.handles.answers));
+                    assert!(Arc::ptr_eq(&retired, &runtime.handles.answers));
                 }
                 let answers = Arc::clone(&runtime.handles.answers);
                 let sender = EventSender::new(runtime.handles.agent_tx.clone(), runtime.app.run_id);
@@ -3242,9 +3321,14 @@ mod tests {
                 let boundary = service(&mut runtime, &ctx, client.method(BOUNDARY)).await;
                 assert!(boundary["params"]["sequence"].as_u64().unwrap() > before.sequence);
                 assert!(boundary["params"]["runId"].as_u64().unwrap() > before.run_id);
-                assert!(!Arc::ptr_eq(&retired, &runtime.handles.history));
-                let mut retiring_writer = History::default().with_mirror(retired);
-                retiring_writer.push(Message::user(AFTER_BOUNDARY.into()));
+                assert!(Arc::ptr_eq(&retired, &runtime.handles.history));
+                emit_under(
+                    &runtime,
+                    runtime.app.run_id - 1,
+                    AgentEvent::TextDelta {
+                        text: AFTER_BOUNDARY.into(),
+                    },
+                );
                 emit(
                     &runtime,
                     AgentEvent::TextDelta {
@@ -3340,6 +3424,73 @@ mod tests {
                 );
                 drop(adoption);
                 service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test]
+        fn a_local_cd_restarts_workflows_where_the_session_now_is() {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, mut ctx, script) = scripted_runtime();
+                Arc::make_mut(&mut runtime.app.state.session)
+                    .save(&runtime.app.storage)
+                    .unwrap();
+                ctx.config.features = ctx.config.features.with(Feature::Workflows);
+                runtime
+                    .app
+                    .permissions
+                    .set_session_mode(Some(PermissionMode::Yolo));
+                runtime
+                    .control(
+                        |reply| SessionCommand::Transition {
+                            transition: Transition::Restore {
+                                history: Vec::new(),
+                                rewrite_generation: 0,
+                                model: None,
+                            },
+                            reply,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                assert!(runtime.handles.workflow_handle().is_some());
+                let destination = tempfile::tempdir().unwrap();
+                std::env::set_current_dir(destination.path()).unwrap();
+                let cwd = std::env::current_dir().unwrap();
+                runtime
+                    .control(
+                        |reply| SessionCommand::Transition {
+                            transition: Transition::Rebind(Box::new(
+                                WorkspaceRebindTarget::Local {
+                                    cwd: cwd.clone(),
+                                    permissions: PermissionsConfig::default(),
+                                },
+                            )),
+                            reply,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                let workflow = runtime.handles.workflow_handle().unwrap();
+                let started = workflow
+                    .request(WorkflowRequest::Start(LaunchRequest {
+                        name: REVIEW_WORKFLOW.into(),
+                        args: json!({"scope": LOCAL_PROMPT}),
+                        agent_budget: Some(WORKFLOW_BUDGET),
+                    }))
+                    .await
+                    .unwrap();
+                assert!(matches!(started, WorkflowResponse::Started(_)));
+                let request = drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                let working_directory = format!("{WORKING_DIRECTORY}{}", cwd.display());
+                assert!(request.messages.iter().any(|message| {
+                    message
+                        .first_text_content()
+                        .is_some_and(|text| text.contains(&working_directory))
+                }));
+                runtime.handles.shutdown_workflow();
                 runtime.handles.cancel();
             }));
         }
@@ -4463,9 +4614,9 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    #[test_case(false; "kept_row_is_reported")]
+    #[test_case(false; "kept_row_keeps_its_extras")]
     #[test_case(true; "removed_row_is_not_resurrected")]
-    fn live_respawn_reports_prepared_input_loss_without_reintroducing_removed_rows(removed: bool) {
+    fn a_transition_keeps_prepared_extras_without_reintroducing_removed_rows(removed: bool) {
         let (mut runtime, ctx, _receiver) = queue_runtime();
         let mut input = runtime
             .app
@@ -4497,26 +4648,41 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
-        runtime.app.checkpoint();
         if removed {
-            let session = runtime.app.state.session_mut();
-            session.meta.queued_messages.clear();
-            session.meta.queued_message_admissions.clear();
+            assert!(runtime.app.remove_main_queue_item(receipt.id).is_some());
         }
-        runtime.reset_history(Vec::new(), &ctx);
+        runtime.app.checkpoint();
+        let notices = |runtime: &mut SessionRuntime| {
+            let chat = runtime.app.main_chat();
+            (0..chat.message_count())
+                .filter_map(|index| chat.message_at(index))
+                .filter(|message| message.role == DisplayRole::Notice)
+                .count()
+        };
+        let notices_before = notices(&mut runtime);
+        runtime
+            .control(
+                |reply| SessionCommand::Transition {
+                    transition: Transition::Restore {
+                        history: Vec::new(),
+                        rewrite_generation: 0,
+                        model: None,
+                    },
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
         assert_eq!(
             runtime.app.queue.pending_prompts().len(),
             usize::from(!removed)
         );
-        assert!(runtime.handles.queue.unrestorable_inputs().is_empty());
-        let expected_notice = format!("Queued prompt {} {PREPARED_QUEUE_LOSS}", receipt.id);
-        let chat = runtime.app.main_chat();
-        assert!(
-            (0..chat.message_count())
-                .filter_map(|index| chat.message_at(index))
-                .any(|message| message.role == DisplayRole::Notice
-                    && message.text == expected_notice)
-        );
+        let documents = runtime.handles.queue.entries(|_, item, _| match item {
+            QueueItem::Message { input, .. } => input.documents.len(),
+            QueueItem::Compact { .. } => 0,
+        });
+        assert_eq!(documents, vec![1; usize::from(!removed)]);
+        assert_eq!(notices(&mut runtime), notices_before);
         runtime.handles.cancel();
     }
 

@@ -29,7 +29,7 @@ use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
-use caudra_agent::session::control::RestoreOutcome;
+use caudra_agent::session::control::{RestoreOutcome, TransitionReceipt};
 use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{before_prompt, history_output_ids, last_prompt};
 use caudra_agent::worktree::ClosePlan;
@@ -444,6 +444,16 @@ impl App {
     /// thing pointer identity cannot notice on its own.
     pub(crate) fn forget_merged_history(&mut self) {
         self.merged_history = None;
+    }
+
+    /// Mirrors the boundary the session's loop opened in place: the runs
+    /// before it are over, and the next one is numbered after it.
+    pub(crate) fn mirror_boundary(&mut self, receipt: &TransitionReceipt) {
+        self.run_id = receipt.boundary_run_id;
+        self.agent_first_run_id = receipt.boundary_run_id;
+        self.agent_rewrite_generation = receipt.rewrite_generation;
+        self.forget_merged_history();
+        self.background_delivery.invalidate();
     }
 
     /// Whether either side of the history merge moved since the last one.

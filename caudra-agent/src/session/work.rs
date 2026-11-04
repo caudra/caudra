@@ -276,6 +276,16 @@ impl SessionRuntimes {
         drain_work(background.as_ref(), workflow.as_ref()).await
     }
 
+    /// Stops the workflow runtime, the automation runtime that reaches it
+    /// first, so the next [`Self::start`] starts one where the session now is.
+    pub async fn retire_workflow(&self) {
+        let Some(runtime) = self.owned().workflow.take() else {
+            return;
+        };
+        self.stop_automations().await;
+        stop_workflow(runtime).await;
+    }
+
     /// Stops the automation runtime, then its events task once it took what was queued. The
     /// subscribers stay for the runtime that starts next; the handles keep the final mirror.
     pub async fn stop_automations(&self) {

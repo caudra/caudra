@@ -49,7 +49,6 @@ pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
 const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
 const REMOTE_PROMPT: &str = "Prompt received";
-pub(crate) const PREPARED_QUEUE_LOSS: &str = "lost prepared content during this session restart. Remove the queued copy and resubmit it with its attachments and command.";
 
 pub(crate) enum SubmitOutcome {
     Started(Vec<SubmissionEffect>),
@@ -577,13 +576,6 @@ impl App {
             replacement
         };
         self.queue.edit_prepared(id, replacement)
-    }
-
-    pub(crate) fn warn_queue_input_loss(&mut self, id: QueueItemId) {
-        self.main_chat().push(DisplayMessage::new(
-            DisplayRole::Notice,
-            format!("Queued prompt {id} {PREPARED_QUEUE_LOSS}"),
-        ));
     }
 
     pub(crate) fn remove_main_queue_item(&mut self, id: QueueItemId) -> Option<QueueRemoval> {

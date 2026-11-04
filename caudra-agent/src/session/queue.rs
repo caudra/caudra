@@ -639,28 +639,6 @@ impl QueueSender {
         })
     }
 
-    pub fn unrestorable_inputs(&self) -> Vec<QueueItemId> {
-        self.queue
-            .entries(|id, item, _| match item {
-                QueueItem::Message {
-                    input,
-                    prepared: true,
-                    ..
-                } if !input.documents.is_empty()
-                    || !input.preamble.is_empty()
-                    || input.prompt.is_some()
-                    || input.message_id.is_some()
-                    || input.resume =>
-                {
-                    Some(id)
-                }
-                _ => None,
-            })
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-
     pub fn revision(&self) -> QueueRevision {
         self.queue.revision()
     }
@@ -985,6 +963,16 @@ impl QueueReceiver {
 
     pub async fn recv_notify(&self) -> Result<(), flume::RecvError> {
         self.queue.recv_notify().await
+    }
+
+    /// Carries every prompt waiting under a run before `boundary` over to
+    /// it, so a transition keeps the queue instead of dropping it on claim.
+    pub fn carry_over(&self, boundary: u64) {
+        self.queue.update_unlisted(|item| {
+            if item.run_id() < boundary {
+                item.set_run_id(boundary);
+            }
+        });
     }
 }
 

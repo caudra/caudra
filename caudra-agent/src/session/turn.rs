@@ -469,6 +469,12 @@ impl TurnAssembler {
         self.workflows_available
     }
 
+    /// The workflow runtime the session's turns reach from now on.
+    pub fn set_workflow(&mut self, workflow: Option<WorkflowHandle>) {
+        self.workflows_available = workflow.is_some();
+        self.base.workflow = workflow;
+    }
+
     pub fn excluded_tools(&self) -> &[&'static str] {
         &self.excluded_tools
     }

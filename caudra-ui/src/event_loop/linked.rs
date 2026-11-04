@@ -798,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn respawning_retains_the_registration_and_refreshes_read_resources() {
+    fn a_transition_retains_the_registration_and_read_resources() {
         smol::block_on(Box::pin(async {
             let (mut runtime, ctx) = idle_runtime_with_context();
             let (host, linked) = host(&runtime, &ctx);
@@ -829,7 +829,7 @@ mod tests {
                     .pending
                     .is_none()
             );
-            assert!(!Arc::ptr_eq(&before, &runtime.handles.answers));
+            assert!(Arc::ptr_eq(&before, &runtime.handles.answers));
             assert!(Arc::ptr_eq(
                 &resources.load().answers,
                 &runtime.handles.answers
