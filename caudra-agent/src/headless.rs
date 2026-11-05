@@ -2254,6 +2254,14 @@ pub struct TabRuntime {
     /// The engine every permission check screens with, which the front end shares among its
     /// sessions, in place of one the session builds from its decisions config.
     pub decisions: Option<Decisions>,
+    /// The permissions the front end asks the user through, in place of ones the session
+    /// builds from its permissions config. They come set up: the front end seeds their mode,
+    /// decisions, autopilot, rules and remote policy, and publishes them with the record, so
+    /// the session only checks with them.
+    pub permissions: Option<Arc<PermissionManager>>,
+    /// The model the front end shows and switches, in place of the one the params name. The
+    /// session runs on what the slot holds and switches models through it.
+    pub model: Option<Arc<ArcSwap<ModelSlot>>>,
     /// The front end owns the MCP servers the session runs with, also those a local cd moves
     /// it to, so the session never shuts one down.
     pub shares_mcp: bool,
@@ -5197,6 +5205,62 @@ fn initialize_decisions(
         .map_err(|error| InteractiveStartError(format!("{DECISIONS_STARTUP_FAILED}: {error}")))
 }
 
+/// The permissions the session checks with: its tab's, which come set up, or ones it builds
+/// and sets up from its params and its record.
+fn session_permissions(
+    params: &mut InteractiveParams,
+    store: &mut SessionStore,
+    autopilot: Option<&AutopilotHandle>,
+) -> Result<Arc<PermissionManager>, InteractiveStartError> {
+    if let Some(permissions) = &params.tab.permissions {
+        return Ok(Arc::clone(permissions));
+    }
+    let decisions = match params.tab.decisions.clone() {
+        Some(decisions) => Some(decisions),
+        None => initialize_decisions(&params.decisions_config, &store.dir)?,
+    };
+    let permissions = Arc::new(PermissionManager::new_persistent_in(
+        params.permissions_config.clone(),
+        params.initial_wd.clone(),
+        Arc::clone(&params.plugin_rules),
+        store.dir.clone(),
+    ));
+    if let Some(mode) = params.seed_permission_mode.take() {
+        permissions.set_seed_mode(mode);
+    }
+    permissions.set_decisions(decisions.map(|service| service.for_session(store.session.id)));
+    permissions.set_autopilot(autopilot.cloned());
+    permissions
+        .replace_remote_permission_asset(
+            params
+                .remote_project_context
+                .as_ref()
+                .and_then(|context| context.permissions()),
+        )
+        .map_err(|error| {
+            InteractiveStartError(format!("Remote permission policy unavailable: {error}"))
+        })?;
+    permissions.load_structured_conversation_rules(std::mem::take(
+        &mut params.structured_permission_rules,
+    ));
+    permissions.set_session_mode(params.session_permission_mode.take());
+    // A client that keeps the record publishes the conversation's permissions too.
+    if params.tab.persistence == Duty::Runtime {
+        permissions
+            .attach_permission_publication(store.permission_publication().map_err(|error| {
+                InteractiveStartError(format!(
+                    "Conversation permission storage unavailable: {error}"
+                ))
+            })?)
+            .map_err(|error| {
+                InteractiveStartError(format!(
+                    "Failed to attach conversation permissions: {error}"
+                ))
+            })?;
+    }
+    Ok(permissions)
+}
+
 pub struct PreparedInteractive {
     params: InteractiveParams,
     /// The stored transcript, restored once the background runtime has said
@@ -5276,11 +5340,21 @@ pub async fn prepare_interactive(
         ));
     }
     let items = std::mem::take(&mut params.initial_history);
-    let mut model = params.model.clone();
-    let provider: Arc<dyn Provider> = provider::from_model_async(&mut model, params.timeouts)
-        .await
-        .map(Arc::from)
-        .map_err(|error| InteractiveStartError(error.user_message()))?;
+    let (model, provider) = match &params.tab.model {
+        Some(slot) => {
+            let slot = slot.load();
+            (slot.model.clone(), Arc::clone(&slot.provider))
+        }
+        None => {
+            let mut model = params.model.clone();
+            let provider: Arc<dyn Provider> =
+                provider::from_model_async(&mut model, params.timeouts)
+                    .await
+                    .map(Arc::from)
+                    .map_err(|error| InteractiveStartError(error.user_message()))?;
+            (model, provider)
+        }
+    };
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let session_id = params.session_id.id();
     let mut store = if let Some(workspace) = params.workspace_session.clone() {
@@ -5681,10 +5755,6 @@ async fn spawn_prepared_session(
         store.session.meta.open_run.as_ref(),
         store.session.updated_at,
     );
-    let decisions = match params.tab.decisions.clone() {
-        Some(decisions) => Some(decisions),
-        None => initialize_decisions(&params.decisions_config, &store.dir)?,
-    };
     if !params.config.features.enabled(Feature::Workflows) {
         params.workflow_mode = None;
     }
@@ -5808,49 +5878,11 @@ async fn spawn_prepared_session(
             }))
         });
 
-    let permissions = Arc::new(PermissionManager::new_persistent_in(
-        params.permissions_config,
-        params.initial_wd.clone(),
-        Arc::clone(&params.plugin_rules),
-        state_dir.clone(),
-    ));
-    if let Some(mode) = params.seed_permission_mode {
-        permissions.set_seed_mode(mode);
-    }
-    permissions.set_decisions(decisions.map(|service| service.for_session(session_id)));
-    permissions.set_autopilot(autopilot.clone());
+    let permissions = session_permissions(&mut params, &mut store, autopilot.as_ref())?;
     // A resumed engagement owes an active goal one check-in, which is autopilot's.
     let mut resumed_checkin =
         autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged) && goal.snapshot().is_some();
     let plan_handoff = Arc::new(PlanHandoff::default());
-    if let Err(error) = permissions.replace_remote_permission_asset(
-        params
-            .remote_project_context
-            .as_ref()
-            .and_then(|context| context.permissions()),
-    ) {
-        return Err(InteractiveStartError(format!(
-            "Remote permission policy unavailable: {error}"
-        )));
-    }
-    permissions.load_structured_conversation_rules(std::mem::take(
-        &mut params.structured_permission_rules,
-    ));
-    permissions.set_session_mode(params.session_permission_mode);
-    // A client that keeps the record publishes the conversation's permissions too.
-    if params.tab.persistence == Duty::Runtime {
-        permissions
-            .attach_permission_publication(store.permission_publication().map_err(|error| {
-                InteractiveStartError(format!(
-                    "Conversation permission storage unavailable: {error}"
-                ))
-            })?)
-            .map_err(|error| {
-                InteractiveStartError(format!(
-                    "Failed to attach conversation permissions: {error}"
-                ))
-            })?;
-    }
     let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
         session_id: Some(store.session.id),
         epoch: store.session.meta.rewrite_generation,
@@ -5949,11 +5981,13 @@ async fn spawn_prepared_session(
         task_id: None,
     };
     let settings = LiveSettings::default();
-    let model_slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
-        model: model.clone(),
-        provider: Arc::clone(&provider),
-        home: None,
-    }));
+    let model_slot = params.tab.model.clone().unwrap_or_else(|| {
+        Arc::new(ArcSwap::from_pointee(ModelSlot {
+            model: model.clone(),
+            provider: Arc::clone(&provider),
+            home: None,
+        }))
+    });
     let prefix = PrefixPublisher::new(&model_slot.load(), base.cache_key.clone());
     let main_prefix = prefix.main();
     let mut assembler = TurnAssembler::new(TurnSession {
@@ -18367,6 +18401,76 @@ return { report: first.output };
                     assert_eq!(cwd, Some(PathBuf::from(NESTED)), "{SWAP_TAKEN}");
                 }
             }
+        });
+    }
+
+    const TAB_PERMISSIONS: &str =
+        "a tab's session checks with the permissions the tab set up, leaving them as set";
+    const TAB_MODEL: &str = "a tab's session runs on the model slot the tab holds";
+    const TAB_MODEL_SPEC: &str = "anthropic/claude-tab";
+
+    #[test_case(true ; "a_tab_hands_its_own")]
+    #[test_case(false ; "headless_builds_its_own")]
+    fn a_session_checks_with_the_permissions_its_tab_set_up(handed: bool) {
+        smol::block_on(async {
+            let tab_permissions = Arc::new(PermissionManager::new_nonpersistent(
+                PermissionsConfig::default(),
+                PathBuf::new(),
+                Arc::default(),
+            ));
+            let set_up = tab_permissions.mode();
+            let session = tab_session(TabRuntime {
+                permissions: handed.then(|| Arc::clone(&tab_permissions)),
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let checks_with = Arc::clone(&handle.permissions);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                Arc::ptr_eq(&checks_with, &tab_permissions),
+                handed,
+                "{TAB_PERMISSIONS}"
+            );
+            let (mode, expected) = if handed {
+                (tab_permissions.mode(), set_up)
+            } else {
+                (checks_with.mode(), PermissionMode::Yolo)
+            };
+            assert_eq!(mode, expected, "{TAB_PERMISSIONS}");
+        });
+    }
+
+    #[test]
+    fn a_session_runs_on_the_model_slot_its_tab_holds() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let provider: Arc<dyn Provider> = session.provider.clone();
+            let slot = |model: &Model| {
+                Arc::new(ModelSlot {
+                    model: model.clone(),
+                    provider: Arc::clone(&provider),
+                    home: None,
+                })
+            };
+            let tab_slot = Arc::new(ArcSwap::new(slot(&session.model)));
+            let session = WorkflowSession {
+                tab: TabRuntime {
+                    model: Some(Arc::clone(&tab_slot)),
+                    ..TabRuntime::default()
+                },
+                ..session
+            };
+            let handle = session.spawn(false).await;
+            let shares = handle.shares();
+            let model = Model::from_spec(TAB_MODEL_SPEC).unwrap();
+            tab_slot.store(slot(&model));
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert!(Arc::ptr_eq(&shares.model_slot, &tab_slot), "{TAB_MODEL}");
+            assert_eq!(session.provider.models(), [model.id], "{TAB_MODEL}");
         });
     }
 }

@@ -293,6 +293,14 @@ impl StartContext {
     fn tab_workspace(&self) -> Option<&TabWorkspace> {
         self.tab.as_ref().and_then(|tab| tab.workspace.as_ref())
     }
+
+    /// What resolves the directories the session opens in: its tab's resolver, else the host's.
+    fn runtime_resolver(&self) -> &AcpRuntimeResolver {
+        self.tab
+            .as_ref()
+            .and_then(|tab| tab.resolver.as_ref())
+            .unwrap_or(&self.params.runtime_resolver)
+    }
 }
 
 /// How a stored session comes back. Only a load shows the client what it
@@ -840,7 +848,7 @@ impl Starter<'_> {
             None => acquire_session_lease(&ctx.storage, session.id())?,
         };
         let runtime = resolve_runtime(
-            &ctx.params.runtime_resolver,
+            ctx.runtime_resolver(),
             request.cwd.clone(),
             None,
             false,
@@ -936,7 +944,7 @@ impl Starter<'_> {
         let history =
             History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
         let runtime = resolve_runtime(
-            &ctx.params.runtime_resolver,
+            ctx.runtime_resolver(),
             cwd.clone(),
             restored.workspace_binding.clone(),
             true,
@@ -1034,7 +1042,7 @@ impl Starter<'_> {
         let runtime = if request.cwd == source.cwd() && workspace.is_none() {
             None
         } else {
-            let resolver = &ctx.params.runtime_resolver;
+            let resolver = ctx.runtime_resolver();
             let cwd = request.cwd.clone();
             Some(resolve_runtime(resolver, cwd, None, false, workspace, self.resolved).await?)
         };

@@ -1,7 +1,9 @@
 //! What a tab hands the host in place of what the host resolves is what the session opened for
-//! it runs with: a sandbox workspace, change stores, and automation and autopilot limits.
+//! it runs with: a sandbox workspace, change stores, automation and autopilot limits, and the
+//! resolver of its directories.
 
 use std::fs;
+use std::mem;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +37,7 @@ use super::{Host, Reply, isolated, methods, params};
 use crate::lifecycle::WORKSPACE_IDENTITY_CHANGED;
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams, TabWorkspace};
 use crate::test_support::SELECTED_SPEC;
-use crate::{AcpParams, locked};
+use crate::{AcpParams, AcpRuntimeResolver, locked};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 const MANIFEST_VERSION: &str = "project-assets.v1";
@@ -56,6 +58,7 @@ const HOST_RULE: &str = "Rule from the checkout Caudra runs in.";
 const LOCAL_RULE: &str = "Rule from the directory the tab opened.";
 const TAB_TURNS_PER_HOUR: u32 = 7;
 const TAB_AUTOPILOT_MINUTES: u32 = 11;
+const HOST_REFUSES: &str = "this host opens its tabs' sessions only";
 
 /// A sandbox whose project holds one instruction file, saying `rule`.
 struct Sandbox {
@@ -336,6 +339,35 @@ fn recording_host(asked: &Arc<Mutex<Vec<Option<StoredWorkspaceBinding>>>>) -> Ho
 fn asked_for_none(asked: &Mutex<Vec<Option<StoredWorkspaceBinding>>>) -> bool {
     let asked = locked(asked);
     !asked.is_empty() && asked.iter().all(Option::is_none)
+}
+
+/// A tab's session opens on the resolver the tab hands over, where the host's own refuses it.
+#[test_case(true; "the_tabs_resolver")]
+#[test_case(false; "the_hosts_resolver")]
+fn a_tab_opens_on_the_resolver_it_hands_over(handed: bool) {
+    isolated(|| {
+        let resolving = Arc::new(Mutex::new(None));
+        let keeping = Arc::clone(&resolving);
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, move |models| {
+            let mut params = params(SELECTED_SPEC, models);
+            let refusing: AcpRuntimeResolver = Arc::new(|_, _| Err(HOST_REFUSES.to_owned()));
+            *locked(&keeping) = Some(mem::replace(&mut params.runtime_resolver, refusing));
+            params
+        });
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let tab = TabParams {
+            resolver: locked(&resolving).clone().filter(|_| handed),
+            ..TabParams::default()
+        };
+
+        let opened = smol::block_on(host.host.open_native(Open::New { cwd }, tab));
+        let refused = opened.as_ref().err().and_then(|error| error.data.clone());
+        drop(opened);
+        host.shutdown();
+
+        assert_eq!(refused, (!handed).then(|| json!(HOST_REFUSES)));
+    });
 }
 
 /// A session stored on `workspace`, as a tab working in it leaves one.

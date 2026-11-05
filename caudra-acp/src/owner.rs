@@ -25,7 +25,7 @@ use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentMode, AnswerBroker, GoalHandle, HistorySnapshot, SharedHistory,
+    AgentConfig, AgentMode, AnswerBroker, CancelMap, GoalHandle, HistorySnapshot, SharedHistory,
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_providers::{Model, ThinkingConfig};
@@ -294,8 +294,12 @@ impl Drop for AttachedSession {
 /// The live handles a native client reads a session through besides its events. A native
 /// client holds no other handle of the session.
 pub struct NativeReads {
+    /// Where the session publishes, for what the client announces in its stead.
+    pub events: SessionEvents,
     pub queue: SessionQueue,
     pub cancels: Arc<RunCancels>,
+    /// The session's subagents by task id, which outlive the run that started them.
+    pub subagent_cancels: Arc<CancelMap<String>>,
     pub answers: Arc<AnswerBroker>,
     pub permissions: Arc<PermissionManager>,
     pub goal: GoalHandle,
@@ -314,8 +318,10 @@ pub struct NativeReads {
 impl From<&InteractiveHandle> for NativeReads {
     fn from(handle: &InteractiveHandle) -> Self {
         Self {
+            events: handle.events.clone(),
             queue: handle.queue.clone(),
             cancels: Arc::clone(&handle.cancels),
+            subagent_cancels: Arc::clone(&handle.subagent_cancels),
             answers: Arc::clone(&handle.answers),
             permissions: Arc::clone(&handle.permissions),
             goal: handle.goal.clone(),

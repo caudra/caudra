@@ -62,7 +62,7 @@ use crate::session::SessionState;
 use crate::transport::{
     Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
 };
-use crate::{AcpParams, AcpRuntime};
+use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver};
 
 /// What a host connection may queue that its client has not read yet, on
 /// top of the stored conversations it asked to load. A client further
@@ -369,6 +369,9 @@ pub struct TabParams {
     pub autopilot: Option<AutopilotConfig>,
     pub peer_host: Option<Arc<PeerHost>>,
     pub workspace: Option<TabWorkspace>,
+    /// Resolves the directories the tab's sessions open in, in place of the host's resolver,
+    /// which may serve the host's own clients differently or not at all.
+    pub resolver: Option<AcpRuntimeResolver>,
 }
 
 /// The sandbox workspace a tab's session works in, in place of whatever the host resolves for
