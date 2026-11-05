@@ -213,12 +213,16 @@ impl Relay {
         self.outbound.notify_ext(method, params);
     }
 
-    async fn take(&mut self, envelope: Envelope) {
+    fn take(&mut self, envelope: Envelope) {
         if let Some(delta) = AsideDelta::of(&envelope.event) {
             return self.publish(&AsideChange::Update { delta });
         }
         match envelope.event {
-            AgentEvent::TurnComplete(turn) => self.source.bill(&turn).await,
+            AgentEvent::TurnComplete(turn) => {
+                if let Some(ledgering) = self.source.bill(&turn) {
+                    ledgering.detach();
+                }
+            }
             AgentEvent::PermissionRequest(request) => {
                 self.asked.insert(request.id.clone());
                 let asker = PermissionAsker {
@@ -434,13 +438,13 @@ async fn answer(
     );
     let reply = future::or(run, async {
         while let Ok(envelope) = events.recv_async().await {
-            relay.take(envelope).await;
+            relay.take(envelope);
         }
         future::pending().await
     })
     .await;
     while let Ok(envelope) = events.try_recv() {
-        relay.take(envelope).await;
+        relay.take(envelope);
     }
     relay.withdraw();
     let ended = AsideEnd::of(&reply);

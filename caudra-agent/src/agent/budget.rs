@@ -118,39 +118,50 @@ pub struct Spend {
 impl Spend {
     /// Files one request's spend under `purpose`, once.
     pub async fn report(&self, turn: &TurnCompleteEvent, purpose: LedgerPurpose) {
-        self.events.try_send(AgentEvent::ModelUsage {
-            usage: turn.usage,
-            cost: turn.cost,
-            billing: turn.billing,
-            provider: turn.provider.clone(),
-            model: turn.model.clone(),
-            purpose,
-            account: turn.account.clone(),
-        });
-        let Some(Ledger { state, cwd }) = self.ledger.clone() else {
-            return;
-        };
-        let row = TurnUsage {
-            provider: turn.provider.clone(),
-            account: turn.account.clone().unwrap_or_default(),
-            model: turn.model.clone(),
-            cwd,
-            purpose,
-            input: turn.usage.input,
-            output: turn.usage.output,
-            cache_creation: turn.usage.cache_creation,
-            cache_read: turn.usage.cache_read,
-            cost: turn.cost,
-            subscription: turn.billing.is_subscription(),
-        };
-        if let Err(error) = smol::unblock(move || UsageLedger::open(&state)?.record(&row)).await {
-            warn!(
-                %error,
-                model = %turn.model,
-                purpose = purpose.storage_name(),
-                "spend not recorded in the usage ledger"
-            );
+        self.events.try_send(spend_event(turn, purpose));
+        if let Some(ledger) = &self.ledger {
+            record_spend(ledger, turn, purpose).await;
         }
+    }
+}
+
+/// The event that bills `turn` under `purpose` to whoever reads it.
+pub fn spend_event(turn: &TurnCompleteEvent, purpose: LedgerPurpose) -> AgentEvent {
+    AgentEvent::ModelUsage {
+        usage: turn.usage,
+        cost: turn.cost,
+        billing: turn.billing,
+        provider: turn.provider.clone(),
+        model: turn.model.clone(),
+        purpose,
+        account: turn.account.clone(),
+    }
+}
+
+/// Writes `turn`'s row under `purpose` to the usage ledger, warning when it
+/// cannot.
+pub async fn record_spend(ledger: &Ledger, turn: &TurnCompleteEvent, purpose: LedgerPurpose) {
+    let state = ledger.state.clone();
+    let row = TurnUsage {
+        provider: turn.provider.clone(),
+        account: turn.account.clone().unwrap_or_default(),
+        model: turn.model.clone(),
+        cwd: ledger.cwd.clone(),
+        purpose,
+        input: turn.usage.input,
+        output: turn.usage.output,
+        cache_creation: turn.usage.cache_creation,
+        cache_read: turn.usage.cache_read,
+        cost: turn.cost,
+        subscription: turn.billing.is_subscription(),
+    };
+    if let Err(error) = smol::unblock(move || UsageLedger::open(&state)?.record(&row)).await {
+        warn!(
+            %error,
+            model = %turn.model,
+            purpose = purpose.storage_name(),
+            "spend not recorded in the usage ledger"
+        );
     }
 }
 

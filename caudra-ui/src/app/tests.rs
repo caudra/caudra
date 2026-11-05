@@ -140,7 +140,7 @@ use caudra_storage::sessions::{
 use caudra_storage::state::{self as stored_state, SCOPE_GLOBAL, StateKey};
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_outputs::{ToolOutputError, ToolOutputStore};
-use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
+use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger, UsageSlice};
 use caudra_storage::version::UpdateChannel;
 use caudra_storage::view::ViewMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -21081,6 +21081,64 @@ fn a_btw_answer_is_billed_once() {
     assert_eq!(app.state.cost, billed.cost);
 }
 
+fn btw_ledgered(dir: &StateDir) -> Option<UsageSlice> {
+    UsageLedger::open(dir)
+        .unwrap()
+        .lifetime()
+        .unwrap()
+        .by_purpose
+        .into_iter()
+        .find(|slice| slice.label == LedgerPurpose::Btw.storage_name())
+}
+
+/// A side answer's spend reaches the ledger once, from the session's
+/// writer, and a client's follow-up asked as the answer lands never waits on
+/// that write, even when it is stopped at once.
+#[test_case(false, false; "main_asked_here")]
+#[test_case(true, false; "main_asked_remotely")]
+#[test_case(false, true; "task_asked_here")]
+#[test_case(true, true; "task_asked_remotely")]
+fn a_btw_answer_is_ledgered_once_and_its_follow_up_never_waits_on_it(remote: bool, task: bool) {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    let (provider, script) = gated_provider();
+    ready_for_btw(&mut app, Arc::clone(&provider));
+    let _live = task
+        .then(|| task_btw_source_over(&mut app, TaskSource::Live, Some(provider)))
+        .flatten();
+    let task_id = task.then(|| TASK_ID.to_owned());
+    let held = writer.pause();
+    let asked = aside_asked_by(
+        &mut app,
+        task_id.clone(),
+        AsidePrompt::Question(BTW_QUESTION.into()),
+        remote.then(remote_controller),
+    );
+    assert!(
+        matches!(asked, AsideAdmission::Started { .. }),
+        "{BTW_NOT_SENT}"
+    );
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_reply();
+
+    let AsideAdmission::Started { run_id, .. } = aside_asked_by(
+        &mut app,
+        task_id,
+        AsidePrompt::Question(BTW_FOLLOW_UP.into()),
+        Some(remote_controller()),
+    ) else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert!(stop_controlled_aside(&mut app, run_id));
+    let unwritten = btw_ledgered(&dir);
+    drop(held);
+    drain_writer(app, writer);
+
+    assert_eq!(unwritten, None);
+    let ledgered = btw_ledgered(&dir).unwrap();
+    assert_eq!(ledgered.turns, 1);
+    assert_eq!(ledgered.input, u64::from(QUESTION_BTW_INPUT_TOKENS));
+}
+
 #[test]
 fn btw_modal_key_routing_and_animation() {
     let mut app = btw_ready_app();
@@ -21345,6 +21403,12 @@ fn btw_host_over(ctx: ToolContext, scope: &'static str) -> Arc<WorkflowHostConte
 
 fn btw_app_over(provider: Arc<dyn Provider>) -> App {
     let mut app = test_app();
+    ready_for_btw(&mut app, provider);
+    app
+}
+
+/// Gives `app` a conversation a side question answers over with `provider`.
+fn ready_for_btw(app: &mut App, provider: Arc<dyn Provider>) {
     app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
         crate::history_items(&[
             Message::user("pick a database".into()),
@@ -21360,7 +21424,6 @@ fn btw_app_over(provider: Arc<dyn Provider>) -> App {
         profile: None,
     })));
     app.task_host = Some(btw_host());
-    app
 }
 
 /// A session a side question can be asked in, whose provider never answers.
@@ -22282,12 +22345,22 @@ fn task_btw_source(
     source: TaskSource,
     prefixed: bool,
 ) -> Option<caudra_agent::context::LiveHistory> {
+    let provider: Arc<dyn Provider> = Arc::new(PendingProvider);
+    task_btw_source_over(app, source, prefixed.then_some(provider))
+}
+
+/// [`task_btw_source`], whose prefix, if any, sends to `provider`.
+fn task_btw_source_over(
+    app: &mut App,
+    source: TaskSource,
+    provider: Option<Arc<dyn Provider>>,
+) -> Option<caudra_agent::context::LiveHistory> {
     let store = ContextStore::new();
     let publisher = store.publisher(ContextKey::task(TASK_ID));
     app.context_store = Some(store);
-    if prefixed {
+    if let Some(provider) = provider {
         publisher.publish_prefix(RequestPrefix {
-            provider: Arc::new(PendingProvider),
+            provider,
             model: caudra_providers::Model::from_spec(TASK_BTW_MODEL).unwrap(),
             system: TASK_BTW_SYSTEM.into(),
             tools: serde_json::json!([]),

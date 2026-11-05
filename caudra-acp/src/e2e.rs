@@ -1111,6 +1111,7 @@ mod tests {
     use caudra_agent::StoredSession;
     use caudra_agent::agent::mention_preamble::test_support::pdf_bytes;
     use caudra_agent::restart::NUDGE_OPEN;
+    use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::ToolRegistry;
     use caudra_config::ResumeInterrupted;
     use caudra_providers::model::Model;
@@ -1121,6 +1122,7 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SESSIONS_DB_LOCK_FILE, StoredOpenRun};
+    use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger, UsageSlice};
     use serde_json::{Value, json};
     use smol::{Timer, future};
     use tempfile::TempDir;
@@ -2516,6 +2518,49 @@ mod tests {
                 .map(|frame| &frame["params"]["text"])
                 .collect();
             assert_eq!(texts, [BTW_ANSWER]);
+        });
+    }
+
+    /// What the usage ledger holds under side questions.
+    fn btw_spend(storage: &StateDir) -> Option<UsageSlice> {
+        UsageLedger::open(storage)
+            .unwrap()
+            .lifetime()
+            .unwrap()
+            .by_purpose
+            .into_iter()
+            .find(|slice| slice.label == LedgerPurpose::Btw.storage_name())
+    }
+
+    /// A side question's spend reaches the ledger once, through the
+    /// session's writer, and a follow-up asked as the answer ends never
+    /// waits on that write, even when the session stops right after.
+    #[test]
+    fn a_side_question_is_ledgered_once_and_its_follow_up_never_waits_on_it() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            let storage = StateDir::resolve().unwrap();
+            let writer = SessionWriter::shared(&storage);
+            let held = writer.pause();
+            script.reply(Reply::Text(BTW_ANSWER));
+            let (_, early) = ask_btw(&mut client, &sid, BTW_QUESTION);
+            btw_ended(&client, early);
+            script.reply(Reply::Text(OTHER_REPLY));
+            let (followed, early) = ask_btw(&mut client, &sid, BTW_FOLLOW_UP);
+            btw_ended(&client, early);
+            let unwritten = btw_spend(&storage);
+            drop(held);
+            drop(writer);
+            host.shutdown();
+
+            assert!(followed["result"]["asideId"].is_string(), "{followed}");
+            assert_eq!(unwritten, None);
+            let spend = btw_spend(&storage).unwrap();
+            assert_eq!(spend.turns, 2);
+            assert_eq!(spend.input, 2 * u64::from(INPUT_TOKENS));
         });
     }
 

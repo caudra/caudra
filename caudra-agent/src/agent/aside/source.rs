@@ -8,9 +8,10 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::WeakSender;
+use smol::Task;
 
 use super::{AsideQuestion, ConversationMark, run_aside};
-use crate::agent::budget::Spend;
+use crate::agent::budget::{record_spend, spend_event};
 use crate::agent::task_runner::WorkflowHostContext;
 use crate::context::{MainPrefix, RequestPrefix};
 use crate::memory::compactor::Ledger;
@@ -108,17 +109,167 @@ impl AsideSource {
         .await
     }
 
-    /// Files one of the side question's requests with the session: the
-    /// session's events bill it, and the usage ledger keeps it.
-    pub async fn bill(&self, turn: &TurnCompleteEvent) {
-        let Some(sender) = self.events.upgrade() else {
-            return;
-        };
-        Spend {
-            events: EventSender::new(sender, HOST_EVENT_RUN_ID),
-            ledger: Some(self.ledger.clone()),
+    /// Files one of the side question's requests with the session, without
+    /// waiting on storage: the session's events bill it, and its writer keeps
+    /// it in the usage ledger. A session that can no longer take the event
+    /// never ledgers it, so the returned task writes the row instead.
+    pub fn bill(&self, turn: &TurnCompleteEvent) -> Option<Task<()>> {
+        let spend = spend_event(turn, LedgerPurpose::Btw);
+        let delivered = self.events.upgrade().is_some_and(|sender| {
+            EventSender::new(sender, HOST_EVENT_RUN_ID)
+                .send(spend)
+                .is_ok()
+        });
+        if delivered {
+            return None;
         }
-        .report(turn, LedgerPurpose::Btw)
-        .await;
+        let ledger = self.ledger.clone();
+        let turn = turn.clone();
+        Some(smol::spawn(async move {
+            record_spend(&ledger, &turn, LedgerPurpose::Btw).await;
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arc_swap::ArcSwap;
+    use caudra_providers::{Billing, TokenUsage};
+    use caudra_storage::StateDir;
+    use caudra_storage::usage_ledger::UsageLedger;
+    use flume::{Receiver, Sender};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::AgentMode;
+    use crate::agent::HistorySnapshot;
+    use crate::cancel::CancelMap;
+    use crate::tools::test_support::stub_ctx;
+    use crate::types::AgentEvent;
+
+    const BTW_MODEL: &str = "btw-model";
+    const BTW_PROVIDER: &str = "btw-provider";
+    const BTW_INPUT: u32 = 120;
+    const BTW_COST: f64 = 0.25;
+    const PROJECT: &str = "/work/project";
+    const SPEND_UNHEARD: &str = "the session must hear the spend once";
+
+    /// What became of the session's event stream by the time a request is
+    /// billed.
+    enum Session {
+        Listening,
+        /// The session dropped every sender: it has stopped.
+        Stopped,
+        /// The session's forwarder dropped its receiver.
+        Deaf,
+    }
+
+    fn btw_turn() -> TurnCompleteEvent {
+        TurnCompleteEvent {
+            message: Message::default(),
+            usage: TokenUsage {
+                input: BTW_INPUT,
+                ..TokenUsage::default()
+            },
+            model: BTW_MODEL.into(),
+            provider: BTW_PROVIDER.into(),
+            purpose: LedgerPurpose::Btw,
+            interrupted: false,
+            cost: Some(BTW_COST),
+            billing: Billing::Api,
+            account: None,
+            context_size: None,
+            context_window: 0,
+        }
+    }
+
+    fn source_over(events: WeakSender<Envelope>, state: &StateDir) -> AsideSource {
+        let ctx = stub_ctx(&AgentMode::Build);
+        let provider = Arc::clone(&ctx.provider);
+        let model = Arc::clone(&ctx.model);
+        let host = WorkflowHostContext::from_tool_context(
+            &ctx,
+            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+            Arc::new(|| AgentMode::Build),
+            Arc::new(CancelMap::new()),
+        );
+        AsideSource::new(
+            Arc::new(host),
+            Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            MainPrefix::default(),
+            events,
+            Ledger {
+                state: state.clone(),
+                cwd: PROJECT.into(),
+            },
+        )
+    }
+
+    fn session_in(
+        session: &Session,
+    ) -> (
+        WeakSender<Envelope>,
+        Option<Sender<Envelope>>,
+        Option<Receiver<Envelope>>,
+    ) {
+        let (sender, receiver) = flume::unbounded();
+        let events = sender.downgrade();
+        match session {
+            Session::Listening => (events, Some(sender), Some(receiver)),
+            Session::Stopped => (events, None, Some(receiver)),
+            Session::Deaf => (events, Some(sender), None),
+        }
+    }
+
+    /// A request is billed exactly once: through the session's events while
+    /// it takes them, whose writer ledgers it, or straight to the ledger
+    /// once it cannot, never both and never neither.
+    #[test_case(Session::Listening, false; "through_the_session")]
+    #[test_case(Session::Stopped, true; "the_session_stopped")]
+    #[test_case(Session::Deaf, true; "the_session_stopped_listening")]
+    fn a_side_request_is_billed_exactly_once(session: Session, ledgered_here: bool) {
+        let state = TempDir::new().unwrap();
+        let state = StateDir::from_path(state.path().to_owned());
+        let (events, _session_sender, received) = session_in(&session);
+        let source = source_over(events, &state);
+
+        let ledgering = source.bill(&btw_turn());
+        assert_eq!(ledgering.is_some(), ledgered_here);
+        if let Some(ledgering) = ledgering {
+            smol::block_on(ledgering);
+        }
+
+        let billed: Vec<AgentEvent> = received
+            .map(|received| received.try_iter().map(|envelope| envelope.event).collect())
+            .unwrap_or_default();
+        let ledger = UsageLedger::open(&state).unwrap().lifetime().unwrap();
+        let ledgered = ledger
+            .by_purpose
+            .iter()
+            .find(|slice| slice.label == LedgerPurpose::Btw.storage_name());
+        if ledgered_here {
+            assert!(billed.is_empty());
+            let ledgered = ledgered.unwrap();
+            assert_eq!(ledgered.turns, 1);
+            assert_eq!(ledgered.input, u64::from(BTW_INPUT));
+            assert_eq!(ledger.cost, BTW_COST);
+        } else {
+            assert!(ledgered.is_none());
+            let [
+                AgentEvent::ModelUsage {
+                    purpose,
+                    usage,
+                    cost,
+                    ..
+                },
+            ] = &billed[..]
+            else {
+                panic!("{SPEND_UNHEARD}")
+            };
+            assert_eq!(*purpose, LedgerPurpose::Btw);
+            assert_eq!(usage.input, BTW_INPUT);
+            assert_eq!(*cost, Some(BTW_COST));
+        }
     }
 }
