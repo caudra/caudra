@@ -298,9 +298,16 @@ impl Owner {
         text: String,
         interrupt: bool,
     ) -> OwnerFuture<TaskGuideReceipt> {
+        let message = QueuedMessage {
+            text,
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        };
         match self {
             Self::Spawned { handle, .. } => {
-                let guiding = handle.guide_task(task_id, text, interrupt);
+                let guiding = handle.guide_task(task_id, message, interrupt);
                 Box::pin(async move {
                     guiding
                         .await
@@ -311,13 +318,7 @@ impl Owner {
             Self::Adopted { .. } => {
                 let guiding = self.command(move |reply| SessionCommand::GuideTask {
                     task_id,
-                    message: QueuedMessage {
-                        text,
-                        images: Vec::new(),
-                        mentions: Vec::new(),
-                        commits: Vec::new(),
-                        paste_ranges: Vec::new(),
-                    },
+                    message,
                     interrupt,
                     reply,
                 });

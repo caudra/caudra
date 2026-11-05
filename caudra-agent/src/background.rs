@@ -41,9 +41,9 @@ use smol::Timer;
 use tracing::{info, warn};
 
 use crate::{
-    AgentEvent, CancelToken, CancelTrigger, Envelope, EventSender, QueueItemId, Replacement,
-    SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentTaskSpec, TaskCard,
-    TaskProvenance, Tracked,
+    AgentEvent, AgentInput, CancelToken, CancelTrigger, CommitRef, Envelope, EventSender,
+    ImageSource, Mention, QueueItemId, Replacement, SharedHistory, SteeringQueue,
+    SubagentHistorySnapshot, SubagentTaskSpec, TaskCard, TaskProvenance, Tracked,
     agent::{
         steering::SharedSteering,
         subagent::{TaskIdentity, TurnSettings},
@@ -441,6 +441,14 @@ struct Terminal {
 struct TerminalOutput {
     text: String,
     label: String,
+}
+
+/// What guidance a host sends a task carries beside its text.
+#[derive(Default)]
+pub struct GuidanceAttachments {
+    pub images: Vec<ImageSource>,
+    pub mentions: Vec<Mention>,
+    pub commits: Vec<CommitRef>,
 }
 
 /// A running agent task's steering queue, and what this session's agent put
@@ -2302,6 +2310,7 @@ impl BackgroundTasks {
         &self,
         task_id: &str,
         message: &str,
+        attachments: GuidanceAttachments,
         interrupt: bool,
     ) -> Result<(TaskStatus, Replacement), String> {
         let generation = self.generation();
@@ -2330,7 +2339,12 @@ impl BackgroundTasks {
             .guidance
             .get_mut(&record.invocation_id)
             .ok_or(GUIDANCE_UNAVAILABLE)?;
-        let input = guidance.settings.input(guidance_text(message));
+        let input = AgentInput {
+            images: attachments.images,
+            mentions: attachments.mentions,
+            commits: attachments.commits,
+            ..guidance.settings.input(guidance_text(message))
+        };
         let queued = match interrupt {
             true => guidance.queue.replace(input),
             false => Replacement {
@@ -3816,9 +3830,9 @@ mod tests {
     use async_lock::Semaphore;
     use caudra_config::FeatureFlags;
     use caudra_providers::{
-        AgentError, CacheKey, ContentBlock, HistoryItem, Message, ModelInfo, ProviderEvent,
-        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, TaskEventOrigin,
-        TokenUsage, model::Model, provider::Provider,
+        AgentError, CacheKey, ContentBlock, HistoryItem, ImageMediaType, ImageSource, Message,
+        ModelInfo, ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason,
+        StreamResponse, TaskEventOrigin, TokenUsage, model::Model, provider::Provider,
     };
     use caudra_storage::{
         StateDir,
@@ -3845,13 +3859,13 @@ mod tests {
         deliverable, forget_checkpoint, ran_on,
     };
     use super::{
-        GUIDANCE_CANCELLING, GUIDANCE_SETTLED, GUIDANCE_UNAVAILABLE, RECOVERED_FIELD,
-        UNDELIVERED_GUIDANCE_FIELD, guidance_text, unread_guidance_text,
+        GUIDANCE_CANCELLING, GUIDANCE_SETTLED, GUIDANCE_UNAVAILABLE, GuidanceAttachments,
+        RECOVERED_FIELD, UNDELIVERED_GUIDANCE_FIELD, guidance_text, unread_guidance_text,
     };
     use crate::{
-        AgentEvent, AgentMode, BackgroundReminderContext, CancelToken, Envelope, EventSender,
-        History, StoredSession, SubagentHistoryError, SubagentHistoryStore, SubagentTaskMode,
-        SubagentTaskSpec, TaskProvenance, ToolOutput,
+        AgentEvent, AgentMode, BackgroundReminderContext, CancelToken, CommitRef, Envelope,
+        EventSender, History, StoredSession, SubagentHistoryError, SubagentHistoryStore,
+        SubagentTaskMode, SubagentTaskSpec, TaskProvenance, ToolOutput,
         agent::{
             compact_with_session,
             subagent::{BUILD_FROM_READ_ONLY, TaskIdentity},
@@ -7787,7 +7801,12 @@ mod tests {
             fixture.launch().await;
             let (_, queued) = fixture
                 .tasks
-                .guide(&fixture.task_id(), GUIDANCE, interrupt)
+                .guide(
+                    &fixture.task_id(),
+                    GUIDANCE,
+                    GuidanceAttachments::default(),
+                    interrupt,
+                )
                 .await
                 .unwrap();
             assert_eq!(queued.superseded, None);
@@ -7823,7 +7842,7 @@ mod tests {
             let task_id = fixture.task_id();
             fixture
                 .tasks
-                .guide(&task_id, GUIDANCE, false)
+                .guide(&task_id, GUIDANCE, GuidanceAttachments::default(), false)
                 .await
                 .unwrap();
             fixture.tasks.cancel(&task_id).await.unwrap();
@@ -7845,10 +7864,61 @@ mod tests {
                     .contains(&unread_guidance_text(&[GUIDANCE.into()]))
             );
             assert_eq!(
-                fixture.tasks.guide(&task_id, GUIDANCE, false).await,
+                fixture
+                    .tasks
+                    .guide(&task_id, GUIDANCE, GuidanceAttachments::default(), false)
+                    .await,
                 Err(GUIDANCE_SETTLED.into())
             );
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// What a host attaches to guidance waits on the task's queue beside its text.
+    #[test]
+    fn guidance_reaches_the_task_with_its_attachments() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            fixture.tasks.lock().permits = Some(Arc::new(Semaphore::new(0)));
+            fixture
+                .tasks
+                .execute(&fixture.ctx, request(TASK), true)
+                .await
+                .unwrap();
+            let task_id = fixture.task_id();
+            let image = ImageSource::new(ImageMediaType::Png, Arc::from(GUIDANCE));
+            let commit = CommitRef {
+                raw: GUIDANCE.into(),
+                id: GUIDANCE.into(),
+            };
+            let (_, queued) = fixture
+                .tasks
+                .guide(
+                    &task_id,
+                    GUIDANCE,
+                    GuidanceAttachments {
+                        images: vec![image.clone()],
+                        mentions: Vec::new(),
+                        commits: vec![commit.clone()],
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            let input = fixture
+                .tasks
+                .lock()
+                .guidance
+                .values()
+                .find_map(|guidance| guidance.queue.remove(queued.id))
+                .unwrap();
+            fixture.tasks.cancel(&task_id).await.unwrap();
+            fixture.settled().await;
+            fixture.tasks.shutdown().await.unwrap();
+
+            assert_eq!(input.message, guidance_text(GUIDANCE));
+            assert_eq!(input.images, [image]);
+            assert_eq!(input.commits, [commit]);
         });
     }
 
@@ -7866,7 +7936,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .guide(TASK, GUIDANCE, false)
+                    .guide(TASK, GUIDANCE, GuidanceAttachments::default(), false)
                     .await
                     .unwrap_err(),
                 expected

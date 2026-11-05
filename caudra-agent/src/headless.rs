@@ -91,7 +91,7 @@ use crate::automation::manager::{LaunchArming, RuntimeDeps as AutomationDeps};
 use crate::automation::outbox::claim_message;
 use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopilot_caveats};
 use crate::background::{
-    BackgroundTasks, BackgroundTransition, MAX_REQUEST_BYTES, SessionWork, guidance_queued,
+    BackgroundTasks, BackgroundTransition, GuidanceAttachments, SessionWork, guidance_queued,
 };
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
@@ -126,7 +126,7 @@ use crate::session::control::{
 };
 use crate::session::control::{
     GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
-    QueueReceipt, QueueRefusal, QueueRemoval, QueueRequest, QueuedMessage,
+    QueueReceipt, QueueRefusal, QueueRemoval, QueueRequest, QueuedMessage, TASK_UNAVAILABLE,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::persist::{
@@ -3698,7 +3698,7 @@ impl RunControl for InteractiveHandle {
 impl TaskControl for InteractiveHandle {
     fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
         let Some(tasks) = &self.background else {
-            return Box::pin(async { Err(ControlError::Unsupported(UnsupportedControl::Tasks)) });
+            return Box::pin(async { Err(ControlError::Failed(TASK_UNAVAILABLE.into())) });
         };
         tasks.task_control(target, operation)
     }
@@ -3872,7 +3872,7 @@ impl InteractiveHandle {
                 interrupt,
                 reply,
             } => {
-                let future = self.guide_task(task_id, message.text, interrupt);
+                let future = self.guide_task(task_id, message, interrupt);
                 smol::spawn(async move {
                     reply.send(
                         future
@@ -3994,9 +3994,15 @@ impl InteractiveHandle {
                 .detach();
             }
             SessionCommand::Vacate { leave, reply, .. } => self.vacate(leave, reply),
-            command @ (SessionCommand::Fork { .. }
-            | SessionCommand::Aside(_)
-            | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
+            SessionCommand::Mcp { command, reply } => {
+                if let Some(mcp) = self.mcp.current() {
+                    mcp.send(command);
+                }
+                reply.send(Ok(()));
+            }
+            command @ (SessionCommand::Fork { .. } | SessionCommand::Aside(_)) => {
+                command.reject(ControlError::Unsupported(capability))
+            }
         }
     }
 
@@ -4044,12 +4050,9 @@ impl InteractiveHandle {
 
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
         let supported = match capability {
-            UnsupportedControl::TaskAttachments
-            | UnsupportedControl::AsideThreads
-            | UnsupportedControl::Fork
-            | UnsupportedControl::Mcp => false,
+            UnsupportedControl::AsideThreads
+            | UnsupportedControl::Fork => false,
             UnsupportedControl::Autopilot => self.autopilot.is_some(),
-            UnsupportedControl::Tasks => self.background.is_some(),
             UnsupportedControl::LocalWorkspace => self.remote_workspace.is_none(),
             UnsupportedControl::RemoteWorkspace => self.remote_workspace.is_some(),
             UnsupportedControl::Workflow => self.workflow().is_some(),
@@ -4076,6 +4079,9 @@ impl InteractiveHandle {
             | UnsupportedControl::GoalState
             | UnsupportedControl::GoalAdmission
             | UnsupportedControl::SelectSettings
+            | UnsupportedControl::Tasks
+            | UnsupportedControl::TaskAttachments
+            | UnsupportedControl::Mcp
             | UnsupportedControl::Vacate => true,
         };
         if supported {
@@ -4649,30 +4655,37 @@ impl InteractiveHandle {
     pub fn guide_task(
         &self,
         task_id: String,
-        message: String,
+        message: QueuedMessage,
         interrupt: bool,
     ) -> impl Future<Output = Result<TaskCard, GuideError>> + Send + 'static + use<> {
         let background = self.background.clone();
         let events = self.host_events.clone();
         async move {
-            if message.trim().is_empty() {
-                return Err(GuideError::Empty);
-            }
-            if message.len() > MAX_REQUEST_BYTES {
-                return Err(GuideError::TooLarge);
-            }
+            message.check_guidance()?;
+            let QueuedMessage {
+                text,
+                images,
+                mentions,
+                commits,
+                ..
+            } = message;
             let tasks = background.ok_or_else(|| GuideError::UnknownTask(task_id.clone()))?;
             tasks
                 .status_async(&task_id)
                 .await
                 .map_err(|_| GuideError::UnknownTask(task_id.clone()))?;
+            let attachments = GuidanceAttachments {
+                images,
+                mentions,
+                commits,
+            };
             let (card, queued) = tasks
-                .guide(&task_id, &message, interrupt)
+                .guide(&task_id, &text, attachments, interrupt)
                 .await
                 .map_err(GuideError::Refused)?;
             announce_host(
                 &events,
-                guidance_queued(card.task_id.clone(), queued, &message, interrupt),
+                guidance_queued(card.task_id.clone(), queued, &text, interrupt),
             );
             Ok(card)
         }
@@ -7767,7 +7780,9 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
+    use std::sync::Barrier as ThreadBarrier;
     use std::sync::atomic::AtomicUsize;
+    use std::thread;
 
     use async_lock::MutexGuard as AsyncMutexGuard;
     use caudra_automation::event::{
@@ -7858,8 +7873,8 @@ mod tests {
     use crate::worktree::CLOSING_WITHIN;
     use crate::worktree::git::fixture::{Repository, git};
     use crate::{
-        GoalResult, GoalVerdict, McpCommand, QueueDelivery, SettingsChange, TurnCompleteEvent,
-        open_stored_session,
+        GoalResult, GoalVerdict, McpCommand, McpServerStatus, QueueDelivery, SettingsChange,
+        TurnCompleteEvent, open_stored_session,
     };
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_providers::ImageMediaType;
@@ -7911,6 +7926,9 @@ mod tests {
     const CONTROL_GOAL_LIMIT: u32 = 3;
     const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
     const NO_CONTROL_REPLY: &str = "session control did not reply";
+    const MCP_SERVER: &str = "control-server";
+    /// What the server loop publishes for two toggles and its own stop.
+    const COMMANDS_AND_SHUTDOWN: u64 = 3;
 
     fn control_handle() -> (TempDir, InteractiveHandle, Receiver<()>) {
         let temp = TempDir::new().unwrap();
@@ -7948,15 +7966,21 @@ mod tests {
             autopilot
         );
         for capability in [
-            UnsupportedControl::Tasks,
             UnsupportedControl::Workflow,
             UnsupportedControl::Automation,
             UnsupportedControl::RemoteWorkspace,
         ] {
             assert!(!capabilities.supports(&capability));
         }
-        assert!(capabilities.supports(&UnsupportedControl::CancelAll));
-        assert!(capabilities.supports(&UnsupportedControl::Title));
+        for capability in [
+            UnsupportedControl::CancelAll,
+            UnsupportedControl::Title,
+            UnsupportedControl::Tasks,
+            UnsupportedControl::TaskAttachments,
+            UnsupportedControl::Mcp,
+        ] {
+            assert!(capabilities.supports(&capability));
+        }
         let (reply, response) = ControlReply::channel();
         handle
             .request(
@@ -8180,7 +8204,7 @@ mod tests {
 
     #[test_case(TaskOperation::Kill; "kill")]
     #[test_case(TaskOperation::Promote; "promote")]
-    fn task_control_without_background_runtime_is_typed_unsupported(operation: TaskOperation) {
+    fn task_control_without_background_runtime_fails_as_the_tui_does(operation: TaskOperation) {
         let (_temp, handle, cancel) = control_handle();
         let target = TaskTarget {
             task_id: CONTROL_TASK_ID.into(),
@@ -8189,13 +8213,13 @@ mod tests {
         };
         assert!(matches!(
             smol::block_on(handle.task_control(target, operation)),
-            Err(ControlError::Unsupported(UnsupportedControl::Tasks))
+            Err(ControlError::Failed(message)) if message == TASK_UNAVAILABLE
         ));
         assert!(cancel.is_empty());
     }
 
     #[test_case(false; "empty_guidance_delegates_validation")]
-    #[test_case(true; "attachments_are_typed_unsupported")]
+    #[test_case(true; "an_image_alone_is_guidance")]
     fn task_guidance_control_reports_the_headless_capability(attachments: bool) {
         let (_temp, handle, cancel) = control_handle();
         let (reply, response) = ControlReply::channel();
@@ -8227,9 +8251,7 @@ mod tests {
         if attachments {
             assert!(matches!(
                 result,
-                Err(ControlError::Unsupported(
-                    UnsupportedControl::TaskAttachments
-                ))
+                Err(ControlError::Guide(GuideError::UnknownTask(task_id))) if task_id == CONTROL_TASK_ID
             ));
         } else {
             assert!(matches!(
@@ -8422,37 +8444,87 @@ mod tests {
         assert!(token.is_cancelled());
     }
 
-    /// What a command's reply refused it with.
-    type Refusal = Box<dyn FnOnce() -> Option<ControlError>>;
-
-    /// `request`'s command, and what its reply refused it with.
-    fn refusal<T: 'static>(
-        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
-    ) -> (SessionCommand, Refusal) {
+    /// Sends `command` as a controller does, and waits for the reply.
+    fn mcp_command(control: &dyn SessionControl, command: McpCommand) -> Result<(), ControlError> {
         let (reply, response) = ControlReply::channel();
-        (
-            request(reply),
-            Box::new(move || response.try_recv().ok()?.err()),
-        )
+        control
+            .request(SessionCommand::Mcp { command, reply }.into())
+            .unwrap();
+        await_control(response)
     }
 
-    #[test_case(|| refusal(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }), UnsupportedControl::Mcp; "mcp")]
-    fn session_control_reports_unsupported_in_its_reply(
-        request: fn() -> (SessionCommand, Refusal),
-        unsupported: UnsupportedControl,
-    ) {
-        let (_temp, handle, cancel) = control_handle();
-        let (command, refused) = request();
-        let control: &dyn SessionControl = &handle;
+    fn enable(server: &str) -> McpCommand {
+        McpCommand::Toggle {
+            server: server.into(),
+            enabled: true,
+        }
+    }
 
-        assert!(!control.capabilities().supports(&unsupported));
-        control.request(command.into()).unwrap();
+    /// Where `server` stands once every command sent before stopping `mcp` ran.
+    async fn status_after_shutdown(mcp: &McpHandle, server: &str) -> Option<McpServerStatus> {
+        mcp.shutdown().await;
+        mcp.reader()
+            .load()
+            .infos
+            .iter()
+            .find(|info| info.name == server)
+            .map(|info| info.status.clone())
+    }
+
+    /// A controller's MCP command reaches the servers the session runs, as
+    /// the TUI's does. One for a session without servers changes nothing.
+    #[test]
+    fn session_control_hands_mcp_commands_to_the_session_servers() {
+        let (_temp, handle, cancel) = control_handle();
+        let control: &dyn SessionControl = &handle;
+        assert!(control.capabilities().supports(&UnsupportedControl::Mcp));
+        assert!(mcp_command(control, enable(MCP_SERVER)).is_ok());
+        let mcp = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+        handle.mcp.replace(Some(mcp.clone()));
+
+        assert!(mcp_command(control, enable(MCP_SERVER)).is_ok());
 
         assert!(matches!(
-            refused(),
-            Some(ControlError::Unsupported(actual)) if actual == unsupported
+            smol::block_on(status_after_shutdown(&mcp, MCP_SERVER)),
+            Some(McpServerStatus::Failed(_))
         ));
         assert!(cancel.is_empty());
+    }
+
+    /// Two controllers turning one server on and off at once are each
+    /// answered, and the server takes both, in whichever order they came.
+    #[test]
+    fn two_controllers_toggling_one_mcp_server_both_reach_it() {
+        let (_temp, handle, _cancel) = control_handle();
+        let mcp = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+        handle.mcp.replace(Some(mcp.clone()));
+        let before = mcp.reader().load().generation;
+        let start = ThreadBarrier::new(2);
+
+        let replies = thread::scope(|scope| {
+            [true, false]
+                .map(|enabled| {
+                    let (handle, start) = (&handle, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        mcp_command(
+                            handle,
+                            McpCommand::Toggle {
+                                server: MCP_SERVER.into(),
+                                enabled,
+                            },
+                        )
+                    })
+                })
+                .map(|controller| controller.join().unwrap())
+        });
+
+        assert!(replies.iter().all(Result::is_ok));
+        smol::block_on(mcp.shutdown());
+        assert_eq!(
+            mcp.reader().load().generation,
+            before + COMMANDS_AND_SHUTDOWN
+        );
     }
 
     #[test_case(UnsupportedControl::Revert; "revert")]
@@ -11909,6 +11981,51 @@ return { report: first.output };
 
             assert_eq!(started.try_iter().collect::<Vec<_>>(), vec![other.clone()]);
             assert_eq!(servers, [server_name(&other)]);
+        });
+    }
+
+    /// After a cd, a controller's MCP command reaches the servers of the
+    /// directory the session moved to.
+    #[test]
+    fn a_controllers_mcp_command_follows_the_session_to_its_new_root() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                mcp_start: Some(Arc::new(|cwd: PathBuf| {
+                    Box::pin(async move { start_with_config(server_config(&cwd)) })
+                })),
+                ..WorkflowSession::new(false)
+            };
+            let other = session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(false).await;
+            transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other.clone(),
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await
+            .unwrap();
+            let server = server_name(&other);
+
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::Mcp {
+                        command: enable(&server),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            let replied = response.recv_async().await.unwrap();
+            let mcp = handle.mcp.current().expect(NO_MCP);
+            let status = status_after_shutdown(&mcp, &server).await;
+            shutdown_interactive(handle).await;
+
+            assert!(replied.is_ok());
+            assert!(matches!(status, Some(McpServerStatus::Failed(_))));
         });
     }
 

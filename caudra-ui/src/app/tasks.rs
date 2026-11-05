@@ -6,13 +6,11 @@
 //! Both `caudra.task.list()` and the `TaskStatusChanged` autocmd serialize the
 //! types below, so the two can never spell a status differently.
 
-use caudra_agent::background::{
-    BackgroundTasks, MAX_REQUEST_BYTES, SessionWork, ShellSnapshot, TaskSnapshot,
-};
+use caudra_agent::background::{BackgroundTasks, SessionWork, ShellSnapshot, TaskSnapshot};
 use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{
-    ControlError, QueuedMessage, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
-    TaskOperation, TaskTarget,
+    ControlError, QueuedMessage, TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt,
+    TaskGuideState, TaskOperation, TaskTarget,
 };
 #[cfg(test)]
 pub(crate) use caudra_agent::session::scheduler::WAKES_SUPPRESSED_RUN_CANCELLED;
@@ -53,7 +51,6 @@ const TASK_NOUN: &str = "task";
 const TASKS_NOUN: &str = "tasks";
 const TASK_USAGE: &str = "Usage: /tasks [list | status <id> | cancel <id>]";
 const AUTO_TASK_USAGE: &str = "Usage: /tasks [list | status <id> | background <id> | cancel <id>]";
-const TASK_UNAVAILABLE: &str = "Background tasks are unavailable in this session";
 const PROMOTION_UNAVAILABLE: &str = "Only agent tasks can be promoted";
 pub(super) const CONTINUATION_PENDING: &str =
     "A task continuation is being admitted; your draft is kept";
@@ -286,12 +283,7 @@ impl App {
         message: QueuedMessage,
         interrupt: bool,
     ) -> Result<TaskGuideReceipt, GuideError> {
-        if message.text.trim().is_empty() && message.images.is_empty() {
-            return Err(GuideError::Empty);
-        }
-        if message.text.len() > MAX_REQUEST_BYTES {
-            return Err(GuideError::TooLarge);
-        }
+        message.check_guidance()?;
         let state = match self
             .task_history_cards()
             .into_iter()

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::{
     TaskCard, ToolOutput,
-    background::{MAX_REQUEST_BYTES, guidance_queued},
+    background::{GuidanceAttachments, MAX_REQUEST_BYTES, guidance_queued},
     tools::{
         DescriptionContext, ToolContext,
         registry::{
@@ -200,7 +200,9 @@ impl ToolInvocation for ControlCall {
                     let id = self.task_id.as_deref().unwrap_or_default();
                     let message = self.message.as_deref().unwrap_or_default();
                     tasks.status_async(id).await.map_err(invisible)?;
-                    let (card, queued) = tasks.guide(id, message, self.interrupt).await?;
+                    let (card, queued) = tasks
+                        .guide(id, message, GuidanceAttachments::default(), self.interrupt)
+                        .await?;
                     ctx.event_tx.try_send(guidance_queued(
                         card.task_id.clone(),
                         queued,

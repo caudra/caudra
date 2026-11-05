@@ -22,7 +22,7 @@ use strum::{EnumIter, IntoEnumIterator};
 
 use crate::agent::aside::AsideReply;
 use crate::automation::handle::AutomationHandle;
-use crate::background::BackgroundTasks;
+use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
@@ -38,6 +38,8 @@ use crate::{
 
 /// Why a session whose worktree a removal holds takes no new prompt.
 pub const BEING_REMOVED: &str = "The worktree this session works in is being removed";
+/// Why a task control fails in a session that runs no background tasks.
+pub const TASK_UNAVAILABLE: &str = "Background tasks are unavailable in this session";
 
 pub enum AgentCommand {
     Cancel { run_id: u64 },
@@ -1041,6 +1043,20 @@ pub struct QueuedMessage {
     pub mentions: Vec<Mention>,
     pub commits: Vec<CommitRef>,
     pub paste_ranges: Vec<Range<usize>>,
+}
+
+impl QueuedMessage {
+    /// Refuses guidance that says nothing, or more than a request carries.
+    /// An image says something without text.
+    pub fn check_guidance(&self) -> Result<(), GuideError> {
+        if self.text.trim().is_empty() && self.images.is_empty() {
+            return Err(GuideError::Empty);
+        }
+        if self.text.len() > MAX_REQUEST_BYTES {
+            return Err(GuideError::TooLarge);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
