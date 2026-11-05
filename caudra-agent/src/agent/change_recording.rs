@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use arc_swap::ArcSwapOption;
 use caudra_config::SnapshotsConfig;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{RecordCoverage, UnrecordedCall};
@@ -22,6 +23,10 @@ use crate::{AgentEvent, EventSender, StoredSession};
 
 pub const RECORD_BLOCKED: &str = "could not record the workspace before changing it";
 pub const NO_CHANGE_RECORDS: &str = "the workspace keeps no change records";
+
+/// The recorder every agent of a session reads when its run starts, swapped
+/// whenever the session or its workspace changes.
+pub type RecorderSlot = Arc<ArcSwapOption<ChangeRecorder>>;
 
 /// Stored with each record and handed back as given, so a revert can tell
 /// which call made it and whether it came after a message.

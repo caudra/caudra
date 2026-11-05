@@ -55,7 +55,7 @@ use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
 use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
-    Restored, load_history_from, never_stored, replay, restored_cost, restored_mode, restored_plan,
+    Restored, load_history_from, replay, restored, restored_cost, restored_mode, restored_plan,
     restored_usage, stored_bytes, stored_model,
 };
 use crate::server::{Incoming, SharedMcp, TabMcp, TabParams, TabWorkspace};
@@ -331,10 +331,11 @@ pub(crate) enum StartRequest {
         before: Option<CaudraId>,
     },
     LiveFork(Box<LiveFork>),
-    /// A tab's own session, under the lease the tab holds.
+    /// A tab's own session as the tab holds it, under the lease the tab holds.
     Attach {
         cwd: PathBuf,
         lease: Arc<SessionLease>,
+        session: Box<StoredSession>,
     },
 }
 
@@ -538,7 +539,7 @@ async fn start(
         resolved,
     };
     match request {
-        StartRequest::New(request) => starter.new_session(&session, request, None).await,
+        StartRequest::New(request) => starter.new_session(&session, request).await,
         StartRequest::Load {
             cwd,
             mcp_servers,
@@ -567,7 +568,11 @@ async fn start(
             before,
         } => starter.fork(&session, &source, request, before).await,
         StartRequest::LiveFork(fork) => Box::pin(starter.live_fork(&session, *fork)).await,
-        StartRequest::Attach { cwd, lease } => Box::pin(starter.attach(&session, lease, cwd)).await,
+        StartRequest::Attach {
+            cwd,
+            lease,
+            session: prepared,
+        } => Box::pin(starter.attach(&session, prepared, lease, cwd)).await,
     }
 }
 
@@ -764,6 +769,8 @@ struct Launch {
     fast: bool,
     expected_write_version: Option<i64>,
     history: Vec<HistoryItem>,
+    /// The session as its tab holds it, which it starts from in place of storage.
+    prepared: Option<Box<StoredSession>>,
     permissions: (Vec<PermissionRuleRecord>, Option<PermissionMode>),
 }
 
@@ -777,11 +784,12 @@ struct SessionStart {
     mode: LiveMode,
     expected_write_version: Option<i64>,
     history: Vec<HistoryItem>,
+    prepared: Option<Box<StoredSession>>,
     permissions: (Vec<PermissionRuleRecord>, Option<PermissionMode>),
     profile: (String, Option<Arc<SystemPromptProfile>>),
 }
 
-/// A stored session read back and its runtime resolved, ready to launch.
+/// A stored session read back, or one a tab holds, and its runtime resolved, ready to launch.
 struct Restore {
     lease: Arc<SessionLease>,
     model: Model,
@@ -790,6 +798,7 @@ struct Restore {
     runtime: AcpRuntime,
     cwd: PathBuf,
     mcp_servers: Vec<McpServer>,
+    prepared: Option<Box<StoredSession>>,
 }
 
 enum Restoring {
@@ -831,22 +840,17 @@ fn reached(ctx: &StartContext, session: &SessionRef, step: StartStep) {
 }
 
 impl Starter<'_> {
-    /// Opens the session as new, under `held` when its opener holds its lease already.
     async fn new_session(
         &mut self,
         session: &SessionRef,
         request: NewSessionRequest,
-        held: Option<Arc<SessionLease>>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let model = requested_model(ctx, request.meta.as_ref())?;
         require_credentials(ctx, &model).await?;
         #[cfg(test)]
         reached(ctx, session, StartStep::Opening);
-        let lease = match held {
-            Some(lease) => lease,
-            None => acquire_session_lease(&ctx.storage, session.id())?,
-        };
+        let lease = acquire_session_lease(&ctx.storage, session.id())?;
         let runtime = resolve_runtime(
             ctx.runtime_resolver(),
             request.cwd.clone(),
@@ -869,6 +873,7 @@ impl Starter<'_> {
                 fast: false,
                 expected_write_version: None,
                 history: Vec::new(),
+                prepared: None,
                 permissions: (Vec::new(), None),
             })
             .await?;
@@ -901,9 +906,11 @@ impl Starter<'_> {
         #[cfg(test)]
         reached(self.ctx, session, StartStep::Opening);
         let lease = acquire_session_lease(&self.ctx.storage, session.id())?;
-        Box::pin(self.reopen_leased(session, lease, restoring, cwd, mcp_servers)).await
+        Box::pin(self.reopen_leased(session, lease, restoring, cwd, mcp_servers, None)).await
     }
 
+    /// Reopens `session` from what storage holds, or from what its tab holds when it hands
+    /// the session over `prepared`.
     async fn reopen_leased(
         &mut self,
         session: &SessionRef,
@@ -911,6 +918,7 @@ impl Starter<'_> {
         restoring: Restoring,
         cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
+        prepared: Option<Box<StoredSession>>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let restoring = match restoring {
@@ -925,9 +933,14 @@ impl Starter<'_> {
             }
             other => other,
         };
-        #[cfg(test)]
-        reached(ctx, session, StartStep::ReadingHistory);
-        let mut restored = load_history_from(&ctx.storage, session.id())?;
+        let mut restored = match &prepared {
+            Some(prepared) => restored(prepared)?,
+            None => {
+                #[cfg(test)]
+                reached(ctx, session, StartStep::ReadingHistory);
+                load_history_from(&ctx.storage, session.id())?
+            }
+        };
         let restoring = match restoring {
             Restoring::Load(replay) => {
                 let read = replay.recount(restored.history_bytes()?);
@@ -960,26 +973,24 @@ impl Starter<'_> {
             runtime,
             cwd,
             mcp_servers,
+            prepared,
         };
         Box::pin(self.restore(session, restore, restoring)).await
     }
 
-    /// Opens a tab's own session under the lease the tab holds: as a resume does once storage
-    /// holds it, else as a new session under its id.
+    /// Opens a tab's own session under the lease the tab holds, as a resume does, from what
+    /// the tab holds rather than what storage does.
     async fn attach(
         &mut self,
         session: &SessionRef,
+        prepared: Box<StoredSession>,
         lease: Arc<SessionLease>,
         cwd: PathBuf,
     ) -> Result<Started, AcpError> {
-        if never_stored(&self.ctx.storage, session.id()) {
-            let request = NewSessionRequest::new(cwd);
-            return self.new_session(session, request, Some(lease)).await;
-        }
         let resume = Restoring::Resume {
             leaves_notice: false,
         };
-        Box::pin(self.reopen_leased(session, lease, resume, cwd, Vec::new())).await
+        Box::pin(self.reopen_leased(session, lease, resume, cwd, Vec::new(), Some(prepared))).await
     }
 
     /// Forks into `session` on the request's cwd, then resumes the fork.
@@ -1068,8 +1079,8 @@ impl Starter<'_> {
             Some(runtime) => Box::pin(self.resume_fork(session, lease, runtime, request)).await,
             None => {
                 let (cwd, mcp_servers) = (request.cwd, request.mcp_servers);
-                Box::pin(self.reopen_leased(session, lease, Restoring::Fork, cwd, mcp_servers))
-                    .await
+                let fork = Restoring::Fork;
+                Box::pin(self.reopen_leased(session, lease, fork, cwd, mcp_servers, None)).await
             }
         }
     }
@@ -1101,6 +1112,7 @@ impl Starter<'_> {
             runtime,
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
+            prepared: None,
         };
         Box::pin(self.restore(session, restore, Restoring::Fork)).await
     }
@@ -1122,6 +1134,7 @@ impl Starter<'_> {
             mut runtime,
             cwd,
             mcp_servers,
+            prepared,
         } = restore;
         // What a resume leaves for the next client stays open for that client to resume.
         if matches!(
@@ -1169,6 +1182,7 @@ impl Starter<'_> {
                 fast: restored.fast,
                 expected_write_version: restored.write_version,
                 history: history.into_items(),
+                prepared,
                 permissions: (
                     mem::take(&mut restored.structured_permission_rules),
                     restored.permission_mode.clone(),
@@ -1228,6 +1242,7 @@ impl Starter<'_> {
                 mode: mode.clone(),
                 expected_write_version: launch.expected_write_version,
                 history: launch.history,
+                prepared: launch.prepared,
                 permissions: launch.permissions,
                 profile,
             },
@@ -1473,6 +1488,7 @@ fn interactive_params(
         session_lease: start.lease,
         expected_write_version: start.expected_write_version,
         initial_history: start.history,
+        prepared_session: start.prepared,
         seed_permission_mode: runtime.seed_permission_mode.clone(),
         structured_permission_rules,
         session_permission_mode: params.permission_mode.clone().or(session_permission_mode),

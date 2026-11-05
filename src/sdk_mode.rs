@@ -1789,6 +1789,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         session_lease,
         expected_write_version,
         initial_history,
+        prepared_session: None,
         seed_permission_mode,
         structured_permission_rules,
         session_permission_mode,

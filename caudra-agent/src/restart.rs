@@ -163,6 +163,25 @@ impl RestoredWork {
     }
 }
 
+/// What a reopened session's background runtime found cut off, and the calls
+/// its transcript left open.
+pub type CutOff = (RestoredWork, Vec<DanglingCall>);
+
+/// The [`CutOff`] of a reopened session, for the one reader that takes it.
+#[derive(Clone, Default)]
+pub struct RestoredInterruption(Arc<Mutex<Option<CutOff>>>);
+
+impl RestoredInterruption {
+    pub fn new(work: RestoredWork, dangling: Vec<DanglingCall>) -> Self {
+        Self(Arc::new(Mutex::new(Some((work, dangling)))))
+    }
+
+    /// The work and the open calls for the first caller, `None` for every later one.
+    pub fn take(&self) -> Option<CutOff> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 /// What a reopened session found cut off, and what its main chat was doing
 /// when Caudra stopped.
 #[derive(Debug, Clone)]

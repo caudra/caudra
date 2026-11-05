@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
+use caudra_agent::StoredSession;
 use caudra_agent::headless::{InteractiveHandle, RemoteEnvironment, TabRuntime};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mcp::transport::BoxFuture;
@@ -346,10 +347,12 @@ pub enum Open {
         cwd: PathBuf,
     },
     /// The tab's own `session`, stored or not yet, working in `cwd` under the `lease` the tab
-    /// holds. The host hands the session over and never runs it, so the tab alone keeps it
-    /// running and registers it for ACP clients itself.
+    /// holds. The session starts from what the tab holds, prepared for its runtime with its
+    /// workspace resumed, never from what storage holds; a tab with a sandbox hands over the
+    /// workspace it resumed it in. The host hands the session over and never runs it, so the
+    /// tab alone keeps it running and registers it for ACP clients itself.
     Attach {
-        session: CaudraId,
+        session: Box<StoredSession>,
         lease: Arc<SessionLease>,
         cwd: PathBuf,
     },
@@ -1233,9 +1236,13 @@ impl Server {
                 session,
                 lease,
                 cwd,
-            } if lease.id() == session => Ok((
-                SessionRef::from_id(session),
-                StartRequest::Attach { cwd, lease },
+            } if lease.id() == session.id => Ok((
+                SessionRef::from_id(session.id),
+                StartRequest::Attach {
+                    cwd,
+                    lease,
+                    session,
+                },
             )),
             Open::Attach { .. } => Err(invalid_request(FOREIGN_LEASE)),
         };

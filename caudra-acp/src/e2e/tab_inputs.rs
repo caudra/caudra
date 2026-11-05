@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -17,6 +17,7 @@ use caudra_automation::request::{AutomationRequest, AutomationResponse};
 use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::SessionLease;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, ByteContent, CollectionRevision, CwdHandle,
@@ -59,6 +60,9 @@ const LOCAL_RULE: &str = "Rule from the directory the tab opened.";
 const TAB_TURNS_PER_HOUR: u32 = 7;
 const TAB_AUTOPILOT_MINUTES: u32 = 11;
 const HOST_REFUSES: &str = "this host opens its tabs' sessions only";
+/// A directory of the sandbox only the tab resolved, which the sandbox the tests hand over
+/// resolves no more.
+const RESUMED_CWD: &str = "resumed";
 
 /// A sandbox whose project holds one instruction file, saying `rule`.
 struct Sandbox {
@@ -451,6 +455,61 @@ fn a_tab_fork_is_stored_on_the_tabs_workspace(stored: bool) {
         assert_eq!(stored.workspace_binding(), Some(&binding));
         assert_eq!(stored.cwd, SANDBOX_CWD);
         assert!(asked_for_none(&asked), "{:?}", locked(&asked));
+    });
+}
+
+/// A tab attaches its session in the sandbox directory it resumed it in, which the host never
+/// resolves again, where a load resumes the stored session itself and fails on a directory the
+/// sandbox no longer resolves.
+#[test_case(true; "attached")]
+#[test_case(false; "loaded")]
+fn an_attached_session_runs_where_its_tab_resumed_it(attached: bool) {
+    isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let mut workspace = TAB_SANDBOX.workspace(&cwd);
+        workspace.environment.cwd = RESUMED_CWD.into();
+        let storage = StateDir::resolve().unwrap();
+        let mut session = StoredSession::new_with_workspace(
+            SELECTED_SPEC,
+            RESUMED_CWD,
+            workspace.binding.clone(),
+        );
+        let id = session.id;
+        let open = if attached {
+            let lease = Arc::new(SessionLease::acquire(&storage, id).unwrap());
+            Open::Attach {
+                session: Box::new(session),
+                lease,
+                cwd,
+            }
+        } else {
+            session.save(&storage).unwrap();
+            Open::Load { session: id, cwd }
+        };
+        let tab = TabParams {
+            workspace: Some(workspace),
+            ..TabParams::default()
+        };
+
+        let opened = smol::block_on(host.host.open_native(open, tab));
+        let working_in = opened
+            .as_ref()
+            .ok()
+            .and_then(|attachment| attachment.events.snapshot.cwd.clone());
+        let refused = opened.as_ref().err().map(|error| format!("{error:?}"));
+        if let Some(session) = opened.ok().and_then(|attachment| attachment.session) {
+            smol::block_on(session.close());
+        }
+        host.shutdown();
+
+        assert_eq!(working_in, attached.then(|| PathBuf::from(RESUMED_CWD)));
+        let unresolved = WorkspaceError::Unavailable.to_string();
+        let resolved_again = refused
+            .as_ref()
+            .is_some_and(|refusal| refusal.contains(&unresolved));
+        assert_eq!(resolved_again, !attached, "{refused:?}");
     });
 }
 

@@ -14,11 +14,13 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use crate::agent::cache_warming::{CacheWarmer, WarmStop, WarmerContext, WarmerRef};
+use crate::agent::change_recording::RecorderSlot;
 use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::secrets::SecretVaults;
 use crate::session::{
-    EnvelopeSender, NativeSubscription, SelectedMode, SessionEvents, SessionGoal, SessionSelection,
-    SessionSnapshot, SessionState, SessionStateChange,
+    EnvelopeSender, NativeSubscription, SelectedMode, SessionEvents, SessionGoal,
+    SessionReadResources, SessionResourceSlot, SessionSelection, SessionSnapshot, SessionState,
+    SessionStateChange,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
@@ -116,6 +118,7 @@ use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
+    RestoredInterruption,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::session::BtwPrompt;
@@ -2211,6 +2214,10 @@ pub struct InteractiveParams {
     pub session_lease: Arc<SessionLease>,
     pub expected_write_version: Option<i64>,
     pub initial_history: Vec<HistoryItem>,
+    /// The session as the front end holds it, prepared for its runtime, which the session
+    /// starts from in place of what storage holds. Its workspace comes resumed, so the session
+    /// runs in the one these params name as it stands.
+    pub prepared_session: Option<Box<StoredSession>>,
     pub seed_permission_mode: Option<PermissionMode>,
     pub structured_permission_rules: Vec<PermissionRuleRecord>,
     pub session_permission_mode: Option<PermissionMode>,
@@ -2262,6 +2269,18 @@ pub struct TabRuntime {
     /// The model the front end shows and switches, in place of the one the params name. The
     /// session runs on what the slot holds and switches models through it.
     pub model: Option<Arc<ArcSwap<ModelSlot>>>,
+    /// The locks the front end's tools write files under, in place of fresh ones, so work it
+    /// runs beside the session waits on the same files across the runtimes it outlives.
+    pub path_locks: Option<Arc<PathLocks>>,
+    /// How many lines of each tool's output the front end shows.
+    pub tool_output_lines: ToolOutputLines,
+    /// The slot the front end swaps the session's change recorder in whenever the session or
+    /// its workspace changes. Each run records with what it holds as the run starts, in place
+    /// of the recorder the session opened with.
+    pub changes: Option<RecorderSlot>,
+    /// Where the front end's readers find the session's history, answers and runtimes, which
+    /// the session fills as it starts, in place of a slot of its own.
+    pub resources: Option<SessionResourceSlot>,
     /// The front end owns the MCP servers the session runs with, also those a local cd moves
     /// it to, so the session never shuts one down.
     pub shares_mcp: bool,
@@ -2333,6 +2352,11 @@ pub struct InteractiveHandle {
     /// What the previous process left cut off when this session opened,
     /// open until a run starts.
     pub interrupted: HeldNotice,
+    /// The work the session restored cut off and the calls it closed, for the front end that
+    /// shows them.
+    pub restored: RestoredInterruption,
+    /// Where readers find the session's history, answers and runtimes.
+    pub resources: SessionResourceSlot,
     pub tool_names: Vec<String>,
     /// Prompts, steers, interrupts and compactions, claimed in order between
     /// runs as the TUI's queue is; steers also reach a run at its boundaries.
@@ -4454,12 +4478,20 @@ impl InteractiveHandle {
             task_host: None,
             swaps: SessionSwaps(transition_tx.clone()),
         };
+        let resources = SessionResourceSlot::new(SessionReadResources {
+            history: Arc::clone(&shares.history),
+            answers: Arc::clone(&answers),
+            background: None,
+            workflow: None,
+        });
         Self {
             event_rx: NativeSubscription::closed(),
             events: SessionEvents::new(SessionSnapshot::default()),
             run_rx: flume::unbounded().1,
             background: None,
             interrupted: HeldNotice::default(),
+            restored: RestoredInterruption::default(),
+            resources,
             tool_names: Vec::new(),
             queue: detached_queue().0,
             open: flume::unbounded().0,
@@ -5357,7 +5389,9 @@ pub async fn prepare_interactive(
     };
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let session_id = params.session_id.id();
-    let mut store = if let Some(workspace) = params.workspace_session.clone() {
+    let mut store = if let Some(session) = params.prepared_session.take() {
+        prepared_store(&params, *session)?
+    } else if let Some(workspace) = params.workspace_session.clone() {
         let dir = StateDir::resolve().map_err(|error| InteractiveStartError(error.to_string()))?;
         params
             .session_lease
@@ -5459,6 +5493,27 @@ pub async fn prepare_interactive(
         store,
         changes,
     })
+}
+
+/// The store of the session its front end prepared, under the lease the params hold. Storage
+/// is not read, and the workspace is not resumed again.
+fn prepared_store(
+    params: &InteractiveParams,
+    session: StoredSession,
+) -> Result<SessionStore, InteractiveStartError> {
+    let dir = StateDir::resolve().map_err(|error| InteractiveStartError(error.to_string()))?;
+    params
+        .session_lease
+        .validate(&dir, session.id)
+        .map_err(|error| InteractiveStartError(error.to_string()))?;
+    let created = session.persisted_write_version().is_none();
+    Ok(SessionStore::from_session(
+        dir,
+        session,
+        created,
+        Arc::clone(&params.session_lease),
+        params.tab.persistence,
+    ))
 }
 
 pub async fn spawn_prepared_interactive(
@@ -5732,6 +5787,7 @@ async fn spawn_prepared_session(
         .unwrap_or_default();
     let code_reports = std::mem::take(&mut restored.code_reports);
     let dangling = restart::close_interrupted_items(&mut items, &restored);
+    let restored_interruption = RestoredInterruption::new(restored.clone(), dangling.clone());
     let conversation: SharedHistory =
         Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(Vec::new())));
     let (restored_history, mut restore_error) = match History::restored(items) {
@@ -5939,7 +5995,7 @@ async fn spawn_prepared_session(
         chat_provider: Arc::clone(&provider),
         chat_model: model.clone(),
         config: params.config.clone(),
-        tool_output_lines: ToolOutputLines::default(),
+        tool_output_lines: params.tab.tool_output_lines,
         tool_output_store: Some(Arc::new(ToolOutputStore::new(state_dir.clone()))),
         permissions: Arc::clone(&permissions),
         session_id: Some(session_ref.clone()),
@@ -5955,8 +6011,15 @@ async fn spawn_prepared_session(
         context_publisher: Some(context.publisher(ContextKey::Main)),
         timeouts: params.timeouts,
         file_tracker: FileReadTracker::fresh(),
-        path_locks: PathLocks::fresh(),
-        changes: changes.recorder.clone(),
+        path_locks: params
+            .tab
+            .path_locks
+            .clone()
+            .unwrap_or_else(PathLocks::fresh),
+        changes: params.tab.changes.as_ref().map_or_else(
+            || changes.recorder.clone(),
+            |slot| slot.load_full().as_deref().cloned(),
+        ),
         prompt_slots: Arc::new(params.prompt_slots.collect(&params.config).await),
         prompt_profiles: Arc::clone(&params.prompt_profiles),
         default_task_prompt_profile_name: Arc::clone(&active_prompt_profile_name),
@@ -6229,6 +6292,19 @@ async fn spawn_prepared_session(
             .ok()
     } else {
         None
+    };
+    let read_resources = SessionReadResources {
+        history: Arc::clone(&conversation),
+        answers: Arc::clone(&answers),
+        background: background.clone(),
+        workflow: workflow.clone(),
+    };
+    let resources = match params.tab.resources.clone() {
+        Some(slot) => {
+            slot.replace(Arc::new(read_resources));
+            slot
+        }
+        None => SessionResourceSlot::new(read_resources),
     };
     let shares = SessionShares {
         history: conversation,
@@ -7786,6 +7862,9 @@ async fn spawn_prepared_session(
                 };
 
                 sidecars.before_turn(&assembler, &turn).await;
+                if let Some(slot) = &params.tab.changes {
+                    assembler.base_mut().changes = slot.load_full().as_deref().cloned();
+                }
                 let mut agent = assembler.build_agent(&mut history, turn, wiring);
                 run_end.arm(run_id);
                 let result = run_inputs(&mut agent, batched, run_kind).await;
@@ -7968,6 +8047,8 @@ async fn spawn_prepared_session(
         run_rx,
         background,
         interrupted,
+        restored: restored_interruption,
+        resources,
         tool_names,
         queue: session_queue,
         open,
@@ -11290,6 +11371,7 @@ return { report: first.output };
                 session_lease: lease,
                 expected_write_version: None,
                 initial_history: Vec::new(),
+                prepared_session: None,
                 seed_permission_mode: Some(PermissionMode::Yolo),
                 structured_permission_rules: store.session.meta.structured_permission_rules.clone(),
                 session_permission_mode: store.session.meta.permission_mode.clone(),
@@ -18476,6 +18558,119 @@ return { report: first.output };
 
             assert!(Arc::ptr_eq(&shares.model_slot, &tab_slot), "{TAB_MODEL}");
             assert_eq!(session.provider.models(), [model.id], "{TAB_MODEL}");
+        });
+    }
+
+    const TAB_STATE: &str = "a tab's session runs its tools on the state the tab holds";
+    const TAB_RECORDER: &str =
+        "each run records with the recorder its tab's slot holds as the run starts";
+    const RESTORED_ONCE: &str = "what a session restored cut off is taken once";
+    const TAB_BASH_LINES: usize = 17;
+    const OPEN_CALL: &str = "open-call";
+
+    #[test_case(true ; "a_tab_hands_its_own")]
+    #[test_case(false ; "headless_makes_its_own")]
+    fn a_session_runs_its_tools_on_the_state_its_tab_holds(handed: bool) {
+        smol::block_on(async {
+            let locks = PathLocks::fresh();
+            let lines = ToolOutputLines {
+                bash: TAB_BASH_LINES,
+                ..ToolOutputLines::default()
+            };
+            let tab_resources = SessionResourceSlot::new(SessionReadResources {
+                history: SharedHistory::default(),
+                answers: Arc::default(),
+                background: None,
+                workflow: None,
+            });
+            let session = tab_session(TabRuntime {
+                path_locks: handed.then(|| Arc::clone(&locks)),
+                tool_output_lines: if handed {
+                    lines
+                } else {
+                    ToolOutputLines::default()
+                },
+                resources: handed.then(|| tab_resources.clone()),
+                task_host: true,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let shares = handle.shares();
+            let resources = handle.resources.clone();
+            shutdown_interactive(handle).await;
+
+            let task_host = shares.task_host.unwrap();
+            assert_eq!(
+                Arc::ptr_eq(&task_host.path_locks, &locks),
+                handed,
+                "{TAB_STATE}"
+            );
+            assert_eq!(task_host.tool_output_lines == lines, handed, "{TAB_STATE}");
+            assert!(
+                Arc::ptr_eq(&resources.load().history, &shares.history),
+                "{TAB_STATE}"
+            );
+            assert_eq!(
+                Arc::ptr_eq(&tab_resources.load().history, &shares.history),
+                handed,
+                "{TAB_STATE}"
+            );
+        });
+    }
+
+    #[test]
+    fn each_run_records_with_the_recorder_its_tab_slot_holds() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let changes = Arc::new(FakeChanges::default());
+            let opened = changes.recorder(&session.project);
+            let swapped = changes.recorder(&session.project);
+            let slot: RecorderSlot = Arc::new(ArcSwapOption::from(Some(Arc::new(opened.clone()))));
+            let session = WorkflowSession {
+                tab: TabRuntime {
+                    changes: Some(Arc::clone(&slot)),
+                    ..TabRuntime::default()
+                },
+                ..session
+            };
+            let handle = session.spawn(false).await;
+            slot.store(Some(Arc::new(swapped.clone())));
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!((opened.runs(), swapped.runs()), (0, 1), "{TAB_RECORDER}");
+        });
+    }
+
+    #[test]
+    fn a_session_hands_what_it_restored_cut_off_to_one_reader() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                history: vec![
+                    Message::user(PROMPT.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::tool_use(
+                            OPEN_CALL,
+                            TODOWRITE_TOOL_NAME,
+                            serde_json::json!({}),
+                        )],
+                        ..Default::default()
+                    },
+                ],
+                resume_interrupted: ResumeInterrupted::Off,
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let first = handle.restored.take();
+            let again = handle.restored.take();
+            shutdown_interactive(handle).await;
+
+            let (_, dangling) = first.expect(RESTORED_ONCE);
+            let closed: Vec<&str> = dangling.iter().map(|call| call.call_id.as_str()).collect();
+            assert_eq!(closed, [OPEN_CALL], "{RESTORED_ONCE}");
+            assert!(again.is_none(), "{RESTORED_ONCE}");
         });
     }
 }

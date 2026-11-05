@@ -10,6 +10,7 @@ use caudra_agent::context::ContextStore;
 use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SessionShares, SharedSession};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
     ControlReply, ForkedSession, QueuedMessage, RestoreOutcome, RunControl, SessionCommand,
@@ -310,6 +311,12 @@ pub struct NativeReads {
     pub background: Option<BackgroundTasks>,
     pub workflow: Option<WorkflowHandle>,
     pub mcp: Live<McpHandle>,
+    /// The work the session restored cut off and the calls it closed, which the first reader
+    /// takes.
+    pub restored: RestoredInterruption,
+    /// Where the session's history, answers and runtimes are found, from incarnation to
+    /// incarnation.
+    pub resources: SessionResourceSlot,
     /// What the session's loop shares with its turns: its history, models, mode, learner,
     /// subagent histories, path locks, mailbox and task host, and where its swaps go.
     pub shares: SessionShares,
@@ -332,6 +339,8 @@ impl From<&InteractiveHandle> for NativeReads {
             background: handle.background.clone(),
             workflow: handle.workflow(),
             mcp: handle.mcp.clone(),
+            restored: handle.restored.clone(),
+            resources: handle.resources.clone(),
             shares: handle.shares(),
         }
     }

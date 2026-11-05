@@ -22,12 +22,12 @@ use caudra_agent::session::{
     NativeSubscription, SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
 };
 use caudra_agent::types::AgentEvent;
-use caudra_agent::{AgentConfig, AgentInput, AgentMode};
+use caudra_agent::{AgentConfig, AgentInput, AgentMode, StoredSession};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_config::{Feature, InboundPolicy};
 use caudra_providers::model::Model;
-use caudra_providers::{ContentBlock, Message, ThinkingConfig};
+use caudra_providers::{ContentBlock, Message, Role, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{PermissionMode, SessionLease};
@@ -43,7 +43,7 @@ use crate::server::{
     ALREADY_OPEN, CONNECTION_BUDGET_BYTES, FOREIGN_LEASE, Open, SharedMcp, SharedMcpStart, TabMcp,
     TabParams,
 };
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
+use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, history_items};
 
 pub(super) const PROJECT: &str = "project";
 pub(super) const PROMPT: &str = "rename foo to bar";
@@ -58,6 +58,11 @@ const MCP_SERVER: &str = "shared";
 const PEER_NAME: &str = "elsewhere";
 const NOT_HOSTED: &str = "the host hands an attached session over and never lists it as its own";
 const ADOPTED: &str = "the tab's adoption registers the session it attached";
+const HELD_PROMPT: &str = "the tab still holds this";
+const HELD_REPLY: &str = "Held.";
+const STORED_PROMPT: &str = "storage holds only this";
+const HELD_ONLY: &str =
+    "an attached session runs on the conversation its tab holds, never on what storage holds";
 
 /// The text of every event `events` hears up to and including `REPLY`, after checking each
 /// follows the one before it, from the first event after `heard`, which moves to the last.
@@ -172,20 +177,21 @@ fn a_tab_attaches_its_own_session_under_the_lease_it_holds(stored: bool) {
         let host = Host::start();
         let mut client = host.connect();
         let (cwd, script) = client.project(PROJECT);
-        let id = if stored {
+        let storage = StateDir::resolve().unwrap();
+        let held = if stored {
             let (sid, _) = client.open(&cwd);
             let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
             client.response(close);
-            sid.as_str().unwrap().parse().unwrap()
+            StoredSession::load(sid.as_str().unwrap().parse().unwrap(), &storage).unwrap()
         } else {
-            CaudraId::generate()
+            StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy())
         };
-        let storage = StateDir::resolve().unwrap();
+        let id = held.id;
         let lease = Arc::new(SessionLease::acquire(&storage, id).unwrap());
         let attach = || {
             smol::block_on(host.host.open_native(
                 Open::Attach {
-                    session: id,
+                    session: Box::new(held.clone()),
                     lease: Arc::clone(&lease),
                     cwd: cwd.clone(),
                 },
@@ -225,10 +231,11 @@ fn a_tab_cannot_attach_a_session_under_another_sessions_lease() {
         let (cwd, _script) = client.project(PROJECT);
         let storage = StateDir::resolve().unwrap();
         let other = Arc::new(SessionLease::acquire(&storage, CaudraId::generate()).unwrap());
+        let session = Box::new(StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy()));
 
         let refused = smol::block_on(host.host.open_native(
             Open::Attach {
-                session: CaudraId::generate(),
+                session,
                 lease: other,
                 cwd,
             },
@@ -239,6 +246,61 @@ fn a_tab_cannot_attach_a_session_under_another_sessions_lease() {
         host.shutdown();
 
         assert_eq!(refused.message, FOREIGN_LEASE);
+    });
+}
+
+/// A tab attaches its session as it holds it: the session's turn carries the conversation the
+/// tab hands over, whatever storage holds, and the tab reads it back from the session's own
+/// history, which is also the history its read resources name.
+#[test_case(true; "stored_otherwise")]
+#[test_case(false; "never_stored")]
+fn a_tab_attaches_the_conversation_it_holds(stored: bool) {
+    super::isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let storage = StateDir::resolve().unwrap();
+        let mut held = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
+        if stored {
+            held.replace_messages(history_items(&[Message::user(STORED_PROMPT.into())]));
+            held.save(&storage).unwrap();
+        }
+        held.replace_messages(history_items(&[
+            Message::user(HELD_PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: HELD_REPLY.into(),
+                }],
+                ..Message::default()
+            },
+        ]));
+        let lease = Arc::new(SessionLease::acquire(&storage, held.id).unwrap());
+        let attach = Open::Attach {
+            session: Box::new(held),
+            lease,
+            cwd,
+        };
+
+        let attachment = open_tab(&host, attach, TabParams::default());
+        queue(&attachment, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        texts_until_reply(
+            &attachment.events,
+            &mut attachment.events.snapshot.sequence.clone(),
+        );
+        let sent = script.last_sent();
+        let history = &attachment.reads.shares.history;
+        let read_back = format!("{:?}", history.load().messages);
+        let one_history = Arc::ptr_eq(&attachment.reads.resources.load().history, history);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        let said = said(&sent);
+        assert!(said.contains(&HELD_PROMPT), "{HELD_ONLY}: {said:?}");
+        assert!(!said.contains(&STORED_PROMPT), "{HELD_ONLY}: {said:?}");
+        assert!(read_back.contains(HELD_PROMPT), "{HELD_ONLY}: {read_back}");
+        assert!(one_history, "{HELD_ONLY}");
     });
 }
 

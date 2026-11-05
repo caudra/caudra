@@ -94,14 +94,6 @@ pub(crate) fn stored_bytes(storage: &StateDir, session_id: CaudraId) -> Option<u
         .ok()
 }
 
-/// Whether storage holds no record of the session at all.
-pub(crate) fn never_stored(storage: &StateDir, session_id: CaudraId) -> bool {
-    matches!(
-        SessionDatabase::open(storage).and_then(|database| database.logical_bytes(session_id)),
-        Err(SessionError::Storage(StorageError::NotFound(_)))
-    )
-}
-
 fn stored_not_found(session_id: CaudraId, error: &SessionError) -> AcpError {
     AcpError::resource_not_found(Some(format!("session/{session_id}"))).data(json_str(error))
 }
@@ -114,7 +106,7 @@ pub(crate) fn load_history_from(
 ) -> Result<Restored, AcpError> {
     let session = open_stored_session(session_id, storage)
         .map_err(|error| stored_not_found(session_id, &error))?;
-    restored(session)
+    restored(&session)
 }
 
 /// Reads a stored session on a read-only connection, recording nothing, so
@@ -133,12 +125,12 @@ pub(crate) fn read_history_from(
             }
             error => internal(&error),
         })?;
-    restored(session)
+    restored(&session)
 }
 
-/// Remote cwd stays logical; only local legacy relative recordings fall back
-/// to the caller's cwd when replayed.
-fn restored(session: StoredSession) -> Result<Restored, AcpError> {
+/// What `session` holds as it would be restored. Remote cwd stays logical; only
+/// local legacy relative recordings fall back to the caller's cwd when replayed.
+pub(crate) fn restored(session: &StoredSession) -> Result<Restored, AcpError> {
     let recorded = if session
         .workspace_binding()
         .is_some_and(|binding| !binding.is_local())
