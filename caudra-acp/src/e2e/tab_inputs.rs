@@ -1,6 +1,6 @@
 //! What a tab hands the host in place of what the host resolves is what the session opened for
 //! it runs with: a sandbox workspace, change stores, automation and autopilot limits, the
-//! resolver of its directories, and the model it runs on.
+//! resolver of its directories, the model it runs on, and the plan it plans in.
 
 use std::fs;
 use std::mem;
@@ -21,7 +21,8 @@ use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags};
 use caudra_providers::model::Model;
 use caudra_providers::provider::Provider;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::{
@@ -43,7 +44,7 @@ use super::{Host, Reply, isolated, methods, params};
 use crate::lifecycle::WORKSPACE_IDENTITY_CHANGED;
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams, TabWorkspace};
 use crate::test_support::{SELECTED_SPEC, TestAccounts};
-use crate::{AcpParams, AcpRuntimeResolver, locked};
+use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 const MANIFEST_VERSION: &str = "project-assets.v1";
@@ -69,6 +70,10 @@ const UNREAD_AUTOMATIONS: &str = "the tab reads the automations the session star
 /// A directory of the sandbox only the tab resolved, which the sandbox the tests hand over
 /// resolves no more.
 const RESUMED_CWD: &str = "resumed";
+/// The session whose plan a session stored before plans moved into documents names.
+const LEGACY_PLAN_OWNER: &str = "legacy-session";
+const LEGACY_PLAN: &str = "# The plan the session was stored with";
+const PLAN_EXTENSION: &str = "md";
 
 /// A sandbox whose project holds one instruction file, saying `rule`.
 struct Sandbox {
@@ -489,6 +494,7 @@ fn an_attached_session_runs_where_its_tab_resumed_it(attached: bool) {
                 session: Box::new(session),
                 lease,
                 cwd,
+                plan: None,
             }
         } else {
             session.save(&storage).unwrap();
@@ -516,6 +522,90 @@ fn an_attached_session_runs_where_its_tab_resumed_it(attached: bool) {
             .as_ref()
             .is_some_and(|refusal| refusal.contains(&unresolved));
         assert_eq!(resolved_again, !attached, "{refused:?}");
+    });
+}
+
+/// The plan documents of the project the tab opens in `cwd`, kept beside its own legacy plans.
+fn documents(cwd: &Path) -> LocalDocumentStore {
+    let project = ProjectKey::new(PROJECT).unwrap();
+    LocalDocumentStore::local_with_legacy(StateDir::resolve().unwrap(), cwd, project)
+}
+
+/// The plans written in `dir`, past the locks beside them, none where it was never made.
+fn plans_in(dir: &Path) -> usize {
+    fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .filter(|entry| {
+                let path = entry.as_ref().unwrap().path();
+                path.extension()
+                    .is_some_and(|extension| extension == PLAN_EXTENSION)
+            })
+            .count()
+    })
+}
+
+/// A session a tab attaches plans where the tab does, so the host leaves the legacy plan it was
+/// stored with alone, where a load adopts it into the workspace's documents.
+#[test_case(true; "attached")]
+#[test_case(false; "loaded")]
+fn only_a_loaded_sandbox_session_adopts_its_legacy_plan(attached: bool) {
+    isolated(|| {
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            let mut params = params(SELECTED_SPEC, models);
+            let resolve = Arc::clone(&params.runtime_resolver);
+            params.runtime_resolver = Arc::new(move |cwd, stored| {
+                let local_documents = Some(Arc::new(documents(&cwd)));
+                Ok(AcpRuntime {
+                    local_documents,
+                    ..resolve(cwd, stored)?
+                })
+            });
+            params
+        });
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let documents = documents(&cwd);
+        let project = ProjectKey::new(PROJECT).unwrap();
+        let legacy = documents
+            .create_plan_with_content(&project, LEGACY_PLAN_OWNER, LEGACY_PLAN)
+            .unwrap();
+        let legacy = documents
+            .plan_dir(LEGACY_PLAN_OWNER)
+            .join(legacy.as_str())
+            .with_extension(PLAN_EXTENSION);
+        let workspace = TAB_SANDBOX.workspace(&cwd);
+        let storage = StateDir::resolve().unwrap();
+        let mut session = StoredSession::new_with_workspace(
+            SELECTED_SPEC,
+            SANDBOX_CWD,
+            workspace.binding.clone(),
+        );
+        session.meta.plan_path = Some(legacy.to_string_lossy().into_owned());
+        session.save(&storage).unwrap();
+        let id = session.id;
+        let open = if attached {
+            Open::Attach {
+                session: Box::new(session),
+                lease: Arc::new(SessionLease::acquire(&storage, id).unwrap()),
+                cwd,
+                plan: None,
+            }
+        } else {
+            Open::Load { session: id, cwd }
+        };
+        let tab = TabParams {
+            workspace: Some(workspace),
+            ..TabParams::default()
+        };
+
+        let attachment = open_tab(&host, open, tab);
+        let adopted = plans_in(&documents.plan_dir(SessionRef::from(id).as_str()));
+        if let Some(session) = attachment.session {
+            smol::block_on(session.close());
+        }
+        host.shutdown();
+
+        assert_eq!(adopted, usize::from(!attached));
     });
 }
 
@@ -651,6 +741,7 @@ fn a_signed_out_host_attaches_a_session_on_the_model_its_tab_hands_over(handed: 
             session: Box::new(session),
             lease,
             cwd,
+            plan: None,
         };
         let tab = TabParams {
             runtime: TabRuntime {

@@ -194,6 +194,7 @@ fn a_tab_attaches_its_own_session_under_the_lease_it_holds(stored: bool) {
                     session: Box::new(held.clone()),
                     lease: Arc::clone(&lease),
                     cwd: cwd.clone(),
+                    plan: None,
                 },
                 TabParams::default(),
             ))
@@ -238,6 +239,7 @@ fn a_tab_cannot_attach_a_session_under_another_sessions_lease() {
                 session,
                 lease: other,
                 cwd,
+                plan: None,
             },
             TabParams::default(),
         ))
@@ -280,6 +282,7 @@ fn a_tab_attaches_the_conversation_it_holds(stored: bool) {
             session: Box::new(held),
             lease,
             cwd,
+            plan: None,
         };
 
         let attachment = open_tab(&host, attach, TabParams::default());

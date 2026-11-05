@@ -25,6 +25,7 @@ use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
 };
 use caudra_agent::tools::LocalTools;
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{History, StoredSession, open_stored_session};
 use caudra_config::{Feature, ResumeInterrupted};
 use caudra_otel::emit;
@@ -331,11 +332,13 @@ pub(crate) enum StartRequest {
         before: Option<CaudraId>,
     },
     LiveFork(Box<LiveFork>),
-    /// A tab's own session as the tab holds it, under the lease the tab holds.
+    /// A tab's own session as the tab holds it, under the lease the tab holds, planning in the
+    /// tab's plan.
     Attach {
         cwd: PathBuf,
         lease: Arc<SessionLease>,
         session: Box<StoredSession>,
+        plan: Option<PlanTarget>,
     },
 }
 
@@ -572,7 +575,8 @@ async fn start(
             cwd,
             lease,
             session: prepared,
-        } => Box::pin(starter.attach(&session, prepared, lease, cwd)).await,
+            plan,
+        } => Box::pin(starter.attach(&session, prepared, lease, cwd, plan)).await,
     }
 }
 
@@ -805,6 +809,7 @@ enum Restoring {
     Load(ReservedReplay),
     Resume { leaves_notice: bool },
     Fork,
+    Attach(Option<PlanTarget>),
 }
 
 /// Where a start tells a test it got to.
@@ -986,11 +991,10 @@ impl Starter<'_> {
         prepared: Box<StoredSession>,
         lease: Arc<SessionLease>,
         cwd: PathBuf,
+        plan: Option<PlanTarget>,
     ) -> Result<Started, AcpError> {
-        let resume = Restoring::Resume {
-            leaves_notice: false,
-        };
-        Box::pin(self.reopen_leased(session, lease, resume, cwd, Vec::new(), Some(prepared))).await
+        let attach = Restoring::Attach(plan);
+        Box::pin(self.reopen_leased(session, lease, attach, cwd, Vec::new(), Some(prepared))).await
     }
 
     /// Forks into `session` on the request's cwd, then resumes the fork.
@@ -1146,6 +1150,7 @@ impl Starter<'_> {
         {
             runtime.config.resume_interrupted = ResumeInterrupted::Ask;
         }
+        let mut tab_plan = None;
         let (replayed, start, response): (_, _, fn(&mut SessionState, &[String]) -> AgentResponse) =
             match restoring {
                 Restoring::Load(mut replayed) => {
@@ -1163,6 +1168,10 @@ impl Starter<'_> {
                     (None, emit::START_RESUME, resume_for(leaves_notice))
                 }
                 Restoring::Fork => (None, emit::START_FORK, fork_response),
+                Restoring::Attach(plan) => {
+                    tab_plan = Some(plan);
+                    (None, emit::START_RESUME, resume_for(false))
+                }
             };
         let initial_cost = restored_cost(&mut restored, &ctx.default_model);
         let usage = restored_usage(&history, &model, initial_cost);
@@ -1193,12 +1202,14 @@ impl Starter<'_> {
             replayed.send();
         }
         emit::session_started(start, Some(session.as_str()));
-        state.plan = restored_plan(
-            restored.plan_target.as_ref(),
-            restored.plan_path.as_deref(),
-            &state.runtime,
-            session,
-        );
+        state.plan = tab_plan.unwrap_or_else(|| {
+            restored_plan(
+                restored.plan_target.as_ref(),
+                restored.plan_path.as_deref(),
+                &state.runtime,
+                session,
+            )
+        });
         state
             .current_mode
             .set(restored_mode(restored.mode, state.plan.as_ref()));

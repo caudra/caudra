@@ -20,6 +20,7 @@ use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::{ControlError, Departed, Leave, SessionCommand};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::turn::PromptSlotSource;
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy};
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
@@ -350,11 +351,13 @@ pub enum Open {
     /// holds. The session starts from what the tab holds, prepared for its runtime with its
     /// workspace resumed, never from what storage holds; a tab with a sandbox hands over the
     /// workspace it resumed it in. The host hands the session over and never runs it, so the
-    /// tab alone keeps it running and registers it for ACP clients itself.
+    /// tab alone keeps it running and registers it for ACP clients itself. The session plans in
+    /// the tab's `plan`, and the host never looks for a stored one.
     Attach {
         session: Box<StoredSession>,
         lease: Arc<SessionLease>,
         cwd: PathBuf,
+        plan: Option<PlanTarget>,
     },
 }
 
@@ -1236,12 +1239,14 @@ impl Server {
                 session,
                 lease,
                 cwd,
+                plan,
             } if lease.id() == session.id => Ok((
                 SessionRef::from_id(session.id),
                 StartRequest::Attach {
                     cwd,
                     lease,
                     session,
+                    plan,
                 },
             )),
             Open::Attach { .. } => Err(invalid_request(FOREIGN_LEASE)),

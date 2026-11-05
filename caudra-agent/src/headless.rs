@@ -2216,7 +2216,7 @@ pub struct InteractiveParams {
     pub initial_history: Vec<HistoryItem>,
     /// The session as the front end holds it, prepared for its runtime, which the session
     /// starts from in place of what storage holds. Its workspace comes resumed, so the session
-    /// runs in the one these params name as it stands.
+    /// runs in the one these params name as it stands, and its file reverts come reconciled.
     pub prepared_session: Option<Box<StoredSession>>,
     pub seed_permission_mode: Option<PermissionMode>,
     pub structured_permission_rules: Vec<PermissionRuleRecord>,
@@ -5409,6 +5409,7 @@ pub async fn prepare_interactive(
     };
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let session_id = params.session_id.id();
+    let reconciles = params.prepared_session.is_none();
     let mut store = if let Some(session) = params.prepared_session.take() {
         prepared_store(&params, *session)?
     } else if let Some(workspace) = params.workspace_session.clone() {
@@ -5489,16 +5490,18 @@ pub async fn prepare_interactive(
         &params.change_stores,
         &params.snapshots,
     );
-    let reconciled = changes
-        .reconcile(
-            &mut store.session,
-            params.workspace_session.as_ref(),
-            changes.first,
-            &params.snapshots,
-        )
-        .await;
-    for notice in reconciled.notices {
-        warn!(%session_id, notice, "file revert reconciled at start");
+    if reconciles {
+        let reconciled = changes
+            .reconcile(
+                &mut store.session,
+                params.workspace_session.as_ref(),
+                changes.first,
+                &params.snapshots,
+            )
+            .await;
+        for notice in reconciled.notices {
+            warn!(%session_id, notice, "file revert reconciled at start");
+        }
     }
     store
         .barrier()

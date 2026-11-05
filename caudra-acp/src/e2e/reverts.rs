@@ -15,16 +15,18 @@ use caudra_providers::{ContentBlock, Message, Role, resolve_history_head};
 use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::projects::workspace_key;
-use caudra_storage::sessions::RecordCoverage;
+use caudra_storage::sessions::{RecordCoverage, SessionLease};
 use caudra_workcell::WorkcellHost;
 use caudra_workspace::{
     RecordLimits, RecordRequest, RecordScope, WorkspaceChangeService, WorkspacePath,
 };
 use serde_json::{Value, json};
+use test_case::test_case;
 
+use super::native::open_tab;
 use super::{Client, Host, Models, Reply, Script, isolated, params};
 use crate::controls::{SESSION_REVERT, SESSION_UNREVERT};
-use crate::server::CONNECTION_BUDGET_BYTES;
+use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams};
 use crate::test_support::{SELECTED_SPEC, history_items};
 use crate::{AcpParams, AcpRuntime, locked};
 
@@ -276,5 +278,44 @@ fn a_revert_cut_off_before_the_conversation_is_reconciled_on_reopen() {
         );
         assert_eq!(unreverting, APPLIED);
         assert_eq!(file, AFTER);
+    });
+}
+
+/// A tab reconciles the session it attaches itself, so the host leaves a revert cut off before
+/// the conversation for the tab, where a load adopts it.
+#[test_case(true; "attached")]
+#[test_case(false; "loaded")]
+fn only_a_loaded_session_adopts_a_revert_cut_off_before_the_conversation(attached: bool) {
+    isolated(|| {
+        let stores = Stores::default();
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            recording(stores.clone(), models)
+        });
+        let changed = Changed::new(&host, &stores);
+        changed.revert_in_the_store();
+        let cwd = changed.cwd.clone();
+        let open = if attached {
+            let lease = SessionLease::acquire(&StateDir::resolve().unwrap(), changed.id).unwrap();
+            Open::Attach {
+                session: Box::new(changed.stored()),
+                lease: Arc::new(lease),
+                cwd,
+                plan: None,
+            }
+        } else {
+            Open::Load {
+                session: changed.id,
+                cwd,
+            }
+        };
+
+        let attachment = open_tab(&host, open, TabParams::default());
+        let adopted = changed.stored().meta.pending_revert.is_some();
+        if let Some(session) = attachment.session {
+            smol::block_on(session.close());
+        }
+        host.shutdown();
+
+        assert_eq!(adopted, !attached);
     });
 }
