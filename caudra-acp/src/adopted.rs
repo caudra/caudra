@@ -155,23 +155,30 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use agent_client_protocol_schema::v1::RequestId;
+    use agent_client_protocol_schema::v1::{
+        ContentBlock, ContentChunk, RequestId, SessionId, SessionUpdate, TextContent,
+    };
     use caudra_agent::session::control::{
-        QueueAdmission, QueueListing, QueuePrompt, QueueReceipt, QueueRemoval, QueueWithdrawal,
-        SessionRequest,
+        ControlReply, QueueAdmission, QueueListing, QueuePrompt, QueueReceipt, QueueRemoval,
+        QueueWithdrawal, SessionRequest,
     };
     use caudra_agent::types::CompactOutcome;
     use caudra_agent::{AgentEvent, Envelope, History, Message, QueueItemId};
     use serde_json::Value;
     use test_case::test_case;
 
+    use caudra_agent::session::SessionSnapshot;
     use caudra_agent::session::control::{Controller, QueueOutcome};
 
-    use super::{CancelOutcome, CancelTarget, ControlError, QueueRequest, SessionCommand, locked};
+    use super::{
+        CancelOutcome, CancelTarget, ControlError, META_NAMESPACE, QueueRequest, SessionCommand,
+        locked,
+    };
     use crate::commands::COMPACT_COMMAND;
-    use crate::dispatch::{SESSION_CANCEL, SESSION_CANCEL_FENCED};
+    use crate::dispatch::{SESSION_CANCEL, SESSION_CANCEL_FENCED, SESSION_LOAD};
     use crate::errors::SESSION_ENDED;
-    use crate::outbound::{BOUNDARY_METHOD, ConnectionId};
+    use crate::lifecycle::META_CWD;
+    use crate::outbound::{BOUNDARY_METHOD, ConnectionId, Frame};
     use crate::owner::Owner;
     use crate::prompt_queue::{QUEUE_CHANGED, QUEUE_REMOVE};
     use crate::rename::SESSION_RENAME;
@@ -180,7 +187,7 @@ mod tests {
     use crate::tasks::TASK_GUIDE;
     use crate::test_support::{
         FRAME_TIMEOUT, PROMPT_ID, SECOND_PROMPT_ID, TestServer, assert_turn_of, control_request,
-        no_server,
+        no_server, project_dir,
     };
     use caudra_storage::id::CaudraId;
     use flume::Receiver;
@@ -201,6 +208,11 @@ mod tests {
     const END_TURN: &str = "end_turn";
     const CANCELLED: &str = "cancelled";
     const MOVED_TO: &str = "/project/main";
+    const OVERFLOWED_LOAD_ID: i64 = 86;
+    const RELOAD_ID: i64 = 87;
+    const OTHER_RELOAD_ID: i64 = 88;
+    /// A connection's budget, which one chunk this long overflows.
+    const OVERFLOW_BUDGET: usize = 4096;
     const OWNER_ANNOUNCES_REMOVALS: &str =
         "a withdrawn prompt is answered once its owner announces the removal";
 
@@ -304,6 +316,152 @@ mod tests {
             test.session().cwd,
             moved.map(PathBuf::from).unwrap_or_default()
         );
+    }
+
+    /// How a controller still owes a load when the session moves.
+    enum Unread {
+        /// Its load fell behind the live session and was refused.
+        Overflow,
+        /// A revert's notice reached it and the other controller reloaded.
+        Revert,
+    }
+
+    /// A controller with a boundary still unread hears no second notice of a
+    /// move, and the load it owes names where the session works now, even
+    /// before the server heard of the move, while the controller that
+    /// reloaded is told in the move's own notice.
+    #[test_case(Unread::Overflow; "overflowed_load")]
+    #[test_case(Unread::Revert; "unread_revert")]
+    fn a_controller_that_missed_a_move_reloads_where_the_session_works(unread: Unread) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.session_mut().cwd = PathBuf::from(project_dir());
+        let (other, other_frames) = test.connect_within(OVERFLOW_BUDGET);
+        assert!(
+            test.session()
+                .outbound
+                .join(&test.server.connections[&other].outbound)
+                .is_empty()
+        );
+        test.session_mut().event_pump(no_server(), None).spawn();
+        let events = test.session().owner.events().clone();
+        let SessionSnapshot {
+            session_id,
+            history_revision,
+            ..
+        } = events.snapshot();
+        let sid = test.sid.clone();
+        match unread {
+            Unread::Overflow => {
+                test.server
+                    .server
+                    .handle_message(other, load(OVERFLOWED_LOAD_ID, &sid));
+                let reply = queue_listing(&requests);
+                let outbound = test.session().outbound.clone();
+                outbound.event_sequence(&sid, events.snapshot().sequence + 1);
+                outbound.run_update(&sid, Some(RUN), overflowing_chunk(), None, None);
+                reply.send(Ok(empty_queue()));
+                test.settle_next();
+                let refused = answered(&other_frames, OVERFLOWED_LOAD_ID);
+                assert!(refused.get("error").is_some(), "{refused}");
+            }
+            Unread::Revert => {
+                events.reset(session_id, RUN, history_revision);
+                assert_eq!(
+                    other_frames.recv_timeout(FRAME_TIMEOUT).unwrap().message()["method"],
+                    BOUNDARY_METHOD
+                );
+                let frames = test.frames.clone();
+                let loaded =
+                    live_load(&mut test, &requests, ConnectionId::TEST, &frames, RELOAD_ID);
+                assert_eq!(
+                    loaded["result"]["_meta"][META_NAMESPACE][META_CWD],
+                    project_dir()
+                );
+            }
+        }
+
+        events.reset_with(
+            session_id,
+            NEXT_RUN,
+            history_revision,
+            Some(PathBuf::from(MOVED_TO)),
+            || {},
+        );
+        let told = loop {
+            let frame = test.awaited_message();
+            if frame["method"] == BOUNDARY_METHOD {
+                break frame;
+            }
+        };
+        let missed: Vec<_> = other_frames.drain().map(|frame| frame.message()).collect();
+        let reloaded = live_load(&mut test, &requests, other, &other_frames, OTHER_RELOAD_ID);
+
+        assert_eq!(told["params"]["cwd"], MOVED_TO);
+        assert!(
+            missed
+                .iter()
+                .all(|frame| frame["method"] != BOUNDARY_METHOD),
+            "{missed:?}"
+        );
+        assert_eq!(
+            reloaded["result"]["_meta"][META_NAMESPACE][META_CWD],
+            MOVED_TO
+        );
+        assert_eq!(test.session().cwd, PathBuf::from(MOVED_TO));
+    }
+
+    fn load(id: i64, sid: &SessionId) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": SESSION_LOAD,
+            "params": {"sessionId": sid, "cwd": project_dir(), "mcpServers": []}})
+    }
+
+    fn queue_listing(requests: &Receiver<SessionRequest>) -> ControlReply<QueueListing> {
+        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::List { reply })) =
+            control_request(requests)
+        else {
+            panic!("expected the owner's queue in the live load");
+        };
+        reply
+    }
+
+    fn empty_queue() -> QueueListing {
+        QueueListing {
+            revision: QUEUE_REVISION,
+            delivery: Default::default(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn overflowing_chunk() -> SessionUpdate {
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "x".repeat(OVERFLOW_BUDGET),
+        ))))
+    }
+
+    /// Loads the session on `connection` over an empty owner queue and
+    /// returns the answer.
+    fn live_load(
+        test: &mut TestServer,
+        requests: &Receiver<SessionRequest>,
+        connection: ConnectionId,
+        frames: &Receiver<Frame>,
+        id: i64,
+    ) -> Value {
+        let request = load(id, &test.sid);
+        test.server.server.handle_message(connection, request);
+        queue_listing(requests).send(Ok(empty_queue()));
+        test.settle_next();
+        answered(frames, id)
+    }
+
+    fn answered(frames: &Receiver<Frame>, id: i64) -> Value {
+        loop {
+            let frame = frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+            if frame["id"] == id {
+                return frame;
+            }
+        }
     }
 
     fn accepted_compact(

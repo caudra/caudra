@@ -967,7 +967,7 @@ impl EventPump {
                     if matches!(source, PumpSource::Spawned { .. }) {
                         continue;
                     }
-                    if let Some(moved) = &snapshot.cwd {
+                    if let Some(moved) = snapshot.cwd.as_ref().filter(|moved| **moved != cwd) {
                         cwd.clone_from(moved);
                         if let Some(server) = server.upgrade() {
                             let _ = server.send(Incoming::Relocated {

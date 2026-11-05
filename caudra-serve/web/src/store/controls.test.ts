@@ -196,6 +196,18 @@ test("a boundary that moved the session loads it again from where it works now",
   expect(store.getState().sessions[SESSION].cwd).toBe(MOVED_TO)
 })
 
+test("a load that names where the session works now follows a move whose notice never came", async () => {
+  const [store, agent] = await opened()
+  agent.answers["session/load"] = { _meta: { caudra: { cwd: MOVED_TO } } }
+
+  agent.push({ method: SESSION_BOUNDARY, params: { sessionId: SESSION, sequence: 4, reason: "replayOverflow" } })
+  await until(() => store.getState().sessions[SESSION].cwd === MOVED_TO)
+  agent.push({ method: SESSION_BOUNDARY, params: { sessionId: SESSION, sequence: 5 } })
+  await until(() => agent.requests("session/load").length === 2)
+
+  expect(agent.requests("session/load")[1]).toMatchObject({ sessionId: SESSION, cwd: MOVED_TO })
+})
+
 function draft(text: string) {
   return { text, attachments: [] }
 }

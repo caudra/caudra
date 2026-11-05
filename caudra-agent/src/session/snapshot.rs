@@ -12,6 +12,7 @@ pub struct SessionSnapshot {
     pub epoch: u64,
     pub history_revision: u64,
     pub queue_revision: Option<u64>,
-    /// Where the last boundary moved the session to, when it moved it.
+    /// Where the session works since a boundary last moved it, `None` while
+    /// none has since the hub took up this session.
     pub cwd: Option<PathBuf>,
 }

@@ -62,7 +62,7 @@ use crate::{btw, changes, controls, locked, mcp_resources, rename, rewind, tasks
 
 const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
-const SESSION_LOAD: &str = "session/load";
+pub(crate) const SESSION_LOAD: &str = "session/load";
 const SESSION_RESUME: &str = "session/resume";
 const SESSION_FORK: &str = "session/fork";
 const SESSION_LIST: &str = "session/list";
@@ -587,14 +587,14 @@ impl Server {
                     state
                         .outbound
                         .begin_live_replay(&connection.outbound, &session, events);
+                let cwd = subscription
+                    .snapshot
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| state.cwd.clone());
                 (
                     reading,
-                    Some((
-                        subscription,
-                        events.clone(),
-                        resources.live.clone(),
-                        state.cwd.clone(),
-                    )),
+                    Some((subscription, events.clone(), resources.live.clone(), cwd)),
                 )
             }
         };
@@ -718,6 +718,11 @@ impl Server {
                         ReplaySnapshot::Live { updates, captured } => {
                             if !captured.current(state.owner.events()) {
                                 return Err(replay_changed());
+                            }
+                            // The pump may not have told the loop of the
+                            // move yet, and the answer names where it works.
+                            if let Some(cwd) = &captured.events.snapshot.cwd {
+                                state.cwd.clone_from(cwd);
                             }
                             state.outbound.attach_live_snapshot(
                                 &connection,

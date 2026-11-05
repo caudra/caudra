@@ -81,6 +81,8 @@ pub(crate) const META_LEAVE_INTERRUPTED: &str = "leaveInterrupted";
 pub(crate) const META_INTERRUPTION_OPEN: &str = "interruptionOpen";
 /// `_meta.caudra.model` on a `session/new`: the spec of the model it opens on.
 pub(crate) const META_MODEL: &str = "model";
+/// The directory a loaded session works in, under `_meta.caudra`.
+pub(crate) const META_CWD: &str = "cwd";
 pub(crate) const MODEL_NOT_A_SPEC: &str = "_meta.caudra.model must be a model spec string";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
 const WORKSPACE_IDENTITY_CHANGED: &str =
@@ -1082,18 +1084,25 @@ impl Starter<'_> {
     }
 }
 
+/// A load names the local directory the session works in now, so a client
+/// that reloads follows a move whose boundary notice it never heard.
 pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
+    let mut meta = methods::session_meta(
+        state,
+        state
+            .owner
+            .spawned()
+            .and_then(|handle| interrupted_meta(handle, true)),
+    );
+    if !state.remote {
+        meta.entry(META_NAMESPACE.to_owned())
+            .or_insert_with(|| json!({}))[META_CWD] = json!(state.cwd);
+    }
     AgentResponse::LoadSessionResponse(
         methods::load_session_response()
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs))
-            .meta(methods::session_meta(
-                state,
-                state
-                    .owner
-                    .spawned()
-                    .and_then(|handle| interrupted_meta(handle, true)),
-            )),
+            .meta(meta),
     )
 }
 

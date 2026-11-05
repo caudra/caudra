@@ -2,7 +2,7 @@ import { RequestError, type ContentBlock, type SessionInfo } from "@agentclientp
 import type { StateCreator } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
-import { interrupted, interruptionOpen, omittedCount } from "@/acp/meta"
+import { interrupted, interruptionOpen, omittedCount, workingDirectory } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
@@ -569,10 +569,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           deliver(sessionId, { type: "notice", text: answeredText(by, "permission") }),
         boundary: ({ sessionId, runId, cwd }) => {
           get().patchControls(sessionId, { runId: runId ?? null })
-          if (cwd !== undefined && get().sessions[sessionId]?.cwd !== cwd) {
-            patch(sessionId, { cwd })
-            void get().refreshSessions()
-          }
+          if (cwd !== undefined) relocated(sessionId, cwd)
           const own = link(target)
           if (own.channel && get().sessions[sessionId]) void load(own.channel, own.number, sessionId, false)
         },
@@ -784,11 +781,21 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       return null
     }
 
+    /** Follows the server's word that `sessionId` works in `cwd`. */
+    function relocated(sessionId: string, cwd: string) {
+      if (get().sessions[sessionId]?.cwd !== cwd) {
+        patch(sessionId, { cwd })
+        void get().refreshSessions()
+      }
+    }
+
     /** Loads a session, then says how it settles. */
     function loaded(through: AcpChannel, sessionId: string, cwd: string) {
       return async (): Promise<ChatEvent[]> => {
         const loaded = await through.loadSession(sessionId, cwd)
         get().receiveSessionMeta(sessionId, loaded._meta)
+        const working = workingDirectory(loaded._meta)
+        if (working !== null) relocated(sessionId, working)
         void get().refreshQueue(sessionId)
         return [
           { type: "config", configOptions: loaded.configOptions ?? [], omitted: omittedCount(loaded._meta) },

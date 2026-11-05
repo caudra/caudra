@@ -320,7 +320,9 @@ impl SessionEvents {
 
     /// Installs already-prepared read resources in the Boundary's publication
     /// order, `cwd` naming where the session moved to when it moved. The
-    /// callback must only swap pointers, never await or call this hub.
+    /// snapshot keeps the last such move until the hub serves another
+    /// session. The callback must only swap pointers, never await or call
+    /// this hub.
     pub fn reset_with<T>(
         &self,
         session_id: Option<CaudraId>,
@@ -331,12 +333,14 @@ impl SessionEvents {
     ) -> T {
         let mut state = lock(&self.0);
         let retired = install();
+        if cwd.is_some() || state.snapshot.session_id != session_id {
+            state.snapshot.cwd = cwd;
+        }
         state.snapshot.session_id = session_id;
         state.snapshot.run_id = first_run_id;
         state.snapshot.first_run_id = first_run_id;
         state.snapshot.epoch = history_revision;
         state.snapshot.history_revision = history_revision;
-        state.snapshot.cwd = cwd;
         state.snapshot.sequence += 1;
         let event = SessionEvent::Boundary(state.snapshot());
         state.broadcast(event);
@@ -473,6 +477,7 @@ fn encode(encoder: &dyn EventEncoder, event: &SessionEvent, limit: usize) -> Opt
 #[cfg(test)]
 mod tests {
     use std::io::{self, Write};
+    use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -495,6 +500,7 @@ mod tests {
     const NEXT_RUN: u64 = 11;
     const TEXT: &str = "native session event";
     const REMOTE_BUDGET: usize = 65_536;
+    const MOVED_TO: &str = "/projects/main";
 
     #[test]
     fn queue_revision_follows_mutations_claims_and_replacement() {
@@ -880,6 +886,35 @@ mod tests {
         assert_eq!(decoded["session_id"], serde_json::json!(next_session));
         assert_eq!(decoded["first_run_id"], NEXT_RUN);
         assert_eq!(decoded["epoch"], NEXT_REVISION);
+    }
+
+    /// A boundary that moves nothing keeps where the session last moved,
+    /// so a reader at any later boundary knows where it works, until the
+    /// hub serves another session.
+    #[test_case(false, Some(MOVED_TO); "same_session_keeps_the_move")]
+    #[test_case(true, None; "another_session_forgets_it")]
+    fn a_boundary_keeps_where_the_session_last_moved(other_session: bool, kept: Option<&str>) {
+        let session = Some(CaudraId::generate());
+        let hub = SessionEvents::new(SessionSnapshot {
+            session_id: session,
+            ..SessionSnapshot::default()
+        });
+        hub.reset_with(
+            session,
+            FIRST_RUN,
+            INITIAL_REVISION,
+            Some(MOVED_TO.into()),
+            || {},
+        );
+        let next = if other_session {
+            Some(CaudraId::generate())
+        } else {
+            session
+        };
+
+        hub.reset(next, NEXT_RUN, NEXT_REVISION);
+
+        assert_eq!(hub.snapshot().cwd, kept.map(PathBuf::from));
     }
 
     #[test]
