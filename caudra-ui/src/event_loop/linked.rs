@@ -653,16 +653,14 @@ mod tests {
         (host, linked)
     }
 
+    /// Waits for the tab's adoption, which `sync_link` already holds when the
+    /// host answered before it settled.
     async fn adopted(runtime: &mut SessionRuntime) {
         let registration = runtime.link.registration.as_mut().unwrap();
-        let guard = registration
-            .pending
-            .take()
-            .unwrap()
-            .recv_async()
-            .await
-            .unwrap();
-        registration.guard = Some(guard);
+        if let Some(pending) = registration.pending.take() {
+            registration.guard = Some(pending.recv_async().await.unwrap());
+        }
+        assert!(registration.guard.is_some());
     }
 
     async fn privacy_result(
@@ -1025,6 +1023,41 @@ mod tests {
             host.shutdown().await.unwrap();
             runtime.handles.cancel();
         });
+    }
+
+    /// The host can answer before `sync_link` settles, as when the UI thread
+    /// is descheduled between spawning the adoption and settling it.
+    #[test]
+    fn an_adoption_answered_before_settling_is_held_without_a_flash() {
+        smol::block_on(Box::pin(async {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (host, linked) = host(&runtime, &ctx);
+            let (answered, adoption) = flume::bounded(1);
+            answered
+                .send(
+                    host.adopt(runtime.shared_session(&ctx, &linked.fork))
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+            runtime.link.registration = Some(Registration::pending(runtime.id(), adoption));
+            runtime.sync_link(&ctx, Some(&linked));
+            assert!(
+                runtime
+                    .link
+                    .registration
+                    .as_ref()
+                    .unwrap()
+                    .pending
+                    .is_none()
+            );
+            assert_eq!(runtime.app.status_bar.flash_text(), None);
+            adopted(&mut runtime).await;
+            assert_eq!(host.sessions().await[0].id, runtime.id());
+            runtime.withdraw_link();
+            host.shutdown().await.unwrap();
+            runtime.handles.cancel();
+        }));
     }
 
     #[test]
