@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_config::{WorktreeBackend, WorktreesConfig};
 use caudra_storage::id::CaudraId;
@@ -18,10 +19,14 @@ use caudra_terminal_host::workspaces::{HostLocation, Opened, Workspaces};
 use thiserror::Error;
 use tracing::warn;
 
-use git::{Git, GitError};
+use git::{Git, GitError, QUERY_TIMEOUT};
 
 /// Starts every branch Caudra names itself, so its worktrees stand out.
 pub const GENERATED_BRANCH_PREFIX: &str = "caudra/";
+/// How long a worktree removal waits for the sessions working in it to
+/// leave: the time of one git question, which a hub removal does not ask
+/// instead, so it still fits the time git may take.
+pub const CLOSING_WITHIN: Duration = QUERY_TIMEOUT;
 const WORKTREES_DIR: &str = "worktrees";
 const HOME_PREFIX: &str = "~/";
 const SLUG_SEPARATOR: char = '-';

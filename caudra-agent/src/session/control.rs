@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
@@ -747,10 +748,12 @@ pub enum SessionCommand {
     /// there, is busy. Otherwise the session takes no new prompt and saves,
     /// the reply coming once it is stored, then does as `leave` says: a tab
     /// moves in place to its counterpart under `destination`, the main
-    /// checkout, and closes when there is none.
+    /// checkout, and closes when there is none. A save not stored by
+    /// `deadline`, when the removal stops waiting for the reply, refuses.
     Vacate {
         root: PathBuf,
         destination: Option<PathBuf>,
+        deadline: Instant,
         leave: Leave,
         reply: ControlReply<()>,
     },

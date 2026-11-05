@@ -11,13 +11,13 @@ use caudra_acp::{
     PolicySource, RemotePolicy,
 };
 use caudra_agent::peers::{self, ReleaseFailure, ReleaseWhen};
-use caudra_agent::worktree::Backend;
+use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
 use caudra_serve::{
-    Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity,
-    CLOSING_WITHIN, Claim, Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession,
-    LiveNodePolicy, NO_HUB_LINE, NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE,
-    ServeError, Server, SessionVisibility, StatusFeed, TerminalSessions, VERSION, invite_node,
-    no_pair_line, node_lines, pair_lines, pid_line, print_line, revoke_node, sessions_may_run,
+    Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
+    Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession, LiveNodePolicy,
+    NO_HUB_LINE, NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server,
+    SessionVisibility, StatusFeed, TerminalSessions, VERSION, invite_node, no_pair_line,
+    node_lines, pair_lines, pid_line, print_line, revoke_node, sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -39,7 +39,8 @@ const VERSION_MISMATCH: u8 = 2;
 const OTHER_VERSION: &str = "Pass --replace to serve this one instead.";
 /// The last of [`CLOSING_WITHIN`], in which a removal whose closes outlast
 /// the rest asks the host what its sessions there are doing, in case they
-/// outlast it too.
+/// outlast it too. The sessions asked to leave answer whether they agree
+/// before it begins, so the rest of the close fits in it.
 const ASKING_WITHIN: Duration = Duration::from_secs(2);
 const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Once another device has used a link below, sign in the next one with: caudra serve pair";
 
@@ -152,8 +153,9 @@ impl HostSessions for SharedHost {
             if stopping.load(Ordering::SeqCst) {
                 return IdleClose::Stopping;
             }
+            let agree_by = Instant::now() + CLOSING_WITHIN.saturating_sub(ASKING_WITHIN);
             closed_within(
-                claim.close_idle(sessions, destination),
+                claim.close_idle(sessions, destination, agree_by),
                 || claim.activity(sessions),
                 sessions,
                 CLOSING_WITHIN,

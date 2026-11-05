@@ -102,7 +102,7 @@ pub use link::{
     ProcessLinkStatus, SHELL_HISTORY_LINE, hub_lines, hub_status, invite_node, node_lines,
     pair_hub, remove_hub, revoke_node,
 };
-pub use projects::{CLOSING_WITHIN, Projects};
+pub use projects::Projects;
 pub use removals::{Holders, HostClaim, IdleClose};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};

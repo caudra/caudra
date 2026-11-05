@@ -79,12 +79,6 @@ const QUERIES_PER_CHANGE: u32 = 3;
 /// keeps its connection open for.
 pub(crate) const WORKTREE_LIFETIME: Duration =
     TREE_TIMEOUT.saturating_add(QUERY_TIMEOUT.saturating_mul(QUERIES_PER_CHANGE));
-/// As long as a removal waits for the host to close its sessions inside the
-/// worktree: the time of the git question a removal does not ask, so the
-/// removal still fits [`WORKTREE_LIFETIME`]. Once it runs out, the host
-/// says what each session it still has there is doing, so the refusal
-/// names each as it is.
-pub const CLOSING_WITHIN: Duration = QUERY_TIMEOUT;
 /// Follows the name of a session a removal is refused for that closed but
 /// has not stopped yet.
 const STILL_STOPPING: &str = "still stopping";
@@ -1169,9 +1163,10 @@ impl Projects {
     /// every session in `leaving` that did not move. Refused when the host
     /// has one there busy or starting, which keeps the rest open, when one
     /// closed but has not stopped, when one is still open once
-    /// [`CLOSING_WITHIN`] runs out, when another process has one open, or
-    /// when the host is stopping. Any answer but closed or moved holds it,
-    /// naming the sessions asked about when the host named none. The host is
+    /// [`caudra_agent::worktree::CLOSING_WITHIN`] runs out, when another
+    /// process has one open, or when the host is stopping. Any answer but
+    /// closed or moved holds it, naming the sessions asked about when the
+    /// host named none. The host is
     /// asked once its claim is in place, so the sessions it has there can
     /// only leave meanwhile.
     fn hold(

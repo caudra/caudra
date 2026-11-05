@@ -573,9 +573,10 @@ impl SessionRuntime {
             SessionCommand::Vacate {
                 root,
                 destination,
+                deadline,
                 leave,
                 reply,
-            } => self.vacate(root, destination, leave, reply, ctx),
+            } => self.vacate(root, destination, deadline, leave, reply, ctx),
         }
     }
 
@@ -1218,7 +1219,7 @@ mod tests {
     use std::process::Command;
     use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use arc_swap::ArcSwapOption;
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
@@ -1234,6 +1235,7 @@ mod tests {
         SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState, TaskOperation,
         TaskTarget, Transition, WorkspaceRebindTarget,
     };
+    use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
         McpPromptRef, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, SubagentInfo,
@@ -1359,6 +1361,7 @@ mod tests {
         move |reply| SessionCommand::Vacate {
             root: PathBuf::from(VACATED_ROOT),
             destination: None,
+            deadline: Instant::now() + CLOSING_WITHIN,
             leave,
             reply,
         }

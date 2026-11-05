@@ -7503,6 +7503,7 @@ mod tests {
     use crate::types::ToolDoneEvent;
     use crate::types::{Answerer, QuestionEvent, SubagentInfo, TodoPriority, TodoStatus};
     use crate::workflow::store::WorkflowStore;
+    use crate::worktree::CLOSING_WITHIN;
     use crate::worktree::git::fixture::{Repository, git};
     use crate::{
         GoalResult, GoalVerdict, McpCommand, QueueDelivery, SettingsChange, TurnCompleteEvent,
@@ -8276,6 +8277,7 @@ mod tests {
                 SessionCommand::Vacate {
                     root: PathBuf::from(VACATED_ROOT),
                     destination: None,
+                    deadline: Instant::now() + CLOSING_WITHIN,
                     leave,
                     reply,
                 }

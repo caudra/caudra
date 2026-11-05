@@ -4,7 +4,7 @@ use std::mem;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
 use caudra_agent::mcp::McpHandle;
@@ -127,11 +127,13 @@ pub(crate) enum Incoming {
     Claim(ClaimedRoot, Sender<WorktreeClaim>),
     /// Lets the claim with this ID go.
     Unclaim(u64),
-    /// Closes `sessions` for the removal holding `claim`, unless one is busy.
+    /// Closes `sessions` for the removal holding `claim`, unless one is busy,
+    /// the owners of adopted ones agreeing by `agree_by`.
     CloseIdle {
         claim: u64,
         sessions: Vec<SessionId>,
         destination: Option<PathBuf>,
+        agree_by: Instant,
         reply: Sender<IdleClose>,
     },
     /// The owners of a removal's adopted sessions answered whether they
@@ -952,8 +954,9 @@ impl Server {
                 claim,
                 sessions,
                 destination,
+                agree_by,
                 reply,
-            } => self.close_idle(claim, sessions, destination, reply),
+            } => self.close_idle(claim, sessions, destination, agree_by, reply),
             Incoming::Vacated(vacated) => self.settle_vacated(*vacated),
             Incoming::Left(left) => self.settle_left(*left),
             Incoming::CloseUnclaimed {
@@ -1288,9 +1291,10 @@ impl Server {
     /// Has each of `sessions` leave the worktree the removal holding `claim`
     /// takes, so no prompt it has not taken yet runs there, or none of them
     /// when one is busy or still stopping, which the removal hears instead.
-    /// The owner of each adopted one is asked first, as
-    /// [`Self::settle_vacated`] says, and moves its tab to `destination`
-    /// when it can. Those this host runs close in one step, each connection
+    /// The owner of each adopted one is asked first, to agree by
+    /// `agree_by`, as [`Self::settle_vacated`] says, and moves its tab to
+    /// `destination` when it can. Those this host runs close in one step,
+    /// each connection
     /// attached to one hearing why. The removal hears back once each has
     /// left, or one is still stopping, and not at all once its claim is
     /// gone.
@@ -1299,6 +1303,7 @@ impl Server {
         claim: u64,
         sessions: Vec<SessionId>,
         destination: Option<PathBuf>,
+        agree_by: Instant,
         reply: Sender<IdleClose>,
     ) {
         let (Some(claimed), Some(events)) = (self.claims.get(claim), self.events.upgrade()) else {
@@ -1320,9 +1325,10 @@ impl Server {
             let (order, leave) = Leave::pair();
             let root = root.clone();
             let destination = destination.clone();
-            let agreeing = state.owner.command(|reply| SessionCommand::Vacate {
+            let agreeing = state.owner.command(move |reply| SessionCommand::Vacate {
                 root,
                 destination,
+                deadline: agree_by,
                 leave,
                 reply,
             });
@@ -1396,11 +1402,13 @@ impl Server {
             {
                 // The owner this host runs takes the command at once and is
                 // told to go with it, so it takes no prompt until it stops.
+                // Its agreement is never read, so nothing waits on it.
                 let (order, leave) = Leave::pair();
                 let root = root.to_path_buf();
                 drop(state.owner.command(|reply| SessionCommand::Vacate {
                     root,
                     destination: None,
+                    deadline: Instant::now(),
                     leave,
                     reply,
                 }));
@@ -1663,7 +1671,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
     use caudra_agent::session::control::{
@@ -1674,6 +1682,7 @@ mod tests {
         SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
     };
     use caudra_agent::types::AgentEvent;
+    use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{AgentMode, AnswerBroker, Envelope, StoredSession};
     use caudra_providers::accounts::{Reroute, RerouteReason};
     use caudra_providers::{Message, Model, ThinkingConfig};
@@ -2052,7 +2061,7 @@ mod tests {
             .claims
             .insert(ClaimedRoot::new(Path::new(WORKTREE_DIR)), events);
         let ids: Vec<CaudraId> = sessions.iter().map(|sid| sid.0.parse().unwrap()).collect();
-        let answer = claim.close_idle(&ids, destination);
+        let answer = claim.close_idle(&ids, destination, Instant::now() + CLOSING_WITHIN);
         test.settle_next();
         (claim, answer)
     }
@@ -2741,8 +2750,13 @@ mod tests {
             .insert(ClaimedRoot::new(Path::new(WORKTREE_DIR)), events);
         let (reply, answer) = flume::bounded(1);
 
-        test.server
-            .close_idle(claim.id(), vec![idle.clone(), unreadable], None, reply);
+        test.server.close_idle(
+            claim.id(),
+            vec![idle.clone(), unreadable],
+            None,
+            Instant::now() + CLOSING_WITHIN,
+            reply,
+        );
 
         assert_eq!(
             answer.try_recv(),

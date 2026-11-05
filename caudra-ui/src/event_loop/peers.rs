@@ -106,8 +106,6 @@ const VACATE_ONLY_TAB: &str = "The worktree is not removed, because closing this
 /// The longest a session letting go of its only tab waits for the fresh
 /// session that takes its place.
 const RELEASE_RESET_LIMIT: Duration = Duration::from_secs(2);
-/// The longest a session leaving for a worktree removal waits for its save.
-const VACATE_SAVE_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct PeerRegistration {
     session: PeerSession,
@@ -1390,8 +1388,8 @@ pub(super) struct Replacement {
     lease: SessionLease,
 }
 
-/// The last save of a session leaving for a removal, and how long it is
-/// waited for.
+/// The last save of a session leaving for a removal, and until when it is
+/// waited for: the deadline of the removal's request.
 struct VacateSave {
     save: ReleaseSave,
     until: Instant,
@@ -1747,11 +1745,13 @@ impl SessionRuntime {
     /// Otherwise no run starts here from now on, and what the session holds
     /// is saved, the removal hearing once [`Self::settled_vacate`] finds it
     /// stored, then told by `leave` whether the tab leaves for its
-    /// counterpart under `destination`.
+    /// counterpart under `destination`. A save not stored by `deadline`
+    /// refuses.
     pub(super) fn vacate(
         &mut self,
         root: PathBuf,
         destination: Option<PathBuf>,
+        deadline: Instant,
         leave: Leave,
         reply: ControlReply<()>,
         ctx: &SpawnCtx,
@@ -1766,7 +1766,7 @@ impl SessionRuntime {
             }));
         }
         self.app.being_removed = true;
-        let saving = self.save_for_vacate(&ctx.storage_writer);
+        let saving = self.save_for_vacate(&ctx.storage_writer, deadline);
         self.vacating = Some(Vacating {
             root,
             destination,
@@ -1780,7 +1780,7 @@ impl SessionRuntime {
     /// Whenever its save is stored but the session changed since, it saves
     /// again first. It stays when a save failed or, being `alone` with
     /// nowhere to move, no other tab would stay open, answering why.
-    fn settled_vacate(&mut self, alone: bool, ctx: &SpawnCtx) -> Option<Departing> {
+    fn settled_vacate(&mut self, alone: bool, ctx: &SpawnCtx, now: Instant) -> Option<Departing> {
         let Vacating {
             root,
             destination,
@@ -1815,7 +1815,7 @@ impl SessionRuntime {
             stage => stage,
         };
         let stored = match saving.save.done.try_recv() {
-            Err(TryRecvError::Empty) if Instant::now() < saving.until => {
+            Err(TryRecvError::Empty) if now < saving.until => {
                 self.vacating = Some(Vacating {
                     root,
                     destination,
@@ -1877,7 +1877,10 @@ impl SessionRuntime {
                 agreed @ VacateStage::Agreed(_) => (saving, agreed),
             }
         } else {
-            (self.save_for_vacate(&ctx.storage_writer), stage)
+            (
+                self.save_for_vacate(&ctx.storage_writer, saving.until),
+                stage,
+            )
         };
         self.vacating = Some(Vacating {
             root,
@@ -1937,11 +1940,11 @@ impl SessionRuntime {
     }
 
     /// Starts saving what the session holds now, for the removal it
-    /// leaves for.
-    fn save_for_vacate(&mut self, writer: &SessionWriter) -> VacateSave {
+    /// leaves for, which waits for it until `until`.
+    fn save_for_vacate(&mut self, writer: &SessionWriter, until: Instant) -> VacateSave {
         VacateSave {
             save: self.save_for_release(writer),
-            until: Instant::now() + VACATE_SAVE_LIMIT,
+            until,
         }
     }
 
@@ -2062,7 +2065,7 @@ pub(super) fn vacate_tabs(
             .iter()
             .enumerate()
             .any(|(other, runtime)| other != index && runtime.vacating.is_none());
-        let departing = sessions[index].settled_vacate(alone, ctx);
+        let departing = sessions[index].settled_vacate(alone, ctx, Instant::now());
         dirty |= Dirty::from(sessions[index].vacating.is_none());
         let Some(Departing {
             root,
@@ -2617,7 +2620,7 @@ mod tests {
         }
 
         /// Holds the writer on a job of its own until the sender sends.
-        fn pause(writer: &SessionWriter) -> Sender<()> {
+        pub(super) fn pause(writer: &SessionWriter) -> Sender<()> {
             let (entered, on_entered) = flume::bounded(1);
             let (resume, resumed) = flume::bounded(1);
             writer.delete(CaudraId::generate(), move |_| {
@@ -2867,6 +2870,35 @@ mod tests {
             assert_eq!(runtime.id(), id);
             assert!(Arc::ptr_eq(&runtime.lease, &lease));
             resume.send(()).unwrap();
+            runtime.handles.cancel();
+        }
+
+        /// What landed before the deadline but is looked at only after it
+        /// closes nothing: the tab, the only one included, stays, answering
+        /// as a terminal that did not let go in time.
+        #[test_case(false ; "a_tab_among_others")]
+        #[test_case(true ; "the_only_tab")]
+        fn what_lands_before_the_deadline_closes_nothing_after_it(only_tab: bool) {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
+            let asked_at = SystemTime::now();
+            let past_deadline = asked_at + RELEASE_LIMIT;
+            let (mut release, answer, resume) = held_save(&mut runtime, &ctx, asked_at);
+            resume.send(()).unwrap();
+            landed(&mut release);
+            if only_tab {
+                let before_deadline = past_deadline - SLOW_SAVE;
+                (release, _) =
+                    pending(runtime.advance_release_at(release, None, true, &ctx, before_deadline));
+                reserved(&release);
+            }
+
+            let progress = runtime.advance_release_at(release, None, only_tab, &ctx, past_deadline);
+
+            assert!(matches!(progress, ReleaseProgress::Ended));
+            assert_eq!(answer.try_recv(), Ok(Err(RELEASE_TIMED_OUT.into())));
+            assert_eq!(runtime.id(), id);
+            assert!(Arc::ptr_eq(&runtime.lease, &lease));
             runtime.handles.cancel();
         }
 
@@ -3240,20 +3272,24 @@ mod tests {
     mod vacate {
         use std::iter;
         use std::path::PathBuf;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         use caudra_agent::session::SessionEvent;
         use caudra_agent::session::control::{
             ControlError, ControlReply, Departed, Leave, LeaveOrder,
         };
+        use caudra_agent::worktree::CLOSING_WITHIN;
         use caudra_storage::sessions::{SessionDatabase, SessionLease};
-        use flume::Receiver;
+        use flume::{Receiver, Sender};
         use futures_lite::future;
         use smol::Timer;
 
         use super::super::super::tests::idle_runtime_with_context;
         use super::super::super::{SessionRuntime, SpawnCtx};
-        use super::super::{MOVED_OUT, VACATE_ONLY_TAB, VACATED, vacate_tabs};
+        use super::super::{
+            MOVED_OUT, VACATE_ONLY_TAB, VACATE_SAVE_TIMED_OUT, VACATED, vacate_tabs,
+        };
+        use super::release::pause;
 
         const ROOT: &str = "/projects/removed";
         const WAIT: Duration = Duration::from_secs(5);
@@ -3263,6 +3299,10 @@ mod tests {
         const NOT_FREED: &str = "a closed tab's lease must be free once the removal hears it left";
         const NOT_KEPT: &str = "a tab that moved keeps its session's lease";
         const NO_BOUNDARY: &str = "a tab that moved never opened its boundary";
+        const AGREED_EARLY: &str = "a tab leaving its worktree agreed before its save landed";
+        /// About as long as a commit took under disk load, past the two
+        /// seconds tabs leaving a worktree once allowed.
+        const SLOW_SAVE: Duration = Duration::from_secs(4);
 
         type Agreed = Receiver<Result<(), ControlError>>;
 
@@ -3286,7 +3326,15 @@ mod tests {
             }
             let (order, leave) = Leave::pair();
             let (reply, agreed) = ControlReply::channel();
-            sessions[0].vacate(PathBuf::from(ROOT), destination, leave, reply, &ctx);
+            let deadline = Instant::now() + CLOSING_WITHIN;
+            sessions[0].vacate(
+                PathBuf::from(ROOT),
+                destination,
+                deadline,
+                leave,
+                reply,
+                &ctx,
+            );
             let stored = ctx.storage_writer.flushed().recv_timeout(WAIT);
             assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
             (sessions, ctx, order, agreed)
@@ -3296,6 +3344,70 @@ mod tests {
             for runtime in sessions {
                 runtime.handles.cancel();
             }
+        }
+
+        /// A tab asked at `asked_at` to leave `ROOT` by the deadline a
+        /// removal gives, its save held until the sender sends.
+        fn held_vacate(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            asked_at: Instant,
+        ) -> (LeaveOrder, Agreed, Sender<()>) {
+            let resume = pause(&ctx.storage_writer);
+            let (order, leave) = Leave::pair();
+            let (reply, agreed) = ControlReply::channel();
+            let deadline = asked_at + CLOSING_WITHIN;
+            runtime.vacate(PathBuf::from(ROOT), None, deadline, leave, reply, ctx);
+            (order, agreed, resume)
+        }
+
+        /// The save of a tab leaving for a removal is waited for as long as
+        /// the removal waits, so one the disk holds up for seconds agrees.
+        #[test]
+        fn a_save_held_up_for_seconds_agrees_within_the_deadline() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let asked_at = Instant::now();
+            let (_order, agreed, resume) = held_vacate(&mut runtime, &ctx, asked_at);
+
+            assert!(
+                runtime
+                    .settled_vacate(false, &ctx, asked_at + SLOW_SAVE)
+                    .is_none()
+            );
+            assert!(agreed.is_empty(), "{AGREED_EARLY}");
+            resume.send(()).unwrap();
+            let stored = ctx.storage_writer.flushed().recv_timeout(WAIT);
+            assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
+            assert!(
+                runtime
+                    .settled_vacate(false, &ctx, asked_at + SLOW_SAVE)
+                    .is_none()
+            );
+
+            assert!(matches!(agreed.try_recv(), Ok(Ok(()))), "{NOT_AGREED}");
+            assert!(runtime.app.being_removed);
+            runtime.handles.cancel();
+        }
+
+        /// A save still under way at the removal's deadline refuses, so the
+        /// tab stays and takes prompts again.
+        #[test]
+        fn a_save_outlasting_the_deadline_refuses_the_removal() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let asked_at = Instant::now();
+            let (_order, agreed, resume) = held_vacate(&mut runtime, &ctx, asked_at);
+
+            let departing = runtime.settled_vacate(false, &ctx, asked_at + CLOSING_WITHIN);
+
+            assert!(departing.is_none());
+            assert!(matches!(
+                agreed.try_recv(),
+                Ok(Err(ControlError::Failed(reason))) if reason == VACATE_SAVE_TIMED_OUT
+            ));
+            assert!(runtime.vacating.is_none());
+            assert!(!runtime.app.being_removed);
+            resume.send(()).unwrap();
+            runtime.handles.cancel();
         }
 
         /// A tab that agreed to leave closes once told to go, the tab in

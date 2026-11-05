@@ -4,9 +4,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use caudra_agent::session::control::{ControlError, ControlReply, Departed, Leave, LeaveOrder};
-use caudra_agent::worktree::{CloseRequest, RemoveRequest, Request as WorktreeRequest};
+use caudra_agent::worktree::{
+    CLOSING_WITHIN, CloseRequest, RemoveRequest, Request as WorktreeRequest,
+};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionDatabase, own_sessions, session_holders};
@@ -65,9 +68,9 @@ pub(super) enum Progress {
 impl LocalRemoval {
     /// Asks every tab but the one at `requester` working in the worktree
     /// `request` removes or closes to leave it for the main checkout, as
-    /// [`SessionRuntime::vacate`] does for a hub removal. A busy tab
-    /// refuses, which keeps the worktree. A worktree created has no tab to
-    /// leave.
+    /// [`SessionRuntime::vacate`] does for a hub removal, each agreeing
+    /// within [`CLOSING_WITHIN`] as there. A busy tab refuses, which keeps
+    /// the worktree. A worktree created has no tab to leave.
     pub(super) fn start(
         request: WorktreeRequest,
         requester: usize,
@@ -89,6 +92,7 @@ impl LocalRemoval {
                 };
             }
         };
+        let deadline = Instant::now() + CLOSING_WITHIN;
         let asked = sessions
             .iter_mut()
             .enumerate()
@@ -96,7 +100,8 @@ impl LocalRemoval {
             .map(|(_, runtime)| {
                 let (order, leave) = Leave::pair();
                 let (reply, agreement) = ControlReply::channel();
-                runtime.vacate(root.clone(), Some(main_root.clone()), leave, reply, ctx);
+                let destination = Some(main_root.clone());
+                runtime.vacate(root.clone(), destination, deadline, leave, reply, ctx);
                 Asked {
                     label: runtime.release_label(),
                     agreement,

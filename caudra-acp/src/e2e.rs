@@ -1113,6 +1113,7 @@ mod tests {
     use caudra_agent::restart::NUDGE_OPEN;
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::ToolRegistry;
+    use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_config::ResumeInterrupted;
     use caudra_providers::model::Model;
     use caudra_providers::pdf::PDF_PAGES_OVER_BUDGET;
@@ -4376,7 +4377,8 @@ mod tests {
                 script.reply(Reply::Hang);
                 let running = client.prompt(&sid, PROMPT);
                 script.requested();
-                let answer = smol::block_on(claim.close_idle(&[id], None));
+                let answer =
+                    smol::block_on(claim.close_idle(&[id], None, Instant::now() + CLOSING_WITHIN));
                 client.cancel(&sid);
                 let ended = client.response(running);
 
@@ -4390,7 +4392,7 @@ mod tests {
                 assert_eq!(ended["result"]["stopReason"], CANCELLED);
             } else {
                 script.reply(Reply::Text(REPLY));
-                let closing = claim.close_idle(&[id], None);
+                let closing = claim.close_idle(&[id], None, Instant::now() + CLOSING_WITHIN);
                 let refused = client.prompt(&sid, PROMPT);
                 let answer = smol::block_on(closing);
                 let frames = client.until_response(refused);
@@ -4428,7 +4430,8 @@ mod tests {
             let (cwd, _script) = client.project(PROJECT);
             let (other, _other_script) = client.project(OTHER_PROJECT);
             let claim = smol::block_on(host.host.claim(&other)).unwrap();
-            let running = smol::block_on(claim.close_idle(&[], None));
+            let running =
+                smol::block_on(claim.close_idle(&[], None, Instant::now() + CLOSING_WITHIN));
             let claimed_late = host.host.claim(&other);
             client.request(methods::SESSION_NEW, json!({"cwd": cwd, "mcpServers": []}));
             let paused = held.next();
@@ -4437,7 +4440,8 @@ mod tests {
             let _ = future::block_on(future::poll_once(&mut stopping));
             let listed = client.request(methods::SESSION_LIST, json!({}));
             let refused = client.response(listed);
-            let while_stopping = smol::block_on(claim.close_idle(&[], None));
+            let while_stopping =
+                smol::block_on(claim.close_idle(&[], None, Instant::now() + CLOSING_WITHIN));
             let late = smol::block_on(claimed_late);
             drop(paused);
             smol::block_on(stopping).unwrap();
@@ -4468,7 +4472,7 @@ mod tests {
     /// Has the host close `id` for a removal of `cwd`, and returns its answer.
     fn close_for_removal(host: &Host, cwd: &Path, id: CaudraId) -> IdleClose {
         let claim = smol::block_on(host.host.claim(cwd)).unwrap();
-        smol::block_on(claim.close_idle(&[id], None))
+        smol::block_on(claim.close_idle(&[id], None, Instant::now() + CLOSING_WITHIN))
     }
 
     fn still_stopping(id: CaudraId) -> IdleClose {

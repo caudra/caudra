@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_agent::session::control::{ControlError, Departed, LeaveOrder};
@@ -152,12 +153,14 @@ impl WorktreeClaim {
     /// Closes each of `sessions` the host has open, in one step of its loop,
     /// unless one is busy, then answers once each has closed. The owner of
     /// an adopted one moves its tab to `destination`, the main checkout,
-    /// instead when it can. A request the host takes later finds them
-    /// closed or moved.
+    /// instead when it can, once it agreed, which it refuses when its save
+    /// is not stored by `agree_by`. A request the host takes later finds
+    /// them closed or moved.
     pub fn close_idle(
         &self,
         sessions: &[CaudraId],
         destination: Option<&Path>,
+        agree_by: Instant,
     ) -> impl Future<Output = IdleClose> + Send + use<> {
         let (reply, answer) = flume::bounded(1);
         if let Some(events) = self.events.upgrade() {
@@ -166,6 +169,7 @@ impl WorktreeClaim {
                 claim: self.id,
                 sessions,
                 destination: destination.map(Path::to_path_buf),
+                agree_by,
                 reply,
             });
         }
