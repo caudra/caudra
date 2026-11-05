@@ -310,8 +310,9 @@ impl TakeOvers {
 /// [`TakeOvers::take_over`] once it is the one under way. The terminal is
 /// asked once, given [`TAKE_OVER_WITHIN`] less [`LEASE_MARGIN`], the
 /// margin kept to see its lease free and the store hold at least its last
-/// save, also once it went away while asked; past [`TAKE_OVER_WITHIN`] the
-/// terminal keeps the session. A later save than its last, made meanwhile,
+/// save, also once it went away while asked or answered too late, having
+/// let go as its time ran out; past [`TAKE_OVER_WITHIN`] the terminal
+/// keeps the session. A later save than its last, made meanwhile,
 /// is what opens here, where the session works once no removal is moving
 /// it, and is closed again should no page attach to it in time.
 async fn hand_over(
@@ -342,6 +343,7 @@ async fn hand_over(
         task::spawn_blocking(move || terminals.release(session, pid, when, within)).await?;
     let (saved, past_deadline) = match answer {
         Ok(saved) => (saved, TakeOverRefusal::TimedOut(pid)),
+        Err(ReleaseFailure::TimedOut) => (None, TakeOverRefusal::TimedOut(pid)),
         Err(ReleaseFailure::Gone(reason)) => (None, TakeOverRefusal::Refused { pid, reason }),
         Err(failure) => return Err(refusal(failure, pid)),
     };
@@ -700,6 +702,9 @@ mod tests {
         Fails(ReleaseFailure),
         /// Exits mid-release, which lets go of its lease.
         Exits,
+        /// Answers too late, so the asker hears it timed out, and lets go of
+        /// its lease as it closes the session after all.
+        ClosesLate,
     }
 
     /// A terminal holding a session through `holder`, which answers as
@@ -758,6 +763,11 @@ mod tests {
                 Lets::Exits => {
                     drop(self.holder.lock().unwrap().take());
                     Err(ReleaseFailure::Gone(HUNG_UP.into()))
+                }
+                Lets::ClosesLate => {
+                    let holder = self.holder.lock().unwrap().take();
+                    thread::spawn(move || drop(holder));
+                    Err(ReleaseFailure::TimedOut)
                 }
             }
         }
@@ -1016,6 +1026,22 @@ mod tests {
         assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT, "{}", reply.body);
         assert_eq!(reply.body, TakeOverRefusal::TimedOut(pid).to_string());
         assert!(terminal.holder.lock().unwrap().is_some());
+    }
+
+    /// A terminal whose answer came too late but that let go of the session
+    /// as its time ran out still hands it over, so it is never left open
+    /// nowhere.
+    #[test]
+    fn a_terminal_that_lets_go_after_timing_out_hands_the_session_over() {
+        let terminal = Arc::new(Terminal::new(Lets::ClosesLate));
+        let (server, session, opener) = serve_opening(&terminal);
+        hold(&server, &terminal, session);
+        let token = server.device_token();
+
+        let reply = take_over(&server, &token, session, "idle");
+
+        assert_eq!(taken_over(&reply), TakenOver::at(stored(&server, session)));
+        assert!(opener.holds(session), "{NOT_HELD_HERE}");
     }
 
     /// The terminal's last save must be in the store before the page loads,
