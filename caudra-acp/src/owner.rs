@@ -1,29 +1,39 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
+use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
-use caudra_agent::headless::InteractiveHandle;
+use caudra_agent::context::ContextStore;
+use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SharedSession};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::control::{
-    ControlError, ControlReply, ForkedSession, QueuedMessage, RestoreOutcome, SessionCommand,
-    SessionControl, SessionRequest, TaskGuideReceipt,
+    AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
+    ControlReply, ForkedSession, QueuedMessage, RestoreOutcome, RunControl, SessionCommand,
+    SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
+    TaskTarget, WorkflowControl, WorkflowFuture,
 };
+use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
-    NativeSubscription, SessionEvents, SessionResourceSlot, SessionSnapshot,
+    NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot, SessionSnapshot,
+    SharedBtwPrompt, ToolsPreviewSource,
 };
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::workflow::WorkflowHandle;
-use caudra_agent::{AgentConfig, AgentMode, AnswerBroker, HistorySnapshot, SharedHistory};
+use caudra_agent::{
+    AgentConfig, AgentMode, AnswerBroker, GoalHandle, HistorySnapshot, SharedHistory,
+};
+use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_providers::{Model, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::SessionLease;
+use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::WorkspaceSession;
 use flume::{Receiver, WeakSender};
 use serde_json::json;
@@ -213,9 +223,119 @@ impl LiveReplay {
     }
 }
 
+/// A session the host spawned for a native client: its control, every event from the first
+/// one the session published, and what the client reads of it besides.
+pub struct NativeAttachment {
+    /// Reaches the session directly, never through the host's loop.
+    pub control: Arc<dyn SessionControl>,
+    pub events: NativeSubscription,
+    pub reads: NativeReads,
+}
+
+/// The live handles a native client reads a session through besides its events. A native
+/// client holds no other handle of the session.
+pub struct NativeReads {
+    pub queue: SessionQueue,
+    pub cancels: Arc<RunCancels>,
+    pub answers: Arc<AnswerBroker>,
+    pub permissions: Arc<PermissionManager>,
+    pub goal: GoalHandle,
+    pub autopilot: Option<AutopilotHandle>,
+    pub context: ContextStore,
+    pub btw_prompt: SharedBtwPrompt,
+    pub tools_preview: Arc<ToolsPreviewSource>,
+    pub background: Option<BackgroundTasks>,
+    pub workflow: Option<WorkflowHandle>,
+    pub mcp: Live<McpHandle>,
+}
+
+impl From<&InteractiveHandle> for NativeReads {
+    fn from(handle: &InteractiveHandle) -> Self {
+        Self {
+            queue: handle.queue.clone(),
+            cancels: Arc::clone(&handle.cancels),
+            answers: Arc::clone(&handle.answers),
+            permissions: Arc::clone(&handle.permissions),
+            goal: handle.goal.clone(),
+            autopilot: handle.autopilot.clone(),
+            context: handle.context_store().clone(),
+            btw_prompt: handle.btw_prompt(),
+            tools_preview: Arc::clone(handle.tools_preview()),
+            background: handle.background.clone(),
+            workflow: handle.workflow(),
+            mcp: handle.mcp.clone(),
+        }
+    }
+}
+
+/// A native client's control of a session the host spawned. It keeps nothing of the session
+/// alive, so once the host stopped the session every request is refused as closed.
+struct NativeControl(Weak<InteractiveHandle>);
+
+impl NativeControl {
+    fn session(&self) -> Result<Arc<InteractiveHandle>, ControlError> {
+        self.0.upgrade().ok_or(ControlError::Closed)
+    }
+}
+
+impl RunControl for NativeControl {
+    fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        self.session()?.run_command(command)
+    }
+}
+
+impl TaskControl for NativeControl {
+    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+        match self.session() {
+            Ok(session) => session.task_control(target, operation),
+            Err(error) => Box::pin(async { Err(error) }),
+        }
+    }
+}
+
+impl WorkflowControl for NativeControl {
+    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+        match self.session() {
+            Ok(session) => session.workflow_control(request),
+            Err(_) => Box::pin(async { Err(WorkflowError::Unavailable) }),
+        }
+    }
+}
+
+impl AutomationControl for NativeControl {
+    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+        match self.session() {
+            Ok(session) => session.automation_control(request),
+            Err(_) => Box::pin(async { Err(AutomationError::Unavailable) }),
+        }
+    }
+
+    fn automation_signal(&self, signal: SessionSignal) {
+        if let Ok(session) = self.session() {
+            session.automation_signal(signal);
+        }
+    }
+}
+
+impl SessionControl for NativeControl {
+    fn capabilities(&self) -> ControlCapabilities {
+        self.session().map_or_else(
+            |_| ControlCapabilities::matching(|_| false),
+            |session| session.capabilities(),
+        )
+    }
+
+    fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+        self.session()?.request(request)
+    }
+}
+
 pub(crate) enum Owner {
     Spawned {
-        handle: Box<InteractiveHandle>,
+        handle: Arc<InteractiveHandle>,
+        run: SessionRun,
+        /// The subscription taken before the session started, until its pump takes it.
+        first_events: Option<NativeSubscription>,
         guard: Option<Box<dyn AcpRuntimeGuard>>,
     },
     Adopted {
@@ -249,6 +369,53 @@ impl Operations {
 }
 
 impl Owner {
+    pub(crate) fn sharing(handle: InteractiveHandle) -> Self {
+        let SharedSession {
+            handle,
+            events,
+            run,
+        } = handle.share();
+        Self::Spawned {
+            handle,
+            run,
+            first_events: Some(events),
+            guard: None,
+        }
+    }
+
+    /// The subscription the session's pump reads: one taken before a spawned session started,
+    /// so the pump misses nothing it published, else one taken now.
+    pub(crate) fn pump_events(&mut self) -> NativeSubscription {
+        match self {
+            Self::Spawned {
+                handle,
+                first_events,
+                ..
+            } => first_events
+                .take()
+                .unwrap_or_else(|| handle.events.subscribe()),
+            Self::Adopted { events, .. } => events.subscribe(),
+        }
+    }
+
+    /// Attaches a native client to a session the host spawned, whose pump has not started yet,
+    /// so the client gets every event the session published from the first one.
+    pub(crate) fn attach_native(&mut self) -> Option<NativeAttachment> {
+        let Self::Spawned {
+            handle,
+            first_events: Some(first),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(NativeAttachment {
+            control: Arc::new(NativeControl(Arc::downgrade(handle))),
+            events: handle.events.subscribe_beside(first),
+            reads: NativeReads::from(handle.as_ref()),
+        })
+    }
+
     pub(crate) fn adopted(
         control: Arc<dyn SessionControl>,
         events: SessionEvents,
@@ -275,19 +442,16 @@ impl Owner {
     pub(crate) async fn stop(
         self,
     ) -> Option<(Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>)> {
-        let Self::Spawned { handle, guard } = self else {
+        let Self::Spawned {
+            handle, run, guard, ..
+        } = self
+        else {
             return None;
         };
-        let InteractiveHandle {
-            open,
-            cancel_tx,
-            task,
-            session_lease,
-            ..
-        } = *handle;
-        let _ = cancel_tx.try_send(());
-        drop(open);
-        task.await;
+        let _ = handle.cancel_tx.try_send(());
+        let session_lease = Arc::clone(&handle.session_lease);
+        drop(handle);
+        run.finish().await;
         Some((session_lease, guard))
     }
 
@@ -405,7 +569,25 @@ impl Owner {
     #[cfg(test)]
     pub(crate) fn spawned_mut(&mut self) -> &mut InteractiveHandle {
         match self {
-            Self::Spawned { handle, .. } => handle,
+            Self::Spawned { handle, .. } => {
+                Arc::get_mut(handle).expect("nothing else holds the fixture's session")
+            }
+            Self::Adopted { .. } => panic!("the fixture owns a spawned session"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_mut(&mut self) -> &mut SessionRun {
+        match self {
+            Self::Spawned { run, .. } => run,
+            Self::Adopted { .. } => panic!("the fixture owns a spawned session"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_events_mut(&mut self) -> &mut Option<NativeSubscription> {
+        match self {
+            Self::Spawned { first_events, .. } => first_events,
             Self::Adopted { .. } => panic!("the fixture owns a spawned session"),
         }
     }

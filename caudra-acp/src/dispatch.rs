@@ -963,16 +963,8 @@ impl Server {
         {
             return self.respond(caller, Err(not_served()));
         }
-        let starting = self
-            .sessions
-            .values()
-            .filter(|slot| matches!(slot, SessionSlot::Starting { .. }))
-            .count();
-        if starting >= MAX_STARTS_IN_FLIGHT {
-            return self.respond(caller, Err(busy_starting()));
-        }
-        if let Some(claimed) = self.claims.holding(request.cwd()) {
-            return self.respond(caller, Err(being_removed(claimed.root())));
+        if let Err(error) = self.admit_start(request.cwd()) {
+            return self.respond(caller, Err(error));
         }
         let Some(ctx) = self.start_context(caller.connection) else {
             return self.respond(caller, Err(internal(SHUTTING_DOWN)));
@@ -994,6 +986,23 @@ impl Server {
         }
     }
 
+    /// Refuses a start in `cwd` past [`MAX_STARTS_IN_FLIGHT`] or inside a
+    /// worktree being removed.
+    pub(crate) fn admit_start(&self, cwd: &Path) -> Result<(), AcpError> {
+        let starting = self
+            .sessions
+            .values()
+            .filter(|slot| matches!(slot, SessionSlot::Starting { .. }))
+            .count();
+        if starting >= MAX_STARTS_IN_FLIGHT {
+            return Err(busy_starting());
+        }
+        match self.claims.holding(cwd) {
+            Some(claimed) => Err(being_removed(claimed.root())),
+            None => Ok(()),
+        }
+    }
+
     /// The session takes the profile of the connection that opens it, and
     /// keeps it whoever attaches later.
     fn start_context(&self, connection: ConnectionId) -> Option<StartContext> {
@@ -1008,6 +1017,7 @@ impl Server {
             events: self.events.upgrade()?,
             claimed: self.claims.roots(),
             policy: connection.policy.clone(),
+            tab: None,
         })
     }
 

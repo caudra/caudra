@@ -580,14 +580,8 @@ impl SessionState {
             .filter(|_| self.child_tier == ChildTier::Vendor)
             .map(|tasks| TaskEnds::new(tasks, self.id()));
         let source = self.pump_source();
-        let events = match &mut self.owner {
-            Owner::Spawned { handle, .. } => {
-                mem::replace(&mut handle.event_rx, NativeSubscription::closed())
-            }
-            Owner::Adopted { events, .. } => events.subscribe(),
-        };
         EventPump {
-            events,
+            events: self.owner.pump_events(),
             source,
             drain_timeout: DRAIN_TIMEOUT,
             session_id: self.id(),

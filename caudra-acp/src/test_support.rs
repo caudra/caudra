@@ -681,6 +681,7 @@ impl TestServer {
             incarnation: Incarnation::default(),
             drained: None,
             activity: None,
+            native_opens: HashMap::new(),
         };
         server.model_specs.set(Vec::new());
         Self {
@@ -758,10 +759,7 @@ impl TestServer {
         let handle =
             InteractiveHandle::for_test(state_dir(), lease, Arc::clone(&self.permissions), answers);
         let state = SessionState {
-            owner: crate::owner::Owner::Spawned {
-                handle: Box::new(handle),
-                guard: None,
-            },
+            owner: crate::owner::Owner::sharing(handle),
             mcp: Live::default(),
             current_mode: LiveMode::default(),
             plan: None,

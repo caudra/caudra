@@ -17,11 +17,13 @@ use caudra_agent::headless::{
     self, AutomationParams, AutopilotParams, InteractiveHandle, InteractiveParams,
     PreparedInteractive, TabRuntime,
 };
+use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::session::control::{ForkInto, ForkPlace};
 use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
 };
+use caudra_agent::tools::LocalTools;
 use caudra_agent::{History, StoredSession, open_stored_session};
 use caudra_config::{Feature, ResumeInterrupted};
 use caudra_otel::emit;
@@ -55,7 +57,7 @@ use crate::restore::{
     Restored, load_history_from, replay, restored_cost, restored_mode, restored_plan,
     restored_usage, stored_bytes, stored_model,
 };
-use crate::server::Incoming;
+use crate::server::{Incoming, TabParams};
 use crate::session::{LiveMode, SessionState};
 use crate::translate::META_NAMESPACE;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, methods};
@@ -281,6 +283,8 @@ pub(crate) struct StartContext {
     pub(crate) claimed: Vec<ClaimedRoot>,
     /// What the connection may start, when it is a hub's.
     pub(crate) policy: Option<Arc<ConnectionPolicy>>,
+    /// What the native tab the start is for asks of the session; `None` for an ACP client.
+    pub(crate) tab: Option<TabParams>,
 }
 
 /// How a stored session comes back. Only a load shows the client what it
@@ -1193,10 +1197,7 @@ impl Starter<'_> {
         let mcp = handle.mcp.clone();
         let mut state = SessionState {
             cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
-            owner: Owner::Spawned {
-                handle: Box::new(handle),
-                guard: None,
-            },
+            owner: Owner::sharing(handle),
             mcp,
             current_mode: mode,
             plan: None,
@@ -1343,7 +1344,25 @@ fn interactive_params(
     start: SessionStart,
 ) -> InteractiveParams {
     let params = &ctx.params;
-    let (excluded_tools, local_tools) = ctx.client.question_tools(outbound, pending);
+    // A native tab asks its questions itself, so the session keeps its own question tools.
+    let (excluded_tools, local_tools, mcp_elicitors, tab) = match &ctx.tab {
+        Some(tab) => (
+            Vec::new(),
+            LocalTools::default(),
+            Some(Arc::new(QuestionForms) as Arc<dyn ElicitorFactory>),
+            tab.runtime.clone(),
+        ),
+        None => {
+            let (excluded_tools, local_tools) = ctx.client.question_tools(outbound, pending);
+            let elicitors = ctx.client.mcp_elicitors(outbound, pending);
+            (
+                excluded_tools,
+                local_tools,
+                elicitors,
+                TabRuntime::default(),
+            )
+        }
+    };
     let (structured_permission_rules, session_permission_mode) = start.permissions;
     let (system_prompt_profile_name, system_prompt_profile) = start.profile;
     let fast = start.fast && start.model.supports_fast();
@@ -1379,7 +1398,7 @@ fn interactive_params(
         model_policy: Arc::clone(&params.model_policy),
         plugin_rules: Arc::clone(&runtime.plugin_rules),
         local_tools,
-        mcp_elicitors: ctx.client.mcp_elicitors(outbound, pending),
+        mcp_elicitors,
         workspace_binding: runtime.workspace_binding.clone(),
         remote_environment: runtime.remote_environment.clone(),
         workspace_session: runtime.workspace_session.clone(),
@@ -1408,7 +1427,7 @@ fn interactive_params(
         }),
         workflow_mode: Some(mode),
         peer_host: runtime.peer_host.clone(),
-        tab: TabRuntime::default(),
+        tab,
     }
 }
 
@@ -1721,7 +1740,7 @@ mod tests {
         };
         let lease = Arc::downgrade(&state.headless().session_lease);
         let (finished, observed) = flume::bounded(1);
-        state.headless_mut().task = smol::spawn(async move {
+        state.owner.run_mut().task = smol::spawn(async move {
             finished.send_async(()).await.unwrap();
         });
         let failure = smol::block_on(close_session(*state, STOP_WITHIN)).stopped();
@@ -1969,6 +1988,7 @@ mod tests {
             events: flume::unbounded().0,
             claimed: Vec::new(),
             policy: None,
+            tab: None,
         };
         let mut starter = Starter {
             ctx: &ctx,
@@ -2014,6 +2034,7 @@ mod tests {
                 roots: vec![root.path().canonicalize().unwrap()],
                 max_permission_mode: PermissionMode::Auto,
             })),
+            tab: None,
         };
 
         let refused = smol::block_on(start(

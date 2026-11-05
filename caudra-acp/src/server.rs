@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
+use agent_client_protocol_schema::v1::{
+    AgentResponse, Error as AcpError, NewSessionRequest, RequestId, SessionId,
+};
+use caudra_agent::headless::TabRuntime;
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::session::control::{ControlError, Departed, Leave, SessionCommand};
 use caudra_agent::session::persist::SessionWriter;
@@ -14,7 +17,7 @@ use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::OpenSession;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender, WeakSender};
@@ -26,22 +29,24 @@ use tracing::{debug, error, info, warn};
 use crate::AcpParams;
 use crate::activity::ActivitySink;
 use crate::adopting::{Created, NewSessionHandoff, SessionOwnership};
-use crate::asks::ClientProfile;
+use crate::asks::{ClientProfile, ClientUpdates};
 use crate::auth::AuthOutcome;
 use crate::catalog::ModelSpecs;
+use crate::child_work::ChildTier;
 use crate::claims::{
     Activity, Agreement, ClaimedRoot, ClaimedRoots, Claims, IdleClose, Left, SESSION_CLOSED_METHOD,
     Vacated, WorktreeClaim, asked_activity,
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
-use crate::errors::{LINE_TOO_LONG, invalid_request, request_cancelled};
+use crate::errors::{LINE_TOO_LONG, SHUTTING_DOWN, internal, invalid_request, request_cancelled};
 use crate::fork::{Forked, WriteFork};
 use crate::lifecycle::{
-    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, Started,
-    close_session, close_unrun, spawn_quiet_close, stop_on,
+    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, STOP_WITHIN, StartContext,
+    StartOutcome, StartRequest, Started, close_session, close_unrun, spawn_quiet_close,
+    spawn_start, stop_on,
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
-use crate::owner::{AdoptError, AdoptedSession, Adopter, Adoption, Owner};
+use crate::owner::{AdoptError, AdoptedSession, Adopter, Adoption, NativeAttachment, Owner};
 use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::session::SessionState;
 use crate::transport::{
@@ -57,12 +62,14 @@ const STDIO_BUDGET_BYTES: usize = usize::MAX;
 const CUT_OFF: &str = "cut off an ACP connection that fell behind reading";
 /// How long a stopping host waits for its clients to read what it still owes them.
 const HANG_UP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const ALREADY_OPEN: &str = "the host already runs this session";
 
 type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub(crate) enum Incoming {
     Adopt(Box<AdoptedSession>, Sender<Result<Adoption, AdoptError>>),
+    OpenNative(Box<NativeOpen>),
     Forked(Box<Forked>),
     WriteFork(Box<WriteFork>),
     Created(Box<Created>),
@@ -307,6 +314,28 @@ pub(crate) struct Server {
     pub(crate) drained: Option<Box<dyn FnOnce() + Send>>,
     /// Told what each shared session does, for a host that shows it.
     pub(crate) activity: Option<ActivitySink>,
+    /// Where each session starting for a native client is handed over.
+    pub(crate) native_opens: HashMap<SessionId, Sender<Result<NativeAttachment, AcpError>>>,
+}
+
+/// What a native client opens a session from.
+pub enum Open {
+    /// A new session working in `cwd`.
+    New { cwd: PathBuf },
+    /// The stored `session`, working in `cwd`.
+    Load { session: CaudraId, cwd: PathBuf },
+}
+
+/// What a native tab asks of the session the host opens for it, beyond what an ACP client gets.
+#[derive(Clone, Default)]
+pub struct TabParams {
+    pub runtime: TabRuntime,
+}
+
+pub(crate) struct NativeOpen {
+    open: Open,
+    tab: TabParams,
+    reply: Sender<Result<NativeAttachment, AcpError>>,
 }
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
@@ -588,6 +617,34 @@ impl AcpHost {
         self.adopter().adopt(session)
     }
 
+    /// Starts a session for a native client, which ACP clients may attach to as to any session
+    /// the host runs. The attachment's events start at the first event the session published,
+    /// and its control reaches the session without passing through the host's loop.
+    pub fn open_native(
+        &self,
+        open: Open,
+        tab: TabParams,
+    ) -> impl Future<Output = Result<NativeAttachment, AcpError>> + Send + use<> {
+        let (reply, answer) = flume::bounded(1);
+        let sent = self
+            .events
+            .send(Incoming::OpenNative(Box::new(NativeOpen {
+                open,
+                tab,
+                reply,
+            })))
+            .is_ok();
+        async move {
+            if !sent {
+                return Err(internal(SHUTTING_DOWN));
+            }
+            answer
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err(internal(SHUTTING_DOWN)))
+        }
+    }
+
     /// Where a process that discovers models itself tells the host what each
     /// listing found, for its clients to pick from. Calls once the host
     /// stopped do nothing.
@@ -695,6 +752,20 @@ impl Drop for AcpHost {
     }
 }
 
+/// What ACP clients that attach to a native client's session are sent, as for a session the
+/// host adopted: everything a client may render.
+fn native_profile() -> ClientProfile {
+    ClientProfile {
+        boolean_options: true,
+        updates: ClientUpdates {
+            compaction: true,
+            notices: true,
+        },
+        child_tier: ChildTier::Vendor,
+        ..ClientProfile::default()
+    }
+}
+
 fn spawn_writer(
     connection: ConnectionId,
     frames: Frames,
@@ -796,6 +867,7 @@ impl Server {
             #[cfg(test)]
             drained: None,
             activity: None,
+            native_opens: HashMap::new(),
         };
         server.reread_favorites();
         server
@@ -927,6 +999,7 @@ impl Server {
             Incoming::Adopt(session, reply) => {
                 let _ = reply.send(self.adopt(*session));
             }
+            Incoming::OpenNative(open) => self.open_native(*open),
             Incoming::Forked(outcome) => self.settle_fork(*outcome),
             Incoming::WriteFork(write) => self.write_fork(*write),
             Incoming::Created(outcome) => self.settle_created(*outcome),
@@ -1036,6 +1109,68 @@ impl Server {
             outbound,
             events: self.events.clone(),
         })
+    }
+
+    /// Starts the session a native client opens as an ACP client's start would, refusing one
+    /// the host already runs. The client hears how it went once it settles.
+    fn open_native(&mut self, NativeOpen { open, tab, reply }: NativeOpen) {
+        let (session, request) = match open {
+            Open::New { cwd } => (
+                SessionRef::generate(),
+                StartRequest::New(NewSessionRequest::new(cwd)),
+            ),
+            Open::Load { session, cwd } => (
+                SessionRef::from_id(session),
+                StartRequest::Resume {
+                    cwd,
+                    mcp_servers: Vec::new(),
+                    leaves_notice: false,
+                },
+            ),
+        };
+        let sid = SessionId::from(session.to_string());
+        let admitted = match self.events.upgrade().filter(|_| !self.stopping) {
+            None => Err(internal(SHUTTING_DOWN)),
+            Some(_) if self.sessions.contains_key(&sid) || self.failed.contains_key(&sid) => {
+                Err(invalid_request(ALREADY_OPEN))
+            }
+            Some(events) => self.admit_start(request.cwd()).map(|()| events),
+        };
+        let events = match admitted {
+            Ok(events) => events,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let opener = ConnectionId::next();
+        let ctx = StartContext {
+            params: Arc::clone(&self.params),
+            client: native_profile(),
+            connection: Outbound::unattached(),
+            storage: self.storage.clone(),
+            model_specs: self.model_specs.get().to_vec(),
+            default_model: self.default_model.clone(),
+            events,
+            claimed: self.claims.roots(),
+            policy: None,
+            tab: Some(tab),
+        };
+        self.sessions.insert(
+            sid.clone(),
+            SessionSlot::Starting {
+                cwd: request.cwd().to_path_buf(),
+                queued: Vec::new(),
+                opener,
+                closes_unclaimed: false,
+            },
+        );
+        self.native_opens.insert(sid, reply);
+        let caller = Caller {
+            connection: opener,
+            request: RequestId::Null,
+        };
+        spawn_start(ctx, caller, session, request);
     }
 
     fn withdraw(&mut self, session: SessionId, outbound: &Outbound) {
@@ -1182,6 +1317,7 @@ impl Server {
         if let Some(failure) = failure {
             self.retain_failed(failure);
         }
+        let native = self.native_opens.remove(&session);
         let Some(SessionSlot::Starting {
             queued,
             opener,
@@ -1197,9 +1333,12 @@ impl Server {
         };
         let (queued, opener, closes_unclaimed) = (mem::take(queued), *opener, *closes_unclaimed);
         self.sessions.remove(&session);
-        match result {
-            Ok(started) => self.activate(&session, caller, started),
-            Err(error) => self.respond(caller, Err(error)),
+        match (result, native) {
+            (Ok(started), native) => self.activate(&session, caller, started, native),
+            (Err(error), Some(native)) => {
+                let _ = native.send(Err(error));
+            }
+            (Err(error), None) => self.respond(caller, Err(error)),
         }
         for Queued { from, message } in queued {
             self.handle_message(from, message);
@@ -1209,7 +1348,15 @@ impl Server {
         }
     }
 
-    fn activate(&mut self, session: &SessionId, caller: Caller, started: Started) {
+    /// Runs the started session, answering `native` with its attachment when a native client
+    /// opened it, else the ACP client that asked.
+    fn activate(
+        &mut self,
+        session: &SessionId,
+        caller: Caller,
+        started: Started,
+        native: Option<Sender<Result<NativeAttachment, AcpError>>>,
+    ) {
         let Started {
             mut state,
             response,
@@ -1217,8 +1364,10 @@ impl Server {
             info,
             updates,
         } = started;
-        // Its own write, so the client reads it ahead of anything the session sends.
-        state.outbound.respond_flushed(caller.request, Ok(response));
+        if native.is_none() {
+            // Its own write, so the client reads it ahead of anything the session sends.
+            state.outbound.respond_flushed(caller.request, Ok(response));
+        }
         if let Hosting::Shared { .. } = self.hosting {
             if let Some(handle) = state.owner.spawned() {
                 state.outbound.keep_runs(handle.saved_run.clone());
@@ -1245,7 +1394,18 @@ impl Server {
         if let Some(mcp) = state.mcp.current() {
             announce_when_ready(mcp, session.clone(), self.events.clone());
         }
+        // Before the pump takes the first subscription, so the client's starts beside it.
+        let deserted = native.is_some_and(|native| {
+            state
+                .owner
+                .attach_native()
+                .is_none_or(|attachment| native.send(Ok(attachment)).is_err())
+        });
         state.start_pump(self.events.clone(), initial_cost);
+        if deserted && let Some(events) = self.events.upgrade() {
+            warn!(%session, "closing a session whose native client left while it started");
+            return self.close_quietly(session.clone(), state, events);
+        }
         self.sessions
             .insert(session.clone(), SessionSlot::Active(Box::new(state)));
     }
@@ -1715,7 +1875,7 @@ mod tests {
         SessionCommand, SessionControl, SessionController, SessionRequest, Verdict,
     };
     use caudra_agent::session::{
-        SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
+        EnvelopeSender, SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
     };
     use caudra_agent::types::AgentEvent;
     use caudra_agent::worktree::CLOSING_WITHIN;
@@ -1747,7 +1907,9 @@ mod tests {
         Started, close_session,
     };
     use crate::outbound::ConnectionId;
-    use crate::owner::{AdoptError, AdoptedSession, SessionResources, SessionView};
+    use crate::owner::{
+        AdoptError, AdoptedSession, NativeAttachment, SessionResources, SessionView,
+    };
     use crate::session::SessionState;
     use crate::test_support::{
         AVAILABLE_COMMANDS_UPDATE, CANCELLED, Connected, CountingGuard, DISCOVERED_SPEC,
@@ -1792,6 +1954,10 @@ mod tests {
     const NEVER_CLOSED: &str = "the close must finish once the session stops";
     const SESSION_LOAD: &str = "session/load";
     const GIVEN_UP_REMOVALS: usize = 3;
+    const BEFORE_START: &str = "published before the session started";
+    const AFTER_START: &str = "published once the session runs";
+    const AGENT_MESSAGE_CHUNK: &str = "agent_message_chunk";
+    const NOT_ATTACHED: &str = "the native client is handed its session once it started";
     const SHORT_STOP: Duration = Duration::from_millis(50);
     const NOT_STARTED_AGAIN: &str = "a load must start a session once its stop ended";
     const REPLACED_SLOT_SETTLED: &str =
@@ -2512,7 +2678,7 @@ mod tests {
         };
         let (_events, hub, event_rx) = SessionEvents::channel(Default::default());
         let (_runs, run_rx) = flume::unbounded();
-        state.headless_mut().event_rx = event_rx;
+        *state.owner.first_events_mut() = Some(event_rx);
         state.headless_mut().events = hub;
         state.headless_mut().run_rx = run_rx;
         test.server.activate(
@@ -2525,6 +2691,7 @@ mod tests {
                 info: None,
                 updates: Vec::new(),
             },
+            None,
         );
         test.frames.drain().for_each(drop);
         load(&mut test, &sid);
@@ -2836,7 +3003,7 @@ mod tests {
     /// meanwhile.
     fn stops_once_released(test: &mut TestServer) -> flume::Sender<()> {
         let (release, released) = flume::bounded::<()>(1);
-        test.session_mut().headless_mut().task = smol::spawn(async move {
+        test.session_mut().owner.run_mut().task = smol::spawn(async move {
             let _ = released.recv_async().await;
         });
         release
@@ -3235,7 +3402,7 @@ mod tests {
             panic!("the session was active");
         };
         let (event_tx, hub, events) = SessionEvents::channel(Default::default());
-        state.headless_mut().event_rx = events;
+        *state.owner.first_events_mut() = Some(events);
         state.headless_mut().events = hub;
         event_tx
             .send(Envelope {
@@ -3417,5 +3584,121 @@ mod tests {
             .find(|message| message["id"] == PROMPT_ID)
             .expect("the request is answered");
         assert_eq!(refusal["error"]["data"][DATA_DETAILS], SHUTTING_DOWN);
+    }
+
+    /// A session started for a native client, which published `BEFORE_START` before it started.
+    fn natively_started(test: &mut TestServer) -> (SessionId, NativeAttachment, EnvelopeSender) {
+        let sid = test.add_session();
+        let Some(SessionSlot::Active(mut state)) = test
+            .server
+            .sessions
+            .insert(sid.clone(), SessionSlot::starting())
+        else {
+            panic!("the session was active");
+        };
+        let (event_tx, hub, events) = SessionEvents::channel(SessionSnapshot::default());
+        *state.owner.first_events_mut() = Some(events);
+        state.headless_mut().events = hub;
+        event_tx.send(text(BEFORE_START)).unwrap();
+        let (reply, attached) = flume::bounded(1);
+        test.server.native_opens.insert(sid.clone(), reply);
+        test.server.settle_start(StartOutcome {
+            caller: caller(START_REQUEST_ID),
+            session: sid.clone(),
+            result: Ok(Started {
+                state: *state,
+                response: AgentResponse::NewSessionResponse(methods::new_session_response(&sid.0)),
+                initial_cost: None,
+                info: None,
+                updates: Vec::new(),
+            }),
+            failure: None,
+        });
+        let attachment = attached
+            .try_recv()
+            .expect(NOT_ATTACHED)
+            .expect(NOT_ATTACHED);
+        (sid, attachment, event_tx)
+    }
+
+    fn text(text: &str) -> Envelope {
+        Envelope {
+            event: AgentEvent::TextDelta { text: text.into() },
+            task: None,
+            subagent: None,
+            run_id: 0,
+            workflow: None,
+        }
+    }
+
+    /// A native client hears every event of the session it opened from the first one, also
+    /// what the session published before it started, and so does the ACP client attached to
+    /// it, in the same order.
+    #[test]
+    fn a_native_attachment_hears_every_event_from_the_first_beside_an_acp_client() {
+        let mut test = TestServer::initialized();
+        let (_sid, attachment, event_tx) = natively_started(&mut test);
+        event_tx.send(text(AFTER_START)).unwrap();
+
+        let first = attachment.events.snapshot.sequence;
+        let native: Vec<(u64, String)> = [BEFORE_START, AFTER_START]
+            .map(|_| {
+                let event = attachment.events.try_recv_sequenced().unwrap();
+                let AgentEvent::TextDelta { text } = &event.envelope.event else {
+                    panic!("the session published only text");
+                };
+                (event.sequence, text.clone())
+            })
+            .into();
+        let mut acp = Vec::new();
+        while acp.len() < native.len() {
+            let update = test.awaited_message()["params"]["update"].take();
+            if update["sessionUpdate"] == AGENT_MESSAGE_CHUNK {
+                acp.push(update["content"]["text"].as_str().unwrap().to_owned());
+            }
+        }
+
+        assert_eq!(
+            native,
+            [
+                (first + 1, BEFORE_START.to_owned()),
+                (first + 2, AFTER_START.to_owned())
+            ]
+        );
+        assert_eq!(acp, [BEFORE_START, AFTER_START]);
+    }
+
+    /// A native client's control reaches the session while the host's loop handles nothing,
+    /// and keeps nothing of it alive: once the host stopped the session, the control is
+    /// refused as closed and the session's lease is free.
+    #[test]
+    fn native_control_bypasses_the_host_loop_and_ends_with_the_session() {
+        let mut test = TestServer::initialized();
+        let (sid, attachment, _event_tx) = natively_started(&mut test);
+        let list = || {
+            let (reply, listed) = ControlReply::channel();
+            let sent = attachment
+                .control
+                .request(SessionCommand::Queue(QueueRequest::List { reply }).into());
+            (sent, listed)
+        };
+
+        let (sent, listed) = list();
+        let answered = listed.recv_timeout(FRAME_TIMEOUT);
+        let Some(SessionSlot::Active(state)) = test.server.sessions.remove(&sid) else {
+            panic!("the session is active");
+        };
+        let lease = Arc::downgrade(&state.headless().session_lease);
+        assert!(
+            smol::block_on(close_session(*state, STOP_WITHIN))
+                .stopped()
+                .is_none()
+        );
+        let (refused, _) = list();
+
+        assert!(sent.is_ok());
+        assert!(matches!(answered, Ok(Ok(_))), "{answered:?}");
+        assert!(matches!(refused, Err(ControlError::Closed)));
+        assert!(lease.upgrade().is_none());
     }
 }

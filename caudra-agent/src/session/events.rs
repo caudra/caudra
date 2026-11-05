@@ -79,6 +79,7 @@ pub trait EventEncoder: Send + Sync {
 pub struct NativeSubscription {
     pub snapshot: SessionSnapshot,
     receiver: Receiver<SessionEvent>,
+    boundaries: bool,
 }
 
 impl NativeSubscription {
@@ -153,6 +154,7 @@ impl NativeSubscription {
         Self {
             snapshot: SessionSnapshot::default(),
             receiver: flume::unbounded().1,
+            boundaries: false,
         }
     }
 }
@@ -283,6 +285,36 @@ impl SessionEvents {
         NativeSubscription {
             snapshot: state.snapshot(),
             receiver,
+            boundaries,
+        }
+    }
+
+    /// Subscribes beside `first`, which nothing reads meanwhile, so both start at the same event:
+    /// the new subscription gets every event `first` still holds, then the same events `first`
+    /// gets. Readers of a subscription taken before the session started miss nothing either.
+    pub fn subscribe_beside(&self, first: &mut NativeSubscription) -> NativeSubscription {
+        let mut state = lock(&self.0);
+        let held: Vec<SessionEvent> = first.receiver.drain().collect();
+        let [kept, beside] = [(); 2].map(|()| {
+            let (sender, receiver) = flume::unbounded();
+            for event in &held {
+                let _ = sender.send(event.clone());
+            }
+            if !state.closed {
+                state.subscribers.push(Subscriber::Native {
+                    sender,
+                    boundaries: first.boundaries,
+                    alarm: false,
+                });
+            }
+            receiver
+        });
+        first.receiver = kept;
+        state.prune();
+        NativeSubscription {
+            snapshot: first.snapshot.clone(),
+            receiver: beside,
+            boundaries: first.boundaries,
         }
     }
 
@@ -506,8 +538,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        EventEncoder, LOCAL_BACKLOG_ALARM, RemoteEvent, SequencedEnvelope, SessionEvent,
-        SessionEvents,
+        EventEncoder, LOCAL_BACKLOG_ALARM, NativeSubscription, RemoteEvent, SequencedEnvelope,
+        SessionEvent, SessionEvents,
     };
     use crate::session::{SessionSnapshot, SessionStateChange};
     use crate::types::HOST_EVENT_RUN_ID;
@@ -607,6 +639,32 @@ mod tests {
             workflow: None,
             task: None,
         }
+    }
+
+    /// A subscription beside the first gets every event the first still held, then the same
+    /// events the first gets, and the first keeps all of them too.
+    #[test_case(0; "nothing_held")]
+    #[test_case(3; "events_held")]
+    fn a_subscription_beside_the_first_misses_nothing_the_first_holds(held: u64) {
+        let (sender, hub, mut first) = SessionEvents::channel(SessionSnapshot::default());
+        for _ in 0..held {
+            sender.send(envelope(FIRST_RUN)).unwrap();
+        }
+        let beside = hub.subscribe_beside(&mut first);
+        sender.send(envelope(FIRST_RUN)).unwrap();
+        hub.reset(None, NEXT_RUN, NEXT_REVISION);
+        sender.send(envelope(NEXT_RUN)).unwrap();
+
+        let sequences = |subscription: &NativeSubscription| {
+            iter::from_fn(|| subscription.try_recv_event().ok())
+                .map(|event| event.sequence())
+                .collect::<Vec<_>>()
+        };
+        let boundary = held + 2;
+        let expected: Vec<u64> = (1..=held + 1).chain([boundary + 1]).collect();
+        assert_eq!(sequences(&first), expected);
+        assert_eq!(sequences(&beside), expected);
+        assert_eq!(beside.snapshot.sequence, first.snapshot.sequence);
     }
 
     #[test_case(1; "one_event")]

@@ -2342,6 +2342,28 @@ pub struct InteractiveHandle {
     pub task: smol::Task<()>,
 }
 
+/// A spawned session split by [`InteractiveHandle::share`].
+pub struct SharedSession {
+    pub handle: Arc<InteractiveHandle>,
+    /// The subscription taken before the session started, which holds every event it published.
+    pub events: NativeSubscription,
+    pub run: SessionRun,
+}
+
+/// What keeps a shared session running, which only the host that spawned it holds.
+pub struct SessionRun {
+    open: flume::Sender<()>,
+    pub task: smol::Task<()>,
+}
+
+impl SessionRun {
+    /// Lets the session end once nothing it can still claim waits, and waits until it has.
+    pub async fn finish(self) {
+        drop(self.open);
+        self.task.await;
+    }
+}
+
 pub struct InteractiveRun {
     pub run_id: u64,
     pub started: Instant,
@@ -4375,6 +4397,22 @@ impl InteractiveHandle {
             #[cfg(test)]
             pick_hold: Arc::default(),
             task: smol::spawn(async {}),
+        }
+    }
+
+    /// Splits off what only the host that spawned the session keeps, so the handle can be shared
+    /// with every controller of the session. The shared handle keeps inert stand-ins: a closed
+    /// subscription, an open signal nothing waits on, and a finished task.
+    pub fn share(mut self) -> SharedSession {
+        let events = mem::replace(&mut self.event_rx, NativeSubscription::closed());
+        let run = SessionRun {
+            open: mem::replace(&mut self.open, flume::bounded(0).0),
+            task: mem::replace(&mut self.task, smol::spawn(async {})),
+        };
+        SharedSession {
+            handle: Arc::new(self),
+            events,
+            run,
         }
     }
 

@@ -79,11 +79,11 @@ pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use outbound::ConnectionId;
 pub use owner::{
-    AdoptError, AdoptedSession, Adopter, Adoption, ForkFuture, ForkHandoff, SessionResources,
-    SessionView,
+    AdoptError, AdoptedSession, Adopter, Adoption, ForkFuture, ForkHandoff, NativeAttachment,
+    NativeReads, SessionResources, SessionView,
 };
 pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
-pub use server::{AcpHost, host};
+pub use server::{AcpHost, Open, TabParams, host};
 
 pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.
