@@ -346,6 +346,11 @@ impl SessionEvents {
         lock(&self.0).snapshot()
     }
 
+    /// The boundary the session last took up.
+    pub fn first_run_id(&self) -> u64 {
+        lock(&self.0).snapshot.first_run_id
+    }
+
     /// Completes an owner admission in publication order. The callback must
     /// not publish events or call another method on this hub.
     pub fn with_sequence<T>(&self, admission: impl FnOnce(u64) -> T) -> T {

@@ -27,7 +27,7 @@ use caudra_agent::session::control::{
     TaskControl, TaskFuture, TaskOperation, TaskTarget, TransitionReceipt, UnsupportedControl,
     WorkflowControl, WorkflowFuture,
 };
-use caudra_agent::session::transition::Swap;
+use caudra_agent::session::transition::{BoundarySwap, Swap, SwapRuntimes};
 use caudra_agent::session::turn::RemoteRefresh;
 use caudra_agent::session::{
     PlanEntry, RunCancels, SaveResponder, SessionAutomations, SessionReadResources,
@@ -69,9 +69,9 @@ use crate::app::background_delivery::DeliveryFence;
 use crate::app::file_revert::RecorderSlot;
 use crate::off_loop::LetGoOffLoop;
 
+use self::agent_loop::AgentLoop;
 #[cfg(test)]
 pub(crate) use self::agent_loop::tests::tools_preview_source;
-use self::agent_loop::{AgentLoop, LoopRuntimes, LoopTransition};
 use self::automation::AutomationSpawn;
 use self::command_router::spawn_command_router;
 pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
@@ -150,7 +150,7 @@ pub(crate) struct TransitionDeps<'a> {
 /// deliver. Stale events are filtered by `run_id`, not by killing the channel.
 pub(crate) struct AgentHandles {
     run_control: RunController,
-    transitions: flume::Sender<LoopTransition>,
+    transitions: flume::Sender<BoundarySwap>,
     pub(crate) session_control: SessionController,
     pub(crate) control_rx: flume::Receiver<SessionRequest>,
     pub(crate) agent_rx: NativeSubscription,
@@ -663,7 +663,7 @@ impl AgentHandles {
         self.cancels.issue(app.run_id);
         let boundary = self.cancels.open_boundary();
         self.transitions
-            .send(LoopTransition {
+            .send(BoundarySwap {
                 boundary,
                 swap,
                 changes: app.change_recorder.load_full().as_deref().cloned(),
@@ -690,7 +690,7 @@ impl AgentHandles {
         relocated: bool,
         deps: &TransitionDeps,
         app: &mut App,
-    ) -> Option<LoopRuntimes> {
+    ) -> Option<SwapRuntimes> {
         let work = self.work.clone()?;
         let recovered = self.background_enabled && self.background.is_none();
         if recovered {
@@ -764,7 +764,7 @@ impl AgentHandles {
             workflow: workflow.clone(),
         });
         let slot = self.read_resources.clone();
-        Some(LoopRuntimes {
+        Some(SwapRuntimes {
             workflow,
             background: self.background.clone(),
             install: Box::new(move || {

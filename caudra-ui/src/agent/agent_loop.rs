@@ -5,7 +5,6 @@ use crate::app::background_delivery::DeliveryFence;
 use crate::app::file_revert::RecorderSlot;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::agent::cache_warming::WarmerRef;
-use caudra_agent::agent::change_recording::ChangeRecorder;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::CodeSession;
@@ -21,7 +20,7 @@ use caudra_agent::prompt::profile::{
 use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::secrets::SecretVaults;
 use caudra_agent::session::sidecars::{slot_resolver, task_host};
-use caudra_agent::session::transition::{LiveSession, Swap};
+use caudra_agent::session::transition::{BoundarySwap, LiveSession};
 use caudra_agent::session::turn::{
     RunKind, SessionCwd, TurnAssembler, TurnSession, TurnWiring, is_automatic_input, is_peer_wake,
     run_inputs, spawn_mcp_oauth,
@@ -53,28 +52,9 @@ use super::shared_queue::{QueueItem, QueueReceiver};
 use super::workflow::SharedMode;
 use super::{ModelSlot, SharedBtwPrompt, ToolsPreviewSource};
 
-/// A transition for the loop to take up between runs, at the boundary the
-/// sender opened.
-pub(super) struct LoopTransition {
-    pub(super) boundary: u64,
-    pub(super) swap: Swap,
-    /// The recorder of the workspace the session is in now.
-    pub(super) changes: Option<ChangeRecorder>,
-    /// The session runtimes its owner started for the boundary.
-    pub(super) runtimes: Option<LoopRuntimes>,
-}
-
-/// Session runtimes the turns reach from a boundary on, and the read
-/// resources that name them, installed as the boundary is published.
-pub(super) struct LoopRuntimes {
-    pub(super) workflow: Option<WorkflowHandle>,
-    pub(super) background: Option<BackgroundTasks>,
-    pub(super) install: Box<dyn FnOnce() + Send>,
-}
-
 enum Wake {
     Queue,
-    Transition(Box<LoopTransition>),
+    Transition(Box<BoundarySwap>),
 }
 
 pub(super) struct AgentLoop {
@@ -89,7 +69,7 @@ pub(super) struct AgentLoop {
     agent_tx: EnvelopeSender,
     answer_rx: Arc<AnswerBroker>,
     queue: Arc<QueueReceiver>,
-    transitions: flume::Receiver<LoopTransition>,
+    transitions: flume::Receiver<BoundarySwap>,
     /// The last boundary taken up: until the one opened last is, no run
     /// starts.
     boundary: u64,
@@ -122,7 +102,7 @@ impl AgentLoop {
         agent_tx: impl Into<EnvelopeSender>,
         answer_rx: Arc<AnswerBroker>,
         queue: Arc<QueueReceiver>,
-        (transitions, events): (flume::Receiver<LoopTransition>, SessionEvents),
+        (transitions, events): (flume::Receiver<BoundarySwap>, SessionEvents),
         cancels: Arc<RunCancels>,
         session_id: Option<SessionRef>,
         mailbox: Option<SessionMailbox>,
@@ -399,21 +379,8 @@ impl AgentLoop {
 
     /// Takes up `transition` between runs and carries the waiting prompts
     /// over its boundary, extras and all.
-    async fn transition(
-        &mut self,
-        LoopTransition {
-            boundary,
-            swap,
-            changes,
-            runtimes,
-        }: LoopTransition,
-    ) {
-        self.assembler.base_mut().changes = changes;
-        let install = runtimes.map(|runtimes| {
-            self.assembler.set_workflow(runtimes.workflow);
-            self.assembler.base_mut().background = runtimes.background;
-            runtimes.install
-        });
+    async fn transition(&mut self, transition: BoundarySwap) {
+        let boundary = transition.boundary;
         let session_id = self
             .assembler
             .base()
@@ -430,7 +397,7 @@ impl AgentLoop {
             events: &self.events,
             errors: self.agent_tx.clone(),
         }
-        .apply_with(boundary, swap, || install.map_or((), |install| install()))
+        .take_up(transition)
         .await;
         self.queue.carry_over(boundary);
         self.boundary = boundary;

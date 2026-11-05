@@ -7,7 +7,7 @@ use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::ContextStore;
-use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SharedSession};
+use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SessionShares, SharedSession};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::control::{
@@ -258,28 +258,35 @@ impl NativeAttachment {
             control,
             events,
             reads,
-            session: Some(AttachedSession(Some(state))),
+            session: Some(AttachedSession::new(state)),
         })
     }
 }
 
 /// A tab's own session, which only this keeps running. Dropping it stops the session without
 /// waiting; [`Self::close`] waits.
-pub struct AttachedSession(Option<SessionState>);
+///
+/// It holds the session only as the close that stops it. The `dyn` keeps the session's types
+/// out of every `Send` a client proves for what carries this.
+pub struct AttachedSession(Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
 
 impl AttachedSession {
+    fn new(state: SessionState) -> Self {
+        Self(Some(Box::pin(close_unrun(state))))
+    }
+
     /// Stops the session, and waits until it has.
     pub async fn close(mut self) {
-        if let Some(state) = self.0.take() {
-            close_unrun(state).await;
+        if let Some(close) = self.0.take() {
+            close.await;
         }
     }
 }
 
 impl Drop for AttachedSession {
     fn drop(&mut self) {
-        if let Some(state) = self.0.take() {
-            smol::spawn(close_unrun(state)).detach();
+        if let Some(close) = self.0.take() {
+            smol::spawn(close).detach();
         }
     }
 }
@@ -299,6 +306,9 @@ pub struct NativeReads {
     pub background: Option<BackgroundTasks>,
     pub workflow: Option<WorkflowHandle>,
     pub mcp: Live<McpHandle>,
+    /// What the session's loop shares with its turns: its history, models, mode, learner,
+    /// subagent histories, path locks, mailbox and task host, and where its swaps go.
+    pub shares: SessionShares,
 }
 
 impl From<&InteractiveHandle> for NativeReads {
@@ -316,6 +326,7 @@ impl From<&InteractiveHandle> for NativeReads {
             background: handle.background.clone(),
             workflow: handle.workflow(),
             mcp: handle.mcp.clone(),
+            shares: handle.shares(),
         }
     }
 }

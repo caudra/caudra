@@ -13,6 +13,7 @@ use super::control::TransitionReceipt;
 use super::sidecars::SessionSidecars;
 use super::turn::{ModelSlot, TurnAssembler};
 use super::{EnvelopeSender, RunCancels, SessionEvents};
+use crate::agent::change_recording::ChangeRecorder;
 use crate::background::{BackgroundTasks, BackgroundTransition};
 use crate::code::CodeSession;
 use crate::headless::prepare_background_transition;
@@ -40,6 +41,25 @@ pub enum Swap {
     },
 }
 
+/// A transition for the loop to take up between runs, at the boundary its
+/// sender opened.
+pub struct BoundarySwap {
+    pub boundary: u64,
+    pub swap: Swap,
+    /// The recorder of the workspace the session is in now.
+    pub changes: Option<ChangeRecorder>,
+    /// The session runtimes its owner started for the boundary.
+    pub runtimes: Option<SwapRuntimes>,
+}
+
+/// Session runtimes the turns reach from a boundary on, and the read
+/// resources that name them, installed as the boundary is published.
+pub struct SwapRuntimes {
+    pub workflow: Option<WorkflowHandle>,
+    pub background: Option<BackgroundTasks>,
+    pub install: Box<dyn FnOnce() + Send>,
+}
+
 /// The parts of a live session a transition changes, borrowed from the loop
 /// that runs its turns.
 pub struct LiveSession<'a> {
@@ -60,6 +80,26 @@ impl LiveSession<'_> {
     pub async fn transition(&mut self, swap: Swap) -> TransitionReceipt {
         let boundary = self.cancels.open_boundary();
         self.apply(boundary, swap).await
+    }
+
+    /// Takes up `swap` with the recorder and runtimes its sender handed over.
+    pub async fn take_up(
+        &mut self,
+        BoundarySwap {
+            boundary,
+            swap,
+            changes,
+            runtimes,
+        }: BoundarySwap,
+    ) -> TransitionReceipt {
+        self.assembler.base_mut().changes = changes;
+        let install = runtimes.map(|runtimes| {
+            self.assembler.set_workflow(runtimes.workflow);
+            self.assembler.base_mut().background = runtimes.background;
+            runtimes.install
+        });
+        self.apply_with(boundary, swap, || install.map_or((), |install| install()))
+            .await
     }
 
     /// [`Self::transition`] at a `boundary` the caller already opened.

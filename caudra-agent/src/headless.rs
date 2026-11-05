@@ -146,7 +146,7 @@ use crate::session::scheduler::{
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
 use crate::session::sidecars::task_host;
-use crate::session::transition::{LiveSession, Swap, WorkspaceReservation};
+use crate::session::transition::{BoundarySwap, LiveSession, Swap, WorkspaceReservation};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
     TurnWiring, is_automatic_input, run_inputs, spawn_mcp_oauth, tool_names,
@@ -2349,16 +2349,12 @@ pub struct InteractiveHandle {
     pub model_route: Option<InteractiveModelRoute>,
     /// Stopped by a model change, which leaves the warmed prefix behind.
     cache_warmer: WarmerRef,
-    /// What `RunLearner` asks for a run through, while a learner runs.
-    learner: Arc<ArcSwapOption<LearnerHandle>>,
     /// The context gauge's snapshots of the session and its tasks.
     context: ContextStore,
     tools_preview: Arc<ToolsPreviewSource>,
     /// The prefix the session's last request bound, which a `/btw` continues.
     btw_prompt: SharedBtwPrompt,
-    /// What a task continued outside a turn runs with, when [`TabRuntime::task_host`] asked
-    /// for one and it could be built.
-    task_host: Option<Arc<WorkflowHostContext>>,
+    shares: SessionShares,
     pub session_id: SessionRef,
     pub session_lease: Arc<SessionLease>,
     /// Where the session's database lives, for the host's own reads of it.
@@ -3756,6 +3752,47 @@ enum TransitionRequest {
         transition: Transition,
         reply: ControlReply<TransitionReceipt>,
     },
+    /// What a client that runs the session's transitions itself hands over, as
+    /// [`SessionSwaps::send`] maps it.
+    Swap(Box<BoundarySwap>),
+}
+
+/// Where a client that opens the session's transition boundaries itself hands
+/// the session each swap, which the session's loop takes up as the client's
+/// own loop did.
+#[derive(Clone)]
+pub struct SessionSwaps(flume::Sender<TransitionRequest>);
+
+impl SessionSwaps {
+    /// Never waits for the loop: it takes `swap` up before it starts another run.
+    pub fn send(&self, swap: BoundarySwap) -> Result<(), ControlError> {
+        self.0
+            .send(TransitionRequest::Swap(Box::new(swap)))
+            .map_err(|_| ControlError::Closed)
+    }
+}
+
+/// The handles a session's loop shares with its turns, for a client that reads
+/// the session beside them.
+#[derive(Clone)]
+pub struct SessionShares {
+    pub history: SharedHistory,
+    /// The model the session chose.
+    pub model_slot: Arc<ArcSwap<ModelSlot>>,
+    /// The model the session's last turn ran on.
+    pub effective_model_slot: Arc<ArcSwap<ModelSlot>>,
+    /// The mode the session's last turn ran in.
+    pub execution_mode: Arc<ArcSwap<AgentMode>>,
+    pub subagent_history: SubagentHistoryStore,
+    /// The per-file locks its tools write under.
+    pub path_locks: Arc<PathLocks>,
+    pub mailbox: Option<SessionMailbox>,
+    /// What `RunLearner` asks for a run through, while a learner runs.
+    pub learner: Arc<ArcSwapOption<LearnerHandle>>,
+    /// What a task continued outside a turn runs with, when [`TabRuntime::task_host`] asked
+    /// for one and it could be built.
+    pub task_host: Option<Arc<WorkflowHostContext>>,
+    pub swaps: SessionSwaps,
 }
 
 /// What a revert or unrevert answers, with the conversation the session
@@ -4033,6 +4070,7 @@ impl InteractiveHandle {
             }
             SessionCommand::RunLearner { reply } => {
                 reply.send(Ok(self
+                    .shares
                     .learner
                     .load_full()
                     .is_some_and(|learner| learner.run_now())));
@@ -4390,6 +4428,24 @@ impl InteractiveHandle {
             PlanEntry::Drain,
             SaveResponder::Subscribers,
         );
+        let transition_tx = flume::unbounded().0;
+        let model_slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
+            model: Model::from_spec(TEST_SUPPORT_MODEL).expect("the test model resolves"),
+            provider: Arc::new(Unbound),
+            home: None,
+        }));
+        let shares = SessionShares {
+            history: SharedHistory::default(),
+            effective_model_slot: Arc::new(ArcSwap::new(model_slot.load_full())),
+            model_slot,
+            execution_mode: Arc::default(),
+            subagent_history: SubagentHistoryStore::default(),
+            path_locks: PathLocks::fresh(),
+            mailbox: None,
+            learner: Arc::default(),
+            task_host: None,
+            swaps: SessionSwaps(transition_tx.clone()),
+        };
         Self {
             event_rx: NativeSubscription::closed(),
             events: SessionEvents::new(SessionSnapshot::default()),
@@ -4420,7 +4476,6 @@ impl InteractiveHandle {
             model_tx: flume::unbounded().0,
             model_route: None,
             cache_warmer: WarmerRef::default(),
-            learner: Arc::default(),
             context: ContextStore::new(),
             tools_preview: Arc::new(ToolsPreviewSource::detached(
                 Arc::default(),
@@ -4435,7 +4490,7 @@ impl InteractiveHandle {
                 opts: RequestOptions::default(),
                 profile: None,
             })),
-            task_host: None,
+            shares,
             session_id: SessionRef::from(session_lease.id()),
             session_lease,
             state_dir,
@@ -4454,7 +4509,7 @@ impl InteractiveHandle {
             store: Weak::new(),
             writer: Weak::new(),
             mode_route: Arc::default(),
-            transition_tx: flume::unbounded().0,
+            transition_tx,
             remote_workspace: None,
             goal_deferral: Arc::default(),
             #[cfg(test)]
@@ -4489,12 +4544,12 @@ impl InteractiveHandle {
 
     /// The session's learner, while one runs.
     pub fn learner(&self) -> Option<Arc<LearnerHandle>> {
-        self.learner.load_full()
+        self.shares.learner.load_full()
     }
 
     /// Where the session's learner is swapped in as the session moves.
     pub fn learner_handle(&self) -> Arc<ArcSwapOption<LearnerHandle>> {
-        Arc::clone(&self.learner)
+        Arc::clone(&self.shares.learner)
     }
 
     pub fn cache_warmer(&self) -> WarmerRef {
@@ -4506,7 +4561,11 @@ impl InteractiveHandle {
     }
 
     pub fn task_host(&self) -> Option<&Arc<WorkflowHostContext>> {
-        self.task_host.as_ref()
+        self.shares.task_host.as_ref()
+    }
+
+    pub fn shares(&self) -> SessionShares {
+        self.shares.clone()
     }
 
     /// Where the session's context snapshots are published, its own under
@@ -5535,17 +5594,19 @@ async fn next_claim(
     session_queue: &SessionQueue,
     closed: &flume::Receiver<()>,
     paused: impl Fn() -> bool,
-    floor: impl Fn() -> u64,
+    floor: impl Fn() -> Option<u64>,
 ) -> NextInput {
     let paused_before = paused();
     loop {
         if let Some(input) = queue.claim_adoption() {
             return NextInput::Adopt(Box::new(input));
         }
-        let claimed = queue.claim_idle(floor());
-        if !claimed.is_empty() {
-            session_queue.hold_gated_turn(queue);
-            return NextInput::claimed(claimed);
+        if let Some(floor) = floor() {
+            let claimed = queue.claim_idle(floor);
+            if !claimed.is_empty() {
+                session_queue.hold_gated_turn(queue);
+                return NextInput::claimed(claimed);
+            }
         }
         if closed.is_disconnected() {
             return NextInput::Closed;
@@ -6092,7 +6153,7 @@ async fn spawn_prepared_session(
             routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
             Arc::new(CancelMap::new()),
         )),
-        conversation,
+        Arc::clone(&conversation),
         Arc::clone(&main_prefix),
         host_events.clone(),
         Ledger {
@@ -6134,6 +6195,18 @@ async fn spawn_prepared_session(
             .ok()
     } else {
         None
+    };
+    let shares = SessionShares {
+        history: conversation,
+        model_slot: Arc::clone(assembler.model_slot()),
+        effective_model_slot: Arc::clone(assembler.effective_model_slot()),
+        execution_mode: assembler.shared_mode(),
+        subagent_history: assembler.base().subagent_history.clone(),
+        path_locks: Arc::clone(&assembler.base().path_locks),
+        mailbox: assembler.base().mailbox.clone(),
+        learner,
+        task_host,
+        swaps: SessionSwaps(transition_tx.clone()),
     };
     let render_host = params
         .tab
@@ -6632,8 +6705,12 @@ async fn spawn_prepared_session(
                                     &closed,
                                     || queue_tx.controller_paused(),
                                     || match runs {
-                                        Duty::Runtime => generations.current(),
-                                        Duty::Client => cancels.min_run_id(),
+                                        Duty::Runtime => Some(generations.current()),
+                                        // Until the swap behind the boundary the client opened
+                                        // last is taken up, no run starts.
+                                        Duty::Client => (cancels.boundary()
+                                            <= events.first_run_id())
+                                        .then(|| cancels.min_run_id()),
                                     },
                                 )
                                 .await;
@@ -7112,6 +7189,14 @@ async fn spawn_prepared_session(
                                 continue;
                             }
                             TransitionRequest::Apply { transition, reply } => (transition, reply),
+                            TransitionRequest::Swap(swap) => {
+                                let boundary = swap.boundary;
+                                Box::pin(live.take_up(*swap)).await;
+                                if runs == Duty::Client {
+                                    queue_rx.carry_over(boundary);
+                                }
+                                continue;
+                            }
                         };
                         match transition {
                             Transition::Restore {
@@ -7862,11 +7947,10 @@ async fn spawn_prepared_session(
         model_tx,
         model_route,
         cache_warmer: warmer_ref,
-        learner,
         context,
         tools_preview,
         btw_prompt,
-        task_host,
+        shares,
         session_id: session_ref,
         session_lease,
         state_dir,
@@ -8167,7 +8251,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
     use std::sync::Barrier as ThreadBarrier;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::thread;
 
     use async_lock::MutexGuard as AsyncMutexGuard;
@@ -8247,6 +8331,7 @@ mod tests {
         LiveCommand, QueueLane, QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
     };
     use crate::session::control::{Controller, RecoveredQueue, SessionSettings};
+    use crate::session::transition::SwapRuntimes;
     use crate::session::turn::refreshed_environment;
     use crate::session_fork::last_prompt;
     #[cfg(unix)]
@@ -8950,7 +9035,7 @@ mod tests {
         let (_temp, handle, _cancel) = control_handle();
         let (learner, probe) = LearnerHandle::detached(CONTROL_LABEL);
         if running {
-            handle.learner.store(Some(Arc::new(learner)));
+            handle.shares.learner.store(Some(Arc::new(learner)));
         }
         let (reply, response) = ControlReply::channel();
         let control: &dyn SessionControl = &handle;
@@ -18066,6 +18151,222 @@ return { report: first.output };
                 Duty::Client => &[],
             };
             assert_eq!(runs, expected, "{WAKES_LEFT}");
+        });
+    }
+
+    const SHARED: &str = "a tab reads what the session's loop holds now";
+    const SWAP_TAKEN: &str = "a client's swap is taken up before the runs behind its boundary, as the tab's loop took it";
+    const SHARED_TASK: &str = "task-shared";
+    const SWAPPED_CONVERSATION: &str = "A conversation the client swapped in.";
+    const SWAPPED_MODEL_SPEC: &str = "anthropic/claude-swapped";
+    const SWAPPED_PROFILE: &str = "review";
+    const SWAPPED_PROFILE_BODY: &str = "Review every change twice.";
+    const SWAPPED_INSTRUCTIONS: &str = "Instructions of the other root.";
+    const SWAPPED_ROOT: &str = "other";
+    const NESTED: &str = "nested";
+
+    #[test]
+    fn a_tab_reads_what_its_sessions_turn_left() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let shares = handle.shares();
+            shares
+                .subagent_history
+                .reserve(SHARED_TASK)
+                .unwrap()
+                .complete(vec![Message::user(PROMPT.into())]);
+            handle
+                .queue
+                .prompt(AgentInput {
+                    mode: AgentMode::ReadOnly,
+                    ..prompt(PROMPT)
+                })
+                .unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            let history = format!("{:?}", shares.history.load().messages);
+            assert!(history.contains(PROMPT), "{SHARED}: {history}");
+            assert_eq!(
+                *shares.execution_mode.load_full(),
+                AgentMode::ReadOnly,
+                "{SHARED}"
+            );
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert!(
+                stored.subagent_messages().contains_key(SHARED_TASK),
+                "{SHARED}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_tab_shares_the_locks_and_the_mail_of_its_sessions_tools() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                task_host: true,
+                scheduler: Duty::Client,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let shares = handle.shares();
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            let mail_waits = shares
+                .mailbox
+                .as_ref()
+                .is_some_and(SessionMailbox::wake_pending);
+            shutdown_interactive(handle).await;
+
+            let task_host = shares.task_host.unwrap();
+            assert!(
+                Arc::ptr_eq(&shares.path_locks, &task_host.path_locks),
+                "{SHARED}"
+            );
+            assert!(mail_waits, "{SHARED}");
+        });
+    }
+
+    enum Swapped {
+        History,
+        Profile,
+        Local,
+        Remote,
+    }
+
+    /// The remote workspace moved to [`NESTED`], as a cd resolves it.
+    async fn nested(workspace: WorkspaceSession) -> Swap {
+        let resolved = workspace
+            .workspace()
+            .services()
+            .read
+            .as_ref()
+            .unwrap()
+            .navigate_directory(
+                workspace.binding(),
+                workspace.cursor(),
+                &DirectoryNavigation::new(NESTED).unwrap(),
+            )
+            .await
+            .unwrap();
+        let cwd = resolved.resource.path.as_ref().unwrap().to_string();
+        let workspace = workspace.with_cursor(resolved).unwrap();
+        let context = crate::remote_project_context::load_remote_project_context(
+            &workspace,
+            FeatureFlags::all(),
+        )
+        .await
+        .unwrap();
+        Swap::Remote(WorkspaceRebind {
+            workspace,
+            context,
+            cwd,
+        })
+    }
+
+    #[test_case(Swapped::History ; "history")]
+    #[test_case(Swapped::Profile ; "profile")]
+    #[test_case(Swapped::Local ; "local")]
+    #[test_case(Swapped::Remote ; "remote")]
+    fn a_client_swap_is_taken_up_before_the_runs_behind_its_boundary(swapped: Swapped) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                runs: Duty::Client,
+                ..TabRuntime::default()
+            });
+            let other = session.project.with_file_name(SWAPPED_ROOT);
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("AGENTS.md"), SWAPPED_INSTRUCTIONS).unwrap();
+            let remote = matches!(swapped, Swapped::Remote)
+                .then(|| crate::stored_session::tests::remote_workspace(NESTED, ""));
+            let handle = session
+                .spawn_in(
+                    false,
+                    remote.as_ref().map(|(workspace, _)| workspace.clone()),
+                )
+                .await;
+            let swap = match swapped {
+                Swapped::History => Swap::History {
+                    history: History::new(vec![Message::user(SWAPPED_CONVERSATION.into())]),
+                    model: Some(Arc::new(ModelSlot {
+                        model: Model::from_spec(SWAPPED_MODEL_SPEC).unwrap(),
+                        provider: session.provider.clone(),
+                        home: None,
+                    })),
+                },
+                Swapped::Profile => Swap::Profile(Some(Arc::new(SystemPromptProfile::builtin(
+                    SWAPPED_PROFILE,
+                    CONTROL_LABEL,
+                    SWAPPED_PROFILE_BODY.into(),
+                    SWAPPED_PROFILE,
+                )))),
+                Swapped::Local => Swap::Local {
+                    cwd: other.clone(),
+                    mcp: None,
+                },
+                Swapped::Remote => nested(handle.remote_workspace_session().unwrap()).await,
+            };
+            let shares = handle.shares();
+            let queued_before = handle.cancels.min_run_id();
+            let boundary = handle.cancels.open_boundary();
+            let installed = Arc::new(AtomicBool::new(false));
+            shares
+                .swaps
+                .send(BoundarySwap {
+                    boundary,
+                    swap,
+                    changes: None,
+                    runtimes: Some(SwapRuntimes {
+                        workflow: None,
+                        background: None,
+                        install: Box::new({
+                            let installed = Arc::clone(&installed);
+                            move || installed.store(true, Ordering::Release)
+                        }),
+                    }),
+                })
+                .unwrap();
+            handle.queue.sender().push(QueueItem::prepared(
+                prompt(PROMPT),
+                queued_before,
+                PromptAdmission::Queue,
+                None,
+            ));
+            let run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
+            let cwd = handle.events.snapshot().cwd;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(run, boundary, "{SWAP_TAKEN}");
+            assert!(installed.load(Ordering::Acquire), "{SWAP_TAKEN}");
+            let said = last_request_texts(&session);
+            let system = session.provider.systems.lock().unwrap().last().cloned();
+            let system = system.unwrap_or_default();
+            match swapped {
+                Swapped::History => {
+                    assert!(
+                        said.iter().any(|text| text == SWAPPED_CONVERSATION),
+                        "{said:?}"
+                    );
+                    assert_eq!(
+                        shares.effective_model_slot.load().model.spec(),
+                        SWAPPED_MODEL_SPEC,
+                        "{SWAP_TAKEN}"
+                    );
+                }
+                Swapped::Profile => assert!(system.contains(SWAPPED_PROFILE_BODY), "{system}"),
+                Swapped::Local => {
+                    assert!(
+                        system.contains(SWAPPED_INSTRUCTIONS)
+                            || said.iter().any(|text| text.contains(SWAPPED_INSTRUCTIONS)),
+                        "{said:?}"
+                    );
+                    assert_eq!(cwd, Some(other), "{SWAP_TAKEN}");
+                }
+                Swapped::Remote => {
+                    assert!(said.iter().any(|text| text.contains(NESTED)), "{said:?}");
+                    assert_eq!(cwd, Some(PathBuf::from(NESTED)), "{SWAP_TAKEN}");
+                }
+            }
         });
     }
 }
