@@ -14,6 +14,7 @@ use caudra_agent::{AgentMode, StoredSession};
 use caudra_automation::request::{AutomationRequest, AutomationResponse};
 use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags};
 use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, ByteContent, CollectionRevision, CwdHandle,
@@ -25,11 +26,13 @@ use caudra_workspace::{
     WorkspaceCursor, WorkspaceError, WorkspaceHandle, WorkspacePath, WorkspaceReadService,
     WorkspaceResource, WorkspaceServices, WorkspaceSession,
 };
+use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
 
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
-use super::{Host, Reply, isolated, params};
+use super::{Host, Reply, isolated, methods, params};
+use crate::lifecycle::WORKSPACE_IDENTITY_CHANGED;
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams, TabWorkspace};
 use crate::test_support::SELECTED_SPEC;
 use crate::{AcpParams, locked};
@@ -304,6 +307,118 @@ fn a_tab_session_works_in_the_tabs_sandbox_workspace(resolves_sandbox: bool) {
         let stored = StoredSession::load(id, &StateDir::resolve().unwrap()).unwrap();
         assert_eq!(stored.workspace_binding(), Some(&binding));
         assert_eq!(stored.cwd, SANDBOX_CWD);
+    });
+}
+
+/// `params` whose runtime resolver records the stored workspace each call asks it for.
+fn recording(
+    mut params: AcpParams,
+    asked: Arc<Mutex<Vec<Option<StoredWorkspaceBinding>>>>,
+) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        locked(&asked).push(stored.clone());
+        resolve(cwd, stored)
+    });
+    params
+}
+
+/// A host whose resolver resolves every directory locally and records what it is asked into
+/// `asked`.
+fn recording_host(asked: &Arc<Mutex<Vec<Option<StoredWorkspaceBinding>>>>) -> Host {
+    let asking = Arc::clone(asked);
+    Host::start_with(CONNECTION_BUDGET_BYTES, move |models| {
+        recording(params(SELECTED_SPEC, models), asking)
+    })
+}
+
+/// Whether the resolver was called, and never asked for a stored workspace.
+fn asked_for_none(asked: &Mutex<Vec<Option<StoredWorkspaceBinding>>>) -> bool {
+    let asked = locked(asked);
+    !asked.is_empty() && asked.iter().all(Option::is_none)
+}
+
+/// A session stored on `workspace`, as a tab working in it leaves one.
+fn stored_on(workspace: &TabWorkspace) -> CaudraId {
+    let mut stored =
+        StoredSession::new_with_workspace(SELECTED_SPEC, SANDBOX_CWD, workspace.binding.clone());
+    stored.save(&StateDir::resolve().unwrap()).unwrap();
+    stored.id
+}
+
+/// A tab loads a session stored on a sandbox workspace only when it hands over that workspace,
+/// though the host resolves the directory locally, and the host is never asked for one.
+#[test_case(TAB_SANDBOX, None; "its_own_workspace")]
+#[test_case(RESOLVED_SANDBOX, Some(WORKSPACE_IDENTITY_CHANGED); "another_workspace")]
+fn a_tab_loads_a_sandbox_session_only_on_the_workspace_it_was_stored_on(
+    handed: Sandbox,
+    refusal: Option<&str>,
+) {
+    isolated(|| {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let host = recording_host(&asked);
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let session = stored_on(&TAB_SANDBOX.workspace(&cwd));
+        let tab = TabParams {
+            workspace: Some(handed.workspace(&cwd)),
+            ..TabParams::default()
+        };
+
+        let opened = smol::block_on(host.host.open_native(Open::Load { session, cwd }, tab));
+        let loaded = opened
+            .as_ref()
+            .ok()
+            .and_then(|attachment| attachment.events.snapshot.session_id);
+        let refused = opened.err().and_then(|error| error.data);
+        host.shutdown();
+
+        assert_eq!(loaded, refusal.is_none().then_some(session));
+        assert_eq!(refused, refusal.map(|refusal| json!(refusal)));
+        assert!(asked_for_none(&asked), "{:?}", locked(&asked));
+    });
+}
+
+/// A tab's fork of a session the host runs, or one it stored, is stored on the workspace the tab
+/// hands over, and the host is never asked for one.
+#[test_case(false; "running")]
+#[test_case(true; "stored")]
+fn a_tab_fork_is_stored_on_the_tabs_workspace(stored: bool) {
+    isolated(|| {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let host = recording_host(&asked);
+        let mut client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (sid, _) = client.open(&cwd);
+        if stored {
+            let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
+            client.response(close);
+        }
+        let source: CaudraId = sid.as_str().unwrap().parse().unwrap();
+        let workspace = TAB_SANDBOX.workspace(&cwd);
+        let binding = workspace.binding.clone();
+        let tab = TabParams {
+            workspace: Some(workspace),
+            ..TabParams::default()
+        };
+        locked(&asked).clear();
+
+        let fork = Open::Fork {
+            source,
+            item_id: None,
+            cwd,
+        };
+        let id = open_tab(&host, fork, tab)
+            .events
+            .snapshot
+            .session_id
+            .unwrap();
+        host.shutdown();
+
+        let stored = StoredSession::load(id, &StateDir::resolve().unwrap()).unwrap();
+        assert_eq!(stored.workspace_binding(), Some(&binding));
+        assert_eq!(stored.cwd, SANDBOX_CWD);
+        assert!(asked_for_none(&asked), "{:?}", locked(&asked));
     });
 }
 

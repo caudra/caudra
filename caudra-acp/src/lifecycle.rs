@@ -58,7 +58,7 @@ use crate::restore::{
     Restored, load_history_from, replay, restored_cost, restored_mode, restored_plan,
     restored_usage, stored_bytes, stored_model,
 };
-use crate::server::{Incoming, SharedMcp, TabMcp, TabParams};
+use crate::server::{Incoming, SharedMcp, TabMcp, TabParams, TabWorkspace};
 use crate::session::{LiveMode, SessionState};
 use crate::translate::META_NAMESPACE;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked, methods};
@@ -90,7 +90,7 @@ pub(crate) const META_MODEL: &str = "model";
 pub(crate) const META_CWD: &str = "cwd";
 pub(crate) const MODEL_NOT_A_SPEC: &str = "_meta.caudra.model must be a model spec string";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
-const WORKSPACE_IDENTITY_CHANGED: &str =
+pub(crate) const WORKSPACE_IDENTITY_CHANGED: &str =
     "session workspace identity changed; runtime detached, no local fallback";
 pub(crate) const NO_DIRECTORY: &str = "does not exist";
 
@@ -286,6 +286,13 @@ pub(crate) struct StartContext {
     pub(crate) policy: Option<Arc<ConnectionPolicy>>,
     /// What the native tab the start is for asks of the session; `None` for an ACP client.
     pub(crate) tab: Option<TabParams>,
+}
+
+impl StartContext {
+    /// The sandbox workspace the tab hands over, the only one the session may run in.
+    fn tab_workspace(&self) -> Option<&TabWorkspace> {
+        self.tab.as_ref().and_then(|tab| tab.workspace.as_ref())
+    }
 }
 
 /// How a stored session comes back. Only a load shows the client what it
@@ -826,6 +833,7 @@ impl Starter<'_> {
             request.cwd.clone(),
             None,
             false,
+            ctx.tab_workspace(),
             self.resolved,
         )
         .await?;
@@ -921,6 +929,7 @@ impl Starter<'_> {
             cwd.clone(),
             restored.workspace_binding.clone(),
             true,
+            ctx.tab_workspace(),
             self.resolved,
         )
         .await?;
@@ -978,10 +987,11 @@ impl Starter<'_> {
         Box::pin(self.place_fork(session, lease, source, request, before)).await
     }
 
-    /// Writes the fork of `source` into `session` and resumes it. A fork in
-    /// its source's directory keeps the source's workspace and reopens as a
-    /// load does; one elsewhere is stored there, on the workspace a new
-    /// session there gets.
+    /// Writes the fork of `source` into `session` and resumes it. A fork for
+    /// a tab with a workspace of its own is stored on that workspace. Else a
+    /// fork in its source's directory keeps the source's workspace and
+    /// reopens as a load does; one elsewhere is stored there, on the
+    /// workspace a new session there gets.
     async fn place_fork(
         &mut self,
         session: &SessionRef,
@@ -991,12 +1001,13 @@ impl Starter<'_> {
         before: Option<CaudraId>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
-        let runtime = if request.cwd == source.cwd() {
+        let workspace = ctx.tab_workspace();
+        let runtime = if request.cwd == source.cwd() && workspace.is_none() {
             None
         } else {
             let resolver = &ctx.params.runtime_resolver;
             let cwd = request.cwd.clone();
-            Some(resolve_runtime(resolver, cwd, None, false, self.resolved).await?)
+            Some(resolve_runtime(resolver, cwd, None, false, workspace, self.resolved).await?)
         };
         let place = runtime.as_ref().map(|runtime| ForkPlace {
             cwd: stored_cwd(runtime, &request.cwd),
@@ -1153,10 +1164,7 @@ impl Starter<'_> {
         #[cfg(test)]
         reached(self.ctx, &launch.session, StartStep::Launching);
         let params = &self.ctx.params;
-        let mut runtime = launch.runtime;
-        if let Some(workspace) = self.ctx.tab.as_ref().and_then(|tab| tab.workspace.as_ref()) {
-            workspace.apply(&mut runtime);
-        }
+        let runtime = launch.runtime;
         let profile = resolve_prompt_profile(params, &runtime, launch.stored_profile.as_deref())?;
         let remote = runtime.remote_environment.is_some();
         preflight_mcp(&launch.cwd, &launch.mcp_servers, remote).await?;
@@ -1443,8 +1451,8 @@ fn interactive_params(
         remote_project_context: runtime.remote_project_context.clone(),
         // An editor launches ACP from a directory that need not be the project
         // the sandbox holds, so only a tab's own workspace names a host overlay.
-        host_cwd: tab
-            .and_then(|tab| tab.workspace.as_ref())
+        host_cwd: ctx
+            .tab_workspace()
             .map(|workspace| workspace.host_cwd.clone()),
         local_documents: runtime.local_documents.clone(),
         automations: runtime
@@ -1562,19 +1570,23 @@ fn no_directory(cwd: &Path) -> AcpError {
 /// can fail, so the start shuts down whatever it resolved. A local runtime
 /// runs in `cwd`, so one whose `cwd` is gone is refused naming it, as is a
 /// resolution that failed for it; a remote one runs in its environment's
-/// directory instead.
+/// directory instead. A tab's own `workspace` is the only one the session
+/// runs in: the resolver is asked for none, and a restored session must be
+/// bound to that one.
 async fn resolve_runtime(
     resolver: &AcpRuntimeResolver,
     cwd: PathBuf,
     stored: Option<StoredWorkspaceBinding>,
     restoring: bool,
+    workspace: Option<&TabWorkspace>,
     resolved: &mut Resolved,
 ) -> Result<AcpRuntime, AcpError> {
     let resolver = Arc::clone(resolver);
     let expected = stored.clone();
-    let stored_locally = stored.as_ref().is_none_or(StoredWorkspaceBinding::is_local);
+    let asked = stored.filter(|_| workspace.is_none());
+    let stored_locally = asked.as_ref().is_none_or(StoredWorkspaceBinding::is_local);
     let resolving = cwd.clone();
-    let mut runtime = smol::unblock(move || resolver(resolving, stored))
+    let mut runtime = smol::unblock(move || resolver(resolving, asked))
         .await
         .map_err(|error| {
             if stored_locally && !cwd.is_dir() {
@@ -1584,6 +1596,9 @@ async fn resolve_runtime(
             }
         })?;
     *resolved = runtime.guard.take();
+    if let Some(workspace) = workspace {
+        workspace.apply(&mut runtime);
+    }
     if runtime.remote_environment.is_none() && !cwd.is_dir() {
         return Err(no_directory(&cwd));
     }
@@ -1671,6 +1686,7 @@ mod tests {
             temp.path().to_path_buf(),
             restored.workspace_binding,
             true,
+            None,
             &mut resolved,
         ));
         assert_eq!(result.is_err(), mismatch);
@@ -1695,6 +1711,7 @@ mod tests {
             PathBuf::from("."),
             None,
             restoring,
+            None,
             &mut None,
         ))
         .unwrap();
@@ -1736,6 +1753,7 @@ mod tests {
             gone.clone(),
             stored,
             restoring,
+            None,
             &mut resolved,
         ));
 
@@ -1766,6 +1784,7 @@ mod tests {
             cwd.clone(),
             sandbox.then(sandbox_binding),
             sandbox,
+            None,
             &mut None,
         ));
 
