@@ -4118,7 +4118,12 @@ impl<'t> EventLoop<'t> {
             let policy = Arc::clone(&self.ctx.model_policy);
             let caveat_tx = self.caveat_tx.clone();
             smol::spawn(async move {
-                let events = autopilot_caveats(&autopilot, decisions, chat_model, policy).await;
+                let mut events = Vec::new();
+                if let Some(caveats) =
+                    autopilot_caveats(&autopilot, decisions, chat_model, policy).await
+                {
+                    caveats.announce(&autopilot, |event| events.push(event));
+                }
                 if !events.is_empty() {
                     let _ = caveat_tx.send(AutopilotCaveats { id, events });
                 }

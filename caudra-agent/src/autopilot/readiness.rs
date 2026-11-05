@@ -48,27 +48,45 @@ impl fmt::Display for AutopilotCaveat {
     }
 }
 
-/// What the engagement running now lacks, as its events. Nothing once it ended
-/// or another took its place while the delegate's model was checked.
+/// What one engagement lacks, found while it ran.
+#[derive(Debug)]
+pub struct EngagementCaveats {
+    engagement: u32,
+    caveats: Vec<AutopilotCaveat>,
+}
+
+impl EngagementCaveats {
+    /// Sends each caveat while its engagement still runs, and nothing once it ended or
+    /// another took its place. `send` runs under the lock that ends the engagement, so no
+    /// caveat follows its `Ended`, and it must not reach the autopilot itself.
+    pub fn announce(self, autopilot: &AutopilotHandle, mut send: impl FnMut(AutopilotEvent)) {
+        let state = autopilot.lock();
+        if !state.engaged || state.engagement != self.engagement {
+            return;
+        }
+        for caveat in self.caveats {
+            send(AutopilotEvent::Caveat {
+                engagement: self.engagement,
+                caveat,
+            });
+        }
+    }
+}
+
+/// What the engagement running now lacks, `None` when none runs.
 pub async fn autopilot_caveats(
     autopilot: &AutopilotHandle,
     decisions: Option<Decisions>,
     chat_model: Arc<Model>,
     policy: Arc<ModelPolicy>,
-) -> Vec<AutopilotEvent> {
-    let Some(engagement) = running_engagement(autopilot) else {
-        return Vec::new();
-    };
+) -> Option<EngagementCaveats> {
+    let engagement = running_engagement(autopilot)?;
     let screening = screening_caveat(decisions.as_ref());
     let delegate = delegate_caveat(chat_model, policy).await;
-    if running_engagement(autopilot) != Some(engagement) {
-        return Vec::new();
-    }
-    screening
-        .into_iter()
-        .chain(delegate)
-        .map(|caveat| AutopilotEvent::Caveat { engagement, caveat })
-        .collect()
+    Some(EngagementCaveats {
+        engagement,
+        caveats: screening.into_iter().chain(delegate).collect(),
+    })
 }
 
 pub fn running_engagement(autopilot: &AutopilotHandle) -> Option<u32> {
@@ -125,7 +143,7 @@ fn bound_caveat(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, TryLockError};
     use std::time::Instant;
 
     use async_trait::async_trait;
@@ -137,12 +155,13 @@ mod tests {
     use caudra_providers::Model;
     use caudra_providers::model_registry::Binding;
     use caudra_storage::StateDir;
+    use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
     use futures_lite::future;
     use test_case::test_case;
 
     use super::{
-        AutopilotCaveat, AutopilotEvent, AutopilotHandle, Decisions, autopilot_caveats,
-        bound_caveat, screening_caveat,
+        AutopilotCaveat, AutopilotEvent, AutopilotHandle, Decisions, EngagementCaveats,
+        autopilot_caveats, bound_caveat, screening_caveat,
     };
 
     const BASE_URL: &str = "http://127.0.0.1:1";
@@ -184,13 +203,65 @@ mod tests {
         (state, decisions)
     }
 
-    fn caveats(autopilot: &AutopilotHandle) -> Vec<AutopilotEvent> {
+    fn check(autopilot: &AutopilotHandle) -> Option<EngagementCaveats> {
         future::block_on(autopilot_caveats(
             autopilot,
             None,
             Arc::new(Model::from_spec(CHAT_SPEC).unwrap()),
             Arc::new(ModelPolicy::default()),
         ))
+    }
+
+    fn announced(autopilot: &AutopilotHandle, caveats: EngagementCaveats) -> Vec<AutopilotEvent> {
+        let mut events = Vec::new();
+        caveats.announce(autopilot, |event| events.push(event));
+        events
+    }
+
+    fn caveats(autopilot: &AutopilotHandle) -> Vec<AutopilotEvent> {
+        check(autopilot).map_or_else(Vec::new, |caveats| announced(autopilot, caveats))
+    }
+
+    fn interrupt(autopilot: &AutopilotHandle) {
+        autopilot
+            .end(AutopilotEnd::Stopped {
+                by: AutopilotStopper::Interrupt,
+            })
+            .unwrap();
+    }
+
+    fn engage(autopilot: &AutopilotHandle) {
+        autopilot.engage(false, None).unwrap();
+    }
+
+    #[test_case(interrupt; "ended")]
+    #[test_case(|autopilot| { interrupt(autopilot); engage(autopilot); }; "replaced")]
+    fn caveats_found_for_an_engagement_that_ended_before_they_were_announced_are_dropped(
+        between: fn(&AutopilotHandle),
+    ) {
+        let autopilot = AutopilotHandle::default();
+        engage(&autopilot);
+        let found = check(&autopilot).unwrap();
+
+        between(&autopilot);
+
+        assert_eq!(announced(&autopilot, found), []);
+    }
+
+    #[test]
+    fn a_caveat_is_sent_under_the_lock_that_ends_its_engagement() {
+        let autopilot = AutopilotHandle::default();
+        engage(&autopilot);
+        let mut ends_held_off = Vec::new();
+
+        check(&autopilot).unwrap().announce(&autopilot, |_| {
+            ends_held_off.push(matches!(
+                autopilot.state.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+        });
+
+        assert_eq!(ends_held_off, [true]);
     }
 
     #[test]

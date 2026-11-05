@@ -1839,17 +1839,18 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             }
             permissions.set_decisions(decisions.map(|service| service.for_session(session_id)));
             permissions.set_autopilot(params.autopilot.clone());
-            if let Some(autopilot) = &params.autopilot {
-                for caveat in autopilot_caveats(
+            if let Some(autopilot) = &params.autopilot
+                && let Some(caveats) = autopilot_caveats(
                     autopilot,
                     permissions.decisions(),
                     Arc::new(model.clone()),
                     Arc::clone(&params.model_policy),
                 )
                 .await
-                {
+            {
+                caveats.announce(autopilot, |caveat| {
                     let _ = event_tx.send(AgentEvent::Autopilot(caveat));
-                }
+                });
             }
             if let Err(error) = permissions.replace_remote_permission_asset(
                 params
@@ -2946,15 +2947,17 @@ impl AutopilotCheck {
         let check = self.clone();
         smol::spawn(async move {
             let chat_model = Arc::clone(&check.live_model.load().1);
-            let caveats = autopilot_caveats(
+            if let Some(caveats) = autopilot_caveats(
                 &check.autopilot,
                 check.permissions.decisions(),
                 chat_model,
                 Arc::clone(&check.model_policy),
             )
-            .await;
-            for caveat in caveats {
-                announce_host(&check.events, caveat);
+            .await
+            {
+                caveats.announce(&check.autopilot, |caveat| {
+                    announce_host(&check.events, caveat);
+                });
             }
         })
         .detach();
