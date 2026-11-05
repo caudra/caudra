@@ -5992,7 +5992,11 @@ async fn spawn_prepared_session(
             );
         })
     });
-    session_queue.restore(&store.session.meta);
+    // A scheduling client restores the saved queue itself. Strangler step: RT5-9b deletes the
+    // check with [`TabRuntime::scheduler`].
+    if params.tab.scheduler == Duty::Runtime {
+        session_queue.restore(&store.session.meta);
+    }
     store.queue = Some(session_queue.clone());
     let (limits, autopilot_fallback) = params
         .autopilot
@@ -6457,6 +6461,11 @@ async fn spawn_prepared_session(
         work: work.clone(),
         resources: resources.clone(),
         workflow_start_at,
+        automation_launch,
+        store: Arc::clone(&store),
+        mode_route: Arc::clone(&mode_route),
+        autopilot: autopilot.clone(),
+        live_automations: live_automations.clone(),
     };
     let render_host = params
         .tab
@@ -6501,7 +6510,6 @@ async fn spawn_prepared_session(
         let remote_workspace = remote_workspace.clone();
         let goal = goal.clone();
         let mut automations = automations.clone();
-        let live_automations = live_automations.clone();
         let live_mcp = live_mcp.clone();
         let autopilot = autopilot.clone();
         let host_events = host_events.clone();
@@ -7412,6 +7420,12 @@ async fn spawn_prepared_session(
                                 relocated,
                             )
                             .await;
+                            owed.restart_automations(
+                                &mut automations,
+                                peer.as_ref(),
+                                params.initial_wd.clone(),
+                            )
+                            .await;
                         }
                         let mut live = LiveSession {
                             session_id: Some(params.session_id.id()),
@@ -7659,32 +7673,7 @@ async fn spawn_prepared_session(
                                             }
                                             owed.start(live.assembler, &mut background, &mut workflow, cwd.clone(), true)
                                                 .await;
-                                            if let Some(previous) = automations.take() {
-                                                automations = match (&automation_launch, &mut *store.lock().await) {
-                                                    (Some(launch), Some(store)) => {
-                                                        store.session.meta.automations =
-                                                            Some(saved_controls(previous.handle()));
-                                                        PendingAutomations::new(
-                                                            launch.clone(),
-                                                            cwd,
-                                                            store,
-                                                            &mode_route,
-                                                            previous.shared.cost(),
-                                                            autopilot.as_ref(),
-                                                        )
-                                                        .start(&work, store, autopilot.clone())
-                                                        .await
-                                                        .map(Arc::new)
-                                                    }
-                                                    _ => None,
-                                                };
-                                                if let (Some(peer), Some(automations)) = (&peer, &automations) {
-                                                    automations.attach_peer(peer);
-                                                }
-                                                live_automations.replace(
-                                                    automations.as_ref().map(|automations| automations.handle().clone()),
-                                                );
-                                            }
+                                            owed.restart_automations(&mut automations, peer.as_ref(), cwd).await;
                                             Ok(receipt)
                                         })
                                         .await;
@@ -8383,8 +8372,8 @@ async fn start_background(state_dir: StateDir, session_id: CaudraId) -> Option<B
 }
 
 /// Starts what a boundary owes the session when no owner handed it runtimes: the background
-/// tasks that never started, and a workflow runtime the config now enables or, once the session
-/// relocated, one restarted where it now is.
+/// tasks that never started, a workflow runtime the config now enables or, once the session
+/// relocated, one restarted where it now is, and the automations that start stopped.
 struct OwedRuntimes<StartAt> {
     background_enabled: bool,
     state_dir: StateDir,
@@ -8392,6 +8381,11 @@ struct OwedRuntimes<StartAt> {
     work: SessionRuntimes,
     resources: SessionResourceSlot,
     workflow_start_at: StartAt,
+    automation_launch: Option<AutomationLaunch>,
+    store: Arc<Mutex<Option<SessionStore>>>,
+    mode_route: Arc<InteractiveModeRoute>,
+    autopilot: Option<AutopilotHandle>,
+    live_automations: Live<AutomationHandle>,
 }
 
 impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes<StartAt> {
@@ -8443,6 +8437,47 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes
             ..SessionReadResources::clone(&self.resources.load())
         };
         self.resources.replace(Arc::new(readers));
+    }
+
+    /// Restarts at `cwd`, on the workflow runtime [`Self::start`] started, the automations it
+    /// stopped, with the controls they had.
+    async fn restart_automations(
+        &self,
+        automations: &mut Option<Arc<SdkAutomations>>,
+        peer: Option<&PeerSession>,
+        cwd: PathBuf,
+    ) {
+        if self.work.automations().is_some() {
+            return;
+        }
+        let Some(previous) = automations.take() else {
+            return;
+        };
+        *automations = match (&self.automation_launch, &mut *self.store.lock().await) {
+            (Some(launch), Some(store)) => {
+                store.session.meta.automations = Some(saved_controls(previous.handle()));
+                PendingAutomations::new(
+                    launch.clone(),
+                    cwd,
+                    store,
+                    &self.mode_route,
+                    previous.shared.cost(),
+                    self.autopilot.as_ref(),
+                )
+                .start(&self.work, store, self.autopilot.clone())
+                .await
+                .map(Arc::new)
+            }
+            _ => None,
+        };
+        if let (Some(peer), Some(automations)) = (peer, &*automations) {
+            automations.attach_peer(peer);
+        }
+        self.live_automations.replace(
+            automations
+                .as_ref()
+                .map(|automations| automations.handle().clone()),
+        );
     }
 }
 
@@ -13822,6 +13857,36 @@ return { report: first.output };
                     .map(|prompt| prompt.text.as_str())
                     .collect::<Vec<_>>(),
                 [PROMPT, SECOND_PROMPT]
+            );
+        });
+    }
+
+    /// A scheduling client restores the saved queue itself, so the session holds none of it.
+    #[test_case(Duty::Runtime, &[PROMPT] ; "the_runtime_scheduler_holds_it")]
+    #[test_case(Duty::Client, &[] ; "a_client_scheduler_leaves_it_to_the_client")]
+    fn a_saved_queue_comes_back_only_under_the_runtimes_scheduler(
+        scheduler: Duty,
+        expected: &[&str],
+    ) {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.queue.sender().set_paused(true);
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            shutdown_interactive(handle).await;
+
+            session.tab.scheduler = scheduler;
+            let handle = session.spawn(false).await;
+            let listing = handle.queue.listing();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                listing
+                    .entries
+                    .iter()
+                    .map(|entry| entry.summary.as_str())
+                    .collect::<Vec<_>>(),
+                expected
             );
         });
     }
@@ -19476,6 +19541,8 @@ return { report: first.output };
         "the session's readers follow the background tasks a later boundary started";
     const WORKFLOW_ENABLED: &str = "a boundary starts the workflow runtime the config now enables";
     const WORKFLOW_RESTARTED: &str = "a local swap restarts the workflow runtime where it moved";
+    const AUTOMATIONS_RESTARTED: &str =
+        "a workflow runtime a boundary started serves the automations it stopped, still armed";
     const LOST_RESULT_RECOVERED: &str =
         "an open recovers a task result an earlier build lost and lets its held wakes go";
     const LOST_TASK: &str = "lost-result-task";
@@ -19602,6 +19669,78 @@ return { report: first.output };
             assert!(!retired_serves, "{WORKFLOW_RESTARTED}");
             assert!(restarted_serves, "{WORKFLOW_RESTARTED}");
             assert!(read_serves, "{WORKFLOW_RESTARTED}");
+        });
+    }
+
+    /// What has a boundary start a workflow runtime, which stops the automations it finds.
+    enum WorkflowStartAt {
+        /// The config now enables the workflows the session opened without.
+        Enabled,
+        /// A tab's client hands over a local swap, so the runtime restarts where it moved.
+        HandedLocalSwap,
+    }
+
+    #[test_case(WorkflowStartAt::Enabled ; "the_config_enables_workflows")]
+    #[test_case(WorkflowStartAt::HandedLocalSwap ; "a_client_hands_over_a_local_swap")]
+    fn a_boundary_that_starts_a_workflow_runtime_restarts_the_automations_on_it(
+        start: WorkflowStartAt,
+    ) {
+        smol::block_on(async {
+            let mut session = AutomatedSession::new();
+            session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
+            match start {
+                WorkflowStartAt::Enabled => {
+                    session.session.features = FeatureFlags::all().without(Feature::Workflows);
+                }
+                WorkflowStartAt::HandedLocalSwap => session.session.tab.runs = Duty::Client,
+            }
+            let other = session.session.project.with_file_name(SWAPPED_ROOT);
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let before = handle.automations.current().expect(NO_AUTOMATIONS);
+            before.request(arm(GREETER)).await.unwrap();
+            firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+
+            match start {
+                WorkflowStartAt::Enabled => {
+                    handle.shares().settings.publish(SessionSettings {
+                        config: AgentConfig {
+                            features: FeatureFlags::all(),
+                            ..session.session.config()
+                        },
+                        prompt_profiles: Arc::new(PromptProfileCatalog::default()),
+                        mcp: None,
+                    });
+                    transition(
+                        &handle,
+                        Transition::Profile {
+                            name: BUILTIN_PROFILE_NAME.into(),
+                            profile: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                WorkflowStartAt::HandedLocalSwap => {
+                    hand_over(
+                        &handle,
+                        Swap::Local {
+                            cwd: other,
+                            mcp: None,
+                        },
+                    )
+                    .await;
+                }
+            }
+            let started = handle.workflow().is_some();
+            let after = handle.automations.current().expect(NO_AUTOMATIONS);
+            let serves = after.request(AutomationRequest::List).await.is_ok();
+            let armed = saved_controls(&after).armed;
+            eof(handle).await;
+
+            assert!(started, "{AUTOMATIONS_RESTARTED}");
+            assert!(serves, "{AUTOMATIONS_RESTARTED}");
+            assert_eq!(armed, [GREETER], "{AUTOMATIONS_RESTARTED}");
         });
     }
 
