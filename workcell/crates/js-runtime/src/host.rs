@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use wasmtime::{Caller, Engine, Linker, ResourceLimiter, StoreLimits, StoreLimitsBuilder};
 
+use crate::splitmix::SplitMix;
 use crate::{CallId, HostCall, Termination};
 
 const IMPORT_MODULE: &str = "caudra";
@@ -15,9 +16,6 @@ const MEMORY_EXPORT: &str = "memory";
 const HOST_STOP: i64 = -1;
 const POLL_CONTINUE: i32 = 0;
 const POLL_STOP: i32 = 1;
-const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
-const SPLITMIX_MIX_A: u64 = 0xbf58_476d_1ce4_e5b9;
-const SPLITMIX_MIX_B: u64 = 0x94d0_49bb_1331_11eb;
 const HOST_PANIC: &str = "a host import panicked";
 const MISSING_MEMORY: &str = "the guest exports no linear memory";
 const OUT_OF_BOUNDS: &str = "the guest passed a buffer outside its memory";
@@ -62,7 +60,7 @@ pub(crate) struct HostState {
     sync: Box<dyn SyncHost>,
     pub(crate) stop: StopHandle,
     pub(crate) clock_micros: u64,
-    rng: u64,
+    rng: SplitMix,
     pub(crate) polls: u64,
     poll_budget: u64,
     host_call_cap: u32,
@@ -96,7 +94,7 @@ impl HostState {
             sync,
             stop: StopHandle::default(),
             clock_micros: config.clock_micros,
-            rng: config.seed,
+            rng: SplitMix::new(config.seed),
             polls: 0,
             poll_budget: config.poll_budget,
             host_call_cap: config.host_call_cap,
@@ -118,14 +116,6 @@ impl HostState {
 
     pub(crate) fn end(&mut self, termination: Termination) {
         self.termination.get_or_insert(termination);
-    }
-
-    fn next_random(&mut self) -> u64 {
-        self.rng = self.rng.wrapping_add(SPLITMIX_GAMMA);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(SPLITMIX_MIX_A);
-        z = (z ^ (z >> 27)).wrapping_mul(SPLITMIX_MIX_B);
-        z ^ (z >> 31)
     }
 
     fn poll(&mut self) -> i32 {
@@ -322,12 +312,7 @@ pub(crate) fn linker(engine: &Engine) -> wasmtime::Result<Linker<HostState>> {
         "random_fill",
         |mut caller: Caller<'_, HostState>, destination: i32, len: i32| {
             guarded(&mut caller, |caller| {
-                let len = len as u32 as usize;
-                let mut bytes = Vec::with_capacity(len.next_multiple_of(size_of::<u64>()));
-                while bytes.len() < len {
-                    bytes.extend_from_slice(&caller.data_mut().next_random().to_le_bytes());
-                }
-                bytes.truncate(len);
+                let bytes = caller.data_mut().rng.fill(len as u32 as usize);
                 write_bytes(caller, destination, &bytes)
             })
         },

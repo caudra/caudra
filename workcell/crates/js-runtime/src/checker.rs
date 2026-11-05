@@ -1,45 +1,46 @@
 //! Type checks and strips TypeScript snippets with tsc running inside the guest.
 //!
 //! A checker instance never runs a snippet: it only parses and checks it, in a guest of its own.
-//! TypeScript loads once per [`Checker`] into a base snapshot; each declarations string gets its
-//! own snapshot taken after tsc validated it, and every check restores one into a fresh instance.
+//! Its base snapshot, a guest with TypeScript loaded, comes prepared from the build; each
+//! declarations string gets its own snapshot taken after tsc validated it, and every check
+//! restores one into a fresh instance.
 
 use std::collections::VecDeque;
 use std::fmt::{self, Display, Formatter};
-use std::io::Read;
+use std::io;
 use std::panic;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use async_lock::OnceCell;
-use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::digest::sha256_hex;
-use crate::engine::initialized;
+use crate::digest::{hex, sha256_hex};
+use crate::engine::{GUEST_WASM, Origin, initialized};
+use crate::typescript::{
+    self, CHECKER_JS, DIGEST_LEN, LIB, STACK_BYTES, THREAD_STACK_BYTES, WASM_STACK_BYTES,
+};
 use crate::{Error, Image, Limits, Phase, PhaseSink, Run, RunOptions, Runtime, State, Stop};
 
-const TYPESCRIPT_GZ: &[u8] = include_bytes!(env!("WORKCELL_TYPESCRIPT_JS_GZ"));
-const CHECKER_JS: &str = include_str!("checker.js");
-const LIB: &str = include_str!("lib.es2022.d.ts");
+static TYPESCRIPT_GZ: &[u8] = include_bytes!(env!("WORKCELL_TYPESCRIPT_JS_GZ"));
+/// The TypeScript snapshot `build.rs` prepared: its [`typescript::key`], its prelude's SHA-256,
+/// then the guest memory compressed with zstd. Empty when the build could not prepare it.
+pub(crate) static TYPESCRIPT_SNAPSHOT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/typescript.snapshot"));
 /// Declaration snapshots kept in memory, least recently used evicted first. Each holds the whole
 /// checker heap (70 MiB, as much as the TypeScript snapshot beside them). One agent's
 /// declarations stay the same across its runs, and a miss stalls only the checks against the
 /// missing set, so two cover an agent and its subagent without more memory.
 const MAX_PREPARED: usize = 2;
-/// tsc recurses deeply through QuickJS's native frames: 1 MiB overflows at about 100 nested
-/// array literals.
-pub(crate) const WASM_STACK_BYTES: usize = 8 << 20;
-const THREAD_STACK_BYTES: usize = WASM_STACK_BYTES + (2 << 20);
 const THREAD_NAME: &str = "js-runtime-checker";
 const LIMITS: Limits = Limits {
     polls: 5_000,
     wall_time: Duration::from_secs(30),
     memory_bytes: 256 << 20,
     host_calls: 0,
-    stack_bytes: 768 << 10,
+    stack_bytes: STACK_BYTES,
 };
 const RUN_OPTIONS: RunOptions = RunOptions {
     seed: 0,
@@ -48,6 +49,7 @@ const RUN_OPTIONS: RunOptions = RunOptions {
 const PHASE_CALL: &str = "phase";
 const FIELD_SEPARATOR: &str = "\0";
 const NO_RESULT: &str = "the checker returned no result";
+const OVERSIZED: &str = "it declares no size within the checker's memory limit";
 
 static SHARED: OnceCell<Checker> = OnceCell::new();
 
@@ -269,7 +271,7 @@ impl Checker {
         })
     }
 
-    /// The TypeScript snapshot, loaded on first use while every other caller waits for it.
+    /// The TypeScript snapshot, restored on first use while every other caller waits for it.
     /// `loading` hears that it has to be loaded, unless the caller already said so.
     fn typescript(&self, loading: Option<&Arc<dyn PhaseSink>>) -> Result<Image, Error> {
         let mut typescript = lock(&self.typescript);
@@ -279,15 +281,7 @@ impl Checker {
         if let Some(progress) = loading {
             progress.publish(Phase::LoadingChecker);
         }
-        let mut source = String::new();
-        GzDecoder::new(TYPESCRIPT_GZ)
-            .read_to_string(&mut source)
-            .map_err(|error| {
-                Error::Checker(format!("the bundled TypeScript is corrupt: {error}"))
-            })?;
-        let lib = serde_json::to_string(LIB).map_err(|error| Error::Checker(error.to_string()))?;
-        let prelude = format!("{source}\n;\n({CHECKER_JS})({lib})");
-        let image = Image::prepare(&self.runtime, &prelude, LIMITS)?;
+        let (image, _) = typescript_image(&self.runtime, TYPESCRIPT_SNAPSHOT)?;
         *typescript = Some(image.clone());
         Ok(image)
     }
@@ -373,6 +367,64 @@ impl Checker {
             .map_err(|error| Error::Checker(format!("unexpected checker output: {error}")))?;
         Ok((value, run))
     }
+}
+
+/// Why [`typescript_image`] prepared TypeScript itself.
+#[derive(Debug, thiserror::Error)]
+enum Refusal {
+    #[error("the build embedded no snapshot")]
+    Missing,
+    #[error("the snapshot was prepared from another guest, TypeScript or checker")]
+    Mismatch,
+    #[error("the snapshot does not decompress: {0}")]
+    Corrupt(io::Error),
+}
+
+/// The TypeScript snapshot `snapshot` holds, or one prepared in `runtime` when it does not fit
+/// this guest and TypeScript: that takes over a second of one core.
+pub(crate) fn typescript_image(
+    runtime: &Runtime,
+    snapshot: &[u8],
+) -> Result<(Image, Origin), Error> {
+    match restore(runtime, snapshot) {
+        Ok(image) => Ok((image, Origin::Embedded)),
+        Err(refusal) => {
+            tracing::warn!(
+                %refusal,
+                snapshot_bytes = snapshot.len(),
+                "the checker refused the TypeScript snapshot from the build, preparing it instead"
+            );
+            let prelude = typescript::prelude(TYPESCRIPT_GZ).map_err(|error| {
+                Error::Checker(format!("the bundled TypeScript is corrupt: {error}"))
+            })?;
+            Ok((Image::prepare(runtime, &prelude, LIMITS)?, Origin::Fallback))
+        }
+    }
+}
+
+fn restore(runtime: &Runtime, snapshot: &[u8]) -> Result<Image, Refusal> {
+    let (key, rest) = snapshot
+        .split_first_chunk::<DIGEST_LEN>()
+        .ok_or(Refusal::Missing)?;
+    let (prelude_sha256, compressed) = rest
+        .split_first_chunk::<DIGEST_LEN>()
+        .ok_or(Refusal::Missing)?;
+    if *key != typescript::key(GUEST_WASM, TYPESCRIPT_GZ) {
+        return Err(Refusal::Mismatch);
+    }
+    let size = zstd::zstd_safe::get_frame_content_size(compressed)
+        .ok()
+        .flatten()
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|&size| size <= LIMITS.memory_bytes)
+        .ok_or_else(|| Refusal::Corrupt(io::Error::other(OVERSIZED)))?;
+    let memory = zstd::bulk::decompress(compressed, size).map_err(Refusal::Corrupt)?;
+    Ok(Image::from_snapshot(
+        runtime,
+        memory.into(),
+        hex(prelude_sha256),
+        LIMITS,
+    ))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

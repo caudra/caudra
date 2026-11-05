@@ -15,9 +15,11 @@ mod header;
 mod host;
 mod journal;
 mod run;
+mod splitmix;
 mod syntax;
 #[cfg(test)]
 mod tests;
+mod typescript;
 mod value;
 
 use std::time::Duration;

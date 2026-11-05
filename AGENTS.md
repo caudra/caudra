@@ -125,8 +125,13 @@ guest with wasmtime for the build's `TARGET` into `OUT_DIR`, and the crate embed
 process loads the precompiled guest once and keeps it in memory, never on disk. If the engine refuses
 the artifact (another wasmtime version, engine configuration, or missing CPU feature), the process
 compiles the embedded wasm instead. Engine settings that change the compiled code belong in
-`src/compilation.rs`, which `build.rs` shares. The TypeScript checker keeps its prepared tsc
-snapshots in memory too. Never commit any of these artifacts: Nix builds the guest and TypeScript as
+`src/compilation.rs`, which `build.rs` shares. `build.rs` also runs the TypeScript prelude in the
+guest on the build machine and embeds the guest memory, zstd-compressed, as the checker's TypeScript
+snapshot. The checker restores it at first use, and prepares it from `typescript.js` instead when
+its key does not match the embedded guest and TypeScript. What goes into the snapshot belongs in
+`src/typescript.rs` and `src/splitmix.rs`, which `build.rs` shares, and a test checks that the
+embedded snapshot is byte for byte the one the checker would prepare. Declaration snapshots live
+only in memory. Never commit any of these artifacts: Nix builds the guest and TypeScript as
 `packages.js-guest` and `packages.typescript-js`, and CI through `.github/actions/js-guest`.
 
 Development and release builds use the same local Workcell workspace members and root `Cargo.lock`.

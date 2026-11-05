@@ -22,8 +22,8 @@ per stream, and four runs at once. A limit stops the run uncatchably and the cal
 `limited`.
 
 With type checking on (the default), the snippet is checked as strict TypeScript against the
-ES2022 lib and a `console` declaration, then stripped to JavaScript. The checker loads TypeScript
-once per process when the group is built. With type checking off, snippets are plain JavaScript and
+ES2022 lib and a `console` declaration, then stripped to JavaScript. The checker restores a
+snapshot of TypeScript, prepared at build time, once per process when the group is built. With type checking off, snippets are plain JavaScript and
 only their syntax is checked before they run.
 
 ## Verification

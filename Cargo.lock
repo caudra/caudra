@@ -10589,6 +10589,7 @@ dependencies = [
  "tree-sitter-typescript",
  "wasmtime",
  "workspace-hack",
+ "zstd",
 ]
 
 [[package]]
@@ -11049,7 +11050,6 @@ dependencies = [
  "tracing-core",
  "tracing-subscriber",
  "tungstenite",
- "typenum",
  "unicode-normalization",
  "url",
  "uuid",

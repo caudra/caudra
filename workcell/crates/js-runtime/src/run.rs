@@ -241,21 +241,41 @@ impl Image {
                 )));
             }
         }
-        let memory: Arc<[u8]> = guest.memory.data(&guest.store).into();
-        Ok(Self {
+        Ok(Self::from_snapshot(
+            runtime,
+            guest.memory.data(&guest.store).into(),
+            sha256_hex(&[prelude.as_bytes()]),
+            limits,
+        ))
+    }
+
+    /// The image whose memory, after a prelude with SHA-256 `prelude_sha256` ran under `limits`,
+    /// is `memory`.
+    pub(crate) fn from_snapshot(
+        runtime: &Runtime,
+        memory: Arc<[u8]>,
+        prelude_sha256: String,
+        limits: Limits,
+    ) -> Self {
+        Self {
             fingerprint: Fingerprint {
                 engine_sha256: runtime.engine_sha256().to_owned(),
                 wasm_sha256: runtime.wasm_sha256().to_owned(),
-                prelude_sha256: sha256_hex(&[prelude.as_bytes()]),
+                prelude_sha256,
                 limits,
             },
             runtime: runtime.clone(),
             memory,
-        })
+        }
     }
 
     pub fn fingerprint(&self) -> &Fingerprint {
         &self.fingerprint
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory(&self) -> &[u8] {
+        &self.memory
     }
 
     /// The memory of `run`, taken after its script settled, as an image with the same runtime and

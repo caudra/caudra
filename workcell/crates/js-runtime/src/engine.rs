@@ -13,9 +13,9 @@ use crate::fingerprint::engine_digest;
 use crate::host::{self, HostState};
 use crate::{Error, Phase, PhaseSink};
 
-pub(crate) const GUEST_WASM: &[u8] = include_bytes!(env!("WORKCELL_JS_GUEST_WASM"));
+pub(crate) static GUEST_WASM: &[u8] = include_bytes!(env!("WORKCELL_JS_GUEST_WASM"));
 /// [`GUEST_WASM`] as `build.rs` compiled it for the target, or empty when it could not.
-pub(crate) const PRECOMPILED_GUEST: &[u8] =
+pub(crate) static PRECOMPILED_GUEST: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/js-guest.cwasm"));
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 const STACK_POINTER_GLOBAL: usize = 0;
@@ -115,11 +115,11 @@ impl Runtime {
     }
 }
 
-/// Where [`guest_module`] got the module from.
+/// Whether a build-time artifact was used, or this process did that work itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Origin {
-    Precompiled,
-    Compiled,
+    Embedded,
+    Fallback,
 }
 
 pub(crate) fn engine(max_wasm_stack: usize) -> Result<Engine, Error> {
@@ -139,7 +139,7 @@ pub(crate) fn guest_module(
     precompiled: &[u8],
 ) -> Result<(Module, Origin), Error> {
     match deserialize(engine, precompiled) {
-        Ok(module) => Ok((module, Origin::Precompiled)),
+        Ok(module) => Ok((module, Origin::Embedded)),
         Err(error) => {
             tracing::warn!(
                 %error,
@@ -148,7 +148,7 @@ pub(crate) fn guest_module(
                 "the engine refused the precompiled JavaScript guest, compiling it instead"
             );
             let module = Module::new(engine, wasm).map_err(Error::Compile)?;
-            Ok((module, Origin::Compiled))
+            Ok((module, Origin::Fallback))
         }
     }
 }

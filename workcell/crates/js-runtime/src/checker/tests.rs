@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use async_lock::OnceCell;
 use test_case::test_case;
 
-use super::{Call, SourceMap};
-use crate::engine::initialized;
+use super::{Call, SourceMap, TYPESCRIPT_SNAPSHOT, lock, typescript_image};
+use crate::engine::{Origin, initialized};
 use crate::{
     Category, Checker, Diagnostic, Error, Image, Limits, Location, Phase, PhaseSink, RunOptions,
     Runtime, State, Stop,
@@ -22,6 +22,8 @@ const ARGUMENT: u32 = 2345;
 const CANNOT_FIND_NAME: u32 = 2304;
 const TYPE_EXPECTED: u32 = 1110;
 const STATEMENT_EXPECTED: u32 = 1128;
+/// The two errors [`SNIPPET`] makes against [`API`], as code, line and column.
+const SNIPPET_ERRORS: [(u32, u32, u32); 2] = [(ASSIGNABILITY, 38, 7), (ARGUMENT, 39, 38)];
 const EXCESSIVELY_DEEP: u32 = 2589;
 const STACK_EXHAUSTED: &str = "RangeError: Maximum call stack size exceeded";
 const NESTING: usize = 400;
@@ -105,10 +107,7 @@ fn check(declarations: &str, snippet: &str) -> Vec<Diagnostic> {
 
 #[test]
 fn the_spike_snippet_reports_its_two_errors_at_user_lines() {
-    assert_eq!(
-        located(&check(API, SNIPPET)),
-        [(ASSIGNABILITY, 38, 7), (ARGUMENT, 39, 38)]
-    );
+    assert_eq!(located(&check(API, SNIPPET)), SNIPPET_ERRORS);
 }
 
 #[test]
@@ -323,6 +322,55 @@ fn a_restored_or_rebuilt_snapshot_gives_identical_diagnostics() {
     assert_eq!(runs[0], runs[1]);
     assert_eq!(runs[0], runs[2]);
     assert_eq!(runs[0].len(), 2);
+}
+
+/// A checker whose TypeScript snapshot came from `snapshot`, and where that snapshot came from.
+fn checker_from(snapshot: &[u8]) -> (Checker, Origin) {
+    let checker = Checker::new().expect("compile the checker");
+    let (image, origin) =
+        typescript_image(&checker.runtime, snapshot).expect("the TypeScript snapshot");
+    *lock(&checker.typescript) = Some(image);
+    (checker, origin)
+}
+
+#[test]
+fn the_embedded_snapshot_is_the_one_the_checker_would_prepare() {
+    let (embedded, origin) = checker_from(TYPESCRIPT_SNAPSHOT);
+    assert_eq!(origin, Origin::Embedded);
+    let (prepared, _) = checker_from(&[]);
+    let memory = |checker: &Checker| {
+        checker
+            .typescript(None)
+            .expect("snapshot")
+            .memory()
+            .to_vec()
+    };
+    assert!(
+        memory(&embedded) == memory(&prepared),
+        "the build prepared different guest memory"
+    );
+    let diagnostics = check_with(&embedded, API, SNIPPET);
+    assert_eq!(diagnostics, check_with(&prepared, API, SNIPPET));
+    assert_eq!(located(&diagnostics), SNIPPET_ERRORS);
+}
+
+fn another_key() -> Vec<u8> {
+    let mut snapshot = TYPESCRIPT_SNAPSHOT.to_vec();
+    snapshot[0] ^= 1;
+    snapshot
+}
+
+fn truncated() -> Vec<u8> {
+    TYPESCRIPT_SNAPSHOT[..TYPESCRIPT_SNAPSHOT.len() / 2].to_vec()
+}
+
+#[test_case(Vec::new() ; "missing")]
+#[test_case(another_key() ; "prepared_from_other_inputs")]
+#[test_case(truncated() ; "corrupt")]
+fn a_refused_snapshot_falls_back_to_preparing_typescript(snapshot: Vec<u8>) {
+    let (checker, origin) = checker_from(&snapshot);
+    assert_eq!(origin, Origin::Fallback);
+    assert_eq!(located(&check_with(&checker, API, SNIPPET)), SNIPPET_ERRORS);
 }
 
 #[test]

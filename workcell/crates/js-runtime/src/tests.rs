@@ -5,12 +5,12 @@ use serde_json::{Value, json};
 use test_case::test_case;
 use wasmtime::{Config, Engine};
 
-use crate::checker::WASM_STACK_BYTES;
 use crate::engine::{
     GUEST_WASM, MAX_WASM_STACK_BYTES, Origin, PRECOMPILED_GUEST, check_globals, engine,
     guest_module,
 };
 use crate::host::UNSETTLED_SHARE;
+use crate::typescript::WASM_STACK_BYTES;
 use crate::{
     CallId, Error, HostCall, Image, Limits, Progress, Run, RunOptions, Runtime, State, Stop,
     SyncHost, Termination, warm,
@@ -701,7 +701,7 @@ fn the_shared_runtime_compiles_once() {
 fn the_embedded_artifact_loads_without_compiling(max_wasm_stack: usize) {
     let engine = engine(max_wasm_stack).expect("engine");
     let (_, origin) = guest_module(&engine, GUEST_WASM, PRECOMPILED_GUEST).expect("load the guest");
-    assert_eq!(origin, Origin::Precompiled);
+    assert_eq!(origin, Origin::Embedded);
 }
 
 #[test_case(Vec::new() ; "empty")]
@@ -709,7 +709,7 @@ fn the_embedded_artifact_loads_without_compiling(max_wasm_stack: usize) {
 fn a_refused_artifact_falls_back_to_compiling_the_guest(artifact: Vec<u8>) {
     let engine = engine(MAX_WASM_STACK_BYTES).expect("engine");
     let (module, origin) = guest_module(&engine, GUEST_WASM, &artifact).expect("compile the guest");
-    assert_eq!(origin, Origin::Compiled);
+    assert_eq!(origin, Origin::Fallback);
     let runtime = Runtime::assemble(engine, module).expect("assemble the runtime");
     let image = Image::prepare(&runtime, PRELUDE, Limits::default()).expect("prepare the prelude");
     let (_, progress) = start(&image, SEED, "return 1 + 1;", Recorder::default().host());
