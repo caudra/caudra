@@ -734,7 +734,7 @@ pub(crate) mod tests {
     /// A stored message the index reads as it reads the agent's own.
     #[derive(Clone, Serialize, Deserialize)]
     #[serde(transparent)]
-    struct Message(Value);
+    pub(crate) struct Message(Value);
 
     impl TitleSource for Message {
         fn first_user_text(&self) -> Option<&str> {

@@ -56,6 +56,9 @@ export interface SessionStatus {
   held_by?: HeldBy
   /** The link of the process that holds it ended; it may still run there. */
   offline?: boolean
+  /** The server's own store saved the session, so its lists hold it. A
+   * session is told open before its holder first saves it. */
+  saved?: boolean
 }
 
 const nodePresenceSchema = z.object({

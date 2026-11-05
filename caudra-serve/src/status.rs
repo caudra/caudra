@@ -2,9 +2,9 @@
 //! stream opens with a snapshot of every session open anywhere, the ones the
 //! server hosts and the ones a terminal of this user holds, then tells only
 //! what changed. The server's own sessions are told by its host as they
-//! change; terminals and leases are asked once a second, and only while a
-//! stream is open. A stream also tells each time a node links, unlinks, or
-//! is revoked.
+//! change; terminals, leases, and whether the store saved each session are
+//! asked once a second, and only while a stream is open. A stream also tells
+//! each time a node links, unlinks, or is revoked.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
@@ -19,9 +19,9 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::{ReleaseFailure, ReleaseWhen, bound_label};
 use caudra_link::control::ProcessKind;
-use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::session_holders;
+use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
+use caudra_storage::{StateDir, StorageError};
 use caudra_terminal_host::status::{PaneState, PaneSubagent};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use http::StatusCode;
@@ -238,6 +238,10 @@ pub(crate) struct SessionStatus {
     /// run there; it is not stopped.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub offline: bool,
+    /// The server's own store saved the session, so its lists hold it. A
+    /// session is told open before its holder first saves it.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub saved: bool,
 }
 
 /// Whether a node has a process linked now, whether the server revoked it,
@@ -274,6 +278,7 @@ impl SessionStatus {
             stopping: false,
             held_by: None,
             offline: false,
+            saved: false,
         }
     }
 
@@ -299,6 +304,7 @@ impl SessionStatus {
             stopping: false,
             held_by: Some(held_by),
             offline,
+            saved: false,
         }
     }
 
@@ -314,6 +320,7 @@ impl SessionStatus {
             stopping: false,
             held_by: None,
             offline: false,
+            saved: false,
         }
     }
 }
@@ -390,6 +397,8 @@ struct Seen {
     stopping: HashSet<CaudraId>,
     elsewhere: Vec<CaudraId>,
     listed: Vec<ListedSession>,
+    /// The sessions open anywhere that the server's own store saved.
+    saved: HashSet<CaudraId>,
 }
 
 impl StatusHub {
@@ -482,7 +491,7 @@ impl Sources {
             let now = time::Instant::now();
             let due = !streams.is_empty() && now >= next_poll;
             if polls.is_empty() && (due || !waiting.is_empty()) {
-                self.ask(&mut polls);
+                self.ask(&mut polls, seen.saved.clone());
                 next_poll = now + POLL_EVERY;
             }
             let current = Told {
@@ -504,11 +513,20 @@ impl Sources {
         }
     }
 
-    /// Asks the host, the leases and the terminals, off the hub.
-    fn ask(&self, polls: &mut JoinSet<(Instant, Seen)>) {
+    /// Asks the host, the leases, the terminals and the store, off the hub.
+    /// The sessions in `saved` were saved when asked before.
+    fn ask(&self, polls: &mut JoinSet<(Instant, Seen)>, saved: HashSet<CaudraId>) {
         let host = Arc::clone(&self.host);
         let state_dir = self.state_dir.clone();
         let terminals = Arc::clone(&self.feed.0.terminals);
+        let linked: Vec<CaudraId> = self
+            .links
+            .as_ref()
+            .map(|links| links.statuses())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|status| status.session)
+            .collect();
         let asked_at = Instant::now();
         polls.spawn_blocking(move || {
             let visible = host
@@ -527,7 +545,7 @@ impl Sources {
                     .into_iter()
                     .collect()
             };
-            let seen = Seen {
+            let mut seen = Seen {
                 own,
                 stopping,
                 elsewhere: elsewhere.into_iter().map(|held| held.id).collect(),
@@ -537,7 +555,16 @@ impl Sources {
                     .filter(|session| visible.contains(session.id))
                     .collect(),
                 visible,
+                saved: HashSet::new(),
             };
+            let open = seen
+                .own
+                .iter()
+                .chain(&seen.elsewhere)
+                .chain(seen.listed.iter().map(|session| &session.id))
+                .chain(&linked)
+                .copied();
+            seen.saved = saved_open(&state_dir, open, &saved);
             (asked_at, seen)
         });
     }
@@ -558,6 +585,36 @@ impl Sources {
             }
         }
     }
+}
+
+/// The sessions among `open` that the server's own store saved. Those in
+/// `known` were saved when asked before and stay saved while open, so the
+/// store is read only for the rest. Blocks.
+fn saved_open(
+    state_dir: &StateDir,
+    open: impl Iterator<Item = CaudraId>,
+    known: &HashSet<CaudraId>,
+) -> HashSet<CaudraId> {
+    let mut saved = HashSet::new();
+    let mut unknown = HashSet::new();
+    for session in open {
+        if known.contains(&session) {
+            saved.insert(session);
+        } else {
+            unknown.insert(session);
+        }
+    }
+    if unknown.is_empty() {
+        return saved;
+    }
+    match SessionDatabase::open_read_only_nonblocking(state_dir)
+        .and_then(|database| database.saved_among(unknown))
+    {
+        Ok(found) => saved.extend(found),
+        Err(SessionError::Storage(StorageError::NotFound(_))) => {}
+        Err(error) => tracing::debug!(%error, "could not read which open sessions were saved"),
+    }
+    saved
 }
 
 /// Wakes as the sessions a node announced change; never without links.
@@ -622,6 +679,9 @@ impl Seen {
             }
         }
         statuses.retain(|session, _| self.visible.contains(*session));
+        for status in statuses.values_mut() {
+            status.saved = self.saved.contains(&status.session);
+        }
         statuses
     }
 }
@@ -743,7 +803,7 @@ mod tests {
 
     use axum::body::to_bytes;
     use caudra_agent::peers::MAX_LABEL_BYTES;
-    use caudra_storage::sessions::{OpenSession, SessionLease};
+    use caudra_storage::sessions::{OpenSession, Session, SessionLease};
     use caudra_terminal_host::status::BlockKind;
     use http::Method;
     use reqwest::Response as Reply;
@@ -755,7 +815,7 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::*;
-    use crate::sessions::tests::LeaseHolder;
+    use crate::sessions::tests::{LeaseHolder, Message};
     use crate::test_server::{Echo, TestServer, no_status};
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError};
 
@@ -787,6 +847,8 @@ mod tests {
     const LINKED_NODE: &str = "local-node";
     const LINKED_INSTANCE: &str = "tui-instance";
     const LINKED_PID: u32 = 42;
+    const MODEL: &str = "test/model";
+    const CWD: &str = "/work/project";
 
     #[test_case(false; "local_holder_arrives_first")]
     #[test_case(true; "linked_owner_arrives_first")]
@@ -1097,6 +1159,29 @@ mod tests {
         assert_eq!(
             second,
             SessionStatus::new(theirs, Holder::Terminal, Some(blocked()))
+        );
+    }
+
+    #[test]
+    fn a_session_is_told_again_once_its_holder_first_saves_it() {
+        let session = Session::<Message, Value, Value>::new(MODEL, CWD);
+        let (server, _feed, terminals) = serve(Vec::new(), SERVE_LIMITS);
+        terminals.list(vec![listed(session.id, working())]);
+        let mut events = Events::open(&server);
+        let [unsaved]: [SessionStatus; 1] = events.snapshot(&server).try_into().unwrap();
+        assert!(!unsaved.saved);
+
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+
+        assert_eq!(
+            events.change(&server),
+            SessionStatus {
+                saved: true,
+                ..unsaved
+            }
         );
     }
 

@@ -3995,6 +3995,23 @@ impl SessionDatabase {
             })?)
     }
 
+    /// The sessions among `ids` that were saved.
+    pub fn saved_among(
+        &self,
+        ids: impl IntoIterator<Item = CaudraId>,
+    ) -> Result<HashSet<CaudraId>, SessionError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)")?;
+        let mut saved = HashSet::new();
+        for id in ids {
+            if statement.query_row(params![id.as_bytes().as_slice()], |row| row.get(0))? {
+                saved.insert(id);
+            }
+        }
+        Ok(saved)
+    }
+
     pub fn latest_id(&self, cwd: &str) -> Result<Option<CaudraId>, SessionError> {
         self.connection
             .query_row(

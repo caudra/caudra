@@ -196,6 +196,30 @@ test("holder changes refresh session and project lists, ordinary activity does n
   store.getState().stopStatus()
 })
 
+test("a session told open before it was saved refreshes the lists again once it is saved", async () => {
+  const opened = stream()
+  const { store } = statusStore([async () => opened.response])
+  let projects = 0
+  let sessions = 0
+  store.setState({
+    refreshProjects: async () => { projects++ },
+    refreshSessions: async () => { sessions++ },
+  })
+  store.getState().followStatus()
+  opened.send(frame(SNAPSHOT_EVENT, []))
+  opened.send(frame(STATUS_EVENT, status("s1", "idle", "terminal")))
+  await until(() => store.getState().statuses.s1?.holder === "terminal")
+  expect([projects, sessions]).toEqual([1, 1])
+
+  opened.send(frame(STATUS_EVENT, { ...status("s1", "idle", "terminal"), saved: true }))
+  await until(() => store.getState().statuses.s1?.saved === true)
+  expect([projects, sessions]).toEqual([2, 2])
+  opened.send(frame(STATUS_EVENT, { ...status("s1", "working", "terminal"), saved: true }))
+  await until(() => store.getState().statuses.s1?.state === "working")
+  expect([projects, sessions]).toEqual([2, 2])
+  store.getState().stopStatus()
+})
+
 test("reconnects back off to a cap, and start over once a stream opens", async () => {
   const opened = stream()
   const refusals = Array.from({ length: 6 }, () => async () => new Response(BUSY_REASON, { status: SERVER_BUSY }))
