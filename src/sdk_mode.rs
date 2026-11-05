@@ -24,6 +24,7 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::decisions::DecisionNote;
 use caudra_agent::headless::{
     self, AutomationParams, AutopilotParams, InteractiveHandle, InteractiveParams, InteractiveRun,
+    TabRuntime,
 };
 use caudra_agent::mcp;
 use caudra_agent::permissions::{
@@ -1842,6 +1843,7 @@ pub fn run(params: SdkParams) -> Result<()> {
             .is_none()
             .then(|| headless::messaging_host(config.features, &config.messaging))
             .flatten(),
+        tab: TabRuntime::default(),
     }))
     .map_err(|error| eyre!(error))?;
     let permission_mode =

@@ -326,10 +326,7 @@ impl QueueControl for QueueSender {
 
     fn allow_next_turn(&self, ready: bool) {
         let _claim = self.lock_dispatch();
-        let ready = ready && !self.is_processing();
-        if self.next_ready.swap(ready, Ordering::AcqRel) != ready && ready {
-            self.queue.wake();
-        }
+        self.allow_next_turn_locked(ready);
     }
 
     fn set_execution_mode(&self, mode: AgentMode) {
@@ -664,6 +661,24 @@ impl QueueSender {
                     message_id: item.message_id(),
                 });
             }
+        }
+    }
+
+    /// [`QueueControl::allow_next_turn`] under the dispatch lock its caller holds.
+    pub fn allow_next_turn_locked(&self, ready: bool) {
+        let ready = ready && !self.is_processing();
+        self.set_next_ready(ready);
+    }
+
+    /// Lets the next turn go even while a run is still processing, for a hold no one is left
+    /// to lift, under the dispatch lock its caller holds.
+    pub fn release_next_turn_locked(&self) {
+        self.set_next_ready(true);
+    }
+
+    fn set_next_ready(&self, ready: bool) {
+        if self.next_ready.swap(ready, Ordering::AcqRel) != ready && ready {
+            self.queue.wake();
         }
     }
 

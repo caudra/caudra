@@ -4,6 +4,7 @@
 //! that run is dropped at the next claim, as the TUI drops what waited behind
 //! a cancelled run.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -14,7 +15,7 @@ use crate::session::control::{
     ControlError, Controller, PendingPrompt, QueueControl, QueueEntrySnapshot, QueueItem,
     QueueLane, QueueListing, QueueRemoval, QueueWithdrawal,
 };
-use crate::session::queue::QueueSender;
+use crate::session::queue::{QueueReceiver, QueueSender};
 use crate::{AgentInput, AgentMode, PromptAdmission, QueueDelivery, QueueItemId};
 
 #[derive(Default)]
@@ -64,6 +65,9 @@ pub struct SessionQueue {
     held: Arc<Mutex<Vec<HeldPrompt>>>,
     /// Set while a removal holds the session's worktree.
     removing: Arc<AtomicBool>,
+    /// The controllers that gate each queued turn on facts only they hold, and whether each
+    /// let the next one go.
+    turn_gates: Arc<Mutex<HashMap<CaudraId, bool>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -80,6 +84,7 @@ impl SessionQueue {
             route,
             held: Arc::default(),
             removing: Arc::default(),
+            turn_gates: Arc::default(),
         }
     }
 
@@ -242,11 +247,42 @@ impl SessionQueue {
             })
             .filter_map(|entry| self.remove(entry.id))
             .collect();
+        let mut gates = lock(&self.turn_gates);
+        if gates.remove(&controller).is_some() {
+            if gates.is_empty() {
+                self.sender.release_next_turn_locked();
+            } else {
+                self.sender
+                    .allow_next_turn_locked(gates.values().all(|ready| *ready));
+            }
+        }
+        drop(gates);
         self.sender.wake_dispatch();
         QueueWithdrawal {
             revision: self.sender.revision().get(),
             removed,
         }
+    }
+
+    /// Gates queued turns on `controller`, which lets the next one go once `ready`: from then on
+    /// each claim holds the turn after it until every gating controller lets it go again, as
+    /// the TUI's own loop does. Withdrawing the controller lifts its gate.
+    pub fn allow_next_turn(&self, controller: CaudraId, ready: bool) {
+        let _dispatch = self.sender.lock_dispatch();
+        let mut gates = lock(&self.turn_gates);
+        gates.insert(controller, ready);
+        self.sender
+            .allow_next_turn_locked(gates.values().all(|ready| *ready));
+    }
+
+    /// Holds the turn after the one just claimed until every gating controller lets it go.
+    pub fn hold_gated_turn(&self, receiver: &QueueReceiver) {
+        let mut gates = lock(&self.turn_gates);
+        if gates.is_empty() {
+            return;
+        }
+        gates.values_mut().for_each(|ready| *ready = false);
+        receiver.hold_next_turn();
     }
 
     /// Moves a waiting prompt to the held lane, where it waits for a host.

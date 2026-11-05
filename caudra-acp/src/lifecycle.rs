@@ -15,7 +15,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::headless::{
     self, AutomationParams, AutopilotParams, InteractiveHandle, InteractiveParams,
-    PreparedInteractive,
+    PreparedInteractive, TabRuntime,
 };
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::session_fork::{
@@ -1268,6 +1268,7 @@ fn interactive_params(
         }),
         workflow_mode: Some(mode),
         peer_host: runtime.peer_host.clone(),
+        tab: TabRuntime::default(),
     }
 }
 
