@@ -328,18 +328,33 @@ impl SessionStore {
     /// The todo list the selected transcript last committed, read back across
     /// its compaction seams; see [`agent::stored_todos`].
     fn todos(&self) -> Option<Vec<TodoItem>> {
-        let messages = self.session.messages();
-        let head = resolve_history_head(
-            messages,
-            self.session.meta.history_head,
-            self.session.meta.pending_revert.is_some(),
-        );
-        let transcript = transcript_history_items(messages, head)
+        let transcript = transcript_history_items(self.session.messages(), self.history_head())
             .inspect_err(|error| warn!(%error, "failed to read the transcript for its todo list"))
             .ok()?;
         agent::stored_todos(transcript.iter(), |call_id| {
             self.session.tool_outputs().get(call_id).map(Arc::as_ref)
         })
+    }
+
+    /// What the selected transcript's compactions replaced, which no request carries again.
+    /// Empty when the transcript cannot be read, so a broken graph costs only the archive.
+    fn archived(&self) -> Vec<HistoryItem> {
+        let messages = self.session.messages();
+        let head = self.history_head();
+        let Ok(mut transcript) = transcript_history_items(messages, head) else {
+            return Vec::new();
+        };
+        let active = active_history_items(messages, head).map_or(0, |items| items.len());
+        transcript.truncate(transcript.len().saturating_sub(active));
+        transcript
+    }
+
+    fn history_head(&self) -> Option<CaudraId> {
+        resolve_history_head(
+            self.session.messages(),
+            self.session.meta.history_head,
+            self.session.meta.pending_revert.is_some(),
+        )
     }
 
     fn open(
@@ -1010,8 +1025,9 @@ impl SessionStore {
     }
 
     /// Makes `history` the stored conversation, in `rewrite_generation`,
-    /// with `pending` as the revert it stands in, and returns it with the
-    /// todo list it last committed. On failure the record stays as it was.
+    /// with `pending` as the revert it stands in, and returns it with its
+    /// archive and the todo list it last committed. On failure the record
+    /// stays as it was.
     async fn restore(
         &mut self,
         history: History,
@@ -1034,6 +1050,7 @@ impl SessionStore {
             return Err(error);
         }
         Ok(history
+            .with_archived(self.archived())
             .with_todos(self.todos())
             .with_rewrite_generation(self.session.meta.rewrite_generation))
     }
@@ -2270,7 +2287,7 @@ pub struct TabRuntime {
     /// The permissions the front end asks the user through, in place of ones the session
     /// builds from its permissions config. They come set up: the front end seeds their mode,
     /// decisions, autopilot, rules and remote policy, and publishes them with the record, so
-    /// the session only checks with them.
+    /// the session only checks with them and runs under their autopilot.
     pub permissions: Option<Arc<PermissionManager>>,
     /// The model the front end shows and switches, in place of the one the params name. The
     /// session runs on what the slot holds and switches models through it.
@@ -5854,6 +5871,7 @@ async fn spawn_prepared_session(
         Err(error) => return Err(InteractiveStartError(format!("{RESTORE_FAILED}: {error}"))),
     };
     let mut history = restored_history
+        .with_archived(store.archived())
         .with_todos(store.todos())
         .with_rewrite_generation(store.session.meta.rewrite_generation)
         .with_mirror(Arc::clone(&conversation));
@@ -5926,12 +5944,19 @@ async fn spawn_prepared_session(
     });
     session_queue.restore(&store.session.meta);
     store.queue = Some(session_queue.clone());
-    let (autopilot, autopilot_fallback) = match params.autopilot.take() {
-        Some(AutopilotParams { limits, mode, fast }) => (
-            Some(store.restore_autopilot(limits)),
-            Some((routed_mode(&mode_route, mode), fast)),
-        ),
-        None => (None, None),
+    let (limits, autopilot_fallback) = params
+        .autopilot
+        .take()
+        .map(|AutopilotParams { limits, mode, fast }| {
+            (limits, (routed_mode(&mode_route, mode), fast))
+        })
+        .unzip();
+    let autopilot = match &params.tab.permissions {
+        Some(permissions) => {
+            store.autopilot = permissions.autopilot();
+            store.autopilot.clone()
+        }
+        None => limits.map(|limits| store.restore_autopilot(limits)),
     };
     // The mode a goal's check-in starts in once its wait is over, when no
     // prompt set the session's mode since it was resumed.
@@ -6520,6 +6545,7 @@ async fn spawn_prepared_session(
             });
             let (runs, scheduler) = (params.tab.runs, params.tab.scheduler);
             let run_gate = params.tab.run_gate.clone();
+            let run_refusal = || run_gate.as_deref().and_then(RunGate::admission_error);
             let mut run_id: u64 = 0;
             let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
             // The control epoch the last run started under: a stop, an
@@ -6986,11 +7012,7 @@ async fn spawn_prepared_session(
                         held_wakes.clear();
                         input
                     }
-                    NextInput::Adopt(_)
-                        if run_gate
-                            .as_ref()
-                            .is_some_and(|gate| gate.admission_error().is_some()) =>
-                    {
+                    NextInput::Adopt(_) if run_refusal().is_some() => {
                         queue_rx.finish_adoption();
                         continue;
                     }
@@ -7914,8 +7936,7 @@ async fn spawn_prepared_session(
                 let error_tx = event_tx.clone();
                 assembler.adopt_settings();
                 let prepared = async {
-                    if let Some(message) = run_gate.as_ref().and_then(|gate| gate.admission_error())
-                    {
+                    if let Some(message) = run_refusal() {
                         return Err(AgentError::Tool {
                             tool: SESSION_STOP.into(),
                             message: message.into(),
@@ -11388,6 +11409,8 @@ return { report: first.output };
         }
     }
 
+    const REMOTE_PLATFORM: &str = "sandbox-os";
+
     /// An interactive session over a scripted provider, with one project
     /// workflow on disk and a runtime attached.
     struct WorkflowSession {
@@ -11419,6 +11442,8 @@ return { report: first.output };
         duplicated_history: bool,
         /// Seeds what an earlier process left in the store before the session opens on it.
         seed_store: Option<fn(&mut SessionStore)>,
+        /// Resumes the store's active conversation, as a load does, in place of `history`.
+        resume_stored: bool,
     }
 
     impl WorkflowSession {
@@ -11466,6 +11491,7 @@ return { report: first.output };
                 tab: TabRuntime::default(),
                 duplicated_history: false,
                 seed_store: None,
+                resume_stored: false,
                 _temp: temp,
             }
         }
@@ -11600,7 +11626,7 @@ return { report: first.output };
                 workspace_binding: binding,
                 remote_environment: workspace.as_ref().map(|_| RemoteEnvironment {
                     cwd: cwd.to_string_lossy().into_owned(),
-                    platform: "remote".into(),
+                    platform: REMOTE_PLATFORM.into(),
                 }),
                 workspace_session: workspace,
                 remote_project_context: context,
@@ -11611,11 +11637,15 @@ return { report: first.output };
                 peer_host: self.peer_host.clone(),
                 tab: self.tab.clone(),
             };
-            let mut items = self.history.iter().fold(Vec::new(), |mut items, message| {
-                let parent = items.last().map(|item: &HistoryItem| item.id);
-                items.extend(expand_message(message, parent));
-                items
-            });
+            let mut items = if self.resume_stored {
+                active_history_items(store.session.messages(), store.history_head()).unwrap()
+            } else {
+                self.history.iter().fold(Vec::new(), |mut items, message| {
+                    let parent = items.last().map(|item: &HistoryItem| item.id);
+                    items.extend(expand_message(message, parent));
+                    items
+                })
+            };
             if self.duplicated_history {
                 items.extend(items.first().cloned());
             }
@@ -15931,7 +15961,8 @@ return { report: first.output };
                 );
                 assert!(saved.as_slice().iter().any(|message| {
                     message.user_text().is_some_and(|text| {
-                        text.contains(crate::prompt::ENVIRONMENT_MARKER) && text.contains("remote")
+                        text.contains(crate::prompt::ENVIRONMENT_MARKER)
+                            && text.contains(REMOTE_PLATFORM)
                     })
                 }));
             }
@@ -17741,6 +17772,29 @@ return { report: first.output };
     }
 
     #[test]
+    fn a_tab_session_runs_under_the_autopilot_its_permissions_hold() {
+        const ONE_AUTOPILOT: &str =
+            "a session handed permissions engages the autopilot they answer prompts through";
+        smol::block_on(async {
+            let permissions = Arc::new(permission_manager());
+            let handed = AutopilotHandle::default();
+            permissions.set_autopilot(Some(handed.clone()));
+            let session = tab_session(TabRuntime {
+                permissions: Some(permissions),
+                ..TabRuntime::default()
+            });
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+
+            handle.engage_autopilot(false);
+            shutdown_interactive(handle).await;
+
+            assert!(handed.is_engaged(), "{ONE_AUTOPILOT}");
+        });
+    }
+
+    #[test]
     fn an_engagement_is_announced_once_and_an_interrupt_ends_it() {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
@@ -18496,10 +18550,13 @@ return { report: first.output };
                 .iter()
                 .map(ToString::to_string)
                 .collect();
-            let switched = !tab_holds_the_slot;
             assert_eq!(asked.len(), 2, "{STALE_PICK}");
             assert_ne!(asked[0], PICKED_THINKING, "{STALE_PICK}");
-            assert_eq!(asked[1] == PICKED_THINKING, switched, "{STALE_PICK}");
+            assert_eq!(
+                asked[1] == PICKED_THINKING,
+                !tab_holds_the_slot,
+                "{STALE_PICK}"
+            );
         });
     }
 
@@ -18604,6 +18661,34 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert_eq!(built, task_host, "{TASK_HOST}");
+        });
+    }
+
+    #[test]
+    fn a_reader_stops_the_subagents_the_sessions_tasks_register() {
+        const CHILD: &str = "registered-child";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                task_host: true,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let (trigger, token) = CancelToken::new();
+            handle
+                .task_host()
+                .unwrap()
+                .subagent_cancels
+                .insert(CHILD.into(), trigger);
+            let seen = handle.subagent_cancels.active_count();
+            handle
+                .run_command(AgentCommand::CancelSubagent {
+                    tool_use_id: CHILD.into(),
+                })
+                .unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(seen, 1);
+            assert!(token.is_cancelled());
         });
     }
 
@@ -18964,6 +19049,123 @@ return { report: first.output };
                     assert_eq!(cwd, Some(PathBuf::from(NESTED)), "{SWAP_TAKEN}");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn a_tab_session_in_a_sandbox_names_its_platform_and_directory_after_a_cd() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let (workspace, _) = crate::stored_session::tests::remote_workspace(NESTED, "");
+            let handle = session.spawn_in(false, Some(workspace)).await;
+            assert_eq!(
+                handle.change_remote_directory(NESTED).await.unwrap(),
+                NESTED
+            );
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let said = last_request_texts(&session).join("\n");
+            for expected in [
+                format!("Platform: {REMOTE_PLATFORM}"),
+                format!("Working directory: {NESTED}"),
+            ] {
+                assert!(said.contains(&expected), "{expected:?} in {said}");
+            }
+            let host = format!("Platform: {}", template::env_vars().apply("{platform}"));
+            assert!(!said.contains(&host), "{host:?} in {said}");
+        });
+    }
+
+    const ARCHIVED_TOOL: &str = "archived_tool";
+    const ARCHIVED_CALL: &str = "archived-call";
+    const ARCHIVED_CALL_REUSED: &str =
+        "a resumed session must not reuse a call id its compaction archived";
+
+    /// A transcript whose only tool call a compaction replaced with its summary.
+    fn compacted_store(store: &mut SessionStore) {
+        let mut history = History::new(vec![
+            Message::user(PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    ARCHIVED_CALL,
+                    ARCHIVED_TOOL,
+                    serde_json::json!({}),
+                )],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: ARCHIVED_CALL.into(),
+                    content: ANSWER.into(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            },
+        ]);
+        store
+            .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
+            .unwrap();
+        let replaced = history.item_head();
+        history.replace_superseding(vec![Message::user(COMPACTION_SUMMARY.into())], replaced);
+        store
+            .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_what_its_compaction_archived() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.seed_store = Some(compacted_store);
+            session.resume_stored = true;
+            session
+                .registry
+                .register(
+                    Arc::new(NamedMock::new(ARCHIVED_TOOL, ToolAudience::MAIN)),
+                    NamedMock::source(),
+                )
+                .unwrap();
+            let handle = session.spawn(false).await;
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses
+                .send(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::tool_use(
+                            ARCHIVED_CALL,
+                            ARCHIVED_TOOL,
+                            serde_json::json!({}),
+                        )],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                })
+                .unwrap();
+            responses.send(text_answer()).unwrap();
+
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let stored = crate::load_stored_session(session_id(), &session.state_dir).unwrap();
+            let head = resolve_history_head(stored.messages(), stored.meta.history_head, false);
+            let calls: Vec<String> = transcript_history_items(stored.messages(), head)
+                .unwrap()
+                .into_iter()
+                .filter_map(|item| match item.kind {
+                    HistoryItemKind::ToolCall { call_id, .. } => Some(call_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert_ne!(calls[0], calls[1], "{ARCHIVED_CALL_REUSED}");
         });
     }
 
