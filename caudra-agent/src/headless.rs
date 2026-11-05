@@ -25,7 +25,9 @@ use crate::session::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
 use caudra_automation::event::{GoalView, SessionStatus, SessionView, StartedBy, WorkView};
-use caudra_automation::request::{AutomationError, AutomationRequest, OutboxClaim, SessionSignal};
+use caudra_automation::request::{
+    AutomationError, AutomationRequest, OutboxClaim, ProfileArming, SessionSignal,
+};
 use caudra_automation::snapshot::{AutomationEvent, PauseSource, SettleBlocker};
 use caudra_automation::untrusted::Untrusted;
 #[cfg(test)]
@@ -94,7 +96,7 @@ use crate::automation::frontend::{
 };
 use crate::automation::handle::AutomationHandle;
 use crate::automation::http::HttpClient;
-use crate::automation::manager::{LaunchArming, RuntimeDeps as AutomationDeps};
+use crate::automation::manager::RuntimeDeps as AutomationDeps;
 use crate::automation::outbox::claim_message;
 use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopilot_caveats};
 use crate::background::{
@@ -2346,6 +2348,10 @@ pub struct AutomationParams {
     pub http: Option<Arc<dyn HttpClient>>,
     /// Holds the user's `automations/`; `None` reads the real config directory.
     pub user_config_dir: Option<PathBuf>,
+    /// Where the session runs, which decides the triggers and capabilities its scripts may use.
+    pub frontend: Frontend,
+    /// What the host's command line arms at launch, beside what the session's profile arms.
+    pub armings: Vec<ProfileArming>,
 }
 
 pub struct InteractiveHandle {
@@ -3622,8 +3628,8 @@ async fn serve_host_events(
 struct AutomationLaunch {
     params: AutomationParams,
     features: FeatureFlags,
-    /// The armings the session's profile asks for.
-    armings: Vec<LaunchArming>,
+    /// The session's profile, whose automations every start arms.
+    profile: Option<Arc<SystemPromptProfile>>,
     remote: bool,
 }
 
@@ -3632,13 +3638,22 @@ impl AutomationLaunch {
         Self {
             params: automation,
             features: params.config.features,
-            armings: launch_armings(params.system_prompt_profile.as_deref(), Vec::new()),
+            profile: params.system_prompt_profile.clone(),
             remote: params.workspace_session.is_some()
                 || params
                     .workspace_binding
                     .as_ref()
                     .is_some_and(|binding| binding.sandbox_record().is_some()),
         }
+    }
+
+    /// The launch of the session's first start, which alone takes the host's command-line
+    /// armings: every later start arms only the profile's.
+    fn take_first(&mut self) -> Self {
+        let armings = mem::take(&mut self.params.armings);
+        let mut first = self.clone();
+        first.params.armings = armings;
+        first
     }
 }
 
@@ -3663,7 +3678,7 @@ impl PendingAutomations {
         let AutomationLaunch {
             params: automation,
             features,
-            armings,
+            profile,
             remote,
         } = launch;
         let session_id = store.session.id;
@@ -3686,10 +3701,10 @@ impl PendingAutomations {
             bundled: None,
             remote,
             features,
-            frontend: Frontend::Sdk,
+            frontend: automation.frontend,
             config: automation.config,
             controls: store.session.meta.automations.clone(),
-            launch: armings,
+            launch: launch_armings(profile.as_deref(), automation.armings),
             facts,
             clock: automation.clock,
             http: automation.http,
@@ -5935,14 +5950,14 @@ async fn spawn_prepared_session(
                 .filter(|_| workflows_available)
                 .map(|mode| (routed_mode(&mode_route, mode), false))
         });
-    let automation_launch = params
+    let mut automation_launch = params
         .automations
         .take()
         .filter(|_| params.config.features.enabled(Feature::Automations))
         .map(|automation| AutomationLaunch::new(automation, &params));
-    let pending_automations = automation_launch.clone().map(|launch| {
+    let pending_automations = automation_launch.as_mut().map(|launch| {
         PendingAutomations::new(
-            launch,
+            launch.take_first(),
             params.initial_wd.clone(),
             &store,
             &mode_route,
@@ -8571,6 +8586,7 @@ mod tests {
     use crate::permissions::{
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
+    use crate::prompt::profile::PROFILE_DIR;
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::remote_project_context::tests::AssetService;
     use crate::session::SessionEvent;
@@ -11354,6 +11370,7 @@ return { report: first.output };
         slots: Arc<dyn PromptSlotSource>,
         system_override: Option<String>,
         append_system: Option<String>,
+        profile: Option<Arc<SystemPromptProfile>>,
         /// The conversation the session resumes.
         history: Vec<Message>,
         model: Model,
@@ -11403,6 +11420,7 @@ return { report: first.output };
                 slots: Arc::new(ResolvedSlots::default()),
                 system_override: None,
                 append_system: None,
+                profile: None,
                 history: Vec::new(),
                 model: Model::from_spec(MODEL_SPEC).unwrap(),
                 resume_interrupted: ResumeInterrupted::Auto,
@@ -11520,7 +11538,7 @@ return { report: first.output };
                 prompt_slots: Arc::clone(&self.slots),
                 thinking: crate::ThinkingConfig::default(),
                 fast: false,
-                system_prompt_profile: None,
+                system_prompt_profile: self.profile.clone(),
                 system_prompt_profile_name: None,
                 prompt_profiles: Arc::new(PromptProfileCatalog::default()),
                 excluded_tools: Vec::new(),
@@ -16361,6 +16379,8 @@ return { report: first.output };
     const GOAL_FINISHED_TRIGGER: &str = r#"{ kind: "goal_finished" }"#;
     const ARM_ALWAYS: &str = r#"arm: "always""#;
     const LOG_BODY: &str = r#"await log("seen");"#;
+    const LAUNCH_PROFILE: &str = "launcher";
+    const LAUNCH_PROFILE_BODY: &str = "Work the queue.";
     const FALLBACK_PLAN: &str = "fallback-plan.md";
     const AUTOMATION_START_MS: i64 = 1_790_000_000_000;
     const AUTOMATION_TITLE: &str = "Ship the release";
@@ -16399,6 +16419,8 @@ return { report: first.output };
         "an error ending a claimed run must back deliveries off without pausing";
     const SAVED_FIRST: &str = "a save request must save the session before its arming binds";
     const REARMS_ON_RESUME: &str = "a binding must re-arm on resume";
+    const CLI_ARMS_FIRST_START: &str =
+        "only the first start may arm the command line's automations; a cd re-arms the profile's";
     const GUIDE_QUEUED: &str = "the guide item must wait in the outbox";
     const GUIDE_HELD: &str = "a guide item must not join a run while a prompt waits";
     const GUIDE_AFTER_PROMPT: &str = "a guide item must join the waiting prompt's run after it";
@@ -16433,7 +16455,30 @@ return { report: first.output };
             );
         }
 
+        /// A profile from the session's config directory whose frontmatter arms `armed`.
+        fn profile(&self, armed: &str) -> Arc<SystemPromptProfile> {
+            let profiles = self.config_dir.path().join(PROFILE_DIR);
+            std::fs::create_dir_all(&profiles).unwrap();
+            std::fs::write(
+                profiles.join(format!("{LAUNCH_PROFILE}.md")),
+                format!("---\nautomations: [{armed}]\n---\n{LAUNCH_PROFILE_BODY}"),
+            )
+            .unwrap();
+            PromptProfileCatalog::discover_with(Some(self.config_dir.path()), false)
+                .get(LAUNCH_PROFILE)
+                .unwrap()
+        }
+
         async fn spawn(&self, config: AutomationsConfig) -> InteractiveHandle {
+            self.spawn_arming(config, Vec::new()).await
+        }
+
+        /// Starts the session with `armings` on the host's command line.
+        async fn spawn_arming(
+            &self,
+            config: AutomationsConfig,
+            armings: Vec<ProfileArming>,
+        ) -> InteractiveHandle {
             let fallback = AgentMode::Plan(self.session.project.join(FALLBACK_PLAN));
             let automations = AutomationParams {
                 mode: Arc::new(move || fallback.clone()),
@@ -16442,6 +16487,8 @@ return { report: first.output };
                 clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
                 http: None,
                 user_config_dir: Some(self.config_dir.path().to_path_buf()),
+                frontend: Frontend::Sdk,
+                armings,
             };
             self.session
                 .spawn_with(true, None, true, Some(automations), None)
@@ -17040,6 +17087,60 @@ return { report: first.output };
                 EventDetail::Armed {
                     reason: ArmedReason::Resume
                 }
+            );
+        });
+    }
+
+    /// The command line arms its automations on the session's first start alone, so one the
+    /// session disarmed stays disarmed after a cd, while the profile's stays armed.
+    #[test]
+    fn a_local_cd_leaves_a_disarmed_command_line_arming_disarmed() {
+        smol::block_on(async {
+            let mut session = AutomatedSession::new();
+            for name in [GREETER, COURIER] {
+                session.script(name, &[GOAL_FINISHED_TRIGGER], &[], LOG_BODY);
+            }
+            session.session.profile = Some(session.profile(GREETER));
+            let other = session.session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let cli = ProfileArming {
+                name: COURIER.to_owned(),
+                args: None,
+            };
+            let handle = session
+                .spawn_arming(AutomationsConfig::default(), vec![cli])
+                .await;
+            let before = handle.automations.current().expect(NO_AUTOMATIONS);
+            let launched = saved_controls(&before).armed;
+            before
+                .request(AutomationRequest::Disarm {
+                    name: COURIER.to_owned(),
+                })
+                .await
+                .unwrap();
+
+            transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other,
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await
+            .unwrap();
+            let after = handle.automations.current().expect(NO_AUTOMATIONS);
+            let armed = saved_controls(&after).armed;
+            let origin = after
+                .state()
+                .find(GREETER)
+                .and_then(|greeter| greeter.armed);
+            eof(handle).await;
+
+            assert_eq!(launched, [COURIER, GREETER], "{NO_CONTROLS}");
+            assert_eq!(
+                (armed, origin),
+                (vec![GREETER.to_owned()], Some(ArmOrigin::Profile)),
+                "{CLI_ARMS_FIRST_START}"
             );
         });
     }

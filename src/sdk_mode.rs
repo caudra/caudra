@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::autopilot::{
@@ -1811,6 +1812,8 @@ pub fn run(params: SdkParams) -> Result<()> {
                 clock: Arc::new(SystemClock::new()),
                 http: automation_http_client(),
                 user_config_dir: None,
+                frontend: Frontend::Sdk,
+                armings: Vec::new(),
             }),
         autopilot: Some(AutopilotParams {
             limits: autopilot,
@@ -3892,7 +3895,7 @@ fn map_tool_names_in_content(content: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caudra_agent::automation::catalog::{Frontend, UNAVAILABLE_IN_SDK};
+    use caudra_agent::automation::catalog::UNAVAILABLE_IN_SDK;
     use caudra_agent::automation::frontend::set_claimed_goal;
     use caudra_agent::automation::manager::{AutomationRuntime, PAUSED_BY_SDK, RuntimeDeps};
     use caudra_agent::automation::testing::{AutomationFixture, FakeWorkflows};

@@ -1,6 +1,7 @@
 //! What a tab hands the host in place of what the host resolves is what the session opened for
-//! it runs with: a sandbox workspace, change stores, automation and autopilot limits, the
-//! resolver of its directories, the model it runs on, and the plan it plans in.
+//! it runs with: a sandbox workspace, change stores, how its automations start, automation and
+//! autopilot limits, the resolver of its directories, the model it runs on, and the plan it
+//! plans in.
 
 use std::fs;
 use std::mem;
@@ -10,21 +11,23 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol_schema::v1::ErrorCode;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use caudra_agent::automation::catalog::{Frontend, UNAVAILABLE_IN_SDK};
 use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
 use caudra_agent::prompt::WORKING_DIRECTORY_LABEL;
 use caudra_agent::remote_project_context::load_remote_project_context;
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::{AgentMode, StoredSession};
-use caudra_automation::request::{AutomationRequest, AutomationResponse};
+use caudra_automation::request::{AutomationRequest, AutomationResponse, ProfileArming};
+use caudra_automation::snapshot::{ArmOrigin, AutomationSnapshot, Availability};
 use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags};
 use caudra_providers::model::Model;
 use caudra_providers::provider::Provider;
-use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
+use caudra_storage::{StateDir, paths};
 use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, ByteContent, CollectionRevision, CwdHandle,
     ListPage, ListRequest, OperationId, ProjectAsset, ProjectAssetContent, ProjectAssetKind,
@@ -42,7 +45,7 @@ use test_case::test_case;
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
 use super::{Host, Reply, isolated, methods, params};
 use crate::lifecycle::WORKSPACE_IDENTITY_CHANGED;
-use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams, TabWorkspace};
+use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabAutomations, TabParams, TabWorkspace};
 use crate::test_support::{SELECTED_SPEC, TestAccounts};
 use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
 
@@ -67,6 +70,13 @@ const TAB_TURNS_PER_HOUR: u32 = 7;
 const TAB_AUTOPILOT_MINUTES: u32 = 11;
 const HOST_REFUSES: &str = "this host opens its tabs' sessions only";
 const UNREAD_AUTOMATIONS: &str = "the tab reads the automations the session started";
+const UNLISTED_SCRIPT: &str = "the session's automations list the script";
+const AUTOMATIONS_DIR: &str = "automations";
+const TUI_ONLY_SCRIPT: &str = "on-prompt";
+const TUI_ONLY_FILE: &str = "on-prompt.ts";
+/// A script whose trigger waits on a prompt, which only a TUI shows.
+const TUI_ONLY_SOURCE: &str = r#"export const meta = { name: "on-prompt", description: "Watches the prompts the session shows.", triggers: [{ kind: "needs_input" }] };
+"#;
 /// A directory of the sandbox only the tab resolved, which the sandbox the tests hand over
 /// resolves no more.
 const RESUMED_CWD: &str = "resumed";
@@ -683,6 +693,116 @@ fn a_tab_session_runs_its_automations_under_the_tabs_limits() {
             };
             assert_eq!(view.turns_per_hour, TAB_TURNS_PER_HOUR);
         }
+    });
+}
+
+/// Writes the script only a TUI serves into `config_dir`'s automations.
+fn tui_only_script(config_dir: &Path) -> PathBuf {
+    let dir = config_dir.join(AUTOMATIONS_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(TUI_ONLY_FILE);
+    fs::write(&path, TUI_ONLY_SOURCE).unwrap();
+    path
+}
+
+/// The TUI-only script as the automations of the session opened for `tab` list it.
+fn listed_script(tab: TabParams) -> AutomationSnapshot {
+    let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+        automating(params(SELECTED_SPEC, models))
+    });
+    let client = host.connect();
+    let (cwd, _script) = client.project(PROJECT);
+    let attachment = open_tab(&host, Open::New { cwd }, tab);
+    let automations = attachment
+        .reads
+        .runtimes
+        .automations()
+        .expect(UNREAD_AUTOMATIONS);
+    let listed = automations
+        .handle()
+        .state()
+        .find(TUI_ONLY_SCRIPT)
+        .cloned()
+        .expect(UNLISTED_SCRIPT);
+    host.shutdown();
+    listed
+}
+
+fn refused_in_sdk(availability: &Availability) -> bool {
+    matches!(availability, Availability::Invalid { reason } if reason.ends_with(UNAVAILABLE_IN_SDK))
+}
+
+/// A tab's session loads its scripts from the config directory the tab hands over, and serves
+/// a trigger only a TUI shows when the tab runs as one.
+#[test_case(Frontend::Tui, false; "a_tui_tab")]
+#[test_case(Frontend::Sdk, true; "an_sdk_tab")]
+fn a_tab_session_serves_the_scripts_its_frontend_does(frontend: Frontend, refused: bool) {
+    isolated(|| {
+        let config = TempDir::new().unwrap();
+        let path = tui_only_script(config.path());
+        let tab = TabParams {
+            automation_launch: TabAutomations {
+                frontend,
+                user_config_dir: Some(config.path().to_path_buf()),
+                ..TabAutomations::default()
+            },
+            ..TabParams::default()
+        };
+
+        let listed = listed_script(tab);
+
+        assert_eq!(
+            (listed.path, refused_in_sdk(&listed.availability)),
+            (path, refused),
+            "{:?}",
+            listed.availability
+        );
+    });
+}
+
+/// A session opened without a tab's automation launch runs its scripts as an ACP client's:
+/// from the user's own config directory, refusing a trigger only a TUI shows.
+#[test]
+fn a_default_session_refuses_a_script_only_a_tui_serves() {
+    isolated(|| {
+        let path = tui_only_script(&paths::config_dir().unwrap());
+
+        let listed = listed_script(TabParams::default());
+
+        assert_eq!(listed.path, path);
+        assert!(
+            refused_in_sdk(&listed.availability),
+            "{:?}",
+            listed.availability
+        );
+    });
+}
+
+/// A tab's session arms at launch what the tab's command line asked for.
+#[test_case(true; "armed_by_the_tab")]
+#[test_case(false; "left_unarmed")]
+fn a_tab_session_arms_what_its_tab_launched(launched: bool) {
+    isolated(|| {
+        let config = TempDir::new().unwrap();
+        tui_only_script(config.path());
+        let tab = TabParams {
+            automation_launch: TabAutomations {
+                frontend: Frontend::Tui,
+                armings: launched
+                    .then(|| ProfileArming {
+                        name: TUI_ONLY_SCRIPT.to_owned(),
+                        args: None,
+                    })
+                    .into_iter()
+                    .collect(),
+                user_config_dir: Some(config.path().to_path_buf()),
+            },
+            ..TabParams::default()
+        };
+
+        let listed = listed_script(tab);
+
+        assert_eq!(listed.armed, launched.then_some(ArmOrigin::Cli));
     });
 }
 

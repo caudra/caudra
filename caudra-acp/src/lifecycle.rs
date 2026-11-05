@@ -59,7 +59,7 @@ use crate::restore::{
     Restored, load_history_from, replay, restored, restored_cost, restored_mode, restored_plan,
     restored_usage, stored_bytes, stored_model,
 };
-use crate::server::{Incoming, SharedMcp, TabMcp, TabParams, TabWorkspace};
+use crate::server::{Incoming, SharedMcp, TabAutomations, TabMcp, TabParams, TabWorkspace};
 use crate::session::{LiveMode, SessionState};
 use crate::translate::META_NAMESPACE;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked, methods};
@@ -1472,6 +1472,13 @@ fn interactive_params(
     let fast = start.fast && start.model.supports_fast();
     let mode = start.mode.resolver();
     let tab = ctx.tab.as_ref();
+    let TabAutomations {
+        frontend,
+        armings,
+        user_config_dir,
+    } = tab
+        .map(|tab| tab.automation_launch.clone())
+        .unwrap_or_default();
     InteractiveParams {
         model: start.model,
         config: runtime.config.clone(),
@@ -1531,7 +1538,9 @@ fn interactive_params(
                     .unwrap_or_else(|| runtime.automations.clone()),
                 clock: Arc::new(SystemClock::new()),
                 http: runtime.automation_http.clone(),
-                user_config_dir: None,
+                user_config_dir,
+                frontend,
+                armings,
             }),
         // Engaged only when a client asks; until then the client answers every prompt.
         autopilot: Some(AutopilotParams {
