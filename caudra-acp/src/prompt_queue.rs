@@ -20,7 +20,7 @@ use crate::outbound::{Caller, Outbound};
 use crate::owner::Owner;
 use crate::server::Server;
 use crate::session::{SessionState, Submission};
-use crate::turn::{Delivery, Echo, Prompt, PromptDirective};
+use crate::turn::{Delivery, Prompt, PromptDirective};
 
 pub(crate) const QUEUE_LIST: &str = "_caudra/queue/list";
 pub(crate) const META_QUEUE: &str = "queue";
@@ -203,7 +203,6 @@ impl SessionState {
             });
             return;
         }
-        let mut refreshed = None;
         let changed: MutationFuture = if method == QUEUE_DELIVERY {
             let target = match parse_params::<OwnerDelivery>(raw) {
                 Ok(target) => target,
@@ -223,10 +222,9 @@ impl SessionState {
         } else {
             let parsed = match method {
                 QUEUE_EDIT => parse_params::<OwnerEdit>(raw).and_then(|edit| {
-                    let Submission::Turn(mut input) = self.submission(&edit.prompt, None)? else {
+                    let Submission::Turn(input) = self.submission(&edit.prompt, None)? else {
                         return Err(invalid_request(EDIT_INTO_COMPACT));
                     };
-                    refreshed = self.edited_echo(edit.target.id, &mut input);
                     Ok((edit.target, Mutation::Edit(input)))
                 }),
                 QUEUE_MOVE => parse_params::<OwnerMove>(raw)
@@ -246,14 +244,10 @@ impl SessionState {
         };
         let listing = self.listing();
         let sid = self.id();
-        let pending = Arc::clone(&self.pending);
         self.owner.dispatch(async move {
             let result = async {
                 let changed = changed.await;
                 let applied = matches!(changed, Ok(true));
-                if applied && let Some((item, echo)) = refreshed {
-                    locked(&pending).turns.edited(item, echo);
-                }
                 let outcome = match changed {
                     Ok(applied) => {
                         json!({"status": if applied { "applied" } else { "notApplied" }})
@@ -283,21 +277,6 @@ impl SessionState {
             .command(|reply| SessionCommand::Queue(QueueRequest::List { reply }))
     }
 
-    /// In a session Caudra runs itself, what shows the prompt waiting as
-    /// `item` once an edit to `input` applies, since its echo was built from
-    /// what it held when it was sent. Names `input` by the prompt's message
-    /// id, which the edit keeps.
-    fn edited_echo(
-        &self,
-        item: QueueItemId,
-        input: &mut AgentInput,
-    ) -> Option<(QueueItemId, Echo)> {
-        self.owner.spawned()?;
-        let (group, caller, delivery) = locked(&self.pending).turns.waiting(item)?;
-        input.message_id = Some(group);
-        Some((item, self.echo(&caller, input, delivery)))
-    }
-
     /// Hands a prompt to the session's queue under its message id, once
     /// [`Turns::admits`] lets it in. Its receipt, or the turn that takes it
     /// in, answers it.
@@ -317,19 +296,10 @@ impl SessionState {
         let group = directive.message.unwrap_or_else(CaudraId::generate);
         let submission = self.submission(blocks, Some(group))?;
         let delivery = directive.delivery;
-        let echo = match &submission {
-            Submission::Compact if delivery == Delivery::Steer => {
-                return Err(invalid_request(STEER_COMPACT));
-            }
-            Submission::Turn(input) if self.owner.spawned().is_some() => {
-                self.echo(&caller, input, delivery)
-            }
-            Submission::Turn(_) | Submission::Compact => Echo {
-                updates: Vec::new(),
-                skips: delivery.shown_by(caller.connection),
-            },
-        };
         let compact = matches!(submission, Submission::Compact);
+        if compact && delivery == Delivery::Steer {
+            return Err(invalid_request(STEER_COMPACT));
+        }
         let controller = {
             let mut pending = locked(&self.pending);
             let controller = pending.turns.controller(caller.connection, &self.outbound);
@@ -338,7 +308,6 @@ impl SessionState {
                 caller,
                 directive,
                 controller.clone(),
-                echo,
                 compact,
             ))?;
             controller
@@ -426,7 +395,8 @@ mod tests {
     use agent_client_protocol_schema::v1::{ErrorCode, RequestId};
     use caudra_agent::session::EnvelopeSender;
     use caudra_agent::session::control::{
-        Controller, QueueControl, QueueEntrySnapshot, QueueItem, QueueRemoval, SessionRequest,
+        Controller, QueueControl, QueueEntrySnapshot, QueueItem, QueueRemoval, QueuedMessage,
+        SessionRequest,
     };
     use caudra_agent::types::{AgentEvent, CompactOutcome};
     use caudra_agent::{DoneReason, Envelope};
@@ -808,6 +778,132 @@ mod tests {
         assert_turn_of(&started, &echo);
         assert_eq!(echo["params"]["update"]["content"]["text"], EDITED);
         assert_eq!(echo["params"]["update"]["messageId"], item["messageId"]);
+    }
+
+    /// How an edit reaches a queued prompt behind the back of the connection
+    /// that queued it.
+    #[derive(Clone, Copy)]
+    enum EditPath {
+        /// As `_caudra/queue/edit` applies it, before its answer comes back.
+        Prepared,
+        /// As a controller that drafts in the queue, as the TUI does, applies it.
+        Drafted,
+    }
+
+    fn edit_in_the_queue(test: &TestServer, path: EditPath, id: QueueItemId, revision: u64) {
+        let state = test.session();
+        let expected_revision = Some(revision);
+        let applied = match path {
+            EditPath::Prepared => {
+                let Ok(Submission::Turn(input)) =
+                    state.submission(&[ContentBlock::from(EDITED)], None)
+                else {
+                    panic!("the edit is a turn's prompt");
+                };
+                smol::block_on(state.owner.command(|reply| {
+                    SessionCommand::Queue(QueueRequest::Edit {
+                        id,
+                        expected_revision,
+                        input,
+                        reply,
+                    })
+                }))
+            }
+            EditPath::Drafted => {
+                let draft = smol::block_on(state.owner.command(|reply| {
+                    SessionCommand::Queue(QueueRequest::BeginEdit {
+                        id,
+                        expected_revision,
+                        reply,
+                    })
+                }));
+                assert!(matches!(draft, Ok(Some(_))));
+                smol::block_on(state.owner.command(|reply| {
+                    SessionCommand::Queue(QueueRequest::FinishEdit {
+                        id,
+                        expected_revision: None,
+                        message: QueuedMessage {
+                            text: EDITED.into(),
+                            images: Vec::new(),
+                            mentions: Vec::new(),
+                            commits: Vec::new(),
+                            paste_ranges: Vec::new(),
+                        },
+                        reply,
+                    })
+                }))
+            }
+        };
+        assert!(matches!(applied, Ok(true)));
+    }
+
+    /// A run takes a queued prompt as the last edit left it, though the
+    /// connection that queued it never heard of that edit, and its echo
+    /// shows what the run took.
+    #[test_case(EditPath::Prepared ; "edit_request")]
+    #[test_case(EditPath::Drafted ; "drafted_edit")]
+    fn a_queued_prompt_echo_shows_what_the_run_took(path: EditPath) {
+        let (mut test, inputs, events) = running();
+        let sid = test.sid.clone();
+        test.server
+            .handle_message(queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_QUEUE));
+        let listing = test.awaited_message()["params"].clone();
+        let item = &listing["items"][0];
+        let id = serde_json::from_value(item["id"].clone()).unwrap();
+        edit_in_the_queue(&test, path, id, listing["revision"].as_u64().unwrap());
+
+        events.send(run_event(TURN_RUN, done())).unwrap();
+        assert_eq!(test.awaited_message()["id"], PROMPT_ID);
+        let [started, echo, _emptied] = inputs
+            .started_turn(&test, &events, NEXT_RUN)
+            .try_into()
+            .unwrap();
+        assert_turn_of(&started, &echo);
+        assert_eq!(echo["params"]["update"]["content"]["text"], EDITED);
+        assert_eq!(echo["params"]["update"]["messageId"], item["messageId"]);
+    }
+
+    /// An edit sent against the queue as it stood before a run took the
+    /// prompt is refused as stale, and the echo shows the prompt as the run
+    /// took it.
+    #[test]
+    fn an_edit_the_run_took_the_prompt_before_is_refused_as_stale() {
+        let (mut test, inputs, events) = running();
+        let sid = test.sid.clone();
+        test.server
+            .handle_message(queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_QUEUE));
+        let listing = test.awaited_message()["params"].clone();
+        events.send(run_event(TURN_RUN, done())).unwrap();
+        assert_eq!(test.awaited_message()["id"], PROMPT_ID);
+        let [started, echo, emptied] = inputs
+            .started_turn(&test, &events, NEXT_RUN)
+            .try_into()
+            .unwrap();
+        assert_turn_of(&started, &echo);
+        assert_eq!(echo["params"]["update"]["content"]["text"], FIRST);
+
+        test.server.handle_message(request(
+            QUEUE_REQUEST_ID,
+            QUEUE_EDIT,
+            json!({
+                "sessionId": sid,
+                "expectedRevision": listing["revision"],
+                "id": listing["items"][0]["id"],
+                "prompt": [{"type": "text", "text": EDITED}],
+            }),
+        ));
+
+        let answered = test.awaited_message();
+        assert_eq!(answered["id"], QUEUE_REQUEST_ID);
+        assert_eq!(
+            answered["result"]["outcome"],
+            json!({
+                "status": "stale",
+                "expectedRevision": listing["revision"],
+                "actualRevision": emptied["params"]["revision"],
+            })
+        );
+        assert_eq!(answered["result"]["queue"]["items"], json!([]));
     }
 
     /// A queued prompt is the session's: the connection that queued it

@@ -3719,17 +3719,26 @@ mod tests {
     #[test_case(true ; "beside_another_connection")]
     fn a_prompt_no_other_connection_could_see_is_not_echoed(beside: bool) {
         let mut test = TestServer::with_session();
-        let _inputs = agent_inputs(&mut test);
-        if beside {
-            let (other, _) = test.connect();
+        let inputs = agent_inputs(&mut test);
+        let other = beside.then(|| {
+            let (other, frames) = test.connect();
             let connection = test.server.reach(other).unwrap().clone();
             test.session().outbound.join(&connection);
-        }
+            frames
+        });
+        let events = test.pumped();
 
         test.server.handle_message(prompt(PROMPT_ID, &test.sid));
 
-        let pending = locked(&test.session().pending);
-        assert_eq!(!pending.turns.prompts[0].echo.updates.is_empty(), beside);
+        assert!(inputs.started_turn(&test, &events, TURN_RUN).is_empty());
+        let echoed = other.map(|frames| {
+            frames.drain().any(|frame| {
+                let update = &frame.message()["params"]["update"];
+                update["sessionUpdate"] == USER_MESSAGE_CHUNK
+                    && update["content"]["text"] == PROMPT_TEXT
+            })
+        });
+        assert_eq!(echoed, beside.then_some(true));
     }
 
     #[test]

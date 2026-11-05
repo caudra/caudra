@@ -78,7 +78,7 @@ use crate::plan_drafts::PlanDrafts;
 use crate::prompt_queue::{announce_queue, queue_listing};
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
-use crate::turn::{DRAIN_TIMEOUT, Delivery, Echo, PromptDirective, TurnEnd, Turns};
+use crate::turn::{DRAIN_TIMEOUT, PromptDirective, TurnEnd, Turns};
 use crate::{AcpRuntimeGuard, locked, methods, structured, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
@@ -298,18 +298,6 @@ impl SessionState {
     pub(crate) fn prompt(&self, caller: Caller, request: &PromptRequest) -> Result<(), AcpError> {
         let directive = PromptDirective::of(request.meta.as_ref())?;
         self.queue_prompt(caller, directive, &request.prompt)
-    }
-
-    /// What shows `input`, sent as `delivery` asked, to the connections its
-    /// echo reaches, unless none could see it.
-    pub(crate) fn echo(&self, prompter: &Caller, input: &AgentInput, delivery: Delivery) -> Echo {
-        let skips = delivery.shown_by(prompter.connection);
-        let updates = if skips.is_none_or(|skipped| self.outbound.reaches_beyond(skipped)) {
-            translate::prompt_echo(input, &MediaStore::new(self.owner.storage()))
-        } else {
-            Vec::new()
-        };
-        Echo { updates, skips }
     }
 
     /// A prompt naming an offered slash command runs it as the TUI does;
@@ -632,6 +620,7 @@ impl SessionState {
                 runs: handle.run_rx.clone(),
                 cancels: Arc::clone(&handle.cancels),
                 queue: handle.queue.clone(),
+                media: MediaStore::new(&handle.state_dir),
             },
             Owner::Adopted {
                 control, resources, ..
@@ -731,6 +720,8 @@ pub(crate) enum PumpSource {
         runs: Receiver<InteractiveRun>,
         cancels: Arc<RunCancels>,
         queue: SessionQueue,
+        /// Where the echo of a prompt a run took keeps its images.
+        media: MediaStore,
     },
     Adopted {
         control: Arc<dyn SessionControl>,
@@ -1137,13 +1128,19 @@ impl EventPump {
                     reply = Some(MessageCursor::new(id.to_string()));
                     continue;
                 }
-                AgentEvent::QueueItemConsumed { message_id, .. } => {
-                    turn.consumed(message_id, run_id);
+                AgentEvent::QueueItemConsumed {
+                    message_id,
+                    text,
+                    images,
+                    ..
+                } => {
+                    turn.consumed(message_id, Some((text.as_str(), images.as_slice())), run_id);
                     continue;
                 }
                 AgentEvent::QueueBatchConsumed { items } => {
-                    for item in items {
-                        turn.consumed(item.message_id, run_id);
+                    for item in &items {
+                        let taken = (item.text.as_str(), item.images.as_slice());
+                        turn.consumed(item.message_id, Some(taken), run_id);
                     }
                     continue;
                 }
@@ -1155,7 +1152,7 @@ impl EventPump {
                     continue;
                 }
                 AgentEvent::QueueCompactStarted { message_id, .. } => {
-                    turn.consumed(Some(message_id), run_id);
+                    turn.consumed(Some(message_id), None, run_id);
                     continue;
                 }
                 AgentEvent::QueueCompactFinished {
@@ -1387,6 +1384,9 @@ impl EventPump {
     }
 }
 
+/// The text and images a run took of a queued prompt.
+type Taken<'a> = (&'a str, &'a [ImageSource]);
+
 /// Where the pump reports the owed prompt's turn: its updates carry the
 /// prompt's id, and its end answers the prompt and its steers.
 pub(crate) struct TurnOutput<'a> {
@@ -1437,7 +1437,7 @@ impl TurnOutput<'_> {
             resources, media, ..
         } = self.source
         else {
-            self.admit(group, run);
+            self.admit(group, run, None);
             return;
         };
         let admission = locked(self.pending).turns.admitted(group, run);
@@ -1445,7 +1445,7 @@ impl TurnOutput<'_> {
             Some(admission) => {
                 self.outbound
                     .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
-                (admission.echo.skips, Some(admission.meta))
+                (admission.echo_skips, Some(admission.meta))
             }
             None => (None, None),
         };
@@ -1489,34 +1489,40 @@ impl TurnOutput<'_> {
     }
 
     /// Marks the prompt stored under `message_id` taken out of the queue by
-    /// `run`, and announces the queue, unless the prompt was sent to start a
-    /// turn and never waited there.
-    fn consumed(&self, message_id: Option<CaudraId>, run: u64) {
-        let waited = message_id.and_then(|message_id| self.admit(message_id, run));
+    /// `run`, which took `taken` of it, and announces the queue, unless the
+    /// prompt was sent to start a turn and never waited there.
+    fn consumed(&self, message_id: Option<CaudraId>, taken: Option<Taken<'_>>, run: u64) {
+        let waited = message_id.and_then(|message_id| self.admit(message_id, run, taken));
         if waited != Some(false) {
             self.source.announce_queue(self.outbound, self.sid);
         }
     }
 
     /// Marks the prompt stored under `group` taken in by `run`. In a session
-    /// Caudra runs itself, the connections its echo reaches are shown it,
+    /// Caudra runs itself, the connections its echo reaches are shown
+    /// `taken`, what the run took, whatever edit reached the queue before it,
     /// after the start of its turn when it leads one. Whether it was sent to
     /// wait in the queue, when the session owes it an answer.
-    fn admit(&self, group: CaudraId, run: u64) -> Option<bool> {
+    fn admit(&self, group: CaudraId, run: u64, taken: Option<Taken<'_>>) -> Option<bool> {
         let admission = locked(self.pending).turns.admitted(group, run)?;
-        if matches!(self.source, PumpSource::Spawned { .. }) {
+        if let PumpSource::Spawned { media, .. } = self.source {
             if admission.starts {
                 self.outbound
                     .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
             }
-            for update in admission.echo.updates {
-                self.outbound.run_update(
-                    self.sid,
-                    Some(run),
-                    update,
-                    Some(admission.meta.clone()),
-                    admission.echo.skips,
-                );
+            let skips = admission.echo_skips;
+            if let Some((text, images)) = taken
+                && skips.is_none_or(|skipped| self.outbound.reaches_beyond(skipped))
+            {
+                for update in translate::prompt_echo(group, text, images, media) {
+                    self.outbound.run_update(
+                        self.sid,
+                        Some(run),
+                        update,
+                        Some(admission.meta.clone()),
+                        skips,
+                    );
+                }
             }
         }
         Some(admission.waited)
@@ -1739,7 +1745,8 @@ mod tests {
     use crate::test_support::{
         ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC,
         PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block,
-        caller, no_server, owe, owe_named, permission_manager, settled, stored_local_plan,
+        caller, no_server, owe, owe_named, permission_manager, settled, state_dir,
+        stored_local_plan,
     };
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID};
 
@@ -1845,6 +1852,7 @@ mod tests {
                 runs: flume::unbounded().1,
                 cancels: Arc::default(),
                 queue: AgentQueue::detached().queue,
+                media: MediaStore::new(&state_dir()),
             },
             drain_timeout: DRAIN_TIMEOUT,
             outbound,

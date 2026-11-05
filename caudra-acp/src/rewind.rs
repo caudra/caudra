@@ -21,8 +21,8 @@ use crate::locked;
 use crate::outbound::{Caller, Outbound, PendingState};
 use crate::server::Server;
 use crate::session::{PumpSource, SessionState, Submission, mentions_in};
-use crate::translate::{prompt_blocks, prompt_echo, user_blocks};
-use crate::turn::{Echo, Prompt, PromptDirective};
+use crate::translate::prompt_blocks;
+use crate::turn::{Prompt, PromptDirective};
 
 /// Takes a running session back to before one of its prompts, as the TUI's
 /// rewind does.
@@ -184,7 +184,6 @@ impl SessionState {
             caller.clone(),
             directive,
             controller,
-            Echo::default(),
             false,
         ));
         drop(pending);
@@ -194,7 +193,6 @@ impl SessionState {
             outbound: self.outbound.clone(),
             pending: Arc::clone(&self.pending),
             source: self.pump_source(),
-            media: MediaStore::new(self.owner.storage()),
             cwd: self.cwd.clone(),
             remote: self.remote,
         };
@@ -226,7 +224,6 @@ struct Retry {
     outbound: Outbound,
     pending: PendingState,
     source: PumpSource,
-    media: MediaStore,
     cwd: PathBuf,
     remote: bool,
 }
@@ -254,35 +251,19 @@ impl Retry {
             message_id: before.message,
         };
         self.outbound.notify_ext(SESSION_REWOUND, json!(rewound));
-        let (media, cwd, remote) = (self.media.clone(), self.cwd.clone(), self.remote);
-        let (input, updates) = smol::unblock(move || match rerun {
-            Rerun::Edited(input) => {
-                let echo = prompt_echo(&input, &media);
-                (*input, echo)
-            }
-            Rerun::Same(template) => {
-                let blocks = prompt_blocks(&before.text, &before.images, &[], &media, None);
-                let input = AgentInput {
-                    mentions: mentions_in(&before.text, &cwd, remote),
-                    message: before.text,
-                    images: before.images,
-                    documents: before.documents,
-                    ..*template
-                };
-                let id = input
-                    .message_id
-                    .unwrap_or_else(CaudraId::generate)
-                    .to_string();
-                (input, user_blocks(blocks, &id))
-            }
+        let (cwd, remote) = (self.cwd.clone(), self.remote);
+        let input = smol::unblock(move || match rerun {
+            Rerun::Edited(input) => *input,
+            Rerun::Same(template) => AgentInput {
+                mentions: mentions_in(&before.text, &cwd, remote),
+                message: before.text,
+                images: before.images,
+                documents: before.documents,
+                ..*template
+            },
         })
         .await;
-        let echo = Echo {
-            updates,
-            skips: None,
-        };
-        let Some((group, controller)) = locked(&self.pending).turns.rewound(&self.caller, echo)
-        else {
+        let Some((group, controller)) = locked(&self.pending).turns.rewound(&self.caller) else {
             return;
         };
         let admitting = match &self.source {

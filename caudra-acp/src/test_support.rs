@@ -57,7 +57,7 @@ use crate::owner::{Owner, SessionResources};
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
 use crate::translate::META_NAMESPACE;
-use crate::turn::{Delivery, Echo, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity, Turns};
+use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity, Turns};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
@@ -364,7 +364,6 @@ pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
             id: CaudraId::generate(),
             label: String::new(),
         },
-        Echo::default(),
         false,
     );
     let mut pending = locked(pending);
@@ -952,7 +951,7 @@ impl AgentQueue {
                     id,
                     message_id: input.message_id,
                     text: input.message.clone(),
-                    images: Vec::new(),
+                    images: input.images.clone(),
                 },
                 run_id,
                 subagent: None,

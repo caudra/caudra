@@ -3,7 +3,7 @@ use std::mem;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
-    AgentResponse, Error as AcpError, Meta, PromptResponse, SessionUpdate, StopReason,
+    AgentResponse, Error as AcpError, Meta, PromptResponse, StopReason,
 };
 use caudra_agent::QueueItemId;
 use caudra_agent::session::control::{
@@ -132,16 +132,6 @@ impl PromptDirective {
     }
 }
 
-/// What shows a prompt to the session's connections once a run takes it
-/// up. It skips the prompter of a prompt that started its turn at once,
-/// whose client shows it already, and reaches the prompter of a steer or a
-/// queued prompt, whose client waits for it to run.
-#[derive(Default)]
-pub(crate) struct Echo {
-    pub(crate) updates: Vec<SessionUpdate>,
-    pub(crate) skips: Option<ConnectionId>,
-}
-
 impl Delivery {
     /// The connection that shows a prompt `prompter` sent this way, and the
     /// turn it starts, from its own request, so its echo and turn notices
@@ -159,9 +149,10 @@ pub(crate) struct Prompt {
     identity: PromptIdentity,
     controller: Controller,
     delivery: Delivery,
-    /// What shows it to the connections once a run takes it in. An adopted
-    /// session's carries no updates, since its owner's history shows it.
-    pub(crate) echo: Echo,
+    /// The connection its echo skips once a run takes it in, whose client
+    /// shows it already: the prompter of one that started its turn at once.
+    /// The prompter of a steer or a queued prompt waits for it to run.
+    echo_skips: Option<ConnectionId>,
     /// Where it waits in the session's queue, once the queue took it.
     item: Option<QueueItemId>,
     run: Option<u64>,
@@ -176,16 +167,15 @@ impl Prompt {
         caller: Caller,
         directive: PromptDirective,
         controller: Controller,
-        echo: Echo,
         compact: bool,
     ) -> Self {
         Self {
             group,
+            echo_skips: directive.delivery.shown_by(caller.connection),
             caller,
             identity: directive.identity,
             controller,
             delivery: directive.delivery,
-            echo,
             item: None,
             run: None,
             started: false,
@@ -233,7 +223,8 @@ pub(crate) struct Admission {
     pub(crate) starts: bool,
     /// It was sent to wait in the queue rather than to start a turn.
     pub(crate) waited: bool,
-    pub(crate) echo: Echo,
+    /// The connection its echo skips, as [`Prompt`] names it.
+    pub(crate) echo_skips: Option<ConnectionId>,
     pub(crate) meta: Meta,
 }
 
@@ -359,15 +350,12 @@ impl Turns {
     }
 
     /// Moves the retry `caller` sent, its rewind done, among the prompts
-    /// waiting on the queue, shown by `echo` once a run takes it in. Its
-    /// message id and controller, or `None` once it was answered meanwhile.
-    pub(crate) fn rewound(
-        &mut self,
-        caller: &Caller,
-        echo: Echo,
-    ) -> Option<(CaudraId, Controller)> {
+    /// waiting on the queue. Its echo reaches its sender too, since the
+    /// session wrote it. Its message id and controller, or `None` once it
+    /// was answered meanwhile.
+    pub(crate) fn rewound(&mut self, caller: &Caller) -> Option<(CaudraId, Controller)> {
         let mut retry = self.retry.take_if(|retry| retry.caller == *caller)?;
-        retry.echo = echo;
+        retry.echo_skips = None;
         let queued = (retry.group, retry.controller.clone());
         self.prompts.push(retry);
         Some(queued)
@@ -418,8 +406,8 @@ impl Turns {
     }
 
     /// Marks the prompt stored under `group` taken in by `run`, and hands
-    /// back what shows it. Its echo goes out once, and its turn starts once,
-    /// unless a prompt `run` took in earlier leads that turn.
+    /// back what shows it. Its turn starts once, unless a prompt `run` took
+    /// in earlier leads that turn.
     pub(crate) fn admitted(&mut self, group: CaudraId, run: u64) -> Option<Admission> {
         let leads = !self
             .prompts
@@ -437,7 +425,7 @@ impl Turns {
             prompt_id: prompt.identity.id.clone(),
             starts,
             waited: prompt.delivery != Delivery::Start,
-            echo: mem::take(&mut prompt.echo),
+            echo_skips: prompt.echo_skips,
             meta: prompt.meta(adopted),
         })
     }
@@ -575,27 +563,6 @@ impl Turns {
         };
         self.queued(group, item);
         true
-    }
-
-    /// The message id of the prompt still waiting as queue item `item`, who
-    /// sent it, and how.
-    pub(crate) fn waiting(&self, item: QueueItemId) -> Option<(CaudraId, Caller, Delivery)> {
-        self.prompts
-            .iter()
-            .find(|prompt| prompt.item == Some(item) && prompt.run.is_none())
-            .map(|prompt| (prompt.group, prompt.caller.clone(), prompt.delivery))
-    }
-
-    /// Shows the prompt still waiting as queue item `item` by `echo`, built
-    /// from what an edit left there, once a run takes it in.
-    pub(crate) fn edited(&mut self, item: QueueItemId, echo: Echo) {
-        if let Some(prompt) = self
-            .prompts
-            .iter_mut()
-            .find(|prompt| prompt.item == Some(item) && prompt.run.is_none())
-        {
-            prompt.echo = echo;
-        }
     }
 
     /// Records that the queue took the prompt stored under `group` as `item`.

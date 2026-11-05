@@ -17,7 +17,7 @@ use caudra_agent::types::{
     TodoItem, TodoPriority, TodoStatus, ToolDoneEvent, ToolOutput, ToolStartEvent,
     TurnCompleteEvent,
 };
-use caudra_agent::{AgentInput, DoneReason, History};
+use caudra_agent::{DoneReason, History};
 use caudra_providers::{
     CaudraId, ContentBlock as MsgBlock, DocumentSource, ImageMediaType, ImageSource, Message,
     PDF_MEDIA_TYPE, Role as MsgRole, TokenUsage, add_cost,
@@ -166,27 +166,25 @@ fn chunk(content: ContentBlock, message_id: &str) -> ContentChunk {
     ContentChunk::new(content).message_id(message_id)
 }
 
-/// A prompt as a replay of the stored conversation shows it, without its
-/// PDFs: its text, then its images, under the id it is stored with. Its PDFs,
-/// mentioned ones included, follow as [`documents_update`] once the agent
-/// stores them.
-pub(crate) fn prompt_echo(input: &AgentInput, store: &MediaStore) -> Vec<SessionUpdate> {
-    let id = input
-        .message_id
-        .unwrap_or_else(CaudraId::generate)
-        .to_string();
-    let message = &input.message;
-    let text = (!message.is_empty()).then(|| ContentBlock::Text(TextContent::new(message)));
-    let images = input.images.iter().filter_map(|image| {
-        let data = image.data()?;
+/// A prompt stored under `message_id` as a replay of the stored conversation
+/// shows it, without its PDFs: its text, then its images, read back from
+/// `store` when they carry no bytes. Its PDFs, mentioned ones included,
+/// follow as [`documents_update`] once the agent stores them.
+pub(crate) fn prompt_echo(
+    message_id: CaudraId,
+    text: &str,
+    images: &[ImageSource],
+    store: &MediaStore,
+) -> Vec<SessionUpdate> {
+    let id = message_id.to_string();
+    let mut blocks = Vec::new();
+    push_text(&mut blocks, text);
+    blocks.extend(images.iter().map(|image| {
         let mut source = image.clone();
         let _ = source.store_in(store);
-        Some(image_content(&source, data))
-    });
-    text.into_iter()
-        .chain(images)
-        .map(|block| SessionUpdate::UserMessageChunk(chunk(block, &id)))
-        .collect()
+        image_block(&source, Some(store))
+    }));
+    user_blocks(blocks, &id)
 }
 
 /// The PDFs a user's message carried, as one empty chunk whose `_meta` lists
@@ -937,7 +935,6 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 mod tests {
     use std::sync::Arc;
 
-    use caudra_agent::AgentMode;
     use caudra_agent::tools::{VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{ShellOutput, TodoItem};
     use caudra_config::FeatureFlags;
@@ -1111,28 +1108,12 @@ mod tests {
         let store = MediaStore::new(&StateDir::from_path(temp.path().into()));
         let message_id: CaudraId = FIXTURE_MESSAGE_ID.parse().unwrap();
         let mut document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
-        let input = AgentInput {
-            message: PDF_QUESTION.into(),
-            message_id: Some(message_id),
-            mode: AgentMode::Build,
-            plan: None,
-            images: Vec::new(),
-            documents: vec![document.clone()],
-            mentions: Vec::new(),
-            commits: Vec::new(),
-            preamble: Vec::new(),
-            thinking: Default::default(),
-            fast: false,
-            prompt: None,
-            resume: false,
-        };
-
         document.store_in(&store).unwrap();
         let message = Message {
             documents: vec![document],
             ..Message::user(PDF_QUESTION.into())
         };
-        let mut live = prompt_echo(&input, &store);
+        let mut live = prompt_echo(message_id, PDF_QUESTION, &[], &store);
         live.extend(documents_update(&message.documents, FIXTURE_MESSAGE_ID));
         let live = json!(live);
 

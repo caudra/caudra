@@ -314,7 +314,7 @@ Caudra advertises `agentCapabilities._meta.caudra.steering: true`. A prompt sent
 
 A steer with no running turn is an ordinary prompt.
 
-When several connections share a session, as in `caudra serve`, a prompt that starts a turn reaches the other connections as a `user_message_chunk` under its `messageId`. Caudra sends a steered or queued prompt the same way once a turn takes it in, and also sends it to the connection that sent it, so that connection can show the prompt at its place in the conversation.
+When several connections share a session, as in `caudra serve`, a prompt that starts a turn reaches the other connections as a `user_message_chunk` under its `messageId`. Caudra sends a steered or queued prompt the same way once a turn takes it in, and also sends it to the connection that sent it, so that connection can show the prompt at its place in the conversation. The echo carries the text and images the turn took, so an edit from any connection that reached the queue first shows in it.
 
 ### Prompt queue (experimental)
 
