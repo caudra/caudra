@@ -226,6 +226,15 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
             .contains_key(id)
     }
 
+    /// Whether a cancel waits under {id} for a registration that has not come yet.
+    pub fn precancelled(&self, id: &K) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_some_and(|entry| entry.cancelled && entry.registrations.is_empty())
+    }
+
     pub fn cancel_all(&self) {
         self.entries
             .lock()

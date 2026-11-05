@@ -4432,6 +4432,13 @@ impl InteractiveHandle {
                 self.subagent_cancels.active_count(),
             )
             .pending();
+        // Idle under the dispatch lock, the loop's next run takes this id: an ended run retires
+        // below its successor before the queue lets go of it, and the queue claims under this lock.
+        let next_run = self.cancels.min_run_id();
+        // The TUI's refusal while a cancel has yet to land: the kickoff would start cancelled.
+        if !deferred && self.cancels.cancel_waits(next_run) {
+            return GoalAdmission::Refused(QueueRefusal::Busy);
+        }
         if goal_admission::admit(&self.goal, self.autopilot.as_ref(), condition, deferred).is_err()
         {
             return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(
@@ -4442,7 +4449,6 @@ impl InteractiveHandle {
             self.goal_deferral.wake();
             GoalAdmission::Pending
         } else {
-            let next_run = self.cancels.min_run_id();
             match self.queue.prompt(goal_kickoff_input(condition)) {
                 Ok(_) => GoalAdmission::Started { run_id: next_run },
                 Err(_) => GoalAdmission::Refused(QueueRefusal::Closed),
@@ -6828,6 +6834,9 @@ async fn spawn_prepared_session(
                             let _ = EventSender::new(agent_tx.clone(), run_id)
                                 .send(AgentEvent::Error { message });
                             stop_session_work(background.as_ref(), Some(workflow)).await;
+                            if let Some(run) = armed {
+                                run.finish();
+                            }
                             run_id += 1;
                             continue;
                         }
@@ -6845,6 +6854,9 @@ async fn spawn_prepared_session(
                                 .send(AgentEvent::Error { message });
                             if let Err(error) = tasks.stop().await {
                                 warn!(%error, "background stop failed");
+                            }
+                            if let Some(run) = armed {
+                                run.finish();
                             }
                             run_id += 1;
                             continue;
@@ -11801,11 +11813,18 @@ return { report: first.output };
     }
 
     async fn turn_events(events: &NativeSubscription) -> Vec<AgentEvent> {
+        run_turn(events).await.1
+    }
+
+    /// One turn's events, with the run id it ended under.
+    async fn run_turn(events: &NativeSubscription) -> (u64, Vec<AgentEvent>) {
         let mut seen = Vec::new();
         loop {
             let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
             match envelope.event {
-                AgentEvent::Done { .. } if envelope.subagent.is_none() => return seen,
+                AgentEvent::Done { .. } if envelope.subagent.is_none() => {
+                    return (envelope.run_id, seen);
+                }
                 AgentEvent::Error { message } => panic!("turn failed: {message}"),
                 event => seen.push(event),
             }
@@ -12059,6 +12078,10 @@ return { report: first.output };
     const LATER_GOAL_WINS: &str =
         "of two goals set at once the later must replace the earlier and kick off after its run";
     const ENGAGED_GOAL_RUNS: &str = "autopilot engaged with a goal must run the goal's first turn";
+    const STARTED_NAMES_ITS_RUN: &str =
+        "a goal admitted as started must name the run its kickoff takes";
+    const CANCEL_LANDING_REFUSES: &str =
+        "a goal set while a cancel waits for the next run must be refused as busy";
 
     fn kicks_off(request: &[Message], condition: &str) -> bool {
         let kickoff = agent::goal_kickoff_message(condition);
@@ -12101,10 +12124,12 @@ return { report: first.output };
                     })
                     .map(|thread| thread.join().unwrap())
             });
-            let [earlier] = admissions
+            let [(earlier, kickoff_run)] = admissions
                 .iter()
-                .filter(|(_, admission)| matches!(admission, GoalAdmission::Started { .. }))
-                .map(|(condition, _)| *condition)
+                .filter_map(|(condition, admission)| match admission {
+                    GoalAdmission::Started { run_id } => Some((*condition, *run_id)),
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
                 .try_into()
                 .expect(LATER_GOAL_WINS);
@@ -12125,12 +12150,13 @@ return { report: first.output };
             responses.send(goal_met()).unwrap();
             let mut seen = Vec::new();
             for controller in &controllers {
-                seen.push((turn_events(controller).await, turn_events(controller).await));
+                seen.push((run_turn(controller).await, turn_events(controller).await));
             }
             shutdown_interactive(handle).await;
 
             assert!(kicks_off(&kickoff, later), "{LATER_GOAL_WINS}");
-            for (first, second) in &seen {
+            for ((first_run, first), second) in &seen {
+                assert_eq!(*first_run, kickoff_run, "{STARTED_NAMES_ITS_RUN}");
                 assert!(consumed(first, earlier), "{LATER_GOAL_WINS}");
                 assert!(
                     !first
@@ -12183,12 +12209,14 @@ return { report: first.output };
             let kickoff = session.provider.requests.lock().unwrap()[0].clone();
             responses.send(text_answer()).unwrap();
             responses.send(goal_met()).unwrap();
-            let run = turn_events(&handle.event_rx).await;
+            let (run_id, run) = run_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
 
-            assert!(
-                receipt.engaged && matches!(receipt.goal, Some(GoalAdmission::Started { .. })),
-                "{ENGAGED_GOAL_RUNS}"
+            assert!(receipt.engaged, "{ENGAGED_GOAL_RUNS}");
+            assert_eq!(
+                receipt.goal,
+                Some(GoalAdmission::Started { run_id }),
+                "{STARTED_NAMES_ITS_RUN}"
             );
             assert!(owned, "{ENGAGED_GOAL_RUNS}");
             assert!(kicks_off(&kickoff, GOAL), "{ENGAGED_GOAL_RUNS}");
@@ -12199,6 +12227,34 @@ return { report: first.output };
                 )),
                 "{ENGAGED_GOAL_RUNS}"
             );
+        });
+    }
+
+    #[test]
+    fn a_goal_set_while_a_cancel_waits_for_the_next_run_is_refused_as_busy() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let next_run = handle.cancels.min_run_id();
+            let cancelled = handle.cancel_run(CancelTarget::Run(next_run));
+
+            let admission = set_goal(&handle, GOAL);
+            let goal = handle.goal.active_condition();
+            let queued = !handle.queue.sender().is_empty();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                cancelled,
+                CancelOutcome::Cancelled { run_id: next_run },
+                "{CANCEL_LANDING_REFUSES}"
+            );
+            assert_eq!(
+                admission,
+                GoalAdmission::Refused(QueueRefusal::Busy),
+                "{CANCEL_LANDING_REFUSES}"
+            );
+            assert_eq!(goal, None, "{CANCEL_LANDING_REFUSES}");
+            assert!(!queued, "{CANCEL_LANDING_REFUSES}");
         });
     }
 

@@ -158,6 +158,11 @@ impl RunCancels {
         self.lock().current
     }
 
+    /// Whether a cancel names `run_id` before it started, so it starts cancelled.
+    pub fn cancel_waits(&self, run_id: u64) -> bool {
+        self.runs.precancelled(&run_id)
+    }
+
     /// Whether `run_id` runs now, started with no prompt behind it.
     pub fn automatic(&self, run_id: u64) -> bool {
         let state = self.lock();
