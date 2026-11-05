@@ -1,24 +1,61 @@
 //! Sessions the host spawns for a native client, beside the ACP clients attached to them.
 
+use std::collections::HashMap;
+use std::fs::Permissions;
+use std::future::{Future, ready};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use caudra_agent::decisions::Decisions;
+use caudra_agent::headless::TabRuntime;
+use caudra_agent::mcp::config::{
+    McpConfig, McpServerStatus, RawServerConfig, RawStdioFields, RawTransport,
+};
+use caudra_agent::mcp::{McpCommand, McpHandle, start_with_config};
+use caudra_agent::peers::{PeerDescriptor, PeerHost};
+use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::control::{ControlError, ControlReply, QueueRequest, SessionCommand};
+use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::types::AgentEvent;
+use caudra_agent::{AgentConfig, AgentInput, AgentMode};
+use caudra_config::decisions::DecisionsConfig;
+use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
+use caudra_config::{Feature, InboundPolicy};
+use caudra_providers::{ContentBlock, Message, ThinkingConfig};
+use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 use smol::{Timer, future};
+use test_case::test_case;
 
-use super::{Host, Reply, is_response, methods, update_kind, updates};
-use crate::server::{ALREADY_OPEN, Open, TabParams};
-use crate::test_support::FRAME_TIMEOUT;
+use super::{Host, PRIVATE_DIR_MODE, Reply, is_response, methods, params, update_kind, updates};
+use crate::AcpParams;
+use crate::locked;
+use crate::owner::NativeAttachment;
+use crate::server::{
+    ALREADY_OPEN, CONNECTION_BUDGET_BYTES, Open, SharedMcp, SharedMcpStart, TabMcp, TabParams,
+};
+use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
 
 const PROJECT: &str = "project";
 const PROMPT: &str = "rename foo to bar";
+const FORK_PROMPT: &str = "now rename bar to baz";
 const REPLY: &str = "Renamed.";
 const NO_EVENT: &str = "the native client hears the session's events";
+const SLOT_PLUGIN: &str = "tab";
+const FIRST_SLOT: &str = "Name every variable in snake case.";
+const SECOND_SLOT: &str = "Name every variable in camel case.";
+const TAB_DECISION_TIMEOUT_MS: u64 = 4321;
+const MCP_SERVER: &str = "shared";
+const PEER_NAME: &str = "elsewhere";
 
 /// The text of every event `events` hears up to and including `REPLY`, after checking each
-/// follows the one before it, from the first event the session published.
-fn texts_until_reply(events: &NativeSubscription) -> Vec<String> {
-    let mut sequence = events.snapshot.sequence;
+/// follows the one before it, from the first event after `heard`, which moves to the last.
+fn texts_until_reply(events: &NativeSubscription, heard: &mut u64) -> Vec<String> {
     let mut texts = Vec::new();
     loop {
         let event = smol::block_on(future::or(
@@ -30,10 +67,10 @@ fn texts_until_reply(events: &NativeSubscription) -> Vec<String> {
         ));
         assert_eq!(
             event.sequence,
-            sequence + 1,
+            *heard + 1,
             "the native client missed an event"
         );
-        sequence = event.sequence;
+        *heard = event.sequence;
         if let AgentEvent::TextDelta { text } = &event.envelope.event {
             texts.push(text.clone());
             if text == REPLY {
@@ -63,7 +100,10 @@ fn a_natively_opened_session_runs_a_turn_both_its_clients_hear() {
         let prompt = client.prompt(&sid, PROMPT);
         script.reply(Reply::Text(REPLY));
         let frames = client.until_response(prompt);
-        let native = texts_until_reply(&attachment.events);
+        let native = texts_until_reply(
+            &attachment.events,
+            &mut attachment.events.snapshot.sequence.clone(),
+        );
         host.shutdown();
         let (reply, _) = ControlReply::channel();
         let after_stop = attachment
@@ -113,5 +153,317 @@ fn a_native_client_loads_a_stored_session_the_host_does_not_run() {
 
         assert_eq!(loaded.events.snapshot.session_id, Some(id));
         assert_eq!(again.message, ALREADY_OPEN);
+    });
+}
+
+/// What the host opens for a native client that opens `opened` for a tab asking `tab`.
+fn open_tab(host: &Host, opened: Open, tab: TabParams) -> NativeAttachment {
+    smol::block_on(host.host.open_native(opened, tab)).unwrap()
+}
+
+/// Queues `message` in `mode` as a tab does, past the ACP clients.
+fn queue(attachment: &NativeAttachment, message: &str, mode: AgentMode) {
+    attachment
+        .reads
+        .queue
+        .prompt(AgentInput {
+            message: message.into(),
+            message_id: None,
+            mode,
+            plan: None,
+            images: Vec::new(),
+            documents: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking: ThinkingConfig::default(),
+            fast: false,
+            prompt: None,
+            resume: false,
+        })
+        .unwrap();
+}
+
+/// The text the user said in `messages`, in order.
+fn said(messages: &[Message]) -> Vec<&str> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A native client forks a session the host runs, or one it stored, and is attached to the
+/// fork: it hears every event the fork publishes, from the first, and the fork's turn carries
+/// the source's conversation.
+#[test_case(false; "running")]
+#[test_case(true; "stored")]
+fn a_native_fork_attaches_to_the_fork_from_its_first_event(stored: bool) {
+    super::isolated(|| {
+        let host = Host::start();
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let (sid, _) = client.open(&cwd);
+        let prompt = client.prompt(&sid, PROMPT);
+        script.reply(Reply::Text(REPLY));
+        client.until_response(prompt);
+        if stored {
+            let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
+            client.response(close);
+        }
+        let source: CaudraId = sid.as_str().unwrap().parse().unwrap();
+
+        let fork = open_tab(
+            &host,
+            Open::Fork {
+                source,
+                item_id: None,
+                cwd,
+            },
+            TabParams::default(),
+        );
+        queue(&fork, FORK_PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        let heard = texts_until_reply(&fork.events, &mut fork.events.snapshot.sequence.clone());
+        let sent = script.last_sent();
+        host.shutdown();
+
+        assert!(
+            fork.events
+                .snapshot
+                .session_id
+                .is_some_and(|id| id != source)
+        );
+        assert_eq!(heard, [REPLY]);
+        let said = said(&sent);
+        let position = |text: &str| said.iter().position(|said| said.contains(text));
+        assert!(position(PROMPT) < position(FORK_PROMPT), "{said:?}");
+    });
+}
+
+/// Prompt slots a tab collects live, with the text the test sets.
+struct LiveSlots(Mutex<&'static str>);
+
+impl PromptSlotSource for LiveSlots {
+    fn collect<'a>(
+        &'a self,
+        _: &'a AgentConfig,
+    ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>> {
+        let mut slots = ResolvedSlots::default();
+        slots.insert(
+            PromptId::System,
+            Slot::Conventions,
+            SlotEntry {
+                plugin: Arc::from(SLOT_PLUGIN),
+                content: (*locked(&self.0)).to_owned(),
+            },
+        );
+        Box::pin(ready(slots))
+    }
+}
+
+/// The prompt slots a tab hands the host are what the session's prompt holds, and a change to
+/// them reaches the next prompt the session builds, without starting it again.
+#[test]
+fn a_tab_prompt_slot_change_reaches_the_next_prompt_the_session_builds() {
+    super::isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let slots = Arc::new(LiveSlots(Mutex::new(FIRST_SLOT)));
+        let tab = TabParams {
+            prompt_slots: Some(Arc::clone(&slots) as Arc<dyn PromptSlotSource>),
+            ..TabParams::default()
+        };
+        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let mut heard = attachment.events.snapshot.sequence;
+        let mut turn = |mode| {
+            queue(&attachment, PROMPT, mode);
+            script.reply(Reply::Text(REPLY));
+            texts_until_reply(&attachment.events, &mut heard);
+            script.last_system()
+        };
+
+        let first = turn(AgentMode::Build);
+        *locked(&slots.0) = SECOND_SLOT;
+        let rebuilt = turn(AgentMode::ReadOnly);
+        host.shutdown();
+
+        assert!(first.contains(FIRST_SLOT), "{first}");
+        assert!(rebuilt.contains(SECOND_SLOT), "{rebuilt}");
+        assert!(!rebuilt.contains(FIRST_SLOT), "{rebuilt}");
+    });
+}
+
+/// The decision engine a tab hands the host screens the session's permission checks, as a
+/// service of the session's own.
+#[test]
+fn a_tab_decision_engine_screens_the_session() {
+    super::isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let config = DecisionsConfig {
+            timeout_ms: TAB_DECISION_TIMEOUT_MS,
+            ..DecisionsConfig::default()
+        };
+        let decisions = Decisions::new(config, &StateDir::resolve().unwrap()).unwrap();
+        let tab = TabParams {
+            runtime: TabRuntime {
+                decisions: Some(decisions),
+                ..TabRuntime::default()
+            },
+            ..TabParams::default()
+        };
+
+        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let installed = attachment.reads.permissions.decisions();
+        host.shutdown();
+
+        let installed = installed.expect("the session screens with the tab's engine");
+        assert_eq!(installed.config().timeout_ms, TAB_DECISION_TIMEOUT_MS);
+        assert_eq!(installed.session(), attachment.events.snapshot.session_id);
+    });
+}
+
+/// The MCP config of one server, which stays off until a toggle starts it.
+fn shared_servers() -> McpConfig {
+    let server = RawServerConfig {
+        enabled: false,
+        timeout: DEFAULT_TIMEOUT_MS,
+        transport: RawTransport::Stdio(RawStdioFields {
+            command: Vec::new(),
+            environment: HashMap::new(),
+        }),
+    };
+    McpConfig {
+        mcp: HashMap::from([(MCP_SERVER.to_owned(), server)]),
+        ..McpConfig::default()
+    }
+}
+
+/// Where `server` stands once every command sent before stopping `mcp` ran.
+fn status_after_shutdown(mcp: &McpHandle) -> Option<McpServerStatus> {
+    smol::block_on(mcp.shutdown());
+    mcp.reader()
+        .load()
+        .infos
+        .iter()
+        .find(|info| info.name == MCP_SERVER)
+        .map(|info| info.status.clone())
+}
+
+/// A session runs on the MCP servers its tab shares and holds them while it runs, but leaves
+/// them running once it stopped, for the other tabs that share them.
+#[test]
+fn a_tab_session_runs_on_shared_mcp_servers_it_never_stops() {
+    super::isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let mcp = start_with_config(shared_servers()).unwrap();
+        let hold = Arc::new(());
+        let held = Arc::downgrade(&hold);
+        let elsewhere: SharedMcpStart = Arc::new(|_: PathBuf| {
+            Box::pin(ready(SharedMcp {
+                handle: None,
+                hold: Arc::new(()),
+            }))
+        });
+        let tab = TabParams {
+            mcp: Some(TabMcp {
+                opened: SharedMcp {
+                    handle: Some(mcp.clone()),
+                    hold,
+                },
+                start: elsewhere,
+            }),
+            ..TabParams::default()
+        };
+
+        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let served = attachment.reads.mcp.current().map(|served| {
+            served
+                .reader()
+                .load()
+                .infos
+                .iter()
+                .map(|info| info.name.clone())
+                .collect::<Vec<_>>()
+        });
+        host.shutdown();
+        mcp.send(McpCommand::Toggle {
+            server: MCP_SERVER.into(),
+            enabled: true,
+        });
+
+        assert_eq!(served, Some(vec![MCP_SERVER.to_owned()]));
+        assert!(
+            held.upgrade().is_none(),
+            "the session let go of the servers"
+        );
+        assert!(matches!(
+            status_after_shutdown(&mcp),
+            Some(McpServerStatus::Failed(_))
+        ));
+    });
+}
+
+/// `params` whose sessions take part in cross-session messaging.
+fn messaging(mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let mut runtime = resolve(cwd, stored)?;
+        runtime.config.features = runtime.config.features.with(Feature::CrossSessionMessaging);
+        Ok(runtime)
+    });
+    params
+}
+
+/// A peer of `session`, working in `cwd`, as another process would register it.
+fn peer(session: CaudraId, cwd: PathBuf) -> PeerDescriptor {
+    PeerDescriptor {
+        session_id: session,
+        name: PEER_NAME.into(),
+        cwd,
+        mode: AgentMode::Build,
+        permission_mode: PermissionMode::Ask,
+        inbound: InboundPolicy::Accept,
+        blocked: false,
+        busy: false,
+    }
+}
+
+/// A session registers with the peer host its tab hands the host while it runs, and leaves it
+/// once it stopped.
+#[test]
+fn a_tab_session_registers_with_the_tabs_peer_host() {
+    super::isolated(|| {
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            messaging(params(SELECTED_SPEC, models))
+        });
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
+            .tempdir()
+            .unwrap();
+        let peers = Arc::new(PeerHost::start_in(directory.path().into(), Arc::default()).unwrap());
+        let tab = TabParams {
+            peer_host: Some(Arc::clone(&peers)),
+            ..TabParams::default()
+        };
+
+        let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+        let id = attachment.events.snapshot.session_id.unwrap();
+        let while_running = peers.register(peer(id, cwd.clone()));
+        host.shutdown();
+        let once_stopped = peers.register(peer(id, cwd));
+
+        assert!(while_running.is_err(), "the session holds its registration");
+        assert!(once_stopped.is_ok(), "{:?}", once_stopped.err());
     });
 }

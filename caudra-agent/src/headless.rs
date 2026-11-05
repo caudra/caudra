@@ -2216,8 +2216,14 @@ pub struct InteractiveParams {
 
 /// What a front end showing the session in a tab of its own asks of the runtime beyond what a
 /// headless or ACP session gets. The default is the headless behaviour.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TabRuntime {
+    /// The engine every permission check screens with, which the front end shares among its
+    /// sessions, in place of one the session builds from its decisions config.
+    pub decisions: Option<Decisions>,
+    /// The front end owns the MCP servers the session runs with, also those a local cd moves
+    /// it to, so the session never shuts one down.
+    pub shares_mcp: bool,
     /// Sends `QueueDrained` once the queue is empty after a run.
     pub announce_drain: bool,
     /// Tells the `code` tool's `render` the session has a host that shows HTML.
@@ -5532,7 +5538,10 @@ async fn spawn_prepared_session(
         store.session.meta.open_run.as_ref(),
         store.session.updated_at,
     );
-    let decisions = initialize_decisions(&params.decisions_config, &store.dir)?;
+    let decisions = match params.tab.decisions.clone() {
+        Some(decisions) => Some(decisions),
+        None => initialize_decisions(&params.decisions_config, &store.dir)?,
+    };
     if !params.config.features.enabled(Feature::Workflows) {
         params.workflow_mode = None;
     }
@@ -7148,7 +7157,9 @@ async fn spawn_prepared_session(
                                                 .await;
                                             if let Some(mcp) = mcp {
                                                 live_mcp.replace(mcp.clone());
-                                                if let Some(previous) = std::mem::replace(&mut params.mcp_handle, mcp) {
+                                                if let Some(previous) = std::mem::replace(&mut params.mcp_handle, mcp)
+                                                    && !params.tab.shares_mcp
+                                                {
                                                     previous.shutdown().await;
                                                 }
                                             }
@@ -7719,7 +7730,7 @@ async fn spawn_prepared_session(
                 peer.set_observer(None);
                 peer.close();
             }
-            if let Some(handle) = params.mcp_handle {
+            if let Some(handle) = params.mcp_handle.filter(|_| !params.tab.shares_mcp) {
                 handle.shutdown().await;
             }
         }

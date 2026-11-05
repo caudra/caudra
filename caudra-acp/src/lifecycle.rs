@@ -3,7 +3,7 @@ use std::io;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use caudra_agent::headless::{
 use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::session::control::{ForkInto, ForkPlace};
+use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
 };
@@ -57,10 +58,10 @@ use crate::restore::{
     Restored, load_history_from, replay, restored_cost, restored_mode, restored_plan,
     restored_usage, stored_bytes, stored_model,
 };
-use crate::server::{Incoming, TabParams};
+use crate::server::{Incoming, SharedMcp, TabMcp, TabParams};
 use crate::session::{LiveMode, SessionState};
 use crate::translate::META_NAMESPACE;
-use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, methods};
+use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked, methods};
 
 const SESSION_IN_USE_ERROR_CODE: i32 = -32001;
 const START_THREAD: &str = "acp-start";
@@ -1193,12 +1194,15 @@ impl Starter<'_> {
             }
             prepared
         });
-        let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, remote).await?;
+        let shared = self.ctx.tab.as_ref().and_then(|tab| tab.mcp.clone());
+        let shares_mcp = shared.is_some();
+        let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, remote, shared).await?;
         let mcp = handle.mcp.clone();
         let mut state = SessionState {
             cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
             owner: Owner::sharing(handle),
             mcp,
+            shares_mcp,
             current_mode: mode,
             plan: None,
             model,
@@ -1314,23 +1318,46 @@ fn fork_response(state: &mut SessionState, model_specs: &[String]) -> AgentRespo
 }
 
 /// Starts the prepared agent and its MCP servers, and has a local cd start the servers of where
-/// it moves to. Every runtime value it needs was copied into `prepared`, so nothing borrowed is
-/// held across the awaits.
+/// it moves to, or runs on the servers a tab `shared` instead. Every runtime value it needs was
+/// copied into `prepared`, so nothing borrowed is held across the awaits.
 async fn spawn_agent(
     mut prepared: PreparedInteractive,
     cwd: &Path,
     mcp_servers: Vec<McpServer>,
     remote: bool,
+    shared: Option<TabMcp>,
 ) -> Result<InteractiveHandle, AcpError> {
-    let mcp = start_mcp(cwd, &mcp_servers, remote).await;
-    let mcp_servers = Arc::new(mcp_servers);
-    prepared.set_mcp(
-        mcp,
-        Arc::new(move |cwd| {
-            let mcp_servers = Arc::clone(&mcp_servers);
-            Box::pin(async move { start_mcp(&cwd, &mcp_servers, remote).await })
-        }),
-    );
+    match shared {
+        Some(TabMcp { opened, start }) => {
+            let held = Arc::new(Mutex::new(opened.hold));
+            prepared.set_mcp(
+                opened.handle,
+                Arc::new(move |cwd| {
+                    let started = start(cwd);
+                    let held = Arc::clone(&held);
+                    Box::pin(async move {
+                        let SharedMcp { handle, hold } = started.await;
+                        // A root without servers leaves the session on the ones it holds.
+                        if handle.is_some() {
+                            *locked(&held) = hold;
+                        }
+                        handle
+                    })
+                }),
+            );
+        }
+        None => {
+            let mcp = start_mcp(cwd, &mcp_servers, remote).await;
+            let mcp_servers = Arc::new(mcp_servers);
+            prepared.set_mcp(
+                mcp,
+                Arc::new(move |cwd| {
+                    let mcp_servers = Arc::clone(&mcp_servers);
+                    Box::pin(async move { start_mcp(&cwd, &mcp_servers, remote).await })
+                }),
+            );
+        }
+    }
     headless::spawn_prepared_persistent_interactive(prepared)
         .await
         .map_err(|e| agent_failure(&e.to_string()))
@@ -1345,12 +1372,15 @@ fn interactive_params(
 ) -> InteractiveParams {
     let params = &ctx.params;
     // A native tab asks its questions itself, so the session keeps its own question tools.
-    let (excluded_tools, local_tools, mcp_elicitors, tab) = match &ctx.tab {
+    let (excluded_tools, local_tools, mcp_elicitors, tab_runtime) = match &ctx.tab {
         Some(tab) => (
             Vec::new(),
             LocalTools::default(),
             Some(Arc::new(QuestionForms) as Arc<dyn ElicitorFactory>),
-            tab.runtime.clone(),
+            TabRuntime {
+                shares_mcp: tab.mcp.is_some(),
+                ..tab.runtime.clone()
+            },
         ),
         None => {
             let (excluded_tools, local_tools) = ctx.client.question_tools(outbound, pending);
@@ -1367,15 +1397,20 @@ fn interactive_params(
     let (system_prompt_profile_name, system_prompt_profile) = start.profile;
     let fast = start.fast && start.model.supports_fast();
     let mode = start.mode.resolver();
+    let tab = ctx.tab.as_ref();
     InteractiveParams {
         model: start.model,
         config: runtime.config.clone(),
         permissions_config: runtime.permissions_config.clone(),
         decisions_config: runtime.decisions_config.clone(),
         snapshots: runtime.snapshots,
-        change_stores: runtime.change_stores.clone(),
+        change_stores: tab
+            .and_then(|tab| tab.change_stores.clone())
+            .unwrap_or_else(|| runtime.change_stores.clone()),
         timeouts: params.timeouts,
-        prompt_slots: runtime.prompt_slots.clone(),
+        prompt_slots: tab
+            .and_then(|tab| tab.prompt_slots.clone())
+            .unwrap_or_else(|| Arc::clone(&runtime.prompt_slots) as Arc<dyn PromptSlotSource>),
         thinking: start.thinking,
         fast,
         system_prompt_profile,
@@ -1414,20 +1449,26 @@ fn interactive_params(
             .then(|| AutomationParams {
                 mode: Arc::clone(&mode),
                 fast,
-                config: runtime.automations.clone(),
+                config: tab
+                    .and_then(|tab| tab.automations.clone())
+                    .unwrap_or_else(|| runtime.automations.clone()),
                 clock: Arc::new(SystemClock::new()),
                 http: runtime.automation_http.clone(),
                 user_config_dir: None,
             }),
         // Engaged only when a client asks; until then the client answers every prompt.
         autopilot: Some(AutopilotParams {
-            limits: runtime.autopilot.clone(),
+            limits: tab
+                .and_then(|tab| tab.autopilot.clone())
+                .unwrap_or_else(|| runtime.autopilot.clone()),
             mode: Arc::clone(&mode),
             fast,
         }),
         workflow_mode: Some(mode),
-        peer_host: runtime.peer_host.clone(),
-        tab,
+        peer_host: tab
+            .and_then(|tab| tab.peer_host.clone())
+            .or_else(|| runtime.peer_host.clone()),
+        tab: tab_runtime,
     }
 }
 

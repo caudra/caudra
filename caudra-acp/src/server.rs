@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem;
@@ -7,13 +8,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
-    AgentResponse, Error as AcpError, NewSessionRequest, RequestId, SessionId,
+    AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::mcp::transport::BoxFuture;
+use caudra_agent::peers::PeerHost;
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::{ControlError, Departed, Leave, SessionCommand};
 use caudra_agent::session::persist::SessionWriter;
-use caudra_config::ModelPolicy;
+use caudra_agent::session::turn::PromptSlotSource;
+use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy};
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
@@ -38,10 +43,13 @@ use crate::claims::{
     Vacated, WorktreeClaim, asked_activity,
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
-use crate::errors::{LINE_TOO_LONG, SHUTTING_DOWN, internal, invalid_request, request_cancelled};
+use crate::errors::{
+    LINE_TOO_LONG, SHUTTING_DOWN, internal, invalid_request, request_cancelled, source_settling,
+    still_stopping,
+};
 use crate::fork::{Forked, WriteFork};
 use crate::lifecycle::{
-    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, STOP_WITHIN, StartContext,
+    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LiveFork, STOP_WITHIN, StartContext,
     StartOutcome, StartRequest, Started, close_session, close_unrun, spawn_quiet_close,
     spawn_start, stop_on,
 };
@@ -324,12 +332,47 @@ pub enum Open {
     New { cwd: PathBuf },
     /// The stored `session`, working in `cwd`.
     Load { session: CaudraId, cwd: PathBuf },
+    /// A new session forked from `source`, which the host may run or have stored, working in
+    /// `cwd`. It holds what came before the prompt `item_id`, or the whole conversation.
+    Fork {
+        source: CaudraId,
+        item_id: Option<CaudraId>,
+        cwd: PathBuf,
+    },
 }
 
 /// What a native tab asks of the session the host opens for it, beyond what an ACP client gets.
+/// Each input it sets takes the place of the one the host's runtime resolves for the session.
 #[derive(Clone, Default)]
 pub struct TabParams {
+    /// Its `shares_mcp` follows whether `mcp` is set.
     pub runtime: TabRuntime,
+    /// Collected again for every turn, so a change reaches the next prompt the session builds.
+    pub prompt_slots: Option<Arc<dyn PromptSlotSource>>,
+    pub mcp: Option<TabMcp>,
+    pub change_stores: Option<ChangeStores>,
+    pub automations: Option<AutomationsConfig>,
+    pub autopilot: Option<AutopilotConfig>,
+    pub peer_host: Option<Arc<PeerHost>>,
+}
+
+/// MCP servers a front end shares among the tabs open in one root. The session runs with
+/// `handle`, holds `hold` while it does, and never shuts the servers down.
+#[derive(Clone)]
+pub struct SharedMcp {
+    pub handle: Option<McpHandle>,
+    pub hold: Arc<dyn Any + Send + Sync>,
+}
+
+/// Hands over the shared servers of the root a local cd moves the session to.
+pub type SharedMcpStart = Arc<dyn Fn(PathBuf) -> BoxFuture<'static, SharedMcp> + Send + Sync>;
+
+/// The MCP servers a tab's session runs with, in place of ones it starts for itself.
+#[derive(Clone)]
+pub struct TabMcp {
+    /// The servers of the root the session opens in.
+    pub opened: SharedMcp,
+    pub start: SharedMcpStart,
 }
 
 pub(crate) struct NativeOpen {
@@ -1114,30 +1157,41 @@ impl Server {
     /// Starts the session a native client opens as an ACP client's start would, refusing one
     /// the host already runs. The client hears how it went once it settles.
     fn open_native(&mut self, NativeOpen { open, tab, reply }: NativeOpen) {
-        let (session, request) = match open {
-            Open::New { cwd } => (
+        let opened = match open {
+            Open::New { cwd } => Ok((
                 SessionRef::generate(),
                 StartRequest::New(NewSessionRequest::new(cwd)),
-            ),
-            Open::Load { session, cwd } => (
+            )),
+            Open::Load { session, cwd } => Ok((
                 SessionRef::from_id(session),
                 StartRequest::Resume {
                     cwd,
                     mcp_servers: Vec::new(),
                     leaves_notice: false,
                 },
-            ),
+            )),
+            Open::Fork {
+                source,
+                item_id,
+                cwd,
+            } => self
+                .native_fork(source, item_id, cwd)
+                .map(|request| (SessionRef::generate(), request)),
         };
-        let sid = SessionId::from(session.to_string());
-        let admitted = match self.events.upgrade().filter(|_| !self.stopping) {
-            None => Err(internal(SHUTTING_DOWN)),
-            Some(_) if self.sessions.contains_key(&sid) || self.failed.contains_key(&sid) => {
-                Err(invalid_request(ALREADY_OPEN))
+        let admitted = opened.and_then(|(session, request)| {
+            let sid = SessionId::from(session.to_string());
+            match self.events.upgrade().filter(|_| !self.stopping) {
+                None => Err(internal(SHUTTING_DOWN)),
+                Some(_) if self.sessions.contains_key(&sid) || self.failed.contains_key(&sid) => {
+                    Err(invalid_request(ALREADY_OPEN))
+                }
+                Some(events) => self
+                    .admit_start(request.cwd())
+                    .map(|()| (events, sid, session, request)),
             }
-            Some(events) => self.admit_start(request.cwd()).map(|()| events),
-        };
-        let events = match admitted {
-            Ok(events) => events,
+        });
+        let (events, sid, session, request) = match admitted {
+            Ok(admitted) => admitted,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return;
@@ -1171,6 +1225,41 @@ impl Server {
             request: RequestId::Null,
         };
         spawn_start(ctx, caller, session, request);
+    }
+
+    /// The start of a fork of `source`, which a session this host runs writes from its
+    /// conversation as it holds it, and a stored one from what it saved, as an ACP client's
+    /// fork does. A source still starting or closing is refused for now.
+    fn native_fork(
+        &self,
+        source: CaudraId,
+        before: Option<CaudraId>,
+        cwd: PathBuf,
+    ) -> Result<StartRequest, AcpError> {
+        let source = SessionRef::from_id(source);
+        let sid = SessionId::from(source.to_string());
+        if let Some(failure) = self.failed.get(&sid) {
+            return Err(failure.refusal());
+        }
+        let request = ForkSessionRequest::new(sid.clone(), cwd);
+        match self.sessions.get(&sid) {
+            None => Ok(StartRequest::Fork {
+                source,
+                request,
+                before,
+            }),
+            Some(SessionSlot::Active(state)) => Ok(StartRequest::LiveFork(Box::new(LiveFork {
+                source: sid,
+                model: state.model.clone(),
+                cwd: state.cwd.clone(),
+                request,
+                before,
+            }))),
+            Some(SessionSlot::Stopping { .. }) => Err(still_stopping(&sid)),
+            Some(SessionSlot::Starting { .. } | SessionSlot::Closing { .. }) => {
+                Err(source_settling())
+            }
+        }
     }
 
     fn withdraw(&mut self, session: SessionId, outbound: &Outbound) {

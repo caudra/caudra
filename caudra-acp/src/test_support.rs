@@ -761,6 +761,7 @@ impl TestServer {
         let state = SessionState {
             owner: crate::owner::Owner::sharing(handle),
             mcp: Live::default(),
+            shares_mcp: false,
             current_mode: LiveMode::default(),
             plan: None,
             model: Model::from_spec(SELECTED_SPEC).unwrap(),

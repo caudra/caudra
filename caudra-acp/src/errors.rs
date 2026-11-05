@@ -26,6 +26,8 @@ pub(crate) const STILL_REPLAYING: &str =
 pub(crate) const REPLAY_CHANGED: &str = "the conversation changed beyond the replay buffer; load the session again once its current turn is saved";
 pub(crate) const BUSY_STARTING: &str =
     "the server is busy starting other sessions; try again once one of them has started";
+pub(crate) const SOURCE_SETTLING: &str =
+    "the session to fork is still starting or closing; fork it again once it has";
 pub(crate) const BEING_REMOVED: &str =
     "is being removed, so no session starts in it; open the session in another checkout";
 pub(crate) const STILL_STOPPING: &str =
@@ -143,6 +145,12 @@ pub(crate) fn replay_changed() -> AcpError {
 /// the starts ahead of it has settled.
 pub(crate) fn busy_starting() -> AcpError {
     try_again(BUSY_STARTING)
+}
+
+/// A fork of a session that is still starting or closing, which the client may ask for again
+/// once it has.
+pub(crate) fn source_settling() -> AcpError {
+    try_again(SOURCE_SETTLING)
 }
 
 /// A start inside the worktree at `root`, which the host's owner is

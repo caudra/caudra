@@ -139,6 +139,8 @@ impl LiveMode {
 pub(crate) struct SessionState {
     pub(crate) owner: Owner,
     pub(crate) mcp: Live<McpHandle>,
+    /// The servers in `mcp` are a native tab's, which its front end shuts down.
+    pub(crate) shares_mcp: bool,
     pub(crate) current_mode: LiveMode,
     /// Outlives mode switches, so each return to Plan revises the same plan.
     pub(crate) plan: Option<PlanTarget>,
@@ -178,6 +180,7 @@ impl SessionState {
                 session.fork,
             ),
             mcp: Live::from(session.mcp),
+            shares_mcp: false,
             current_mode: LiveMode::new(session.mode),
             plan: None,
             model: session.model,
@@ -555,7 +558,7 @@ impl SessionState {
         };
         locked(&self.pending).turns.close(&self.outbound, &end);
         let stopped = self.owner.stop().await?;
-        if let Some(mcp) = self.mcp.current() {
+        if let Some(mcp) = self.mcp.current().filter(|_| !self.shares_mcp) {
             mcp.shutdown().await;
         }
         Some(stopped)

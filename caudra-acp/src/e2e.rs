@@ -196,6 +196,8 @@ struct ScriptedModel {
     requests: Sender<()>,
     /// The messages of each request a reply answers.
     sent: Sender<Vec<Message>>,
+    /// The system prompt of each request a reply answers.
+    systems: Sender<String>,
 }
 
 impl Provider for ScriptedModel {
@@ -214,6 +216,7 @@ impl Provider for ScriptedModel {
                 Reply::Text(SESSION_TITLE)
             } else {
                 let _ = self.sent.send(messages.to_vec());
+                let _ = self.systems.send(system.to_owned());
                 let _ = self.requests.send(());
                 self.replies.recv_async().await.expect("the script ended")
             };
@@ -324,6 +327,7 @@ struct Script {
     replies: Sender<Reply>,
     requests: Receiver<()>,
     sent: Receiver<Vec<Message>>,
+    systems: Receiver<String>,
 }
 
 impl Script {
@@ -348,6 +352,14 @@ impl Script {
             .last()
             .expect("the agent asked the model")
     }
+
+    /// The system prompt of the latest request a reply answered.
+    fn last_system(&self) -> String {
+        self.systems
+            .try_iter()
+            .last()
+            .expect("the agent asked the model")
+    }
 }
 
 type Models = Arc<Mutex<HashMap<PathBuf, Arc<ScriptedModel>>>>;
@@ -357,16 +369,19 @@ fn script_for(models: &Models, cwd: &Path) -> Script {
     let (replies_tx, replies) = flume::unbounded();
     let (requests_tx, requests) = flume::unbounded();
     let (sent_tx, sent) = flume::unbounded();
+    let (systems_tx, systems) = flume::unbounded();
     let model = ScriptedModel {
         replies,
         requests: requests_tx,
         sent: sent_tx,
+        systems: systems_tx,
     };
     locked(models).insert(cwd.to_path_buf(), Arc::new(model));
     Script {
         replies: replies_tx,
         requests,
         sent,
+        systems,
     }
 }
 
