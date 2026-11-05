@@ -11,6 +11,7 @@ use tracing::warn;
 use crate::types::LEARNING_EVENT_RUN_ID;
 use crate::{AgentEvent, Envelope, QueueRevision};
 
+use super::session_queue::SessionQueue;
 use super::{EnvelopeSender, SessionSnapshot};
 
 const LOCAL_BACKLOG_ALARM: usize = 8_192;
@@ -194,21 +195,31 @@ enum Subscriber {
     },
 }
 
+enum TrackedQueue {
+    Revision(QueueRevision),
+    Listed(SessionQueue),
+}
+
 struct State {
     snapshot: SessionSnapshot,
-    queue_revision: Option<QueueRevision>,
+    queue: Option<TrackedQueue>,
     subscribers: Vec<Subscriber>,
     closed: bool,
 }
 
 impl State {
     fn snapshot(&self) -> SessionSnapshot {
+        let (queue_revision, queue) = match &self.queue {
+            Some(TrackedQueue::Revision(revision)) => (Some(revision.get()), None),
+            Some(TrackedQueue::Listed(queue)) => {
+                let listing = queue.listing();
+                (Some(listing.revision), Some(Box::new(listing)))
+            }
+            None => (self.snapshot.queue_revision, None),
+        };
         SessionSnapshot {
-            queue_revision: self
-                .queue_revision
-                .as_ref()
-                .map(QueueRevision::get)
-                .or(self.snapshot.queue_revision),
+            queue_revision,
+            queue,
             ..self.snapshot.clone()
         }
     }
@@ -237,7 +248,7 @@ impl SessionEvents {
     pub fn new(snapshot: SessionSnapshot) -> Self {
         Self(Arc::new(Mutex::new(State {
             snapshot,
-            queue_revision: None,
+            queue: None,
             subscribers: Vec::new(),
             closed: false,
         })))
@@ -311,7 +322,13 @@ impl SessionEvents {
     }
 
     pub fn track_queue(&self, revision: QueueRevision) {
-        lock(&self.0).queue_revision = Some(revision);
+        lock(&self.0).queue = Some(TrackedQueue::Revision(revision));
+    }
+
+    /// Lists `queue` in every snapshot, read under the publication lock so no event an attach
+    /// misses changed it. The queue must never publish to this hub while it holds its own lock.
+    pub fn list_queue(&self, queue: SessionQueue) {
+        lock(&self.0).queue = Some(TrackedQueue::Listed(queue));
     }
 
     pub fn reset(&self, session_id: Option<CaudraId>, first_run_id: u64, history_revision: u64) {
@@ -320,7 +337,7 @@ impl SessionEvents {
 
     /// Installs already-prepared read resources in the Boundary's publication
     /// order, `cwd` naming where the session moved to when it moved. The
-    /// snapshot keeps the last such move until the hub serves another
+    /// snapshot keeps where the session works until the hub serves another
     /// session. The callback must only swap pointers, never await or call
     /// this hub.
     pub fn reset_with<T>(
@@ -366,10 +383,12 @@ impl SessionEvents {
             }
         }
         snapshot.sequence += 1;
+        let envelope = Arc::new(envelope);
+        snapshot.state.observe(&envelope);
         let event = SessionEvent::Envelope(SequencedEnvelope {
             sequence: snapshot.sequence,
             epoch: snapshot.epoch,
-            envelope: Arc::new(envelope),
+            envelope,
         });
         state.broadcast(event);
         Ok(())
@@ -477,6 +496,7 @@ fn encode(encoder: &dyn EventEncoder, event: &SessionEvent, limit: usize) -> Opt
 #[cfg(test)]
 mod tests {
     use std::io::{self, Write};
+    use std::iter;
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -489,7 +509,7 @@ mod tests {
         EventEncoder, LOCAL_BACKLOG_ALARM, RemoteEvent, SequencedEnvelope, SessionEvent,
         SessionEvents,
     };
-    use crate::session::SessionSnapshot;
+    use crate::session::{SessionSnapshot, SessionStateChange};
     use crate::types::HOST_EVENT_RUN_ID;
     use crate::{AgentEvent, BufferSnapshot, Envelope, SharedBuf, SnapshotLine, editable_queue};
 
@@ -501,6 +521,8 @@ mod tests {
     const TEXT: &str = "native session event";
     const REMOTE_BUDGET: usize = 65_536;
     const MOVED_TO: &str = "/projects/main";
+    const GAP_OR_DUPLICATE: &str = "an attach must see every event after its snapshot, once";
+    const MIRROR_DIVERGED: &str = "a snapshot folded with the events after it must match the hub";
 
     #[test]
     fn queue_revision_follows_mutations_claims_and_replacement() {
@@ -634,6 +656,56 @@ mod tests {
             assert_eq!(event.envelope.run_id, sequence);
         }
         assert!(attached.is_empty());
+    }
+
+    fn titled(run_id: u64) -> Envelope {
+        Envelope {
+            event: SessionStateChange::Title {
+                title: run_id.to_string(),
+            }
+            .into(),
+            ..envelope(run_id)
+        }
+    }
+
+    #[test]
+    fn an_attach_snapshot_and_the_events_after_it_agree_under_a_concurrent_publisher() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let watcher = hub.subscribe();
+        let barrier = Arc::new(Barrier::new(2));
+        let publisher = thread::spawn({
+            let hub = hub.clone();
+            let barrier = Arc::clone(&barrier);
+            move || {
+                barrier.wait();
+                for run in 1..=EVENT_COUNT {
+                    let event = if run % 2 == 0 {
+                        titled(run)
+                    } else {
+                        envelope(run)
+                    };
+                    hub.publish(event).unwrap();
+                }
+            }
+        });
+        barrier.wait();
+        let attached = hub.subscribe();
+        publisher.join().unwrap();
+
+        let mut mirror = attached.snapshot.state.clone();
+        let mut sequence = attached.snapshot.sequence;
+        while let Ok(event) = attached.try_recv_sequenced() {
+            sequence += 1;
+            assert_eq!(event.sequence, sequence, "{GAP_OR_DUPLICATE}");
+            mirror.observe(&event.envelope);
+        }
+        assert_eq!(sequence, EVENT_COUNT, "{GAP_OR_DUPLICATE}");
+        assert_eq!(mirror, hub.snapshot().state, "{MIRROR_DIVERGED}");
+        assert_eq!(mirror.title, Some(EVENT_COUNT.to_string()));
+        let titles = iter::from_fn(|| watcher.try_recv().ok())
+            .filter(|envelope| matches!(envelope.event, AgentEvent::SessionState(_)))
+            .count();
+        assert_eq!(titles as u64, EVENT_COUNT / 2, "{GAP_OR_DUPLICATE}");
     }
 
     #[test]

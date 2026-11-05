@@ -421,7 +421,9 @@ impl Chat {
             | AgentEvent::QuestionResolved { .. }
             | AgentEvent::QuestionClosed { .. }
             | AgentEvent::SubagentFinished { .. }
-            | AgentEvent::Autopilot(_) => {}
+            | AgentEvent::Autopilot(_)
+            | AgentEvent::SessionState(_)
+            | AgentEvent::Automation(_) => {}
             AgentEvent::Decision(note) => match self.show_decisions {
                 true => self.place_decision(*note),
                 false => self

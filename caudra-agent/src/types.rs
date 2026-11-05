@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use caudra_automation::snapshot::AutomationEvent;
 use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
 use caudra_providers::images::ImageCost;
 use caudra_providers::{
@@ -49,7 +50,7 @@ use crate::peers::{
     handle_address, literal,
 };
 use crate::permissions::PermissionRequest;
-use crate::session::{EnvelopeSender, WeakEnvelopeSender};
+use crate::session::{EnvelopeSender, SessionStateChange, WeakEnvelopeSender};
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, ToolFailure};
 
@@ -3552,6 +3553,12 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
     },
+    /// A controller changed what every controller of the session shows, sent
+    /// under [`HOST_EVENT_RUN_ID`] once the change is applied.
+    SessionState(Box<SessionStateChange>),
+    /// What the session's automation runtime fired, or asked its frontends to
+    /// show, sent under [`HOST_EVENT_RUN_ID`] so every subscriber gets it.
+    Automation(Box<AutomationEvent>),
     /// The conversation moved to another provider's model, because its own
     /// provider's subscriptions ran low or because it came back. Every later
     /// request of the run goes to `to`.
@@ -3657,6 +3664,12 @@ pub enum AgentEvent {
 impl From<AutopilotEvent> for AgentEvent {
     fn from(event: AutopilotEvent) -> Self {
         Self::Autopilot(event)
+    }
+}
+
+impl From<SessionStateChange> for AgentEvent {
+    fn from(change: SessionStateChange) -> Self {
+        Self::SessionState(Box::new(change))
     }
 }
 

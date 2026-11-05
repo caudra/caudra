@@ -386,8 +386,10 @@ mod tests {
 
     use super::*;
     use crate::session::queue::{QueueReceiver, queue};
+    use crate::session::{SessionEvents, SessionSnapshot};
 
     const CONTENDERS: usize = 2;
+    const LISTED: &str = "an attach snapshot must list the queue as it stood, held lane included";
 
     fn input() -> AgentInput {
         AgentInput {
@@ -472,5 +474,37 @@ mod tests {
         assert_eq!(*lock(&announced), [first]);
         assert_eq!(claimed_ids(&receiver), [second]);
         assert_eq!(claimed_ids(&receiver), [queued]);
+    }
+
+    #[test]
+    fn an_attach_snapshot_lists_the_queue_its_hub_tracks() {
+        let (queue, receiver, _) = announcing();
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        hub.list_queue(queue.clone());
+        let held = queue.prompt(input()).unwrap();
+        assert!(queue.hold(held));
+        let waiting = queue.prompt(input()).unwrap();
+        let rows = |snapshot: SessionSnapshot| {
+            let listing = snapshot.queue.expect(LISTED);
+            assert_eq!(snapshot.queue_revision, Some(listing.revision), "{LISTED}");
+            let lanes: Vec<_> = listing
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.lane.clone()))
+                .collect();
+            (listing.revision, lanes)
+        };
+
+        let (attached, lanes) = rows(hub.subscribe().snapshot);
+        assert_eq!(
+            lanes,
+            [(waiting, QueueLane::Queue), (held, QueueLane::Held)],
+            "{LISTED}"
+        );
+        assert_eq!(claimed_ids(&receiver), [waiting]);
+        let (claimed, lanes) = rows(hub.subscribe().snapshot);
+
+        assert_eq!(lanes, [(held, QueueLane::Held)], "{LISTED}");
+        assert!(claimed > attached, "{LISTED}");
     }
 }

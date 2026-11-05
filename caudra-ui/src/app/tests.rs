@@ -77,7 +77,8 @@ use caudra_agent::secrets::scope::{ForeignEntry, remember};
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
 use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
-    AsideAdmission, AsidePrompt, AsideRequest, ControlReply, Controller, RunController,
+    AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
+    Controller, RunController, SessionCommand, SessionController, SessionRequest,
 };
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
@@ -4482,6 +4483,38 @@ fn summarized_draft_checkpoints_and_restores() {
     app.restore_display();
     assert_eq!(app.input_box.buffer.display_text(), "[Pasted 3 lines] ");
     assert_eq!(app.input_box.buffer.expanded_text(), "a\nb\nc ");
+}
+
+#[test]
+fn a_runtime_keeping_client_state_gets_what_the_record_saves_once_per_change() {
+    const OFFERED: &str = "the runtime must get the client state the record saves, once a change";
+    let (control, requests) = SessionController::channel(ControlCapabilities::all());
+    let mut app = test_app();
+    app.client_state_sink = Some(ClientStateSink::new(Arc::new(control)));
+    let offered = |app: &mut App| {
+        app.checkpoint_with(Duration::ZERO);
+        app.checkpoint_with(Duration::ZERO);
+        requests
+            .try_iter()
+            .map(|request| match request {
+                SessionRequest::Command(SessionCommand::SaveClientState { state, .. }) => *state,
+                _ => panic!("{OFFERED}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    app.update(Msg::Paste("a\nb\nc".into()));
+    let [typed] = offered(&mut app).try_into().expect(OFFERED);
+    let meta = &app.state.session.meta;
+    assert_eq!(
+        (&typed.draft, &typed.draft_pastes),
+        (&meta.input_draft, &meta.input_draft_pastes),
+        "{OFFERED}"
+    );
+    app.input_box.discard();
+    let [cleared] = offered(&mut app).try_into().expect(OFFERED);
+
+    assert_eq!(cleared, ClientState::default(), "{OFFERED}");
 }
 
 #[test]

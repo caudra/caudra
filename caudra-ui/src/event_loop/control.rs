@@ -586,6 +586,9 @@ impl SessionRuntime {
                 leave,
                 reply,
             } => self.vacate(root, destination, deadline, leave, reply, ctx),
+            SessionCommand::SaveClientState { reply, .. } => reply.send(Err(
+                ControlError::Unsupported(UnsupportedControl::ClientState),
+            )),
         }
     }
 

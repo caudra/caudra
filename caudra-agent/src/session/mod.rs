@@ -30,7 +30,10 @@ pub use settings::LiveSettings;
 pub use sidecars::{
     BtwPrompt, PrefixPublisher, SessionSidecars, SharedBtwPrompt, SidecarDeps, ToolsPreviewSource,
 };
-pub use snapshot::SessionSnapshot;
+pub use snapshot::{
+    PendingAsk, SelectedMode, SessionGoal, SessionSelection, SessionSnapshot, SessionState,
+    SessionStateChange,
+};
 pub use turn::{
     BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RemoteRefresh, RunKind, SessionCwd,
     ToolSurface, TurnAssembler, TurnRoute, TurnSession, TurnWiring,

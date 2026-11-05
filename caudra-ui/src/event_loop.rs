@@ -141,7 +141,8 @@ use crate::app::shell::{
 };
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
-    App, Msg, Notification, PreparedSessionReset, QueuedMessage, session_has_content, turn_response,
+    App, ClientStateSink, Msg, Notification, PreparedSessionReset, QueuedMessage,
+    session_has_content, turn_response,
 };
 use crate::appearance::{self, AutoSwitch, Observation};
 use crate::color_compat;
@@ -1859,6 +1860,7 @@ impl SpawnCtx {
             "session runtime spawned"
         );
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
+        app.client_state_sink = handles.client_state_runtime().map(ClientStateSink::new);
         Ok(SessionRuntime {
             link: TabLink::default(),
             peer: None,

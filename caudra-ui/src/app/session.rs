@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -31,7 +32,8 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
 use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
 use caudra_agent::session::control::{
-    BEING_REMOVED, RestoreOutcome, RestoreRefusal, TransitionReceipt,
+    BEING_REMOVED, ClientState, ControlReply, RecoveredQueue, RestoreOutcome, RestoreRefusal,
+    SessionCommand, SessionControl, TransitionReceipt,
 };
 use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{before_prompt, history_output_ids, last_prompt};
@@ -70,6 +72,46 @@ const RENAME_USAGE: &str = "Usage: /rename <title>";
 pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
 const REWIND_UNAVAILABLE: &str = "Selected turn is no longer available";
+
+/// The session runtime that keeps a tab's client state in the session's record, and what it
+/// was last given.
+pub(crate) struct ClientStateSink {
+    runtime: Arc<dyn SessionControl>,
+    offered: Option<ClientState>,
+}
+
+impl ClientStateSink {
+    pub(crate) fn new(runtime: Arc<dyn SessionControl>) -> Self {
+        Self {
+            runtime,
+            offered: None,
+        }
+    }
+
+    fn offer(&mut self, state: ClientState) {
+        if self.offered.as_ref() == Some(&state) {
+            return;
+        }
+        let command = SessionCommand::SaveClientState {
+            state: Box::new(state.clone()),
+            reply: ControlReply::ignored(),
+        };
+        if let Err(error) = self.runtime.request(command.into()) {
+            tracing::warn!(%error, "the session runtime refused the tab's client state");
+        }
+        self.offered = Some(state);
+    }
+}
+
+fn stored_pastes(ranges: &[Range<usize>]) -> Vec<StoredPasteRange> {
+    ranges
+        .iter()
+        .map(|range| StoredPasteRange {
+            start: range.start,
+            end: range.end,
+        })
+        .collect()
+}
 
 /// A fresh session to take a tab's place, and its lease once taken off
 /// the event loop.
@@ -281,6 +323,7 @@ impl App {
             return;
         }
         self.send_record(soft_delay);
+        self.offer_client_state();
     }
 
     /// Brings the session's record up to date with live state, as headless
@@ -501,12 +544,24 @@ impl App {
             .enabled(Feature::CrossSessionMessaging)
             .then(|| PeerSession::lookup(state.session.id))
             .flatten();
-        let draft = self.input_box.draft();
-        let queued_prompts = if self.recoverable_queue.is_empty() {
-            self.queue.pending_prompts()
-        } else {
-            self.recoverable_queue.clone()
-        };
+        let ClientState {
+            draft,
+            draft_images,
+            draft_pastes,
+            unsent_steers,
+            recovered_queue,
+        } = self.client_state();
+        let queued = recovered_queue.unwrap_or_else(|| {
+            let prompts = self.queue.pending_prompts();
+            RecoveredQueue {
+                prompts: prompts.iter().map(PendingPrompt::stored).collect(),
+                admissions: prompts
+                    .iter()
+                    .map(PendingPrompt::stored_admission)
+                    .collect(),
+                together: self.queue.delivery() == caudra_agent::QueueDelivery::TogetherNextTurn,
+            }
+        });
         let mut meta = SessionMeta {
             system_prompt_profile: if state.system_prompt_profile_override {
                 state.session.meta.system_prompt_profile.clone()
@@ -530,60 +585,18 @@ impl App {
             context_size: state.context_size,
             turns: state.session.meta.turns,
             activity: state.session.meta.activity.clone(),
-            input_draft: (!draft.is_empty()).then_some(draft.text),
-            input_draft_images: self
-                .input_box
-                .pending_images()
-                .iter()
-                .map(StoredImage::from)
-                .collect(),
-            input_draft_pastes: draft
-                .paste_ranges
-                .into_iter()
-                .map(|range| StoredPasteRange {
-                    start: range.start,
-                    end: range.end,
-                })
-                .collect(),
-            queued_messages: queued_prompts.iter().map(PendingPrompt::stored).collect(),
-            queued_message_admissions: queued_prompts
-                .iter()
-                .map(PendingPrompt::stored_admission)
-                .collect(),
-            queued_messages_together: if self.recoverable_queue.is_empty() {
-                self.queue.delivery() == caudra_agent::QueueDelivery::TogetherNextTurn
-            } else {
-                self.recoverable_queue_together
-            },
+            input_draft: draft,
+            input_draft_images: draft_images,
+            input_draft_pastes: draft_pastes,
+            queued_messages: queued.prompts,
+            queued_message_admissions: queued.admissions,
+            queued_messages_together: queued.together,
             held_queued_messages: self
                 .queue
                 .held_prompts()
                 .map(PendingPrompt::stored)
                 .collect(),
-            unsent_subagent_messages: self
-                .unsent_subagent_steers
-                .iter()
-                .map(|(task_id, items)| {
-                    (
-                        task_id.clone(),
-                        items
-                            .iter()
-                            .map(|item| StoredQueuedDraft {
-                                text: item.draft.text.clone(),
-                                paste_ranges: item
-                                    .draft
-                                    .paste_ranges
-                                    .iter()
-                                    .map(|range| StoredPasteRange {
-                                        start: range.start,
-                                        end: range.end,
-                                    })
-                                    .collect(),
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
+            unsent_subagent_messages: unsent_steers,
             thinking: Some(state.thinking.clone().into()),
             fast: state.fast,
             // `SessionRecord::keep_runtime` fills these four and the automations.
@@ -618,6 +631,64 @@ impl App {
                 self.permissions.structured_conversation_rules_snapshot();
         }
         meta
+    }
+
+    /// What this tab keeps that its session's runtime does not: the composer's draft, the
+    /// guidance it has not sent a task yet, and the prompts it recovered from a runtime that let
+    /// them go.
+    pub(crate) fn client_state(&self) -> ClientState {
+        let draft = self.input_box.draft();
+        ClientState {
+            draft_pastes: stored_pastes(&draft.paste_ranges),
+            draft: (!draft.is_empty()).then_some(draft.text),
+            draft_images: self
+                .input_box
+                .pending_images()
+                .iter()
+                .map(StoredImage::from)
+                .collect(),
+            unsent_steers: self
+                .unsent_subagent_steers
+                .iter()
+                .map(|(task_id, items)| {
+                    (
+                        task_id.clone(),
+                        items
+                            .iter()
+                            .map(|item| StoredQueuedDraft {
+                                text: item.draft.text.clone(),
+                                paste_ranges: stored_pastes(&item.draft.paste_ranges),
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            recovered_queue: (!self.recoverable_queue.is_empty()).then(|| RecoveredQueue {
+                prompts: self
+                    .recoverable_queue
+                    .iter()
+                    .map(PendingPrompt::stored)
+                    .collect(),
+                admissions: self
+                    .recoverable_queue
+                    .iter()
+                    .map(PendingPrompt::stored_admission)
+                    .collect(),
+                together: self.recoverable_queue_together,
+            }),
+        }
+    }
+
+    /// Hands the session's runtime this tab's client state once it changed, when the runtime
+    /// keeps it in the session's record.
+    fn offer_client_state(&mut self) {
+        if self.client_state_sink.is_none() {
+            return;
+        }
+        let state = self.client_state();
+        if let Some(sink) = &mut self.client_state_sink {
+            sink.offer(state);
+        }
     }
 
     pub(super) fn push_restored_subagent(

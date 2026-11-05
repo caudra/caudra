@@ -49,7 +49,7 @@ use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, WeakSender};
-use serde_json::json;
+use serde_json::{Value, json};
 use smol::{Timer, future};
 use tracing::warn;
 use url::Url;
@@ -563,17 +563,8 @@ impl SessionState {
 
     pub(crate) fn start_pump(&mut self, server: WeakSender<Incoming>, initial_cost: Option<f64>) {
         let task = smol::spawn(self.event_pump(server, initial_cost).run());
-        let sid = self.id();
         match &mut self.owner {
-            Owner::Spawned { handle, .. } => {
-                task.detach();
-                smol::spawn(tell_automation_events(
-                    handle.automation_events.clone(),
-                    self.outbound.clone(),
-                    sid,
-                ))
-                .detach();
-            }
+            Owner::Spawned { .. } => task.detach(),
             Owner::Adopted { pump, .. } => *pump = Some(task),
         }
     }
@@ -633,44 +624,33 @@ impl SessionState {
     }
 }
 
-/// Tells the session's clients each firing once it has ended and each notice
-/// as its script sent it, as `_caudra/event`s, until the session's automation
-/// runtime stops.
-async fn tell_automation_events(
-    events: Receiver<AutomationEvent>,
-    outbound: Outbound,
-    sid: SessionId,
-) {
-    while let Ok(event) = events.recv_async().await {
-        let event = match event {
-            AutomationEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
-                let mut event = json!(firing);
-                event[EVENT_TYPE] = json!(AUTOMATION_FIRED);
-                if let Some(absorbed) = absorbed {
-                    event[ABSORBED] = json!(absorbed);
-                }
-                event
+/// The `_caudra/event` that tells the session's clients a firing once it has ended, or a notice
+/// as its script sent it.
+fn automation_notice(event: &AutomationEvent) -> Option<Value> {
+    match event {
+        AutomationEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
+            let mut event = json!(firing);
+            event[EVENT_TYPE] = json!(AUTOMATION_FIRED);
+            if let Some(absorbed) = absorbed {
+                event[ABSORBED] = json!(absorbed);
             }
-            AutomationEvent::Notice {
-                automation,
-                fire_id,
-                text,
-            } => json!({
-                EVENT_TYPE: AUTOMATION_NOTICE,
-                "automation": automation,
-                "fire_id": fire_id,
-                "text": text,
-            }),
-            AutomationEvent::Firing { .. }
-            | AutomationEvent::Session(_)
-            | AutomationEvent::Automation(_)
-            | AutomationEvent::Outbox(_)
-            | AutomationEvent::SaveSession => continue,
-        };
-        outbound.notify_ext(
-            structured::EVENT_METHOD,
-            json!({ "sessionId": sid, "runId": null, "event": event }),
-        );
+            Some(event)
+        }
+        AutomationEvent::Notice {
+            automation,
+            fire_id,
+            text,
+        } => Some(json!({
+            EVENT_TYPE: AUTOMATION_NOTICE,
+            "automation": automation,
+            "fire_id": fire_id,
+            "text": text,
+        })),
+        AutomationEvent::Firing { .. }
+        | AutomationEvent::Session(_)
+        | AutomationEvent::Automation(_)
+        | AutomationEvent::Outbox(_)
+        | AutomationEvent::SaveSession => None,
     }
 }
 
@@ -1055,6 +1035,18 @@ impl EventPump {
             if let AgentEvent::Aside(aside) = &event {
                 let (method, params) = btw::published(&sid, aside);
                 outbound.notify_ext(method, params);
+                continue;
+            }
+            if let AgentEvent::Automation(automation) = &event {
+                if let Some(event) = automation_notice(automation) {
+                    outbound.notify_ext(
+                        structured::EVENT_METHOD,
+                        json!({ "sessionId": sid, "runId": null, "event": event }),
+                    );
+                }
+                continue;
+            }
+            if let AgentEvent::SessionState(_) = &event {
                 continue;
             }
             if matches!(source, PumpSource::Adopted { .. }) {
@@ -1715,7 +1707,10 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
-    use caudra_agent::session::{SessionEvents, SessionReadResources};
+    use caudra_agent::session::{
+        SelectedMode, SessionEvents, SessionGoal, SessionReadResources, SessionSelection,
+        SessionStateChange,
+    };
     use caudra_agent::tools::{ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{
         AnswerKind, Answerer, AskedQuestion, QuestionDelivery, QuestionEvent, QuestionSource,
@@ -1725,13 +1720,15 @@ mod tests {
         DoneReason, EventSender, History, StoredSession, SubagentEnd, SubagentHistoryStore,
         SubagentInfo,
     };
+    use caudra_automation::meta::TriggerKind;
+    use caudra_automation::snapshot::{FiringStatus, FiringSummary};
     use caudra_config::FeatureFlags;
     use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
         Billing, ContentBlock as MsgBlock, Role, TokenUsage, expand_message_in,
     };
     use caudra_storage::id::{CaudraId, SessionRef};
-    use caudra_storage::sessions::StoredMode;
+    use caudra_storage::sessions::{PermissionMode, StoredMode};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_storage::{StateDir, background::ShellJobMetadata};
     use caudra_terminal_host::status::PaneState;
@@ -1809,6 +1806,11 @@ mod tests {
     const BACKGROUND_SWAP: &str = "replacement background task completion";
     const SHELL_TIMEOUT_MS: u64 = 5_000;
     const SHELL_MODE: &str = "build";
+    const AUTOMATION: &str = "notifier";
+    const FIRE_ID: &str = "fire-1";
+    const GOAL_CONDITION: &str = "the tests pass";
+    const EACH_ONCE_IN_ORDER: &str =
+        "every subscriber must get each state change and automation event once, in order";
 
     fn envelope(event: AgentEvent) -> Envelope {
         Envelope {
@@ -2272,6 +2274,120 @@ mod tests {
                 })
                 .collect();
             assert_eq!(actual, expected);
+        });
+    }
+
+    fn completed_firing() -> AutomationEvent {
+        AutomationEvent::Firing {
+            firing: Box::new(FiringSummary {
+                fire_id: FIRE_ID.into(),
+                automation: AUTOMATION.into(),
+                digest: String::new(),
+                trigger: TriggerKind::Armed,
+                trigger_index: 0,
+                event_key: None,
+                consumed: false,
+                status: FiringStatus::Completed,
+                reason: None,
+                error: None,
+                repeats: 1,
+                attempts: 0,
+                polls: 0,
+                state_outcome: None,
+                queued_at: 0,
+                deferred_until: None,
+                started_at: None,
+                finished_at: None,
+                action_count: 0,
+                first_action: None,
+            }),
+            absorbed: None,
+        }
+    }
+
+    /// What a subscriber shows of a state change or an automation event.
+    fn mirrored(event: &AgentEvent) -> Value {
+        match event {
+            AgentEvent::SessionState(change) => json!(change),
+            AgentEvent::Automation(event) => json!(event),
+            other => panic!("only state and automation events are published here: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_subscribers_and_the_pump_each_get_every_change_once_in_order() {
+        smol::block_on(async {
+            let (publisher, hub, events) = SessionEvents::channel(Default::default());
+            let natives = [hub.subscribe_envelopes(), hub.subscribe_envelopes()];
+            let (outbound, frames) = Outbound::channel();
+            outbound.structured(true);
+            let pump = test_pump(events, outbound);
+            let notice = AutomationEvent::Notice {
+                automation: AUTOMATION.into(),
+                fire_id: Some(FIRE_ID.into()),
+                text: NOTICE.into(),
+            };
+            let published: Vec<AgentEvent> = vec![
+                SessionStateChange::Selection(SessionSelection {
+                    mode: Some(SelectedMode::Build),
+                    model: FAST_SPEC.into(),
+                    thinking: None,
+                    fast: true,
+                })
+                .into(),
+                AgentEvent::Automation(Box::new(notice.clone())),
+                SessionStateChange::PermissionMode {
+                    mode: PermissionMode::Yolo,
+                }
+                .into(),
+                AgentEvent::Automation(Box::new(completed_firing())),
+                SessionStateChange::Goal {
+                    goal: Some(SessionGoal {
+                        number: 1,
+                        condition: GOAL_CONDITION.into(),
+                    }),
+                }
+                .into(),
+                SessionStateChange::Title {
+                    title: TITLE.into(),
+                }
+                .into(),
+            ];
+            let expected: Vec<_> = published.iter().map(mirrored).collect();
+            for event in published {
+                publisher
+                    .send(Envelope {
+                        run_id: HOST_EVENT_RUN_ID,
+                        ..envelope(event)
+                    })
+                    .unwrap();
+            }
+            drop(publisher);
+            future::race(pump.run(), async {
+                Timer::after(ANNOUNCED_WITHIN).await;
+                panic!("{PUMP_DID_NOT_CLOSE}");
+            })
+            .await;
+
+            for native in &natives {
+                let seen: Vec<_> = iter::from_fn(|| native.try_recv().ok())
+                    .map(|envelope| mirrored(&envelope.event))
+                    .collect();
+                assert_eq!(seen, expected, "{EACH_ONCE_IN_ORDER}");
+            }
+            let told: Vec<_> = frames
+                .try_iter()
+                .map(|frame| frame.message())
+                .map(|message| {
+                    assert_eq!(message["method"], structured::EVENT_METHOD);
+                    message["params"]["event"].clone()
+                })
+                .collect();
+            let automations = [notice, completed_firing()]
+                .iter()
+                .map(|event| automation_notice(event).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(told, automations, "{EACH_ONCE_IN_ORDER}");
         });
     }
 

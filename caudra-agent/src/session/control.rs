@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -12,7 +12,10 @@ use caudra_automation::request::{
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::{CaudraId, SessionRef};
-use caudra_storage::sessions::{SessionLease, StoredMode};
+use caudra_storage::sessions::{
+    SessionLease, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission,
+    StoredQueuedDraft, StoredQueuedPrompt,
+};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
@@ -150,6 +153,8 @@ pub enum UnsupportedControl {
     Mcp,
     #[error("leave a worktree being removed")]
     Vacate,
+    #[error("save a controller's draft and unsent work")]
+    ClientState,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -780,6 +785,47 @@ pub enum SessionCommand {
         leave: Leave,
         reply: ControlReply<()>,
     },
+    /// Keeps `state` in the session's record from now on, and answers once it is stored.
+    SaveClientState {
+        state: Box<ClientState>,
+        reply: ControlReply<()>,
+    },
+}
+
+/// What a controller keeps that its session's runtime does not: the composer's draft, the
+/// guidance it has not sent a task yet, and the prompts it recovered from a runtime that let
+/// them go, which the record queues in place of the runtime's own while there are any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientState {
+    pub draft: Option<String>,
+    pub draft_images: Vec<StoredImage>,
+    pub draft_pastes: Vec<StoredPasteRange>,
+    pub unsent_steers: HashMap<String, Vec<StoredQueuedDraft>>,
+    pub recovered_queue: Option<RecoveredQueue>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveredQueue {
+    pub prompts: Vec<StoredQueuedPrompt>,
+    pub admissions: Vec<StoredPromptAdmission>,
+    pub together: bool,
+}
+
+impl ClientState {
+    /// Writes this state over what `meta` holds, after the runtime wrote its own.
+    pub fn apply(&self, meta: &mut SessionMeta) {
+        meta.input_draft.clone_from(&self.draft);
+        meta.input_draft_images.clone_from(&self.draft_images);
+        meta.input_draft_pastes.clone_from(&self.draft_pastes);
+        meta.unsent_subagent_messages
+            .clone_from(&self.unsent_steers);
+        if let Some(recovered) = &self.recovered_queue {
+            meta.queued_messages.clone_from(&recovered.prompts);
+            meta.queued_message_admissions
+                .clone_from(&recovered.admissions);
+            meta.queued_messages_together = recovered.together;
+        }
+    }
 }
 
 pub enum SessionRequest {
@@ -888,6 +934,7 @@ impl SessionCommand {
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
             Self::Vacate { .. } => UnsupportedControl::Vacate,
+            Self::SaveClientState { .. } => UnsupportedControl::ClientState,
         }
     }
 
@@ -917,7 +964,8 @@ impl SessionCommand {
             | Self::ReloadSettings { reply, .. }
             | Self::Mcp { reply, .. }
             | Self::AutomationSignal { reply, .. }
-            | Self::Vacate { reply, .. } => reply.send(Err(error)),
+            | Self::Vacate { reply, .. }
+            | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
             Self::Answer { reply, .. } | Self::RunLearner { reply } => reply.send(Err(error)),
         }
     }
@@ -1086,7 +1134,7 @@ pub struct Controller {
     pub label: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueLane {
     Submitted,
     Queue,
@@ -1096,7 +1144,7 @@ pub enum QueueLane {
     Compact,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEntrySnapshot {
     pub id: QueueItemId,
     pub message_id: Option<CaudraId>,
@@ -1106,7 +1154,7 @@ pub struct QueueEntrySnapshot {
     pub editing: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueListing {
     pub revision: u64,
     pub delivery: QueueDelivery,

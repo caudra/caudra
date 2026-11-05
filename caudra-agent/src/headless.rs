@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use crate::agent::cache_warming::{CacheWarmer, WarmStop, WarmerContext, WarmerRef};
 use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::secrets::SecretVaults;
-use crate::session::{EnvelopeSender, NativeSubscription, SessionEvents, SessionSnapshot};
+use crate::session::{
+    EnvelopeSender, NativeSubscription, SelectedMode, SessionEvents, SessionGoal, SessionSelection,
+    SessionSnapshot, SessionState, SessionStateChange,
+};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
 use caudra_automation::event::{GoalView, SessionStatus, SessionView, StartedBy, WorkView};
@@ -74,7 +77,7 @@ use flume::{Receiver, SendError, TrySendError};
 use serde::Deserialize;
 use serde_json::Value;
 use smol::Timer;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::task_runner::{
@@ -119,8 +122,8 @@ use crate::session::changes::{ChangeStores, RestoreStep, SessionChanges};
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, Departed,
-    ForkInto, ForkedSession, GoalRequest, LearnerControl, Leave, LiveControl,
+    CancelOutcome, CancelTarget, ClientState, ControlCapabilities, ControlError, ControlReply,
+    Departed, ForkInto, ForkedSession, GoalRequest, LearnerControl, Leave, LiveControl,
     RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand, SessionControl,
     SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
     TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
@@ -170,10 +173,11 @@ use crate::types::{
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, ConversationControl,
-    DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, ImageSource, InterruptSource,
-    McpHandle, McpSession, PermissionsConfig, PromptAdmission, QueueConsumedItem, QueueItemId,
-    SessionMailbox, SharedHistory, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore,
-    TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session_with_cursor,
+    DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, HistorySnapshot, ImageSource,
+    InterruptSource, McpHandle, McpSession, PermissionsConfig, PromptAdmission, QueueConsumedItem,
+    QueueItemId, SessionMailbox, SharedHistory, StoredSession, SubagentHistorySnapshot,
+    SubagentHistoryStore, TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines,
+    open_stored_session_with_cursor,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -199,9 +203,6 @@ const TEST_SUPPORT_MODEL: &str = "anthropic/claude-test";
 #[cfg(any(test, feature = "test-support"))]
 const UNBOUND_PROVIDER: &str = "a test handle binds no provider";
 const PERSIST_UNAVAILABLE: &str = "Session persistence unavailable";
-/// Automation events the host has not taken yet; past this the oldest is dropped, as the
-/// runtime drops its own.
-const AUTOMATION_EVENT_CAPACITY: usize = 1024;
 const MILLIS_PER_SECOND: i64 = 1_000;
 /// The facts' `status_since`, which the session's tally stamps.
 const UNSTAMPED_STATUS: i64 = 0;
@@ -307,6 +308,9 @@ struct SessionStore {
     /// The session's queue, which every save keeps; `None` leaves the stored
     /// queue as it is.
     queue: Option<SessionQueue>,
+    /// What a controller last asked every save to keep; `None` leaves the stored draft and
+    /// unsent work as they are.
+    client: Option<ClientState>,
 }
 
 impl SessionStore {
@@ -444,6 +448,7 @@ impl SessionStore {
             automations: None,
             autopilot: None,
             queue: None,
+            client: None,
         }
     }
 
@@ -472,6 +477,9 @@ impl SessionStore {
         }
         if let Some(queue) = &self.queue {
             queue.save(meta);
+        }
+        if let Some(client) = &self.client {
+            client.apply(meta);
         }
         let database = self.database()?;
         database
@@ -2306,9 +2314,10 @@ pub struct InteractiveHandle {
     pub automations: Live<AutomationHandle>,
     /// The session's MCP servers.
     pub mcp: Live<McpHandle>,
-    /// What the runtime fired and what its scripts asked the host to show. Past its capacity
-    /// the oldest event is dropped; disconnected once no runtime serves the session.
-    pub automation_events: Receiver<AutomationEvent>,
+    /// The session's events from before it started, apart from `event_rx`, so a test reads
+    /// what the automation runtime published while `event_rx` waits on runs.
+    #[cfg(test)]
+    automation_events: NativeSubscription,
     /// The session's autopilot, when `autopilot` asked for one.
     pub autopilot: Option<AutopilotHandle>,
     /// The session's side conversations.
@@ -2482,12 +2491,13 @@ impl InteractiveModeRoute {
 
     /// Adopts a pending mode change between runs, with both locks held. Only a
     /// move into plan calls off the work build mode admitted, as `work` says;
-    /// then the new permission mode takes over.
+    /// then the new permission mode takes over, and every controller hears of it.
     async fn adopt(
         &self,
         cancels: &RunCancels,
         permissions: &PermissionManager,
         work: &SessionRuntimes,
+        events: &flume::WeakSender<Envelope>,
     ) -> Result<(), String> {
         let Some(adoption) = self.adoption().take() else {
             return Ok(());
@@ -2502,7 +2512,12 @@ impl InteractiveModeRoute {
             work.enter_plan().await?;
         }
         if let Some(permission_mode) = adoption.permission_mode {
+            let before = permissions.mode();
             permissions.set_session_mode(Some(permission_mode));
+            let mode = permissions.mode();
+            if mode != before {
+                announce_host(events, SessionStateChange::PermissionMode { mode });
+            }
         }
         Ok(())
     }
@@ -2511,7 +2526,7 @@ impl InteractiveModeRoute {
 /// What selecting a mode reaches, so the selection can outlive the call that
 /// made it.
 struct ModeSelector {
-    route: Arc<InteractiveModeRoute>,
+    news: SelectionNews,
     cancels: Arc<RunCancels>,
     permissions: Arc<PermissionManager>,
     work: SessionRuntimes,
@@ -2523,15 +2538,22 @@ impl ModeSelector {
         mode: AgentMode,
         permission_mode: Option<PermissionMode>,
     ) -> Result<(), String> {
-        let route = &self.route;
+        let route = &self.news.route;
         let _admission = route.admission.lock().await;
+        let before = self.news.selection();
         route.select(mode, permission_mode);
+        self.news.announce_change(&before);
         if self.cancels.current().is_some() {
             return Ok(());
         }
         let _turn = route.turn.lock().await;
         route
-            .adopt(&self.cancels, &self.permissions, &self.work)
+            .adopt(
+                &self.cancels,
+                &self.permissions,
+                &self.work,
+                &self.news.events,
+            )
             .await
     }
 }
@@ -2733,6 +2755,38 @@ impl SessionChoices {
     fn selected(&self) -> MutexGuard<'_, Selected> {
         lock_selected(&self.selected)
     }
+
+    fn selection(&self, mode: Option<&AgentMode>) -> SessionSelection {
+        let selected = self.selected();
+        SessionSelection {
+            mode: mode.map(SelectedMode::from),
+            model: selected.model.spec(),
+            thinking: selected.reasoning.thinking.label_for(&selected.model),
+            fast: selected.reasoning.fast,
+        }
+    }
+}
+
+/// Tells every controller of the session what the next prompted run starts with, once a
+/// selection changed it.
+#[derive(Clone)]
+struct SelectionNews {
+    events: flume::WeakSender<Envelope>,
+    choices: SessionChoices,
+    route: Arc<InteractiveModeRoute>,
+}
+
+impl SelectionNews {
+    fn selection(&self) -> SessionSelection {
+        self.choices.selection(self.route.mode.load().as_deref())
+    }
+
+    fn announce_change(&self, before: &SessionSelection) {
+        let after = self.selection();
+        if after != *before {
+            announce_host(&self.events, SessionStateChange::Selection(after));
+        }
+    }
 }
 
 fn lock_selected(selected: &StdMutex<Selected>) -> MutexGuard<'_, Selected> {
@@ -2771,9 +2825,11 @@ impl TaskConversations {
 }
 
 impl PlanHandoff {
-    fn observe(&self, envelope: &Envelope) {
+    /// Records what `envelope` says of the plan, and returns a plan it wrote that differs from
+    /// the last one.
+    fn observe(&self, envelope: &Envelope) -> Option<PlanWriteResult> {
         if envelope.subagent.is_some() || envelope.task.is_some() || envelope.workflow.is_some() {
-            return;
+            return None;
         }
         match &envelope.event {
             AgentEvent::ToolDone(done) => {
@@ -2784,14 +2840,16 @@ impl PlanHandoff {
                         .find_map(BatchToolEntry::plan_write_result),
                     _ => None,
                 });
-                if let Some(written) = written {
-                    self.lock().written = Some(written);
-                }
+                let written = written?;
+                let mut state = self.lock();
+                (state.written.as_ref() != Some(&written))
+                    .then(|| state.written.insert(written).clone())
             }
             AgentEvent::Autopilot(AutopilotEvent::ImplementPlan { seq }) => {
                 self.lock().chosen = Some((envelope.run_id, *seq));
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -2839,6 +2897,16 @@ fn announce_host(events: &flume::WeakSender<Envelope>, event: impl Into<AgentEve
     if let Some(sender) = events.upgrade() {
         EventSender::new(sender, HOST_EVENT_RUN_ID).try_send(event);
     }
+}
+
+/// Tells every controller the goal the session pursues now, once one set or cleared it.
+fn announce_goal(events: &flume::WeakSender<Envelope>, goal: Option<&GoalSnapshot>) {
+    announce_host(
+        events,
+        SessionStateChange::Goal {
+            goal: goal.map(SessionGoal::from),
+        },
+    );
 }
 
 /// What an interactive session reads an engagement's caveats from, and where it announces them.
@@ -3271,34 +3339,6 @@ fn session_view(
     }
 }
 
-/// Events for the host, bounded: past capacity the oldest is dropped, and the runtime's mirror
-/// still holds it.
-#[derive(Clone)]
-struct HostEvents {
-    sender: flume::Sender<AutomationEvent>,
-    oldest: Receiver<AutomationEvent>,
-}
-
-impl HostEvents {
-    fn new() -> (Self, Receiver<AutomationEvent>) {
-        let (sender, receiver) = flume::bounded(AUTOMATION_EVENT_CAPACITY);
-        let events = Self {
-            sender,
-            oldest: receiver.clone(),
-        };
-        (events, receiver)
-    }
-
-    fn push(&self, event: AutomationEvent) {
-        let Err(flume::TrySendError::Full(event)) = self.sender.try_send(event) else {
-            return;
-        };
-        debug!("oldest automation event for the host dropped");
-        let _ = self.oldest.try_recv();
-        let _ = self.sender.try_send(event);
-    }
-}
-
 /// What serves a session now, such as its automation runtime or its MCP servers. A local cd
 /// stops it and starts another where the session moved to.
 pub struct Live<T>(Arc<StdMutex<Option<T>>>);
@@ -3439,11 +3479,12 @@ fn session_save(store: &Arc<Mutex<Option<SessionStore>>>, errors: EnvelopeSender
     })
 }
 
-/// Hands the host what the runtime fired and what its scripts asked it to show, and wakes the
-/// loop for outbox and session news, until the session's runtimes stop.
+/// Publishes what the runtime fired and what its scripts asked the session's frontends to show,
+/// so every subscriber gets it, and wakes the loop for outbox and session news, until the
+/// session's runtimes stop.
 async fn serve_host_events(
     events: Receiver<AutomationEvent>,
-    host: HostEvents,
+    host: flume::WeakSender<Envelope>,
     wake: flume::Sender<()>,
 ) {
     while let Ok(event) = events.recv_async().await {
@@ -3451,7 +3492,9 @@ async fn serve_host_events(
             AutomationEvent::Outbox(_) | AutomationEvent::Session(_) => {
                 let _ = wake.try_send(());
             }
-            AutomationEvent::Firing { .. } | AutomationEvent::Notice { .. } => host.push(event),
+            AutomationEvent::Firing { .. } | AutomationEvent::Notice { .. } => {
+                announce_host(&host, AgentEvent::Automation(Box::new(event)));
+            }
             AutomationEvent::Automation(_) | AutomationEvent::SaveSession => {}
         }
     }
@@ -3833,6 +3876,9 @@ impl InteractiveHandle {
                         autopilot.drop_goal_ownership();
                     }
                     let cleared = self.goal.clear().map(|goal| goal.condition.to_string());
+                    if cleared.is_some() {
+                        announce_goal(&self.host_events, None);
+                    }
                     self.write_goal_log();
                     reply.send(Ok(cleared));
                 }
@@ -4017,6 +4063,13 @@ impl InteractiveHandle {
                 Some(aside) => aside.apply(request),
                 None => request.reject(ControlError::Unsupported(capability)),
             },
+            SessionCommand::SaveClientState { state, reply } => {
+                let saving = self.save_client_state(*state);
+                smol::spawn(async move {
+                    reply.send(saving.await);
+                })
+                .detach();
+            }
         }
     }
 
@@ -4096,7 +4149,8 @@ impl InteractiveHandle {
             | UnsupportedControl::TaskAttachments
             | UnsupportedControl::Mcp
             | UnsupportedControl::Fork
-            | UnsupportedControl::Vacate => true,
+            | UnsupportedControl::Vacate
+            | UnsupportedControl::ClientState => true,
         };
         if supported {
             Ok(())
@@ -4306,7 +4360,8 @@ impl InteractiveHandle {
             goal: GoalHandle::default(),
             automations: Live::default(),
             mcp: Live::default(),
-            automation_events: flume::unbounded().1,
+            #[cfg(test)]
+            automation_events: NativeSubscription::closed(),
             autopilot: None,
             aside: None,
             host_events: flume::unbounded().0.downgrade(),
@@ -4382,7 +4437,7 @@ impl InteractiveHandle {
         let route = self.model_route.clone();
         let model_tx = self.model_tx.clone();
         let cache_warmer = self.cache_warmer.clone();
-        let selected = Arc::clone(&self.choices.selected);
+        let news = self.selection_news();
         async move {
             let model = match &route {
                 Some(route) => route.set(model).await?,
@@ -4392,10 +4447,23 @@ impl InteractiveHandle {
                 .send(model.clone())
                 .map_err(|_| AgentError::Channel)?;
             cache_warmer.stop(WarmStop::PrefixChanged);
-            let mut selected = lock_selected(&selected);
-            selected.reasoning.fit(&model);
-            selected.model = model;
-            Ok(selected.session_model())
+            let before = news.selection();
+            let selected = {
+                let mut selected = news.choices.selected();
+                selected.reasoning.fit(&model);
+                selected.model = model;
+                selected.session_model()
+            };
+            news.announce_change(&before);
+            Ok(selected)
+        }
+    }
+
+    fn selection_news(&self) -> SelectionNews {
+        SelectionNews {
+            events: self.host_events.clone(),
+            choices: self.choices.clone(),
+            route: Arc::clone(&self.mode_route),
         }
     }
 
@@ -4413,16 +4481,28 @@ impl InteractiveHandle {
     }
 
     pub fn select_thinking(&self, input: &str) -> Result<ThinkingConfig, String> {
-        let mut selected = self.choices.selected();
-        let Selected { model, reasoning } = &mut *selected;
-        reasoning.select_thinking(model, input)?;
-        Ok(reasoning.thinking.clone())
+        let news = self.selection_news();
+        let before = news.selection();
+        let thinking = {
+            let mut selected = self.choices.selected();
+            let Selected { model, reasoning } = &mut *selected;
+            reasoning.select_thinking(model, input)?;
+            reasoning.thinking.clone()
+        };
+        news.announce_change(&before);
+        Ok(thinking)
     }
 
     pub fn select_fast(&self, fast: bool) -> Result<(), String> {
-        let mut selected = self.choices.selected();
-        let Selected { model, reasoning } = &mut *selected;
-        Ok(reasoning.select_fast(model, fast)?)
+        let news = self.selection_news();
+        let before = news.selection();
+        {
+            let mut selected = self.choices.selected();
+            let Selected { model, reasoning } = &mut *selected;
+            reasoning.select_fast(model, fast)?;
+        }
+        news.announce_change(&before);
+        Ok(())
     }
 
     pub fn session_model(&self) -> SessionModel {
@@ -4483,7 +4563,7 @@ impl InteractiveHandle {
 
     fn mode_selector(&self) -> ModeSelector {
         ModeSelector {
-            route: Arc::clone(&self.mode_route),
+            news: self.selection_news(),
             cancels: Arc::clone(&self.cancels),
             permissions: Arc::clone(&self.permissions),
             work: self.work.clone(),
@@ -4579,12 +4659,14 @@ impl InteractiveHandle {
         if !deferred && self.cancels.cancel_waits(next_run) {
             return GoalAdmission::Refused(QueueRefusal::Busy);
         }
-        if goal_admission::admit(&self.goal, self.autopilot.as_ref(), condition, deferred).is_err()
-        {
+        let Ok(admitted) =
+            goal_admission::admit(&self.goal, self.autopilot.as_ref(), condition, deferred)
+        else {
             return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(
                 GOAL_SUBMISSION_ERR.into(),
             ));
-        }
+        };
+        announce_goal(&self.host_events, Some(&admitted));
         let admission = if deferred {
             self.goal_deferral.wake();
             GoalAdmission::Pending
@@ -4650,6 +4732,7 @@ impl InteractiveHandle {
         title: String,
     ) -> impl Future<Output = Result<(), TitleError>> + Send + 'static + use<> {
         let store = self.store.clone();
+        let events = self.host_events.clone();
         async move {
             if title.len() > MAX_TITLE_BYTES {
                 return Err(TitleError::TooLong);
@@ -4658,7 +4741,30 @@ impl InteractiveHandle {
             let mut store = store.lock().await;
             let store = store.as_mut().ok_or(TitleError::Unstored)?;
             store.session.set_title(title);
-            Ok(store.barrier().acked().await?)
+            store.barrier().acked().await?;
+            let title = store.session.title.clone();
+            announce_host(&events, SessionStateChange::Title { title });
+            Ok(())
+        }
+    }
+
+    /// Keeps `state` in every save of the session's record from now on, and resolves once a
+    /// save holding it is stored.
+    pub fn save_client_state(
+        &self,
+        state: ClientState,
+    ) -> impl Future<Output = Result<(), ControlError>> + Send + 'static + use<> {
+        let store = self.store.clone();
+        async move {
+            let store = store.upgrade().ok_or(ControlError::Closed)?;
+            let mut store = store.lock().await;
+            let store = store.as_mut().ok_or(ControlError::Closed)?;
+            store.client = Some(state);
+            store
+                .barrier()
+                .acked()
+                .await
+                .map_err(|error| ControlError::Failed(format!("{PERSIST_FAILED}: {error}")))
         }
     }
 
@@ -5418,12 +5524,6 @@ async fn spawn_prepared_session(
     let mut held_wakes = WakeSuppression::restored(&store.session.meta);
     let run_end = Arc::new(RunEndHold::default());
 
-    let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
-        session_id: Some(store.session.id),
-        epoch: store.session.meta.rewrite_generation,
-        history_revision: store.session.meta.rewrite_generation,
-        ..SessionSnapshot::default()
-    });
     let (run_tx, run_rx) = flume::unbounded();
     let (agent_tx, agent_rx) = flume::unbounded::<Envelope>();
     let host_events = agent_tx.downgrade();
@@ -5555,6 +5655,25 @@ async fn spawn_prepared_session(
                 "Failed to attach conversation permissions: {error}"
             ))
         })?;
+    let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
+        session_id: Some(store.session.id),
+        epoch: store.session.meta.rewrite_generation,
+        history_revision: store.session.meta.rewrite_generation,
+        cwd: Some(params.initial_wd.clone()),
+        state: Box::new(SessionState {
+            title: Some(store.session.title.clone()).filter(|title| !title.is_empty()),
+            selection: choices.selection(None),
+            permission_mode: Some(permissions.mode()),
+            goal: goal.snapshot().as_ref().map(SessionGoal::from),
+            autopilot: autopilot.as_ref().and_then(AutopilotHandle::engagement),
+            plan: None,
+            pending_asks: Vec::new(),
+        }),
+        ..SessionSnapshot::default()
+    });
+    events.list_queue(session_queue.clone());
+    #[cfg(test)]
+    let automation_events = events.subscribe_envelopes();
     // Workflow agents and memory summaries resolve the provider when they
     // start work, so a model switched mid-session reaches work that outlives
     // the turn which switched it.
@@ -5748,13 +5867,7 @@ async fn spawn_prepared_session(
             .map(Arc::new),
         _ => None,
     };
-    let (host_events_feed, automation_events) = match &automations {
-        Some(_) => {
-            let (host, events) = HostEvents::new();
-            (Some((host_feed, host)), events)
-        }
-        None => (None, flume::bounded(0).1),
-    };
+    let host_events_feed = automations.as_ref().map(|_| host_feed);
     let peer_host = params.peer_host.take();
     let peer = match (&peer_host, store.lock().await.as_ref()) {
         (Some(host), Some(stored)) => register_peer(
@@ -5912,6 +6025,11 @@ async fn spawn_prepared_session(
         let session_queue = session_queue.clone();
         let mailbox = assembler.base().mailbox.clone();
         let selected = Arc::clone(&choices.selected);
+        let selection_news = SelectionNews {
+            events: host_events.clone(),
+            choices: choices.clone(),
+            route: Arc::clone(&mode_route),
+        };
         let cancels = Arc::clone(&cancels);
         let task_conversations = Arc::clone(&task_conversations);
         let subagent_cancels = Arc::clone(&subagent_cancels);
@@ -5961,7 +6079,9 @@ async fn spawn_prepared_session(
                             record_subagent_autopilot_spend(autopilot, &envelope, &host_events);
                         }
                         // Before the deferral wakes the implement watch, so it sees the choice.
-                        plan_handoff.observe(&envelope);
+                        if let Some(plan) = plan_handoff.observe(&envelope) {
+                            announce_host(&host_events, SessionStateChange::Plan { plan });
+                        }
                         task_conversations.observe(&envelope);
                         // Before the deferral wakes the settle watch, so it sees the run's end.
                         if let Some(automations) = work.automations() {
@@ -6006,8 +6126,12 @@ async fn spawn_prepared_session(
                     }
                 }
             });
-            let host_relay = host_events_feed.map(|(events, host)| {
-                smol::spawn(serve_host_events(events, host, automation_wake_tx))
+            let host_relay = host_events_feed.map(|events| {
+                smol::spawn(serve_host_events(
+                    events,
+                    host_events.clone(),
+                    automation_wake_tx,
+                ))
             });
             let mut run_id: u64 = 0;
             let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
@@ -6048,7 +6172,7 @@ async fn spawn_prepared_session(
                 if mode_route.adoption().is_some() {
                     let _admission = mode_route.admission.lock().await;
                     let _turn = mode_route.turn.lock().await;
-                    adopt_mode(&mode_route, &cancels, &permissions, &work).await;
+                    adopt_mode(&mode_route, &cancels, &permissions, &work, &host_events).await;
                 }
                 if background_enabled && closed.is_disconnected() {
                     break;
@@ -6395,7 +6519,7 @@ async fn spawn_prepared_session(
                     .then(|| QueuedRun::start(&queue_rx, &generations));
                 let admission = mode_route.admission.lock().await;
                 let _turn = mode_route.turn.lock().await;
-                adopt_mode(&mode_route, &cancels, &permissions, &work).await;
+                adopt_mode(&mode_route, &cancels, &permissions, &work, &host_events).await;
                 let automatic = next.is_automatic();
                 let keeps_route = next.keeps_route();
                 let autopilots_run = match next {
@@ -6732,7 +6856,9 @@ async fn spawn_prepared_session(
                         ) else {
                             continue;
                         };
+                        let before = selection_news.selection();
                         mode_route.mode.store(Some(Arc::new(AgentMode::Build)));
+                        selection_news.announce_change(&before);
                         automatic_input(continuation, vec![implement_message(seq, &plan)])
                     }
                     NextInput::Automation => {
@@ -7213,7 +7339,12 @@ async fn spawn_prepared_session(
                     _ => None,
                 };
                 if let (Some(automations), Some(claim)) = (&automations, &claim) {
+                    let before = goal.snapshot().as_ref().map(SessionGoal::from);
                     automations.set_goal(&goal, claim);
+                    let after = goal.snapshot();
+                    if after.as_ref().map(SessionGoal::from) != before {
+                        announce_goal(&host_events, after.as_ref());
+                    }
                     if let Some(store) = &mut *store.lock().await {
                         store.write_goal_log();
                     }
@@ -7585,6 +7716,7 @@ async fn spawn_prepared_session(
         goal,
         automations: live_automations,
         mcp: live_mcp,
+        #[cfg(test)]
         automation_events,
         work,
         autopilot,
@@ -7659,8 +7791,9 @@ async fn adopt_mode(
     cancels: &RunCancels,
     permissions: &PermissionManager,
     work: &SessionRuntimes,
+    events: &flume::WeakSender<Envelope>,
 ) {
-    if let Err(error) = route.adopt(cancels, permissions, work).await {
+    if let Err(error) = route.adopt(cancels, permissions, work, events).await {
         warn!(%error, "mode change could not be adopted");
     }
 }
@@ -7901,7 +8034,10 @@ mod tests {
     use caudra_storage::permission_state::mutation::{
         PermissionMutation, PermissionRecordIdentity, prepare_mutation,
     };
-    use caudra_storage::sessions::{RecordCoverage, RuntimeRetry, generate_title};
+    use caudra_storage::sessions::{
+        RecordCoverage, RuntimeRetry, StoredPasteRange, StoredPromptAdmission, StoredQueuedDraft,
+        StoredQueuedPrompt, generate_title,
+    };
     use caudra_storage::usage_ledger::UsageLedger;
     use caudra_storage::workflow::WorkflowRunStatus;
     use caudra_workflow::{RunStatus, WorkflowError, WorkflowEvent};
@@ -7951,7 +8087,7 @@ mod tests {
         AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LeaveOrder,
         LiveCommand, QueueLane, QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
     };
-    use crate::session::control::{Controller, SessionSettings};
+    use crate::session::control::{Controller, RecoveredQueue, SessionSettings};
     use crate::session::turn::refreshed_environment;
     use crate::session_fork::last_prompt;
     #[cfg(unix)]
@@ -12493,6 +12629,7 @@ return { report: first.output };
         "a goal admitted as started must name the run its kickoff takes";
     const PICKED_RUN_FIRST: &str =
         "a goal set once an automatic run is picked must wait for that run and kick off after it";
+    const GOALS_ANNOUNCED: &str = "each controller must see each goal set, once and in order";
     const CANCEL_LANDING_REFUSES: &str =
         "a goal set while a cancel waits for the next run must be refused as busy";
 
@@ -12508,6 +12645,20 @@ return { report: first.output };
         events.iter().any(
             |event| matches!(event, AgentEvent::QueueItemConsumed { text, .. } if text == condition),
         )
+    }
+
+    /// The goals the events announced set, in order.
+    fn goals_set(events: &[AgentEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::SessionState(change) => match &**change {
+                    SessionStateChange::Goal { goal: Some(goal) } => Some(goal.condition.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
     }
 
     fn finished(events: &[AgentEvent], condition: &str) -> bool {
@@ -12568,6 +12719,9 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert!(kicks_off(&kickoff, later), "{LATER_GOAL_WINS}");
+            for ((_, first), _) in &seen {
+                assert_eq!(goals_set(first), [earlier, later], "{GOALS_ANNOUNCED}");
+            }
             for ((first_run, first), second) in &seen {
                 assert_eq!(*first_run, kickoff_run, "{STARTED_NAMES_ITS_RUN}");
                 assert!(consumed(first, earlier), "{LATER_GOAL_WINS}");
@@ -14234,6 +14388,167 @@ return { report: first.output };
         });
     }
 
+    const STATE_FOLLOWED: &str = "each controller must see every change another one made, once, and an attach must start from them";
+    const CLIENT_STATE_KEPT: &str =
+        "a controller's saved draft and unsent work must survive later saves and a reload";
+
+    /// The state changes `events` delivered, up to and including the title `last`.
+    async fn state_changes(events: &NativeSubscription, last: &str) -> Vec<SessionStateChange> {
+        let mut changes = Vec::new();
+        loop {
+            if let AgentEvent::SessionState(change) =
+                events.recv_async().await.expect(EVENTS_CLOSED).event
+            {
+                let done = matches!(&*change, SessionStateChange::Title { title } if title == last);
+                changes.push(*change);
+                if done {
+                    return changes;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_controller_sees_each_state_change_once_and_an_attach_starts_from_them() {
+        const SELECTED: &str = "high";
+        const TITLE: &str = "named by another controller";
+        const LAST_TITLE: &str = "the last change";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            let handle = session.spawn(false).await;
+            let controllers = [handle.events.subscribe(), handle.events.subscribe()];
+            let set_thinking = || {
+                command(&handle, |reply| SessionCommand::SetThinking {
+                    thinking: SELECTED.into(),
+                    reply,
+                })
+            };
+            let set_title = |title: &'static str| {
+                command(&handle, move |reply| SessionCommand::SetTitle {
+                    title: title.into(),
+                    reply,
+                })
+            };
+
+            set_thinking().await.unwrap();
+            set_thinking().await.unwrap();
+            handle
+                .set_mode(AgentMode::ReadOnly, PermissionMode::Ask)
+                .await
+                .unwrap();
+            set_title(TITLE).await.unwrap();
+            set_title(LAST_TITLE).await.unwrap();
+            let mut seen = Vec::new();
+            for controller in &controllers {
+                seen.push(state_changes(controller, LAST_TITLE).await);
+            }
+            let attached = handle.events.subscribe().snapshot;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(seen[0], seen[1], "{STATE_FOLLOWED}");
+            let [
+                SessionStateChange::Selection(thinking),
+                SessionStateChange::Selection(mode),
+                SessionStateChange::PermissionMode { mode: permission },
+                SessionStateChange::Title { title },
+                SessionStateChange::Title { .. },
+            ] = seen[0].as_slice()
+            else {
+                panic!("{STATE_FOLLOWED}: {:?}", seen[0]);
+            };
+            assert_eq!(thinking.mode, None, "{STATE_FOLLOWED}");
+            assert_eq!(
+                thinking.thinking.as_deref(),
+                Some(SELECTED),
+                "{STATE_FOLLOWED}"
+            );
+            assert_eq!(mode.mode, Some(SelectedMode::ReadOnly), "{STATE_FOLLOWED}");
+            assert_eq!(*permission, PermissionMode::Ask, "{STATE_FOLLOWED}");
+            assert_eq!(title, TITLE, "{STATE_FOLLOWED}");
+            assert_eq!(&attached.state.selection, mode, "{STATE_FOLLOWED}");
+            assert_eq!(
+                attached.state.permission_mode,
+                Some(PermissionMode::Ask),
+                "{STATE_FOLLOWED}"
+            );
+            assert_eq!(
+                attached.state.title.as_deref(),
+                Some(LAST_TITLE),
+                "{STATE_FOLLOWED}"
+            );
+            assert_eq!(attached.cwd, Some(session.project), "{STATE_FOLLOWED}");
+        });
+    }
+
+    #[test]
+    fn a_saved_client_state_survives_later_saves_and_a_reload() {
+        const DRAFT: &str = "half a thought";
+        const TASK: &str = "task-1";
+        const STEER: &str = "look at the tests first";
+        const RECOVERED: &str = "a prompt the runtime let go of";
+        const TITLE: &str = "saved again after the client state";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let state = ClientState {
+                draft: Some(DRAFT.into()),
+                draft_images: Vec::new(),
+                draft_pastes: vec![StoredPasteRange {
+                    start: 0,
+                    end: DRAFT.len(),
+                }],
+                unsent_steers: HashMap::from([(
+                    TASK.to_owned(),
+                    vec![StoredQueuedDraft {
+                        text: STEER.into(),
+                        paste_ranges: Vec::new(),
+                    }],
+                )]),
+                recovered_queue: Some(RecoveredQueue {
+                    prompts: vec![StoredQueuedPrompt {
+                        text: RECOVERED.into(),
+                        mode: None,
+                        images: Vec::new(),
+                        paste_ranges: Vec::new(),
+                    }],
+                    admissions: vec![StoredPromptAdmission::Steer],
+                    together: true,
+                }),
+            };
+
+            command(&handle, |reply| SessionCommand::SaveClientState {
+                state: Box::new(state.clone()),
+                reply,
+            })
+            .await
+            .unwrap();
+            command(&handle, |reply| SessionCommand::SetTitle {
+                title: TITLE.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+            shutdown_interactive(handle).await;
+
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            let mut expected = meta.clone();
+            state.apply(&mut expected);
+            assert_eq!(meta, expected, "{CLIENT_STATE_KEPT}");
+            assert_eq!(
+                meta.input_draft.as_deref(),
+                Some(DRAFT),
+                "{CLIENT_STATE_KEPT}"
+            );
+            assert_eq!(
+                meta.queued_messages[0].text, RECOVERED,
+                "{CLIENT_STATE_KEPT}"
+            );
+        });
+    }
+
     #[test]
     fn a_selection_the_session_cannot_run_is_refused() {
         const UNKNOWN_SPEC: &str = "nowhere/no-such-model";
@@ -15686,15 +16001,37 @@ return { report: first.output };
             .expect(RUNTIME_CLOSED);
     }
 
+    /// Where a test reads automation events: a runtime's own feed, or the session's events.
+    trait AutomationFeed {
+        async fn next_automation(&self) -> AutomationEvent;
+    }
+
+    impl AutomationFeed for Receiver<AutomationEvent> {
+        async fn next_automation(&self) -> AutomationEvent {
+            self.recv_async().await.expect(EVENTS_CLOSED)
+        }
+    }
+
+    impl AutomationFeed for NativeSubscription {
+        async fn next_automation(&self) -> AutomationEvent {
+            loop {
+                if let AgentEvent::Automation(event) =
+                    self.recv_async().await.expect(EVENTS_CLOSED).event
+                {
+                    return *event;
+                }
+            }
+        }
+    }
+
     /// The next firing of `name` that ended as `status`.
     async fn firing(
-        events: &Receiver<AutomationEvent>,
+        events: &impl AutomationFeed,
         name: &str,
         status: FiringStatus,
     ) -> FiringSummary {
         loop {
-            if let AutomationEvent::Firing { firing, .. } =
-                events.recv_async().await.expect(EVENTS_CLOSED)
+            if let AutomationEvent::Firing { firing, .. } = events.next_automation().await
                 && firing.automation == name
                 && firing.status == status
             {
@@ -15705,13 +16042,13 @@ return { report: first.output };
 
     /// The next notice handed to the host: the automation it names, the firing it came from,
     /// and its text.
-    async fn notice(events: &Receiver<AutomationEvent>) -> (String, Option<String>, String) {
+    async fn notice(events: &impl AutomationFeed) -> (String, Option<String>, String) {
         loop {
             if let AutomationEvent::Notice {
                 automation,
                 fire_id,
                 text,
-            } = events.recv_async().await.expect(EVENTS_CLOSED)
+            } = events.next_automation().await
             {
                 return (automation, fire_id, text);
             }
@@ -15985,6 +16322,22 @@ return { report: first.output };
                 AutomationHandle::lookup(session_id()).is_none(),
                 "{REGISTERED}"
             );
+        });
+    }
+
+    #[test]
+    fn every_subscriber_gets_each_automation_firing() {
+        const FANNED_OUT: &str = "every subscriber must get the firing, not one of them";
+        smol::block_on(async {
+            let session = AutomatedSession::new();
+            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
+            let handle = session.spawn(AutomationsConfig::default()).await;
+
+            let first = firing(&handle.event_rx, GREETER, FiringStatus::Completed).await;
+            let second = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            eof(handle).await;
+
+            assert_eq!(first.fire_id, second.fire_id, "{FANNED_OUT}");
         });
     }
 
@@ -16601,6 +16954,8 @@ return { report: first.output };
     const RESUMED_ENGAGED: &str = "a resumed engagement must stay engaged with the budget it used";
     const RESUMED_CHECKIN: &str = "a resumed engagement must owe its goal one check-in";
     const MAIN_PLAN_ONLY: &str = "only the main agent's plan and choice may be implemented";
+    const PLAN_ANNOUNCED: &str =
+        "each new plan the main agent writes must be announced once and kept for an attach";
     const SPEND_COUNTED: &str = "a subagent's spend must reach the autopilot cost limit";
     const FIRST_ENGAGEMENT: u32 = 1;
     const AUTOPILOT_START_MS: i64 = 1_790_000_000_000;
@@ -16825,6 +17180,87 @@ return { report: first.output };
             );
             shutdown_interactive(handle).await;
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_written_plan_is_announced_and_an_attach_sees_it() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            session.host_cwd = Some(session.project.clone());
+            for private in [session.state_dir.persistent_path(), &session.project] {
+                std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
+                    .unwrap();
+            }
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn_with(false, None, false, None, None).await;
+            let plan_path = session.project.join(PLAN_FILE);
+            handle
+                .set_mode(AgentMode::Plan(plan_path.clone()), PermissionMode::Yolo)
+                .await
+                .unwrap();
+            for response in [plan_write_response(), answer_text(PLAN_READY)] {
+                responses.send(response).unwrap();
+            }
+
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            let planned = turn_events(&handle.event_rx).await;
+            let attached = handle.events.subscribe().snapshot.state.plan;
+            shutdown_interactive(handle).await;
+
+            let announced: Vec<_> = planned
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::SessionState(change) => match change.as_ref() {
+                        SessionStateChange::Plan { plan } => Some(plan),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            let [plan] = announced[..] else {
+                panic!("{PLAN_ANNOUNCED}: {planned:?}");
+            };
+            assert_eq!(
+                (plan.target(), plan.content()),
+                (&PlanTarget::Local(plan_path), PLAN_TEXT),
+                "{PLAN_ANNOUNCED}"
+            );
+            assert_eq!(attached.as_ref(), Some(plan), "{PLAN_ANNOUNCED}");
+        });
+    }
+
+    #[test]
+    fn the_plan_handoff_tells_only_a_main_plan_that_changed() {
+        let handoff = PlanHandoff::default();
+        let main = |event| Envelope {
+            event,
+            subagent: None,
+            run_id: IMPLEMENT_RUN,
+            task: None,
+            workflow: None,
+        };
+
+        let first = handoff.observe(&main(written_plan(PLAN_TEXT)));
+        let again = handoff.observe(&main(written_plan(PLAN_TEXT)));
+        let child_plan = handoff.observe(&Envelope {
+            subagent: Some(child()),
+            ..main(written_plan(OTHER_PLAN_TEXT))
+        });
+        let rewritten = handoff.observe(&main(written_plan(OTHER_PLAN_TEXT)));
+
+        let told = [first, again, child_plan, rewritten];
+        let told: Vec<_> = told
+            .iter()
+            .map(|plan| plan.as_ref().map(PlanWriteResult::content))
+            .collect();
+        assert_eq!(
+            told,
+            [Some(PLAN_TEXT), None, None, Some(OTHER_PLAN_TEXT)],
+            "{PLAN_ANNOUNCED}"
+        );
     }
 
     #[test]

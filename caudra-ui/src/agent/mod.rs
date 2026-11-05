@@ -24,8 +24,8 @@ pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlCapabilities, ControlError, QueueControl,
     QueueRemoval, RunControl, RunController, SessionControl, SessionController, SessionRequest,
-    TaskControl, TaskFuture, TaskOperation, TaskTarget, TransitionReceipt, WorkflowControl,
-    WorkflowFuture,
+    TaskControl, TaskFuture, TaskOperation, TaskTarget, TransitionReceipt, UnsupportedControl,
+    WorkflowControl, WorkflowFuture,
 };
 use caudra_agent::session::transition::Swap;
 use caudra_agent::session::turn::RemoteRefresh;
@@ -221,6 +221,16 @@ pub(crate) struct AgentHandles {
 impl RunControl for AgentHandles {
     fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
         self.run_control.run_command(command)
+    }
+}
+
+impl AgentHandles {
+    /// The control of a session runtime that keeps the tab's client state in its record.
+    pub(crate) fn client_state_runtime(&self) -> Option<Arc<dyn SessionControl>> {
+        self.session_control
+            .capabilities()
+            .supports(&UnsupportedControl::ClientState)
+            .then(|| Arc::new(self.session_control.clone()) as Arc<dyn SessionControl>)
     }
 }
 
@@ -987,7 +997,10 @@ fn spawn_agent_internal(
     let (background_wake_rx, background_notifier) = background_notifier(background.clone());
     let (run_control, cmd_rx) = RunController::channel();
     let (transitions, transition_rx) = flume::unbounded();
-    let (session_control, control_rx) = SessionController::channel(ControlCapabilities::all());
+    let (session_control, control_rx) =
+        SessionController::channel(ControlCapabilities::matching(|capability| {
+            *capability != UnsupportedControl::ClientState
+        }));
     let (queue_tx, queue_rx) = shared_queue::queue();
     queue_tx.announce_removals({
         let removals = agent_tx.downgrade();

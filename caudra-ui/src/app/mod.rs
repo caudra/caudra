@@ -256,11 +256,11 @@ use mouse::Autoscroll;
 use mouse::EDGE_SCROLL_LINES;
 pub(crate) use permission_editor::ConversationPermissions;
 pub(crate) use queue::{MODE_DECISION_ERR, MessageQueue, SubmitOutcome};
-use session::{MergedHistory, Sent};
 pub(crate) use session::{
-    PreparedSessionReset, REVERT_BUSY_MSG, ResetReservation, reachable_subagent_ids,
-    session_has_content, source_target_id,
+    ClientStateSink, PreparedSessionReset, REVERT_BUSY_MSG, ResetReservation,
+    reachable_subagent_ids, session_has_content, source_target_id,
 };
+use session::{MergedHistory, Sent};
 use session_state::SessionState;
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -842,6 +842,9 @@ pub struct App {
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     storage_writer: Arc<SessionWriter>,
     last_sent: Option<Sent>,
+    /// Where the composer's state goes besides the record this app writes, while the session's
+    /// runtime keeps it there too.
+    pub(crate) client_state_sink: Option<ClientStateSink>,
     merged_history: Option<MergedHistory>,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
@@ -1181,6 +1184,7 @@ impl App {
             image_paste_rx: vec![],
             storage_writer,
             last_sent: None,
+            client_state_sink: None,
             merged_history: None,
             shell: shell::ShellState::default(),
             ui_config,

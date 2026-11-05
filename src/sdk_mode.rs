@@ -85,7 +85,6 @@ use caudra_workspace::WorkspaceSession;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
-use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -1489,16 +1488,6 @@ impl SdkWriter {
         }
     }
 
-    /// Emits the automation events as they arrive, and returns only when one
-    /// cannot go out: once their channel closes, the agent events alone end
-    /// the pump.
-    async fn emit_automations<T>(&self, automation_rx: &Receiver<AutomationEvent>) -> Result<T> {
-        while let Ok(event) = automation_rx.recv_async().await {
-            self.emit_automation(event)?;
-        }
-        future::pending().await
-    }
-
     fn emit_direct_command_result(
         &self,
         output: caudra_agent::headless::RemoteCommandOutput,
@@ -1931,10 +1920,10 @@ pub fn run(params: SdkParams) -> Result<()> {
         auxiliary_usage: TokenUsage::default(),
         request_counter: 0,
     }
-    .spawn(
-        mem::replace(&mut handle.event_rx, NativeSubscription::closed()),
-        handle.automation_events.clone(),
-    );
+    .spawn(mem::replace(
+        &mut handle.event_rx,
+        NativeSubscription::closed(),
+    ));
 
     let prompts = PromptContext {
         shared: &shared,
@@ -3340,31 +3329,15 @@ struct EventPump {
 }
 
 impl EventPump {
-    /// Agent events and automation events go out from this one task, in the
-    /// order they arrive. The agent events end it once the session ends,
-    /// after what the automations sent before then; the automation events
-    /// closing first, as they start out without a runtime, only stops their
-    /// reading.
-    fn spawn(
-        mut self,
-        event_rx: NativeSubscription,
-        automation_rx: Receiver<AutomationEvent>,
-    ) -> smol::Task<()> {
+    /// The session's events go out from this one task, in the order they were published,
+    /// until the session ends.
+    fn spawn(mut self, event_rx: NativeSubscription) -> smol::Task<()> {
         smol::spawn(async move {
             let pumped: Result<()> = async {
-                loop {
-                    let next = future::or(
-                        async { Ok(event_rx.recv_async().await.ok()) },
-                        self.writer.emit_automations(&automation_rx),
-                    )
-                    .await?;
-                    let Some(envelope) = next else {
-                        return automation_rx
-                            .try_iter()
-                            .try_for_each(|event| self.writer.emit_automation(event));
-                    };
+                while let Ok(envelope) = event_rx.recv_async().await {
                     self.handle(envelope)?;
                 }
+                Ok(())
             }
             .await;
             if let Err(error) = pumped {
@@ -3457,6 +3430,9 @@ impl EventPump {
     }
 
     fn handle(&mut self, envelope: Envelope) -> Result<()> {
+        if let AgentEvent::Automation(event) = &envelope.event {
+            return self.writer.emit_automation((**event).clone());
+        }
         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
             && !self
                 .background
@@ -3564,6 +3540,8 @@ impl EventPump {
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::AuthRequired { .. }
             | AgentEvent::SettingsChanged { .. }
+            | AgentEvent::SessionState(_)
+            | AgentEvent::Automation(_)
             | AgentEvent::AuthRestored
             | AgentEvent::Aside(_)
             | AgentEvent::SubagentProgress { .. }
@@ -3925,7 +3903,7 @@ mod tests {
     use caudra_agent::session::control::QueueItem;
     use caudra_agent::session::queue::{QueueReceiver, queue};
     use caudra_agent::tools::PermissionScopes;
-    use caudra_agent::types::{Answerer, WORKFLOW_EVENT_RUN_ID};
+    use caudra_agent::types::{Answerer, HOST_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID};
     use caudra_config::decisions::FeatureMode;
     use caudra_storage::autopilot::AutopilotBudget;
     use std::iter;
@@ -6931,17 +6909,27 @@ mod tests {
         }
     }
 
-    fn notice(text: &str) -> AutomationEvent {
-        AutomationEvent::Notice {
+    fn notice(text: &str) -> Envelope {
+        automation_envelope(AutomationEvent::Notice {
             automation: AUTOMATION_NAME.into(),
             fire_id: Some(FIRE_ID.into()),
             text: text.into(),
+        })
+    }
+
+    /// `event` as the session publishes it to every subscriber.
+    fn automation_envelope(event: AutomationEvent) -> Envelope {
+        Envelope {
+            event: AgentEvent::Automation(Box::new(event)),
+            subagent: None,
+            run_id: HOST_EVENT_RUN_ID,
+            task: None,
+            workflow: None,
         }
     }
 
-    /// One task writes both streams, so each message goes out as it arrives. The automation
-    /// events closing, as they do without a runtime, never stops the agent events; the agent
-    /// events ending stops the pump while the automation events stay open.
+    /// One task writes the session's agent and automation events, so each message goes out as
+    /// it arrives, until the session's events end.
     #[test_case(true; "with_automations")]
     #[test_case(false; "without_automations")]
     fn the_pump_writes_both_streams_until_the_agent_events_end(automations: bool) {
@@ -6949,16 +6937,14 @@ mod tests {
             let (pump, out_rx, _) =
                 permission_event_pump(permission_manager(), PermissionMode::Default);
             let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
-            let (automation_tx, automation_rx) = flume::unbounded();
-            let automation_tx = automations.then_some(automation_tx);
-            let pump = pump.spawn(event_rx, automation_rx);
+            let pump = pump.spawn(event_rx);
 
             let mut subtypes = Vec::new();
             for _ in 0..PUMP_ROUNDS {
                 event_tx.send(goal_envelope()).unwrap();
                 subtypes.push(next_line(&out_rx).await["subtype"].clone());
-                if let Some(automation_tx) = &automation_tx {
-                    automation_tx.send(notice(NOTICE_TEXT)).unwrap();
+                if automations {
+                    event_tx.send(notice(NOTICE_TEXT)).unwrap();
                     subtypes.push(next_line(&out_rx).await["subtype"].clone());
                 }
             }
@@ -6971,7 +6957,6 @@ mod tests {
                 &[GOAL_SYSTEM_SUBTYPE]
             };
             assert_eq!(subtypes, round.repeat(PUMP_ROUNDS));
-            drop(automation_tx);
         });
     }
 
@@ -6981,20 +6966,18 @@ mod tests {
             let (pump, out_rx, _) =
                 permission_event_pump(permission_manager(), PermissionMode::Default);
             let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
-            let (automation_tx, automation_rx) = flume::unbounded();
             for text in [NOTICE_TEXT, AUTOMATION_PROMPT] {
-                automation_tx.send(notice(text)).unwrap();
+                event_tx.send(notice(text)).unwrap();
             }
             drop(event_tx);
 
-            pump.spawn(event_rx, automation_rx).await;
+            pump.spawn(event_rx).await;
 
             let texts: Vec<Value> = out_rx
                 .try_iter()
                 .map(|line| serde_json::from_str::<Value>(&line).unwrap()["text"].clone())
                 .collect();
             assert_eq!(texts, [NOTICE_TEXT, AUTOMATION_PROMPT]);
-            drop(automation_tx);
         });
     }
 
@@ -7066,7 +7049,18 @@ mod tests {
             permission_event_pump(permission_manager(), PermissionMode::Default);
         let writer = pump.writer.clone();
         let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
-        let pump = pump.spawn(event_rx, automations.events());
+        let pump = pump.spawn(event_rx);
+        let relay = smol::spawn({
+            let events = automations.events();
+            let session = event_tx.downgrade();
+            async move {
+                while let Ok(event) = events.recv_async().await
+                    && let Some(session) = session.upgrade()
+                {
+                    let _ = session.send(automation_envelope(event));
+                }
+            }
+        });
 
         send_control(&writer, &session, AUTOMATION_ARM, serde_json::json!({}));
         let refusal = next_message(&out_rx);
@@ -7095,6 +7089,7 @@ mod tests {
         send_control(&writer, &session, INTERRUPT, serde_json::json!({}));
         smol::block_on(automations.request(AutomationRequest::List)).unwrap();
         let pause = automations.state().session.controls.pause.clone();
+        smol::block_on(relay.cancel());
         drop(event_tx);
         smol::block_on(pump);
         smol::block_on(runtime.shutdown());

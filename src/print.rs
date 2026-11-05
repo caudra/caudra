@@ -514,6 +514,8 @@ pub fn run(
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::StreamReset
             | AgentEvent::SettingsChanged { .. }
+            | AgentEvent::SessionState(_)
+            | AgentEvent::Automation(_)
             | AgentEvent::AuthRequired { .. }
             | AgentEvent::AuthRestored
             | AgentEvent::Aside(_)
