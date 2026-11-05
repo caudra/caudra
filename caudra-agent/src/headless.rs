@@ -17042,12 +17042,14 @@ return { report: first.output };
         }
     }
 
-    async fn next_autopilot_event(events: &NativeSubscription) -> AutopilotEvent {
+    /// Skips caveats: the engagement's readiness check runs on the executor beside the
+    /// test, so it can announce one for the live engagement before or after its end.
+    async fn next_engagement_event(events: &NativeSubscription) -> AutopilotEvent {
         loop {
-            if let AgentEvent::Autopilot(event) =
-                events.recv_async().await.expect(EVENTS_CLOSED).event
-            {
-                return event;
+            match events.recv_async().await.expect(EVENTS_CLOSED).event {
+                AgentEvent::Autopilot(AutopilotEvent::Caveat { .. }) => {}
+                AgentEvent::Autopilot(event) => return event,
+                _ => {}
             }
         }
     }
@@ -17098,7 +17100,7 @@ return { report: first.output };
             handle.interrupt().await.unwrap();
 
             assert_eq!(
-                next_autopilot_event(&handle.event_rx).await,
+                next_engagement_event(&handle.event_rx).await,
                 AutopilotEvent::Engaged {
                     engagement: FIRST_ENGAGEMENT,
                     goal: None,
@@ -17107,7 +17109,7 @@ return { report: first.output };
             );
             assert!(
                 matches!(
-                    next_autopilot_event(&handle.event_rx).await,
+                    next_engagement_event(&handle.event_rx).await,
                     AutopilotEvent::Ended { reason, engagement: FIRST_ENGAGEMENT, .. }
                         if reason == interrupted
                 ),
