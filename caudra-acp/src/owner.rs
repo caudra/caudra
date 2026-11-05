@@ -4,7 +4,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
-use caudra_agent::agent::aside::AsideSource;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::InteractiveHandle;
 use caudra_agent::mcp::McpHandle;
@@ -470,13 +469,6 @@ impl Owner {
         match self {
             Self::Spawned { handle, .. } => handle.background.clone(),
             Self::Adopted { resources, .. } => resources.live.load().background.clone(),
-        }
-    }
-
-    pub(crate) fn aside(&self) -> Option<&AsideSource> {
-        match self {
-            Self::Spawned { handle, .. } => handle.aside.as_ref(),
-            Self::Adopted { .. } => None,
         }
     }
 

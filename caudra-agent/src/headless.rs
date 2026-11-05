@@ -1,6 +1,7 @@
 use crate::AnswerBroker;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::future::Future;
 use std::io;
 use std::iter;
@@ -75,7 +76,7 @@ use serde_json::Value;
 use smol::Timer;
 use tracing::{debug, error, info, warn};
 
-use crate::agent::aside::AsideSource;
+use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::task_runner::{
     HostExtras, ModeResolver, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
 };
@@ -119,10 +120,11 @@ use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, Departed,
-    GoalRequest, LearnerControl, Leave, LiveControl, RemoteDirectoryChange, RestoreMode,
-    RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
-    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
-    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    ForkedSession, GoalRequest, LearnerControl, Leave, LiveControl, RemoteDirectoryChange,
+    RestoreMode, RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel,
+    SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
+    Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
 };
 use crate::session::control::{
     GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
@@ -152,7 +154,10 @@ use crate::session::{
     SharedBtwPrompt, SidecarDeps, ToolsPreviewSource, WorkStart, WorkflowStart,
     compact_between_runs,
 };
-use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
+use crate::session_fork::{
+    BeforePrompt, ForkTarget, ReachableTasks, SessionForkError, before_prompt, fork_stored_session,
+    fork_stored_session_before, last_prompt,
+};
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
@@ -2306,8 +2311,8 @@ pub struct InteractiveHandle {
     pub automation_events: Receiver<AutomationEvent>,
     /// The session's autopilot, when `autopilot` asked for one.
     pub autopilot: Option<AutopilotHandle>,
-    /// What a side question over the main conversation reads.
-    pub aside: Option<AsideSource>,
+    /// The session's side conversations.
+    aside: Option<SessionAsides>,
     /// Where what the host does itself is announced, such as an engagement
     /// change or guidance it sent a task; see [`announce_host`].
     host_events: flume::WeakSender<Envelope>,
@@ -4000,8 +4005,14 @@ impl InteractiveHandle {
                 }
                 reply.send(Ok(()));
             }
-            command @ (SessionCommand::Fork { .. } | SessionCommand::Aside(_)) => {
-                command.reject(ControlError::Unsupported(capability))
+            SessionCommand::Fork { item_id, reply } => {
+                let forking = self.fork(item_id);
+                smol::spawn(async move { reply.send(forking.await) }).detach();
+            }
+            SessionCommand::Aside(request) => match &self.aside {
+                Some(aside) => aside.apply(request),
+                None => request.reject(ControlError::Unsupported(capability)),
+            },
             }
         }
     }
@@ -4050,8 +4061,7 @@ impl InteractiveHandle {
 
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
         let supported = match capability {
-            UnsupportedControl::AsideThreads
-            | UnsupportedControl::Fork => false,
+            UnsupportedControl::AsideThreads => self.aside.is_some(),
             UnsupportedControl::Autopilot => self.autopilot.is_some(),
             UnsupportedControl::LocalWorkspace => self.remote_workspace.is_none(),
             UnsupportedControl::RemoteWorkspace => self.remote_workspace.is_some(),
@@ -4082,6 +4092,7 @@ impl InteractiveHandle {
             | UnsupportedControl::Tasks
             | UnsupportedControl::TaskAttachments
             | UnsupportedControl::Mcp
+            | UnsupportedControl::Fork
             | UnsupportedControl::Vacate => true,
         };
         if supported {
@@ -4648,6 +4659,34 @@ impl InteractiveHandle {
         }
     }
 
+    /// Forks the conversation as the session holds it, whole or as far as
+    /// the prompt committed as `before`, into a new session under a lease of
+    /// its own. What the session queued to storage is stored first. The fork
+    /// keeps the session's directory, workspace and permission mode.
+    pub fn fork(
+        &self,
+        before: Option<CaudraId>,
+    ) -> impl Future<Output = Result<ForkedSession, ControlError>> + Send + 'static + use<> {
+        let store = self.store.clone();
+        let permission_mode = self.permissions.mode();
+        async move {
+            let store = store.upgrade().ok_or(ControlError::Closed)?;
+            let (dir, source) = {
+                let mut store = store.lock().await;
+                let store = store
+                    .as_mut()
+                    .ok_or_else(|| ControlError::Failed(PERSIST_UNAVAILABLE.into()))?;
+                store
+                    .barrier()
+                    .acked()
+                    .await
+                    .map_err(|error| ControlError::Failed(error.to_string()))?;
+                (store.dir.clone(), store.session.clone())
+            };
+            smol::unblock(move || fork_session(&dir, &source, before, permission_mode)).await
+        }
+    }
+
     /// Sends `message` to the running agent task `task_id`, as the
     /// `task_control` tool's guide does: the task reads it at its next step,
     /// or with `interrupt` its current turn stops and the next runs on it.
@@ -4824,6 +4863,41 @@ impl InteractiveHandle {
             .ok_or_else(|| "Remote workspace control is unavailable".to_owned())?;
         caudra_workspace::execute_workspace_control(&workspace, args).await
     }
+}
+
+/// Writes the fork [`InteractiveHandle::fork`] describes and reads it back.
+fn fork_session(
+    dir: &StateDir,
+    source: &StoredSession,
+    before: Option<CaudraId>,
+    permission_mode: PermissionMode,
+) -> Result<ForkedSession, ControlError> {
+    let failed = |error: &dyn Display| ControlError::Failed(error.to_string());
+    let fork = SessionRef::generate();
+    let lease = SessionLease::acquire(dir, fork.id()).map_err(|error| failed(&error))?;
+    let target = ForkTarget {
+        id: &fork,
+        cwd: &source.cwd,
+        workspace_binding: source.workspace_binding(),
+        permission_mode: Some(permission_mode),
+    };
+    match before {
+        Some(message) => fork_stored_session_before(dir, source, target, message),
+        None => fork_stored_session(dir, source, target),
+    }
+    .map_err(|error| match error {
+        SessionForkError::UnknownPrompt(message) => {
+            ControlError::Rewind(RewindError::UnknownPrompt(message))
+        }
+        error => failed(&error),
+    })?;
+    let session = crate::load_stored_session(fork.id(), dir).map_err(|error| failed(&error))?;
+    Ok(ForkedSession {
+        session,
+        lease: Arc::new(lease),
+        draft: None,
+        warning: None,
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -5743,7 +5817,7 @@ async fn spawn_prepared_session(
         }
         None => (None, HeldNotice::default()),
     };
-    let aside = AsideSource::new(
+    let aside_source = AsideSource::new(
         Arc::new(WorkflowHostContext::from_agent_params(
             assembler.base(),
             HostExtras {
@@ -5762,6 +5836,11 @@ async fn spawn_prepared_session(
             state: state_dir.clone(),
             cwd: store_cwd,
         },
+    );
+    let aside = SessionAsides::new(
+        aside_source,
+        context.clone(),
+        assembler.base().subagent_history.clone(),
     );
     let subagent_cancels = Arc::clone(&assembler.base().subagent_cancels);
     let mut sidecars = SessionSidecars::new(
@@ -7820,6 +7899,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent, AsideOutcome, AsideReply};
     use crate::agent::change_recording::ChangeRecorder;
     use crate::agent::change_recording::fixture::FakeChanges;
     use crate::agent::subagent::TaskIdentity;
@@ -7858,6 +7938,7 @@ mod tests {
     };
     use crate::session::control::{Controller, SessionSettings};
     use crate::session::turn::refreshed_environment;
+    use crate::session_fork::last_prompt;
     #[cfg(unix)]
     use crate::tools::WORKFLOW_TOOL_NAME;
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
@@ -8549,67 +8630,6 @@ mod tests {
         assert!(matches!(
             smol::block_on(response.recv_async()),
             Ok(Err(ControlError::Rewind(RewindError::Ended)))
-        ));
-        assert!(cancel.is_empty());
-    }
-
-    #[test]
-    fn session_control_reports_missing_fork_support() {
-        let (_temp, handle, cancel) = control_handle();
-        let (reply, response) = ControlReply::channel();
-        handle
-            .request(
-                SessionCommand::Fork {
-                    item_id: None,
-                    reply,
-                }
-                .into(),
-            )
-            .unwrap();
-        assert!(matches!(
-            response.try_recv(),
-            Ok(Err(ControlError::Unsupported(UnsupportedControl::Fork)))
-        ));
-        assert!(cancel.is_empty());
-    }
-
-    #[test_case(AsidePrompt::Question(CONTROL_LABEL.into()); "question")]
-    #[test_case(AsidePrompt::CatchUp(CONTROL_LABEL.into()); "catch_up")]
-    fn session_control_reports_missing_retained_aside_threads(prompt: AsidePrompt) {
-        let (_temp, handle, cancel) = control_handle();
-        let (reply, response) = ControlReply::<AsideAdmission>::channel();
-        handle
-            .request(
-                SessionCommand::Aside(AsideRequest::Start {
-                    task_id: None,
-                    prompt,
-                    controller: None,
-                    reply,
-                })
-                .into(),
-            )
-            .unwrap();
-        assert!(matches!(
-            response.try_recv(),
-            Ok(Err(ControlError::Unsupported(
-                UnsupportedControl::AsideThreads
-            )))
-        ));
-        let (reply, response) = ControlReply::channel();
-        handle
-            .request(
-                SessionCommand::Aside(AsideRequest::Stop {
-                    run_id: CONTROL_RUN_ID,
-                    reply,
-                })
-                .into(),
-            )
-            .unwrap();
-        assert!(matches!(
-            response.try_recv(),
-            Ok(Err(ControlError::Unsupported(
-                UnsupportedControl::AsideThreads
-            )))
         ));
         assert!(cancel.is_empty());
     }
@@ -13523,7 +13543,7 @@ return { report: first.output };
             let handle = session.spawn(false).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
-            let aside = handle.aside.as_ref().unwrap();
+            let aside = handle.aside.as_ref().unwrap().source();
             let context = || {
                 handle
                     .context_store()
@@ -13543,6 +13563,338 @@ return { report: first.output };
                 context_after.readiness,
                 ContextReadiness::PreparedNextRequest
             );
+        });
+    }
+
+    const ASIDE_QUESTION: &str = "which file holds the parser?";
+    const ASIDE_FOLLOW_UP: &str = "and where are its tests?";
+    const ASIDE_EVENT_MISSING: &str = "the side question's event never arrived";
+    const ASIDE_NOT_STARTED: &str = "the side question did not start";
+    const ASIDE_UNANSWERED: &str = "the side question was not answered";
+    const ASIDE_NEVER_ASKED: &str = "the side question never reached the provider";
+    const ASIDE_NEVER_ENDED: &str = "the side question never ended";
+
+    fn ask_aside(
+        handle: &InteractiveHandle,
+        task_id: Option<&str>,
+        prompt: AsidePrompt,
+        controller: Option<&Controller>,
+    ) -> AsideAdmission {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Aside(AsideRequest::Start {
+                    task_id: task_id.map(str::to_owned),
+                    prompt,
+                    controller: controller.cloned(),
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        response.try_recv().expect(NO_CONTROL_REPLY).unwrap()
+    }
+
+    fn stop_aside(handle: &InteractiveHandle, run_id: u64) -> bool {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(SessionCommand::Aside(AsideRequest::Stop { run_id, reply }).into())
+            .unwrap();
+        response.try_recv().expect(NO_CONTROL_REPLY).unwrap()
+    }
+
+    fn aside_started(admission: AsideAdmission) -> (u64, Receiver<AsideReply>) {
+        let AsideAdmission::Started { run_id, completion } = admission else {
+            panic!("{ASIDE_NOT_STARTED}");
+        };
+        (run_id, completion)
+    }
+
+    /// The next event of run `aside_id` that `wanted` picks, past the session's others.
+    async fn aside_event(
+        events: &NativeSubscription,
+        aside_id: u64,
+        wanted: fn(&AsideChange) -> bool,
+    ) -> Box<AsideEvent> {
+        within(ASIDE_EVENT_MISSING, async {
+            loop {
+                if let AgentEvent::Aside(event) =
+                    events.recv_async().await.expect(EVENTS_CLOSED).event
+                    && event.aside_id == aside_id
+                    && wanted(&event.change)
+                {
+                    return event;
+                }
+            }
+        })
+        .await
+    }
+
+    fn aside_ended(change: &AsideChange) -> bool {
+        matches!(change, AsideChange::Ended { .. })
+    }
+
+    /// Asks as the session's own front end and waits for the answer.
+    async fn answered_aside(
+        handle: &InteractiveHandle,
+        task_id: Option<&str>,
+        prompt: AsidePrompt,
+    ) -> Box<AsideEvent> {
+        let (run_id, _completion) = aside_started(ask_aside(handle, task_id, prompt, None));
+        let ended = aside_event(&handle.event_rx, run_id, aside_ended).await;
+        assert!(
+            matches!(&ended.change, AsideChange::Ended { end } if end.outcome == AsideOutcome::Answered),
+            "{ASIDE_UNANSWERED}"
+        );
+        ended
+    }
+
+    fn last_request(session: &WorkflowSession) -> Vec<Message> {
+        session
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    }
+
+    /// D7 flipped the runtime's refusal: a spawned session answers side
+    /// questions itself, keeping one thread for follow-ups until asked for a
+    /// new one.
+    #[test]
+    fn the_runtime_answers_side_questions_in_retained_threads() {
+        const FRESH: &str = "start over: what is the entry point?";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            assert!(
+                handle
+                    .capabilities()
+                    .supports(&UnsupportedControl::AsideThreads)
+            );
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+
+            let first =
+                answered_aside(&handle, None, AsidePrompt::Question(ASIDE_QUESTION.into())).await;
+            let follow_up =
+                answered_aside(&handle, None, AsidePrompt::Question(ASIDE_FOLLOW_UP.into())).await;
+            let followed_up = last_request(&session);
+            let fresh = answered_aside(&handle, None, AsidePrompt::NewThread(FRESH.into())).await;
+            let started_fresh = last_request(&session);
+            let caught_up =
+                answered_aside(&handle, None, AsidePrompt::CatchUp(String::new())).await;
+            let stale_stop = stop_aside(&handle, first.aside_id);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(follow_up.thread_id, first.thread_id);
+            assert!(mentions(&followed_up, ASIDE_QUESTION) > 0);
+            assert!(mentions(&followed_up, PROMPT) > 0);
+            assert_ne!(fresh.thread_id, first.thread_id);
+            assert_eq!(mentions(&started_fresh, ASIDE_QUESTION), 0);
+            assert_eq!(caught_up.thread_id, fresh.thread_id);
+            assert!(!stale_stop);
+        });
+    }
+
+    /// Two controllers share the one side question a session answers at a
+    /// time: the second is told the session is busy, may stop the first's
+    /// run, and then asks in the same thread.
+    #[test]
+    fn controllers_racing_for_a_side_question_take_turns() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let (respond, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            session.started.drain();
+            let [first, second] = [CONTROLLER_LABEL, CONTROL_LABEL].map(|label| Controller {
+                id: CaudraId::generate(),
+                label: label.into(),
+            });
+
+            let (stopped_run, stopped) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                Some(&first),
+            ));
+            within(ASIDE_NEVER_ASKED, session.started.recv_async())
+                .await
+                .unwrap();
+            let busy = ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_FOLLOW_UP.into()),
+                Some(&second),
+            );
+            let stopped_by_second = stop_aside(&handle, stopped_run);
+            let stopped_reply = within(ASIDE_NEVER_ENDED, stopped.recv_async())
+                .await
+                .unwrap();
+            let (answered_run, answering) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_FOLLOW_UP.into()),
+                Some(&second),
+            ));
+            within(ASIDE_NEVER_ASKED, session.started.recv_async())
+                .await
+                .unwrap();
+            respond.send(text_answer()).unwrap();
+            let answer = within(ASIDE_NEVER_ENDED, answering.recv_async())
+                .await
+                .unwrap();
+            let asked_again = last_request(&session);
+            let stopped_started = aside_event(&handle.event_rx, stopped_run, |_| true).await;
+            let stopped_ended = aside_event(&handle.event_rx, stopped_run, aside_ended).await;
+            let answered_ended = aside_event(&handle.event_rx, answered_run, aside_ended).await;
+            shutdown_interactive(handle).await;
+
+            assert!(matches!(busy, AsideAdmission::Busy));
+            assert!(stopped_by_second);
+            assert_eq!(
+                AsideEnd::of(&stopped_reply).outcome,
+                AsideOutcome::Cancelled
+            );
+            assert!(matches!(
+                &stopped_ended.change,
+                AsideChange::Ended { end } if end.outcome == AsideOutcome::Cancelled
+            ));
+            assert_eq!(
+                stopped_started.controller.map(|controller| controller.id),
+                Some(first.id)
+            );
+            assert_eq!(AsideEnd::of(&answer).outcome, AsideOutcome::Answered);
+            assert_eq!(
+                answered_ended.controller.map(|controller| controller.id),
+                Some(second.id)
+            );
+            assert_eq!(answered_ended.thread_id, stopped_ended.thread_id);
+            assert!(mentions(&asked_again, ASIDE_FOLLOW_UP) > 0);
+        });
+    }
+
+    /// A side question on a task reads the task's conversation, in a thread
+    /// of its own, as the TUI's does.
+    #[test]
+    fn a_side_question_on_a_task_reads_its_conversation() {
+        const TASK: &str = "survey-task";
+        const TASK_PROMPT: &str = "survey the parser";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            {
+                let store = handle.store.upgrade().unwrap();
+                let store = store.lock().await;
+                store
+                    .as_ref()
+                    .unwrap()
+                    .subagent_history
+                    .reserve(TASK)
+                    .unwrap()
+                    .complete(vec![Message::user(TASK_PROMPT.into())]);
+            }
+
+            let main =
+                answered_aside(&handle, None, AsidePrompt::Question(ASIDE_QUESTION.into())).await;
+            let task = answered_aside(
+                &handle,
+                Some(TASK),
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+            )
+            .await;
+            let asked = last_request(&session);
+            let unknown = ask_aside(
+                &handle,
+                Some(OTHER_CONTROL_TASK_ID),
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                None,
+            );
+            shutdown_interactive(handle).await;
+
+            assert_eq!(task.task_id.as_deref(), Some(TASK));
+            assert_ne!(task.thread_id, main.thread_id);
+            assert!(mentions(&asked, TASK_PROMPT) > 0);
+            assert_eq!(mentions(&asked, PROMPT), 0);
+            assert!(matches!(unknown, AsideAdmission::Refused));
+        });
+    }
+
+    /// D7 flipped the runtime's refusal: a spawned session forks itself,
+    /// whole or before a prompt, keeping its title and permission mode as the
+    /// ACP path did.
+    #[test_case(false; "whole")]
+    #[test_case(true; "before_the_last_prompt")]
+    fn session_control_forks_the_stored_conversation(before_last: bool) {
+        const LATER: &str = "now rename it";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            assert!(handle.capabilities().supports(&UnsupportedControl::Fork));
+            handle.set_title(USER_TITLE.into()).await.unwrap();
+            for message in [PROMPT, LATER] {
+                handle.queue.prompt(prompt(message)).unwrap();
+                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            }
+            let later = {
+                let _turn = handle.mode_route.turn.lock().await;
+                let saved = crate::load_stored_session(session_id(), &session.state_dir).unwrap();
+                last_prompt(saved.messages()).unwrap()
+            };
+            let fork = |item_id| {
+                let (reply, response) = ControlReply::channel();
+                handle
+                    .request(SessionCommand::Fork { item_id, reply }.into())
+                    .unwrap();
+                response
+            };
+
+            let forked = within(
+                NO_CONTROL_REPLY,
+                fork(before_last.then_some(later)).recv_async(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let unknown = CaudraId::generate();
+            let refused = within(NO_CONTROL_REPLY, fork(Some(unknown)).recv_async())
+                .await
+                .unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_ne!(forked.session.id, session_id());
+            assert_eq!(forked.session.title, format!("{USER_TITLE} (fork)"));
+            assert_eq!(
+                forked.session.meta.permission_mode,
+                Some(PermissionMode::Yolo)
+            );
+            let prompts: Vec<_> = forked
+                .session
+                .messages()
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    HistoryItemKind::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .filter(|text| [PROMPT, LATER].contains(text))
+                .collect();
+            let expected = if before_last {
+                vec![PROMPT]
+            } else {
+                vec![PROMPT, LATER]
+            };
+            assert_eq!(prompts, expected);
+            assert!(matches!(
+                refused,
+                Err(ControlError::Rewind(RewindError::UnknownPrompt(id))) if id == unknown
+            ));
         });
     }
 

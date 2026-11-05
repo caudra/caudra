@@ -2,7 +2,7 @@ import { XIcon } from "lucide-react"
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
-import { BTW_TASKS_FEATURE } from "@/acp/controls"
+import { BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
 import {
   BTW_STILL_ANSWERING,
   BTW_STOPPED,
@@ -100,6 +100,9 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const askBtw = useApp((state) => state.askBtw)
   const stopBtw = useApp((state) => state.stopBtw)
   const native = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_TASKS_FEATURE))
+  const newThreads = useApp(
+    (state) => !native || sessionFeatures(state, sessionId).includes(BTW_NEW_THREAD_FEATURE)
+  )
   const receiveBtw = useApp((state) => state.receiveBtw)
   const ready = useApp(
     (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
@@ -228,7 +231,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           </p>
         )}
         <div className="flex flex-wrap justify-end gap-2">
-          {!native && (
+          {newThreads && (
             <Button
               type="button"
               variant="ghost"

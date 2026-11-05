@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { btwEndedSchema, type BtwEnded } from "@/acp/btw"
+import { BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
 import BtwPanel from "@/btw/panel"
 import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw } from "@/btw/reducer"
 import { emptySession } from "@/chat/reducer"
@@ -22,6 +23,7 @@ const ASKED = "which one is TypeScript?"
 const NEXT = "hold this side answer"
 const INPUT = '[data-testid="btw-input"]'
 const BUSY = '[data-testid="btw-busy"]'
+const NEW_THREAD = "New thread"
 const [ANSWERED]: BtwEnded[] = btwEndedSchema
   .array()
   .parse(JSON.parse(readFileSync(new URL("../chat/fixtures/acp/btw-ended.json", import.meta.url), "utf8")))
@@ -73,9 +75,7 @@ function enter(container: HTMLElement) {
   })
 }
 
-test("a question typed while the last one is answered says why it waits, then asks once it ends", () => {
-  const askBtw = mock(async (_sessionId: string, _question: string, _taskId?: string) => undefined)
-  const store = answering(askBtw)
+function render(store: AppStore): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
@@ -87,6 +87,13 @@ test("a question typed while the last one is answered says why it waits, then as
       </StoreContext.Provider>
     )
   )
+  return container
+}
+
+test("a question typed while the last one is answered says why it waits, then asks once it ends", () => {
+  const askBtw = mock(async (_sessionId: string, _question: string, _taskId?: string) => undefined)
+  const store = answering(askBtw)
+  const container = render(store)
 
   type(container, NEXT)
   enter(container)
@@ -98,4 +105,17 @@ test("a question typed while the last one is answered says why it waits, then as
   expect(container.querySelector(BUSY)).toBeNull()
   enter(container)
   expect(askBtw.mock.calls).toEqual([[SESSION, NEXT, undefined]])
+})
+
+test.each([
+  [[], true],
+  [[BTW_TASKS_FEATURE], false],
+  [[BTW_TASKS_FEATURE, BTW_NEW_THREAD_FEATURE], true],
+])("a session listing %j offers a new thread: %p", (features, offered) => {
+  const store = answering(mock(async () => undefined))
+  act(() => store.getState().patchControls(SESSION, { features }))
+  const container = render(store)
+
+  const buttons = [...container.querySelectorAll("button")].map((button) => button.textContent)
+  expect(buttons.includes(NEW_THREAD)).toBe(offered)
 })

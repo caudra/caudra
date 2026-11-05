@@ -20,6 +20,7 @@ export const COMPACT_FEATURE = "session/compact"
 export const CANCEL_FEATURE = "session/cancel"
 export const QUEUE_LANES_FEATURE = "queue/lanes"
 export const BTW_TASKS_FEATURE = "btw/tasks"
+export const BTW_NEW_THREAD_FEATURE = "btw/newThread"
 
 export const WORKFLOW_CONTROL = "_caudra/workflow/control"
 export const AUTOMATION_CONTROL = "_caudra/automation/control"

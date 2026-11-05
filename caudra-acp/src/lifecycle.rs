@@ -305,10 +305,14 @@ pub(crate) enum StartRequest {
     Fork {
         source: SessionRef,
         request: ForkSessionRequest,
-        /// The live mode of a source this server runs; a stored source keeps its own.
-        permission_mode: Option<PermissionMode>,
         /// The prompt the fork stops short of; `None` forks the whole conversation.
         before: Option<CaudraId>,
+    },
+    /// A fork the source's runtime wrote, which starts under the lease that
+    /// runtime took for it.
+    Forked {
+        lease: Arc<SessionLease>,
+        request: ForkSessionRequest,
     },
 }
 
@@ -318,7 +322,7 @@ impl StartRequest {
         match self {
             Self::New(request) => &request.cwd,
             Self::Load { cwd, .. } | Self::Resume { cwd, .. } => cwd,
-            Self::Fork { request, .. } => &request.cwd,
+            Self::Fork { request, .. } | Self::Forked { request, .. } => &request.cwd,
         }
     }
 }
@@ -508,12 +512,17 @@ async fn start(
         StartRequest::Fork {
             source,
             request,
-            permission_mode,
             before,
-        } => {
-            starter
-                .fork(&session, &source, request, permission_mode, before)
-                .await
+        } => starter.fork(&session, &source, request, before).await,
+        StartRequest::Forked { lease, request } => {
+            Box::pin(starter.reopen_leased(
+                &session,
+                lease,
+                Restoring::Fork,
+                request.cwd,
+                request.mcp_servers,
+            ))
+            .await
         }
     }
 }
@@ -806,10 +815,21 @@ impl Starter<'_> {
         cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
     ) -> Result<Started, AcpError> {
-        let ctx = self.ctx;
         #[cfg(test)]
-        reached(ctx, session, StartStep::Opening);
-        let lease = acquire_session_lease(&ctx.storage, session.id())?;
+        reached(self.ctx, session, StartStep::Opening);
+        let lease = acquire_session_lease(&self.ctx.storage, session.id())?;
+        Box::pin(self.reopen_leased(session, lease, restoring, cwd, mcp_servers)).await
+    }
+
+    async fn reopen_leased(
+        &mut self,
+        session: &SessionRef,
+        lease: Arc<SessionLease>,
+        restoring: Restoring,
+        cwd: PathBuf,
+        mcp_servers: Vec<McpServer>,
+    ) -> Result<Started, AcpError> {
+        let ctx = self.ctx;
         let restoring = match restoring {
             Restoring::Load(replay) if replay.refusable() => {
                 #[cfg(test)]
@@ -866,7 +886,6 @@ impl Starter<'_> {
         session: &SessionRef,
         source: &SessionRef,
         request: ForkSessionRequest,
-        permission_mode: Option<PermissionMode>,
         before: Option<CaudraId>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
@@ -892,7 +911,7 @@ impl Starter<'_> {
             id: session,
             cwd: &stored_cwd,
             workspace_binding: runtime.workspace_binding.as_ref(),
-            permission_mode,
+            permission_mode: None,
         };
         create_fork(&ctx.storage, &stored, target, before)?;
         #[cfg(test)]

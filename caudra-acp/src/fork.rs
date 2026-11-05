@@ -1,18 +1,22 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, ForkSessionResponse, SessionId,
 };
-use caudra_agent::session::control::SessionCommand;
+use caudra_agent::session::control::{ForkedSession, SessionCommand};
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
-use flume::Sender;
+use flume::{Sender, WeakSender};
 use serde_json::{Value, json};
 
 use crate::errors::{control_error, internal, invalid_params, invalid_request, request_cancelled};
 use crate::methods;
 use crate::outbound::{Caller, Outbound};
 use crate::owner::{AdoptError, AdoptedSession, Adoption, Owner};
-use crate::policy::{NEW_SESSIONS_OFF, capped_mode};
+use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, capped_mode};
 use crate::server::{Incoming, Server, SessionSlot};
+use crate::session::SessionState;
 use crate::translate::{META_NAMESPACE, prompt_blocks};
 
 const NO_HANDOFF: &str = "the session owner has not enabled fork handoff";
@@ -25,6 +29,77 @@ pub(crate) struct Forked {
     outbound: Outbound,
     result: Result<(AdoptedSession, Value), AcpError>,
     adopted: Sender<Adoption>,
+}
+
+/// A fork a session's runtime wrote, which the server starts.
+pub(crate) struct ForkWritten {
+    pub(crate) caller: Caller,
+    pub(crate) request: ForkSessionRequest,
+    pub(crate) forked: ForkedSession,
+}
+
+/// A fork of a session this server runs, which the connection's policy
+/// admitted or refused off the loop before the runtime writes anything.
+pub(crate) struct ForkAdmitted {
+    pub(crate) caller: Caller,
+    pub(crate) raw: Value,
+    pub(crate) before: Option<CaudraId>,
+    pub(crate) admitted: Result<(), AcpError>,
+}
+
+/// Asks `policy` whether the connection may make a session in `cwd`, and
+/// hands the answer back to the server.
+pub(crate) fn admit_live_fork(
+    policy: Arc<ConnectionPolicy>,
+    cwd: PathBuf,
+    caller: Caller,
+    raw: Value,
+    before: Option<CaudraId>,
+    events: WeakSender<Incoming>,
+) {
+    smol::spawn(async move {
+        let admitted = smol::unblock(move || policy.admit_new(&cwd)).await;
+        if let Some(events) = events.upgrade() {
+            let _ = events.send(Incoming::ForkAdmitted(Box::new(ForkAdmitted {
+                caller,
+                raw,
+                before,
+                admitted,
+            })));
+        }
+    })
+    .detach();
+}
+
+/// Forks a session this server runs through its runtime, which writes the
+/// fork from the conversation as it holds it. The server then starts it as
+/// any fork.
+pub(crate) fn fork_live(
+    state: &SessionState,
+    caller: Caller,
+    request: ForkSessionRequest,
+    before: Option<CaudraId>,
+    events: WeakSender<Incoming>,
+) {
+    let forking = state.owner.command(move |reply| SessionCommand::Fork {
+        item_id: before,
+        reply,
+    });
+    let outbound = state.outbound.clone();
+    state.owner.dispatch(async move {
+        let forked = match forking.await {
+            Ok(forked) => forked,
+            Err(error) => return outbound.reply(caller, Err(control_error(error))),
+        };
+        let written = ForkWritten {
+            caller,
+            request,
+            forked,
+        };
+        if let Some(events) = events.upgrade() {
+            let _ = events.send(Incoming::ForkWritten(Box::new(written)));
+        }
+    });
 }
 
 impl Server {

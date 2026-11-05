@@ -47,6 +47,9 @@ const MODES: [(&str, &str); 2] = [(MODE_BUILD, "Build"), (MODE_PLAN, "Plan")];
 pub(crate) const META_FEATURES: &str = "features";
 /// A prompt may carry a PDF as an `application/pdf` blob resource.
 pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
+/// A side question may start a new thread. A session's owner that keeps its
+/// own threads never offers it.
+const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
 pub(crate) const FEATURES: [&str; 18] = [
@@ -97,13 +100,13 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
     FEATURES
         .into_iter()
         .chain(SESSION_CONTROLS)
+        .chain([BTW_NEW_THREAD_FEATURE])
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
                 "queue" | "queue/messageId" | "queue/lanes" => &[UnsupportedControl::Queue],
                 "session/fork" if matches!(state.owner, Owner::Adopted { fork: None, .. }) => {
                     return false;
                 }
-                "session/fork" if state.owner.spawned().is_some() => &[],
                 "session/fork" => &[UnsupportedControl::Fork],
                 "session/rewind" => &[UnsupportedControl::Rewind],
                 "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
@@ -132,10 +135,10 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
                     &[UnsupportedControl::CancelAll]
                 }
                 "session/cancel" => &[UnsupportedControl::CancelRun],
-                "btw" | "btw/shared" if state.owner.spawned().is_some() => {
-                    return state.owner.aside().is_some();
+                BTW_NEW_THREAD_FEATURE if state.owner.spawned().is_none() => return false,
+                "btw" | "btw/shared" | "btw/tasks" | BTW_NEW_THREAD_FEATURE => {
+                    &[UnsupportedControl::AsideThreads]
                 }
-                "btw" | "btw/shared" | "btw/tasks" => &[UnsupportedControl::AsideThreads],
                 "task/transcript" | "task/transcript/tail"
                     if state.owner.background().is_none() =>
                 {
@@ -413,6 +416,7 @@ mod tests {
             "btw",
             "btw/shared",
             "btw/tasks",
+            BTW_NEW_THREAD_FEATURE,
             "workflow",
             "automation",
         ] {
@@ -426,6 +430,7 @@ mod tests {
         let _requests = test.adopt_session_control();
         let features = session_features(test.session());
         assert!(!features.contains(&"session/fork"));
+        assert!(!features.contains(&BTW_NEW_THREAD_FEATURE));
         for feature in SESSION_CONTROLS.into_iter().chain(["btw", "btw/shared"]) {
             assert!(features.contains(&feature), "{feature}");
         }

@@ -484,6 +484,9 @@ pub struct AutopilotReceipt {
 
 pub enum AsidePrompt {
     Question(String),
+    /// A question that leaves the thread its conversation kept and starts
+    /// another.
+    NewThread(String),
     CatchUp(String),
 }
 
@@ -495,6 +498,9 @@ pub enum AsideAdmission {
     },
     /// Another side question is still being answered.
     Busy,
+    /// The session has sent no request since it opened, so it has no prefix
+    /// to ask over yet.
+    Unready,
     Refused,
 }
 

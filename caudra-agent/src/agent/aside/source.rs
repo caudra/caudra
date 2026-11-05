@@ -3,20 +3,23 @@
 
 use std::sync::Arc;
 
-use caudra_providers::{Message, project_messages};
+use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::WeakSender;
 use smol::Task;
 
-use super::{AsideQuestion, ConversationMark, run_aside};
+use super::{AsideQuestion, run_aside};
 use crate::agent::budget::{record_spend, spend_event};
 use crate::agent::task_runner::WorkflowHostContext;
 use crate::context::{MainPrefix, RequestPrefix};
 use crate::memory::compactor::Ledger;
-use crate::types::{Envelope, HOST_EVENT_RUN_ID, TurnCompleteEvent};
-use crate::{CancelToken, DoneReason, EventSender, History, SharedHistory, load_stored_media};
+use crate::types::{AgentEvent, Envelope, HOST_EVENT_RUN_ID, TurnCompleteEvent};
+use crate::{
+    CancelToken, DoneReason, EventSender, History, HistorySnapshot, SharedHistory,
+    load_stored_media,
+};
 
 /// The history a side question's run leaves, which ends on its answer, and
 /// how the run ended.
@@ -82,16 +85,17 @@ impl AsideSource {
         self.prefix.load_full()
     }
 
-    pub fn mark(&self) -> ConversationMark {
-        ConversationMark::live(&self.conversation.load())
+    /// The main conversation as it stands now.
+    pub(crate) fn conversation(&self) -> Arc<HistorySnapshot> {
+        self.conversation.load_full()
     }
 
-    /// The conversation as it stands now and the mark that describes it,
-    /// read as one load.
-    pub fn conversation(&self) -> Result<(Vec<Message>, ConversationMark), String> {
-        let snapshot = self.conversation.load_full();
-        let messages = project_messages(&snapshot.messages).map_err(|error| error.to_string())?;
-        Ok((messages, ConversationMark::live(&snapshot)))
+    /// Puts `event` on the session's stream beside its runs, unless the
+    /// session stopped taking events.
+    pub(crate) fn publish(&self, event: impl Into<AgentEvent>) {
+        if let Some(sender) = self.events.upgrade() {
+            let _ = EventSender::new(sender, HOST_EVENT_RUN_ID).send(event);
+        }
     }
 
     pub async fn ask(

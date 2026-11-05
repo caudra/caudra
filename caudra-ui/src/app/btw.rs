@@ -9,15 +9,19 @@ use std::time::Duration;
 use caudra_agent::agent::aside::message_text;
 use caudra_agent::agent::aside::{
     AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideQuestion, AsideReply, AsideThread,
-    ConversationMark, answer_aside,
+    ConversationMark, answer_aside, catch_up_question, reads_a_prompt,
 };
+#[cfg(test)]
+pub(super) use caudra_agent::agent::aside::{CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::context::{ContextKey, RequestPrefix};
 use caudra_agent::session::control::{AsideAdmission, AsidePrompt, AsideRequest, Controller};
 use caudra_agent::{
     AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender, HistorySnapshot,
 };
-use caudra_providers::{CacheKey, ImageSource, Message, Role, format_tokens, project_messages};
+#[cfg(test)]
+use caudra_providers::Role;
+use caudra_providers::{CacheKey, ImageSource, Message, format_tokens, project_messages};
 use caudra_storage::id::SessionRef;
 use caudra_storage::media::MediaStore;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
@@ -74,31 +78,7 @@ pub(super) const PENDING_SUFFIX: &str = " when you send";
 pub(super) const FORKED_PREFIX: &str = "Forked from ";
 pub(super) const MOVED_ON_SUFFIX: &str = " has moved on since";
 
-pub(super) const CATCHUP_HEADER: &str = "Catch me up";
 pub(super) const NOTHING_TO_CATCH_UP: &str = "Nothing to catch up on yet";
-pub(super) const CATCHUP_FOCUS_PREFIX: &str = "\n\nFocus on: ";
-pub(super) const CATCHUP_PROMPT: &str = "I've lost track of this session. I've been away, or busy \
-with other sessions. Bring me up to speed from the conversation so far, so I can carry on without \
-rereading it.
-
-Open with one or two sentences: what we are trying to achieve, and where things stand right now.
-
-Then use these short sections, in this order, and leave out any that would be empty:
-- **Needs you**: anything waiting on me, such as an unanswered question, a decision, an approval, \
-a plan to review, or a failure only I can unblock. Say exactly what I have to decide and what the \
-options are.
-- **Now**: what the agent was doing where the conversation ends, and what it was about to do next.
-- **Done**: what is finished, stated concretely (files, commands, commits, test results). Mark \
-anything that was claimed but not verified.
-- **Decided**: choices already settled and the reason for each, so I don't reopen them. Quote my \
-own words where I made the call.
-- **Open**: failures, risks, and loose ends that are still unresolved.
-
-Give more weight to what happened since my last message than to early turns, and drop anything \
-that no longer matters. Don't retell the session turn by turn. Name things exactly (files, \
-branches, commands, errors) rather than describing them. Keep it to about 200 words unless the \
-session really needs more. If the conversation doesn't make something clear, say so instead of \
-guessing.";
 
 /// How often a run nobody is watching is drained.
 pub(super) const BACKGROUND_POLL: Duration = Duration::from_millis(250);
@@ -528,23 +508,9 @@ fn aside_question(submission: &Submission, text: String) -> AsideQuestion {
     }
 }
 
-/// The label `/catchup` shows for the question it asks, narrowed to `focus`.
-fn catchup_question(focus: &str) -> (String, String) {
-    match focus.is_empty() {
-        true => (CATCHUP_HEADER.to_owned(), CATCHUP_PROMPT.to_owned()),
-        false => (
-            format!("{CATCHUP_HEADER}: {focus}"),
-            format!("{CATCHUP_PROMPT}{CATCHUP_FOCUS_PREFIX}{focus}"),
-        ),
-    }
-}
-
 /// Whether the thread reads a conversation with a prompt in it to catch up on.
-fn reads_a_prompt(thread: &BtwThread) -> bool {
-    thread
-        .messages()
-        .iter()
-        .any(|message| matches!(message.role, Role::User))
+fn thread_reads_a_prompt(thread: &BtwThread) -> bool {
+    reads_a_prompt(thread.messages())
 }
 
 /// What the status bar says when a run ends behind a closed window.
@@ -837,13 +803,13 @@ impl App {
                     true
                 }
                 ASIDE_CATCHUP => {
-                    let (header, text) = catchup_question(command.args.trim());
+                    let (header, text) = catch_up_question(command.args.trim());
                     let question = aside_question(&submission, text);
                     self.open_btw(
                         self.active_subagent_id().map(str::to_owned),
                         header,
                         question,
-                        reads_a_prompt,
+                        thread_reads_a_prompt,
                         None,
                     )
                 }
@@ -1245,13 +1211,14 @@ impl App {
                     AsidePrompt::Question(question) => {
                         self.start_btw_for(task_id, question, controller)
                     }
+                    AsidePrompt::NewThread(_) => false,
                     AsidePrompt::CatchUp(focus) => {
-                        let (header, question) = catchup_question(&focus);
+                        let (header, question) = catch_up_question(&focus);
                         self.open_btw(
                             task_id,
                             header,
                             AsideQuestion::text(question),
-                            reads_a_prompt,
+                            thread_reads_a_prompt,
                             controller,
                         )
                     }
@@ -1322,12 +1289,12 @@ impl App {
     /// the prompt, so the transcript does not repeat the whole prompt.
     #[cfg(test)]
     pub(crate) fn start_catchup(&mut self, focus: &str) {
-        let (header, question) = catchup_question(focus);
+        let (header, question) = catch_up_question(focus);
         self.open_btw(
             self.active_subagent_id().map(str::to_owned),
             header,
             AsideQuestion::text(question),
-            reads_a_prompt,
+            thread_reads_a_prompt,
             None,
         );
     }

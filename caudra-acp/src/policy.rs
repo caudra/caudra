@@ -46,7 +46,10 @@ impl ConnectionPolicy {
     /// runs outside every root once its directory's symlinks are resolved.
     /// Blocks on the file system.
     pub(crate) fn admit(&self, request: &StartRequest) -> Result<(), AcpError> {
-        let creates = matches!(request, StartRequest::New(_) | StartRequest::Fork { .. });
+        let creates = matches!(
+            request,
+            StartRequest::New(_) | StartRequest::Fork { .. } | StartRequest::Forked { .. }
+        );
         if creates {
             return self.admit_new(request.cwd());
         }
