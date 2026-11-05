@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use axum::serve::Listener;
 use axum::{Extension, Router};
+use caudra_agent::session::persist::SessionWriter;
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
@@ -535,6 +536,7 @@ impl Server {
             .spawn(move || {
                 let claim = runtime.block_on(serving.run(router));
                 runtime.block_on(browsers.stop_all());
+                let writer = SessionWriter::running(&state_dir);
                 let sessions = stop_sessions(acp);
                 terminals.close_every();
                 let runtime_stopped = match finish_worktree_changes(&changing) {
@@ -544,7 +546,8 @@ impl Server {
                         Err(unfinished)
                     }
                 };
-                let stopped = sessions_stopped(sessions, stop_deadline).and(runtime_stopped);
+                let stopped =
+                    sessions_stopped(sessions, stop_deadline, writer).and(runtime_stopped);
                 if sessions_may_run(&stopped) {
                     tracing::error!(
                         ?stopped,
@@ -717,16 +720,25 @@ fn stop_sessions(acp: Arc<dyn AcpConnector>) -> io::Result<Receiver<Result<(), A
     Ok(stopping)
 }
 
-/// Waits up to `deadline` for the sessions' stop.
+/// Waits up to `deadline` for the sessions' stop, then for what they handed
+/// their storage `writer` to be on disk, a session still stopping included,
+/// so the process exits with none of it unwritten.
 fn sessions_stopped(
     stopping: io::Result<Receiver<Result<(), AcpStopError>>>,
     deadline: Duration,
+    writer: Option<Arc<SessionWriter>>,
 ) -> Result<(), ServeError> {
-    match stopping?.recv_timeout(deadline) {
+    let stopped = match stopping?.recv_timeout(deadline) {
         Ok(stopped) => stopped.map_err(ServeError::AcpStop),
         Err(RecvTimeoutError::Timeout) => Err(ServeError::AcpStopTimedOut { deadline }),
         Err(RecvTimeoutError::Disconnected) => Err(ServeError::AcpStop(STOP_PANICKED.into())),
+    };
+    if let Some(writer) = writer
+        && let Err(error) = writer.settle_before_exit()
+    {
+        tracing::warn!(%error, "storage writer did not settle before the server stopped");
     }
+    stopped
 }
 
 /// Listens on `addr`, and says whether it also takes IPv4 connections for

@@ -1118,7 +1118,8 @@ mod tests {
     use caudra_providers::model::Model;
     use caudra_providers::pdf::PDF_PAGES_OVER_BUDGET;
     use caudra_providers::{
-        ContentBlock, DOCUMENT_UNREADABLE_PREFIX, DocumentSource, Message, PDF_MEDIA_TYPE,
+        ContentBlock, DOCUMENT_UNREADABLE_PREFIX, DocumentSource, HistoryItemKind, Message,
+        PDF_MEDIA_TYPE,
     };
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
@@ -1182,6 +1183,10 @@ mod tests {
     const STOPPED_AFTER_LATE_FAILURE: &str =
         "a shutdown must fail while a runtime whose late stop failed still runs";
     const STOPPED_WHILE_STOPPING: &str = "a shutdown must fail while a session is still stopping, so the server keeps its signs of running";
+    const TURN_UNSTARTED: &str = "a turn's start asks the storage writer for a pass";
+    const TURN_UNSAVED: &str = "a turn's end asks the storage writer for a pass";
+    const LOST_AT_STOP: &str =
+        "what a session handed its storage writer must be on disk once the host stopped";
     const RESOLVED_WHEN_ASKED: &str =
         "a claim must resolve its path once awaited, never while its caller holds the host";
     const PROMPT: &str = "rename foo to bar";
@@ -2524,13 +2529,71 @@ mod tests {
 
     /// What the usage ledger holds under side questions.
     fn btw_spend(storage: &StateDir) -> Option<UsageSlice> {
+        spend_on(storage, LedgerPurpose::Btw)
+    }
+
+    /// What the usage ledger holds under `purpose`.
+    fn spend_on(storage: &StateDir, purpose: LedgerPurpose) -> Option<UsageSlice> {
         UsageLedger::open(storage)
             .unwrap()
             .lifetime()
             .unwrap()
             .by_purpose
             .into_iter()
-            .find(|slice| slice.label == LedgerPurpose::Btw.storage_name())
+            .find(|slice| slice.label == purpose.storage_name())
+    }
+
+    /// A session whose stop outlasts its time, held up by a storage writer
+    /// that lags, has its last turn's spend and answer on disk once the
+    /// host's stop returns, so a process that exits then loses neither.
+    #[test]
+    fn a_session_outlasting_its_stop_has_its_last_turn_on_disk_once_the_host_stopped() {
+        isolated(|| {
+            let host = Host::stopping_within(SHORT_STOP, CONNECTION_BUDGET_BYTES, |models| {
+                params(SELECTED_SPEC, models)
+            });
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            script.reply(Reply::Text(REPLY));
+            let first = client.prompt(&sid, PROMPT);
+            client.until_response(first);
+            let storage = StateDir::resolve().unwrap();
+            let writer = SessionWriter::shared(&storage);
+            let held = writer.pause();
+            script.reply(Reply::Text(OTHER_REPLY));
+            client.prompt(&sid, STEER);
+            held.passes()
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect(TURN_UNSTARTED);
+            drop(held);
+            let held = writer.pause();
+            client.until(|frame| update_kind(frame) == Some(updates::USAGE));
+            held.passes()
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect(TURN_UNSAVED);
+            let Host {
+                host,
+                models: _models,
+                projects: _projects,
+            } = host;
+            let stopping = thread::spawn(move || smol::block_on(host.shutdown()));
+            client.rest();
+            drop(held);
+            drop(writer);
+            let stopped = stopping.join().unwrap();
+
+            assert!(stopped.is_err(), "{STOPPED_WHILE_STOPPING}");
+            let chat = spend_on(&storage, LedgerPurpose::Chat).unwrap();
+            assert_eq!(chat.turns, 2, "{LOST_AT_STOP}");
+            let id = sid.as_str().unwrap().parse().unwrap();
+            let stored = StoredSession::load(id, &storage).unwrap();
+            let answered = stored.messages().iter().any(|item| match &item.kind {
+                HistoryItemKind::AssistantText { text, .. } => text == OTHER_REPLY,
+                _ => false,
+            });
+            assert!(answered, "{LOST_AT_STOP}");
+        });
     }
 
     /// A side question's spend reaches the ledger once, through the

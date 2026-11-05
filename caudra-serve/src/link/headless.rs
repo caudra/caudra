@@ -8,6 +8,7 @@ use std::env;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use caudra_agent::session::persist::SessionWriter;
 use caudra_config::LinkService;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
@@ -448,9 +449,11 @@ impl HeadlessNode {
         let links = process.control.take_tasks();
         let refused = process.runtime.block_on(ended(links, process.stop.clone()));
         process.runtime.block_on(process.browsers.stop_all());
+        let writer = SessionWriter::running(&process.control.state_dir);
         let sessions = stop_sessions(Arc::clone(&process.acp));
         let runtime_stopped = process.finish();
-        let stopped = sessions_stopped(sessions, SOCKET_LIMITS.stop_deadline).and(runtime_stopped);
+        let stopped =
+            sessions_stopped(sessions, SOCKET_LIMITS.stop_deadline, writer).and(runtime_stopped);
         match (refused, stopped) {
             (Err(refusal), Ok(())) => Err(refusal.into()),
             (Err(refusal), Err(unclean)) => {

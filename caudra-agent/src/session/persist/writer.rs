@@ -73,6 +73,8 @@ const PERMISSION_QUEUE_CAPACITY: usize = 16;
 const PERMISSION_QUEUE_FULL: &str = "permission mutation queue is full; nothing was enqueued";
 const AUTOPILOT_LOG: &str = "autopilot";
 const GOAL_LOG: &str = "goal";
+/// How long a process that is exiting waits for the shared writer to settle.
+const EXIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Pending = Arc<Mutex<HashMap<CaudraId, Entry>>>;
 /// Cursors handed to the writer outside the coalescing queue, which keeps one
@@ -255,6 +257,8 @@ pub struct SessionWriter {
     failing_save_sync: Mutex<Option<SessionError>>,
     #[cfg(any(test, feature = "test-support"))]
     gate: Gate,
+    #[cfg(any(test, feature = "test-support"))]
+    passes_asked: Mutex<Option<flume::Sender<()>>>,
 }
 
 /// Holds the writer before its next pass until dropped.
@@ -262,6 +266,16 @@ pub struct SessionWriter {
 #[must_use = "the writer resumes as soon as this drops"]
 pub struct WriterPause {
     _release: flume::Sender<()>,
+    passes: flume::Receiver<()>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl WriterPause {
+    /// Hears each pass asked of the writer since it was paused, as a save's
+    /// barrier asks for one.
+    pub fn passes(&self) -> &flume::Receiver<()> {
+        &self.passes
+    }
 }
 
 impl SessionWriter {
@@ -362,6 +376,8 @@ impl SessionWriter {
             failing_save_sync: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             gate,
+            #[cfg(any(test, feature = "test-support"))]
+            passes_asked: Mutex::default(),
         }
     }
 
@@ -374,16 +390,30 @@ impl SessionWriter {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         writers.retain(|(_, writer)| writer.strong_count() > 0);
-        if let Some(writer) = writers
-            .iter()
-            .find(|(shared, _)| shared == dir)
-            .and_then(|(_, writer)| writer.upgrade())
-        {
+        if let Some(writer) = live(&writers, dir) {
             return writer;
         }
         let writer = Arc::new(Self::new(dir.clone(), flume::unbounded().0));
         writers.push((dir.clone(), Arc::downgrade(&writer)));
         writer
+    }
+
+    /// The writer the sessions in `dir` share, while any of them holds it.
+    /// Held from before the sessions stop, it outlives them, so
+    /// [`Self::settle_before_exit`] still finds what they handed it.
+    pub fn running(dir: &StateDir) -> Option<Arc<Self>> {
+        live(
+            &SHARED_WRITERS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+            dir,
+        )
+    }
+
+    /// [`Self::settle`]s for a while: the last word of a process that is
+    /// exiting, a session it ran still stopping or not.
+    pub fn settle_before_exit(&self) -> Result<(), SessionError> {
+        self.settle(EXIT_SETTLE_TIMEOUT)
     }
 
     /// Sends the writer's notices to `warnings` as well, until its receiver
@@ -401,12 +431,17 @@ impl SessionWriter {
     pub fn pause(&self) -> WriterPause {
         let (entered, on_entered) = flume::bounded(1);
         let (release, held) = flume::bounded(0);
+        let (asked, passes) = flume::unbounded();
         *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some((entered, held));
         let _ = self.wake.try_send(());
         on_entered
             .recv()
             .expect("the storage writer stopped before it could be paused");
-        WriterPause { _release: release }
+        *self.passes_asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(asked);
+        WriterPause {
+            _release: release,
+            passes,
+        }
     }
 
     /// Makes the next `save_sync` fail with `error` without touching storage,
@@ -643,6 +678,10 @@ impl SessionWriter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(pass(done));
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(asked) = &*self.passes_asked.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = asked.send(());
+        }
         if let Err(flume::TrySendError::Disconnected(())) = self.wake.try_send(()) {
             for pass in mem::take(&mut *self.passes.lock().unwrap_or_else(|e| e.into_inner())) {
                 let (Pass::Flushed(done) | Pass::Settled(done)) = pass;
@@ -732,6 +771,14 @@ impl SessionWriter {
         self.thread.join().map_err(|_| writer_gone())?;
         result
     }
+}
+
+/// The shared writer of `dir`, while any session holds it.
+fn live(writers: &[(StateDir, Weak<SessionWriter>)], dir: &StateDir) -> Option<Arc<SessionWriter>> {
+    writers
+        .iter()
+        .find(|(shared, _)| shared == dir)
+        .and_then(|(_, writer)| writer.upgrade())
 }
 
 #[cfg(any(test, feature = "test-support"))]

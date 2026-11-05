@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::session::control::{ControlError, Departed, Leave, SessionCommand};
+use caudra_agent::session::persist::SessionWriter;
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
@@ -800,8 +801,9 @@ impl Server {
     }
 
     /// Runs the loop until its input runs out or it stops, settles the
-    /// starts and closes still running, stops every session, then lets each
-    /// client read what it is still owed.
+    /// starts and closes still running, stops every session, lets each
+    /// client read what it is still owed, then waits for what the sessions
+    /// handed the storage writer, one still stopping included, to be on disk.
     async fn serve(mut self, inbox: Receiver<Incoming>) -> (Option<Stop>, Vec<FailedRuntime>) {
         let mut stop = None;
         while let Ok(incoming) = inbox.recv_async().await {
@@ -813,8 +815,14 @@ impl Server {
         self.begin_stopping();
         self.settle_in_flight(&inbox).await;
         drop(inbox);
+        let writer = SessionWriter::running(&self.storage);
         let failures = self.close_all().await;
         self.hang_up().await;
+        if let Some(writer) = writer
+            && let Err(error) = smol::unblock(move || writer.settle_before_exit()).await
+        {
+            warn!(%error, "storage writer did not settle before the ACP host stopped");
+        }
         (stop, failures)
     }
 
