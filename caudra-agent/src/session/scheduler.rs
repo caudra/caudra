@@ -191,6 +191,16 @@ impl WakeSuppression {
         self.reason = None;
     }
 
+    /// Lets wakes go again that an earlier build held without saying why, which it did after
+    /// losing a task result. Says whether it did.
+    pub fn resume_unexplained(&mut self) -> bool {
+        let unexplained = self.suppressed && self.reason.is_none();
+        if unexplained {
+            self.clear();
+        }
+        unexplained
+    }
+
     pub fn save(&self, meta: &mut SessionMeta) {
         meta.automatic_wakes_suppressed = self.suppressed;
         meta.wakes_suppressed_reason = self.reason.clone().filter(|_| self.suppressed);
@@ -451,6 +461,19 @@ mod tests {
         wakes.save(&mut meta);
         assert_eq!(meta.wakes_suppressed_reason, None);
         assert!(!WakeSuppression::restored(&meta).suppressed());
+    }
+
+    #[test_case(true, None => (true, false) ; "a_hold_without_a_reason_resumes")]
+    #[test_case(true, Some(WAKES_SUPPRESSED_STOP_REQUESTED) => (false, true) ; "a_stop_stays")]
+    #[test_case(false, None => (false, false) ; "running_wakes_stay_running")]
+    fn only_an_unexplained_hold_resumes(suppressed: bool, reason: Option<&str>) -> (bool, bool) {
+        let meta = SessionMeta {
+            automatic_wakes_suppressed: suppressed,
+            wakes_suppressed_reason: reason.map(str::to_owned),
+            ..SessionMeta::default()
+        };
+        let mut wakes = WakeSuppression::restored(&meta);
+        (wakes.resume_unexplained(), wakes.suppressed())
     }
 
     #[test]

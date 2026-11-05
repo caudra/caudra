@@ -118,7 +118,7 @@ use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
-    RestoredInterruption,
+    RestoredInterruption, RestoredWork,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::session::BtwPrompt;
@@ -215,6 +215,9 @@ const IMPLEMENT_PLAN_PREFIX: &str = "Implement the plan";
 const LOCAL_CD_BUSY: &str =
     "cd: wait for queued prompts, subagents and workflow runs to finish first";
 const LOCAL_CD_REVERT_PENDING: &str = "cd: resolve the pending revert first";
+const BACKGROUND_UNAVAILABLE: &str = "background tasks unavailable, the session runs without them";
+const RECOVERED_WAKES: &str =
+    "resumed automatic wakes an earlier build held after losing task results";
 
 /// The provider a test handle's `/btw` prefix names, which no session bound.
 #[cfg(any(test, feature = "test-support"))]
@@ -5796,18 +5799,23 @@ async fn spawn_prepared_session(
     let session_id = session_ref.id();
     let state_dir = store.dir.clone();
     let background = if background_enabled {
-        Some(
-            BackgroundTasks::spawn(state_dir.clone(), session_id)
-                .await
-                .map_err(InteractiveStartError)?,
-        )
+        start_background(state_dir.clone(), session_id).await
     } else {
         None
     };
-    let mut restored = background
-        .as_ref()
-        .map(BackgroundTasks::take_restored)
-        .unwrap_or_default();
+    let mut restored = match &background {
+        Some(background) => {
+            background
+                .take_restored_recovering(&items, &store.subagent_history.snapshot())
+                .await
+        }
+        None => RestoredWork::default(),
+    };
+    let mut held_wakes = WakeSuppression::restored(&store.session.meta);
+    if !restored.recovered.is_empty() && held_wakes.resume_unexplained() {
+        info!(%session_id, recovered = ?restored.recovered, "{RECOVERED_WAKES}");
+        held_wakes.save(&mut store.session.meta);
+    }
     let code_reports = std::mem::take(&mut restored.code_reports);
     let dangling = restart::close_interrupted_items(&mut items, &restored);
     let restored_interruption = RestoredInterruption::new(restored.clone(), dangling.clone());
@@ -5834,10 +5842,8 @@ async fn spawn_prepared_session(
         store.session.meta.open_run.as_ref(),
         store.session.updated_at,
     );
-    if !params.config.features.enabled(Feature::Workflows) {
-        params.workflow_mode = None;
-    }
-    let workflows_available = params.workflow_mode.is_some();
+    let workflows_available =
+        params.workflow_mode.is_some() && params.config.features.enabled(Feature::Workflows);
     let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
 
     let mut code = CodeSession::new(history.as_slice());
@@ -5863,7 +5869,6 @@ async fn spawn_prepared_session(
     let pick_hold = Arc::new(PickHold::default());
     #[cfg(test)]
     let host_pick_hold = Arc::clone(&pick_hold);
-    let mut held_wakes = WakeSuppression::restored(&store.session.meta);
     let run_end = Arc::new(RunEndHold::default());
 
     let (run_tx, run_rx) = flume::unbounded();
@@ -5927,6 +5932,7 @@ async fn spawn_prepared_session(
             params
                 .workflow_mode
                 .clone()
+                .filter(|_| workflows_available)
                 .map(|mode| (routed_mode(&mode_route, mode), false))
         });
     let automation_launch = params
@@ -6116,12 +6122,14 @@ async fn spawn_prepared_session(
         let mcp = mcp.clone();
         let answers = Arc::clone(&answer_rx);
         let state_dir = state_dir.clone();
-        let remote_project_context = params.remote_project_context.clone();
         let events = agent_tx.downgrade();
-        let features = params.config.features;
         let permissions = Arc::clone(&permissions);
         let live_resolver = live_resolver.clone();
         move |assembler: &TurnAssembler, cwd: PathBuf| {
+            let features = assembler.base().config.features;
+            if !features.enabled(Feature::Workflows) {
+                return None;
+            }
             let (mode, events) = (workflow_mode.clone()?, events.upgrade()?);
             let mode = routed_mode(&mode_route, mode);
             let subagent_cancels = Arc::new(CancelMap::new());
@@ -6144,7 +6152,7 @@ async fn spawn_prepared_session(
                     session_id,
                     cwd,
                     user_config_dir: None,
-                    remote_project_context: remote_project_context.clone(),
+                    remote_project_context: assembler.base().remote_project_context.clone(),
                     runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
                     events: events.into(),
                     mode,
@@ -6346,6 +6354,14 @@ async fn spawn_prepared_session(
         settings,
         cache_warmer: sidecars.warmer_ref(),
     };
+    let owed = OwedRuntimes {
+        background_enabled,
+        state_dir: state_dir.clone(),
+        session_id,
+        work: work.clone(),
+        resources: resources.clone(),
+        workflow_start_at,
+    };
     let render_host = params
         .tab
         .render_html
@@ -6384,7 +6400,7 @@ async fn spawn_prepared_session(
         let saved_run = saved_run.clone();
         let mut workflow = workflow.clone();
         let work = work.clone();
-        let background = background.clone();
+        let mut background = background.clone();
         let live_model = Arc::clone(&live_model);
         let remote_workspace = remote_workspace.clone();
         let goal = goal.clone();
@@ -6401,7 +6417,7 @@ async fn spawn_prepared_session(
             let event_forwarder = smol::spawn({
                 let store = Arc::clone(&store);
                 let raw_tx = raw_tx.clone();
-                let background = background.clone();
+                let resources = owed.resources.clone();
                 let workflow_wake_tx = workflow_wake_tx.clone();
                 let goal = goal.clone();
                 let goal_deferral = Arc::clone(&goal_deferral);
@@ -6414,7 +6430,9 @@ async fn spawn_prepared_session(
                 async move {
                     while let Ok(mut envelope) = agent_rx.recv_async().await {
                         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
-                            && !background
+                            && !resources
+                                .load()
+                                .background
                                 .as_ref()
                                 .is_some_and(|tasks| tasks.owns_event(&envelope))
                         {
@@ -6448,7 +6466,7 @@ async fn spawn_prepared_session(
                             let _ = workflow_wake_tx.try_send(());
                         }
                         if persistence_error.is_some()
-                            && let Some(background) = &background
+                            && let Some(background) = resources.load().background.clone()
                             && let Err(error) = background.stop().await
                         {
                             warn!(%error, "background stop after persistence failure failed");
@@ -7248,6 +7266,29 @@ async fn spawn_prepared_session(
                         }
                     }
                     NextInput::Transition(request) => {
+                        let owed_at = match &request {
+                            TransitionRequest::Swap(handed) => {
+                                let relocated = match &handed.swap {
+                                    Swap::Local { cwd, .. } => {
+                                        params.initial_wd.clone_from(cwd);
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                handed.runtimes.is_none().then_some(relocated)
+                            }
+                            _ => Some(false),
+                        };
+                        if let Some(relocated) = owed_at {
+                            owed.start(
+                                &mut assembler,
+                                &mut background,
+                                &mut workflow,
+                                params.initial_wd.clone(),
+                                relocated,
+                            )
+                            .await;
+                        }
                         let mut live = LiveSession {
                             session_id: Some(params.session_id.id()),
                             assembler: &mut assembler,
@@ -7474,7 +7515,6 @@ async fn spawn_prepared_session(
                                                 }
                                             }
                                             live.assembler.base_mut().changes = changes.recorder.clone();
-                                            work.retire_workflow().await;
                                             let mcp = match &params.mcp_start {
                                                 Some(start) => Some(start(cwd.clone()).await),
                                                 None => None,
@@ -7493,18 +7533,8 @@ async fn spawn_prepared_session(
                                                     previous.shutdown().await;
                                                 }
                                             }
-                                            if let Err(error) = work
-                                                .start(WorkStart {
-                                                    workflow: workflow_start_at(live.assembler, cwd.clone()),
-                                                    background: background.clone(),
-                                                    automations: None,
-                                                })
-                                                .await
-                                            {
-                                                warn!(%error, "workflow runtime did not restart after cd");
-                                            }
-                                            workflow = work.workflow();
-                                            live.assembler.base_mut().workflow = workflow.clone();
+                                            owed.start(live.assembler, &mut background, &mut workflow, cwd.clone(), true)
+                                                .await;
                                             if let Some(previous) = automations.take() {
                                                 automations = match (&automation_launch, &mut *store.lock().await) {
                                                     (Some(launch), Some(store)) => {
@@ -8202,6 +8232,83 @@ fn cancel_on_stop(
     })
 }
 
+/// The session's background tasks, or none when they cannot start: the session then runs
+/// without them until a boundary starts them.
+async fn start_background(state_dir: StateDir, session_id: CaudraId) -> Option<BackgroundTasks> {
+    #[cfg(test)]
+    if tests::BACKGROUND_REFUSED.take() {
+        return None;
+    }
+    BackgroundTasks::spawn(state_dir, session_id)
+        .await
+        .map_err(|error| warn!(%error, %session_id, "{BACKGROUND_UNAVAILABLE}"))
+        .ok()
+}
+
+/// Starts what a boundary owes the session when no owner handed it runtimes: the background
+/// tasks that never started, and a workflow runtime the config now enables or, once the session
+/// relocated, one restarted where it now is.
+struct OwedRuntimes<StartAt> {
+    background_enabled: bool,
+    state_dir: StateDir,
+    session_id: CaudraId,
+    work: SessionRuntimes,
+    resources: SessionResourceSlot,
+    workflow_start_at: StartAt,
+}
+
+impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes<StartAt> {
+    /// Brings `background` and `workflow` up to date at `cwd`, and the turns and readers with
+    /// them once anything started.
+    async fn start(
+        &self,
+        assembler: &mut TurnAssembler,
+        background: &mut Option<BackgroundTasks>,
+        workflow: &mut Option<WorkflowHandle>,
+        cwd: PathBuf,
+        relocated: bool,
+    ) {
+        assembler.adopt_settings();
+        let recovered = self.background_enabled && background.is_none();
+        if recovered {
+            *background = start_background(self.state_dir.clone(), self.session_id).await;
+        }
+        let retired = relocated && self.work.workflow().is_some();
+        if retired {
+            self.work.retire_workflow().await;
+        }
+        let owed_workflow = self
+            .work
+            .workflow()
+            .is_none()
+            .then(|| (self.workflow_start_at)(assembler, cwd))
+            .flatten();
+        if !(recovered || retired || owed_workflow.is_some()) {
+            return;
+        }
+        if let Err(error) = self
+            .work
+            .start(WorkStart {
+                workflow: owed_workflow,
+                background: background.clone(),
+                automations: None,
+            })
+            .await
+        {
+            warn!(%error, session_id = %self.session_id, "session runs without workflows");
+        }
+        *workflow = self.work.workflow();
+        assembler.set_workflow(workflow.clone());
+        assembler.base_mut().background = background.clone();
+        let readers = SessionReadResources {
+            background: background.clone(),
+            workflow: workflow.clone(),
+            ..SessionReadResources::clone(&self.resources.load())
+        };
+        self.resources.replace(Arc::new(readers));
+    }
+}
+
 pub(crate) async fn stop_session_work(
     background: Option<&BackgroundTasks>,
     workflow: Option<&WorkflowHandle>,
@@ -8387,6 +8494,7 @@ fn bounded(text: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     #[cfg(unix)]
     use std::fs::Permissions;
     #[cfg(unix)]
@@ -8497,6 +8605,11 @@ mod tests {
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_providers::ImageMediaType;
     use caudra_providers::model::ThinkingSupport;
+
+    thread_local! {
+        /// Refuses the next background tasks this thread's session opens with.
+        pub(super) static BACKGROUND_REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
 
     const SESSION_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
     const CWD: &str = "/project";
@@ -11251,6 +11364,8 @@ return { report: first.output };
         tab: TabRuntime,
         /// Restores a history whose first item is stored twice, which fails to restore.
         duplicated_history: bool,
+        /// Seeds what an earlier process left in the store before the session opens on it.
+        seed_store: Option<fn(&mut SessionStore)>,
     }
 
     impl WorkflowSession {
@@ -11296,6 +11411,7 @@ return { report: first.output };
                 mcp_start: None,
                 tab: TabRuntime::default(),
                 duplicated_history: false,
+                seed_store: None,
                 _temp: temp,
             }
         }
@@ -11380,7 +11496,7 @@ return { report: first.output };
                 None => None,
             };
             let lease = Arc::new(SessionLease::acquire(&self.state_dir, session_id()).unwrap());
-            let store = SessionStore::open_in_with_lease(
+            let mut store = SessionStore::open_in_with_lease(
                 self.state_dir.clone(),
                 session_id(),
                 &cwd.to_string_lossy(),
@@ -11390,6 +11506,9 @@ return { report: first.output };
                 self.tab.persistence,
             )
             .unwrap();
+            if let Some(seed) = self.seed_store {
+                seed(&mut store);
+            }
             let params = InteractiveParams {
                 model: self.model.clone(),
                 config: self.config(),
@@ -18555,6 +18674,208 @@ return { report: first.output };
                     assert_eq!(cwd, Some(PathBuf::from(NESTED)), "{SWAP_TAKEN}");
                 }
             }
+        });
+    }
+
+    const OPENED_WITHOUT_BACKGROUND: &str =
+        "a session whose background tasks cannot start opens without them";
+    const BACKGROUND_RECOVERED: &str =
+        "the session's readers follow the background tasks a later boundary started";
+    const WORKFLOW_ENABLED: &str = "a boundary starts the workflow runtime the config now enables";
+    const WORKFLOW_RESTARTED: &str = "a local swap restarts the workflow runtime where it moved";
+    const LOST_RESULT_RECOVERED: &str =
+        "an open recovers a task result an earlier build lost and lets its held wakes go";
+    const LOST_TASK: &str = "lost-result-task";
+    const LOST_INVOCATION: &str = "lost-result-invocation";
+    const LOST_REPLY: &str = "the reply the earlier build never delivered";
+
+    /// Hands `swap` over as a client that starts no runtimes for it, and waits for its boundary.
+    async fn hand_over(handle: &InteractiveHandle, swap: Swap) {
+        let watcher = handle.events.subscribe();
+        handle
+            .shares()
+            .swaps
+            .send(BoundarySwap {
+                boundary: handle.cancels.open_boundary(),
+                swap,
+                changes: None,
+                runtimes: None,
+            })
+            .unwrap();
+        within(SWAP_TAKEN, async {
+            while !matches!(
+                watcher.recv_event_async().await.unwrap(),
+                SessionEvent::Boundary(_)
+            ) {}
+        })
+        .await;
+    }
+
+    #[test]
+    fn readers_follow_background_tasks_a_boundary_recovered_and_keep_them_afterward() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                runs: Duty::Client,
+                ..TabRuntime::default()
+            });
+            BACKGROUND_REFUSED.set(true);
+            let handle = session.spawn_session(false, None, true).await;
+            let readers = handle.resources.clone();
+            let opened_without = handle.background.is_none() && readers.load().background.is_none();
+
+            hand_over(&handle, Swap::Profile(None)).await;
+            let recovered = readers.load().background.clone();
+            hand_over(&handle, Swap::Profile(None)).await;
+            let kept = readers.load().background.clone();
+            shutdown_interactive(handle).await;
+
+            assert!(opened_without, "{OPENED_WITHOUT_BACKGROUND}");
+            let recovered = recovered.expect(BACKGROUND_RECOVERED);
+            assert!(
+                kept.is_some_and(|kept| kept.same_runtime(&recovered)),
+                "{BACKGROUND_RECOVERED}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_boundary_starts_the_workflow_runtime_the_config_newly_enables() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                features: FeatureFlags::all().without(Feature::Workflows),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn(true).await;
+            let opened_without = handle.workflow().is_none();
+            handle.shares().settings.publish(SessionSettings {
+                config: AgentConfig {
+                    features: FeatureFlags::all(),
+                    ..session.config()
+                },
+                prompt_profiles: Arc::new(PromptProfileCatalog::default()),
+                mcp: None,
+            });
+
+            transition(
+                &handle,
+                Transition::Profile {
+                    name: BUILTIN_PROFILE_NAME.into(),
+                    profile: None,
+                },
+            )
+            .await
+            .unwrap();
+            let started = handle.workflow();
+            let read = handle.resources.load().workflow.clone();
+            shutdown_interactive(handle).await;
+
+            assert!(opened_without, "{WORKFLOW_ENABLED}");
+            assert!(started.is_some(), "{WORKFLOW_ENABLED}");
+            assert!(read.is_some(), "{WORKFLOW_ENABLED}");
+        });
+    }
+
+    #[test]
+    fn a_handed_local_swap_restarts_the_workflow_runtime_where_the_session_moved() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                runs: Duty::Client,
+                ..TabRuntime::default()
+            });
+            let other = session.project.with_file_name(SWAPPED_ROOT);
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(true).await;
+            let retired = handle.workflow().expect(NO_RUNTIME);
+
+            hand_over(
+                &handle,
+                Swap::Local {
+                    cwd: other,
+                    mcp: None,
+                },
+            )
+            .await;
+            let status = || WorkflowRequest::Status { run_id: None };
+            let retired_serves = retired.request(status()).await.is_ok();
+            let restarted = handle.workflow().expect(WORKFLOW_RESTARTED);
+            let restarted_serves = restarted.request(status()).await.is_ok();
+            let read = handle.resources.load().workflow.clone();
+            let read_serves = match read {
+                Some(read) => read.request(status()).await.is_ok(),
+                None => false,
+            };
+            shutdown_interactive(handle).await;
+
+            assert!(!retired_serves, "{WORKFLOW_RESTARTED}");
+            assert!(restarted_serves, "{WORKFLOW_RESTARTED}");
+            assert!(read_serves, "{WORKFLOW_RESTARTED}");
+        });
+    }
+
+    /// A finished background task whose result an earlier build lost, left running, with the
+    /// wakes it held for that without a reason.
+    fn lost_result(store: &mut SessionStore) {
+        store.subagent_history = SubagentHistoryStore::seeded(HashMap::from([(
+            LOST_TASK.to_owned(),
+            Arc::new(vec![Message::user(PROMPT.into()), assistant(LOST_REPLY)]),
+        )]));
+        store.session.meta.automatic_wakes_suppressed = true;
+        store.session.meta.wakes_suppressed_reason = None;
+        store.save().unwrap();
+        SessionDatabase::open(&store.dir)
+            .unwrap()
+            .save_background_task_runtime(
+                session_id(),
+                &TaskRecord {
+                    payload: Default::default(),
+                    owner: Default::default(),
+                    created_at: 0,
+                    updated_at: 0,
+                    sequence: 1,
+                    task_id: LOST_TASK.into(),
+                    invocation_id: LOST_INVOCATION.into(),
+                    root_call_id: LOST_TASK.into(),
+                    generation: 1,
+                    state: "running".into(),
+                    background: true,
+                    receipt_accepted: true,
+                    mode: "build".into(),
+                    request: serde_json::json!({"call_id": LOST_TASK, "label": LOST_TASK}),
+                    outcome: None,
+                    output_ref: None,
+                    spec: Value::Null,
+                    events: Vec::new(),
+                },
+                &TranscriptWrite::Save(StoredTranscript::new("[]").unwrap()),
+                &RuntimeRetry::new(None, &|| false),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_open_recovers_a_lost_task_result_and_lets_the_wakes_held_for_it_go() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                seed_store: Some(lost_result),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let (work, _) = handle.restored.take().expect(LOST_RESULT_RECOVERED);
+            shutdown_interactive(handle).await;
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+
+            assert_eq!(
+                work.recovered,
+                vec![LOST_TASK.to_owned()],
+                "{LOST_RESULT_RECOVERED}"
+            );
+            assert!(
+                work.jobs.iter().all(|job| job.task_id != LOST_TASK),
+                "{LOST_RESULT_RECOVERED}"
+            );
+            assert!(!meta.automatic_wakes_suppressed, "{LOST_RESULT_RECOVERED}");
         });
     }
 

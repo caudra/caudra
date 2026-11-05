@@ -2092,6 +2092,39 @@ impl BackgroundTasks {
         )
     }
 
+    /// [`Self::take_restored`], less the tasks whose lost result
+    /// [`Self::recover_lost_results`] recovered into `recovered` from the
+    /// session's `history` and subagent `histories`.
+    pub async fn take_restored_recovering(
+        &self,
+        history: &[HistoryItem],
+        histories: &SubagentHistorySnapshot,
+    ) -> RestoredWork {
+        let mut work = self.take_restored();
+        let parent = match project_messages(history) {
+            Ok(parent) => parent,
+            Err(error) => {
+                warn!(%error, session_id = %self.0.session, "could not read history to recover lost task results");
+                return work;
+            }
+        };
+        let interrupted = work
+            .jobs
+            .iter()
+            .map(|job| job.invocation_id.clone())
+            .collect();
+        work.recovered = self
+            .recover_lost_results(&parent, histories, &interrupted)
+            .await;
+        work.jobs
+            .retain(|job| !work.recovered.contains(&job.task_id));
+        work.transcripts
+            .retain(|task_id, _| !work.recovered.contains(task_id));
+        work.dangling
+            .retain(|task_id, _| !work.recovered.contains(task_id));
+        work
+    }
+
     /// Stops every job as interrupted rather than cancelled. Running work is cut
     /// off before admission closes, so nothing it does next meets a closed
     /// runtime and records that as its outcome.
