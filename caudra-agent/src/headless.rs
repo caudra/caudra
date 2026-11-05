@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use crate::agent::cache_warming::{CacheWarmer, WarmStop, WarmerContext, WarmerRef};
@@ -311,6 +312,7 @@ struct SessionStore {
     /// What a controller last asked every save to keep; `None` leaves the stored draft and
     /// unsent work as they are.
     client: Option<ClientState>,
+    persistence: Duty,
 }
 
 impl SessionStore {
@@ -337,9 +339,18 @@ impl SessionStore {
         model_spec: &str,
         lease: Arc<SessionLease>,
         workspace_binding: Option<&StoredWorkspaceBinding>,
+        persistence: Duty,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         let dir = StateDir::resolve()?;
-        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease, workspace_binding)
+        Self::open_in_with_lease(
+            dir,
+            session_id,
+            cwd,
+            model_spec,
+            lease,
+            workspace_binding,
+            persistence,
+        )
     }
 
     #[cfg(test)]
@@ -350,7 +361,7 @@ impl SessionStore {
         model_spec: &str,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         let lease = Arc::new(SessionLease::acquire(&dir, session_id)?);
-        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease, None)
+        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease, None, Duty::Runtime)
     }
 
     fn open_in_with_lease(
@@ -360,6 +371,7 @@ impl SessionStore {
         model_spec: &str,
         lease: Arc<SessionLease>,
         workspace_binding: Option<&StoredWorkspaceBinding>,
+        persistence: Duty,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         lease.validate(&dir, session_id)?;
         match open_stored_session_with_cursor(session_id, &dir) {
@@ -371,7 +383,7 @@ impl SessionStore {
                 if let Some(binding) = workspace_binding.filter(|binding| !binding.is_local()) {
                     session.replace_workspace_cursor(binding.clone())?;
                 }
-                let store = Self::from_session(dir, session, false, lease);
+                let store = Self::from_session(dir, session, false, lease, persistence);
                 store.writer.adopt_cursor(cursor);
                 Ok(store)
             }
@@ -383,7 +395,7 @@ impl SessionStore {
                     |binding| StoredSession::new_with_workspace(model_spec, cwd, binding.clone()),
                 );
                 session.id = session_id;
-                let mut store = Self::from_session(dir, session, true, lease);
+                let mut store = Self::from_session(dir, session, true, lease, persistence);
                 store.save()?;
                 Ok(store)
             }
@@ -396,6 +408,7 @@ impl SessionStore {
         mut session: StoredSession,
         created: bool,
         lease: Arc<SessionLease>,
+        persistence: Duty,
     ) -> Self {
         session.meta.activity = Some(crate::recover_session_activity(&session));
         let database = SessionDatabase::open(&dir)
@@ -449,7 +462,13 @@ impl SessionStore {
             autopilot: None,
             queue: None,
             client: None,
+            persistence,
         }
+    }
+
+    /// The writer of the session's record and ledgers, unless its client writes them.
+    fn ledger(&self) -> Option<&SessionWriter> {
+        (self.persistence == Duty::Runtime).then_some(&*self.writer)
     }
 
     /// The session database, opened again if it was unavailable before.
@@ -469,6 +488,9 @@ impl SessionStore {
     /// its meta, behind every save submitted before it. What the write
     /// reports reaches the next [`Self::barrier`].
     fn submit(&mut self) -> Result<(), SessionError> {
+        if self.persistence == Duty::Client {
+            return Ok(());
+        }
         self.session.updated_at = caudra_storage::now_epoch();
         let meta = &mut self.session.meta;
         SessionRecord::keep_runtime(meta, &self.goal, self.automations.as_ref());
@@ -538,13 +560,16 @@ impl SessionStore {
     /// writes. The log is a record, so a row that cannot be written is reported and the
     /// session carries on.
     fn write_goal_log(&mut self) {
+        let Some(writer) = self.ledger() else {
+            return;
+        };
         if !self.session.is_persisted() || !self.goal.has_unlogged() {
             return;
         }
         let mut writes = self.goal.take_log();
         GoalLogWrite::stamp_batch(&mut writes, self.autopilot_history_len());
         for write in writes {
-            self.writer.record_goal_log(self.session.id, write);
+            writer.record_goal_log(self.session.id, write);
         }
     }
 
@@ -602,14 +627,20 @@ impl SessionStore {
     /// The decision log is a record of what autopilot did, so the writer reports a decision
     /// it cannot write and the session carries on.
     fn record_autopilot_decision(&self, decision: StoredAutopilotDecision) {
-        self.writer.record_autopilot(
+        let Some(writer) = self.ledger() else {
+            return;
+        };
+        writer.record_autopilot(
             self.session.id,
             AutopilotWrite::Decision(Box::new(decision)),
         );
     }
 
     fn settle_autopilot_decision(&self, seq: u32, outcome: &DecisionOutcome) {
-        self.writer.record_autopilot(
+        let Some(writer) = self.ledger() else {
+            return;
+        };
+        writer.record_autopilot(
             self.session.id,
             AutopilotWrite::Settle {
                 seq: u64::from(seq),
@@ -619,7 +650,7 @@ impl SessionStore {
     }
 
     fn begin_autopilot_engagement(&self, engagement: u32, goal: Option<String>) {
-        let Some(autopilot) = &self.autopilot else {
+        let (Some(autopilot), Some(writer)) = (&self.autopilot, self.ledger()) else {
             return;
         };
         let stored = autopilot.stored();
@@ -641,8 +672,7 @@ impl SessionStore {
             elapsed_ms: 0,
             retries: 0,
         };
-        self.writer
-            .record_autopilot(self.session.id, AutopilotWrite::Engaged(row));
+        writer.record_autopilot(self.session.id, AutopilotWrite::Engaged(row));
     }
 
     fn end_autopilot_engagement(
@@ -651,7 +681,7 @@ impl SessionStore {
         end: &AutopilotEnd,
         spend: &EngagementSpend,
     ) {
-        let Some(autopilot) = &self.autopilot else {
+        let (Some(autopilot), Some(writer)) = (&self.autopilot, self.ledger()) else {
             return;
         };
         let ended_at_ms = autopilot.now_ms();
@@ -670,8 +700,7 @@ impl SessionStore {
             elapsed_ms: spend.elapsed_ms,
             retries: spend.retries,
         };
-        self.writer
-            .record_autopilot(self.session.id, AutopilotWrite::Ended(row));
+        writer.record_autopilot(self.session.id, AutopilotWrite::Ended(row));
     }
 
     /// History items the session holds, counted as a decision's or a goal check's row counts
@@ -694,14 +723,19 @@ impl SessionStore {
     /// Kept for display alone, so the writer reports a row it cannot write and the session
     /// carries on.
     fn record_engine_decision(&self, note: &DecisionNote, agent: Option<String>) {
+        let Some(writer) = self.ledger() else {
+            return;
+        };
         let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
-        self.writer
-            .record_engine_decision(self.session.id, note.stored(at_ms, agent));
+        writer.record_engine_decision(self.session.id, note.stored(at_ms, agent));
     }
 
     /// What `event` adds to the spend, tool and cache ledgers, as the TUI
     /// records it for the sessions it runs.
     fn record_ledgers(&self, event: &AgentEvent) {
+        let Some(writer) = self.ledger() else {
+            return;
+        };
         let cwd = &self.session.cwd;
         let chat_provider = self
             .session
@@ -709,7 +743,7 @@ impl SessionStore {
             .split_once('/')
             .map_or(self.session.model.as_str(), |(provider, _)| provider);
         if let Some(turn) = turn_usage(event, cwd, chat_provider) {
-            self.writer.record_usage(turn);
+            writer.record_usage(turn);
         }
         match event {
             // A plan write the session already holds was counted when it first arrived.
@@ -718,19 +752,17 @@ impl SessionStore {
                     && self.session.tool_outputs().contains_key(&done.id) => {}
             AgentEvent::ToolDone(done) => {
                 for call in tool_calls(done, cwd) {
-                    self.writer.record_tool_call(call);
+                    writer.record_tool_call(call);
                 }
             }
             AgentEvent::CacheWarmEpisode(episode) => {
-                self.writer
-                    .record_cache_warm(WarmingWrite::Episode(episode.clone()));
+                writer.record_cache_warm(WarmingWrite::Episode(episode.clone()));
             }
             AgentEvent::CacheHitSamples(samples) => {
-                self.writer
-                    .record_cache_warm(WarmingWrite::Samples(samples.clone()));
+                writer.record_cache_warm(WarmingWrite::Samples(samples.clone()));
             }
             AgentEvent::TokenCalibration(calibration) => {
-                self.writer.record_calibration(calibration.clone());
+                writer.record_calibration(calibration.clone());
             }
             _ => {}
         }
@@ -2137,6 +2169,7 @@ fn open_print_store(
         &params.model.spec(),
         Arc::new(lease),
         workspace_binding.as_ref(),
+        Duty::Runtime,
     )
     .map_err(|error| unavailable(error.to_string()))?;
     store.set_system_prompt_profile(
@@ -2236,6 +2269,27 @@ pub struct TabRuntime {
     /// Every run waits for its saved history before it commits peer messages, also when the
     /// front end registers the session's peer itself.
     pub peer_checkpoint: bool,
+    /// Who numbers the session's runs. With [`Duty::Client`], each run takes the run id its
+    /// client queued the prompt under. Strangler step: RT5-9a deletes it, once the client
+    /// mirrors the runtime's run ids.
+    pub runs: Duty,
+    /// Who writes the session's record and ledgers. With [`Duty::Client`], the session
+    /// writes neither. Strangler step: RT5-10 deletes it, once the runtime is the only writer.
+    pub persistence: Duty,
+    /// Who starts the runs nobody prompted: background and workflow wakes, mailbox and peer
+    /// wakes, an interrupted turn's resume, goal check-ins and automation deliveries. With
+    /// [`Duty::Client`], the session starts none of them. Strangler step: RT5-9a and RT5-9b
+    /// delete it, once the runtime's scheduler drives the tab.
+    pub scheduler: Duty,
+}
+
+/// Who does one of a session's duties: the runtime itself, or the client of a tab that still
+/// does it for the session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Duty {
+    #[default]
+    Runtime,
+    Client,
 }
 
 /// What a session's autopilot needs from its host.
@@ -5214,8 +5268,13 @@ pub async fn prepare_interactive(
         params.workspace_session = Some(workspace);
         params.workspace_binding = session.workspace_binding().cloned();
         let created = session.persisted_write_version().is_none();
-        let store =
-            SessionStore::from_session(dir, session, created, Arc::clone(&params.session_lease));
+        let store = SessionStore::from_session(
+            dir,
+            session,
+            created,
+            Arc::clone(&params.session_lease),
+            params.tab.persistence,
+        );
         if let Some(cursor) = cursor {
             store.writer.adopt_cursor(cursor);
         }
@@ -5227,6 +5286,7 @@ pub async fn prepare_interactive(
             &model.spec(),
             Arc::clone(&params.session_lease),
             params.workspace_binding.as_ref(),
+            params.tab.persistence,
         )
         .map_err(|error| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}")))?
     };
@@ -5293,6 +5353,8 @@ enum NextInput {
     Compact {
         id: QueueItemId,
         message_id: Option<CaudraId>,
+        /// The run its client queued it under.
+        queued_run: u64,
     },
     /// Every host let go of the session, and nothing it can claim waits.
     Closed,
@@ -5356,19 +5418,39 @@ impl NextInput {
         )
     }
 
+    /// The run id the client queued what the session claimed under: the last prompt's, when
+    /// one run takes several.
+    fn queued_run(&self) -> Option<u64> {
+        match self {
+            Self::Prompt(prompts) => Some(prompts.queued_run),
+            Self::Compact { queued_run, .. } => Some(*queued_run),
+            _ => None,
+        }
+    }
+
     /// What the queue let the session take: a compaction alone, or prompts
     /// one run takes in order.
     fn claimed(claimed: Vec<(QueueItemId, QueueItem)>) -> Self {
         let mut prompts = QueuedPrompts::default();
         for (id, item) in claimed {
             match item {
-                QueueItem::Compact { message_id, .. } => return Self::Compact { id, message_id },
+                QueueItem::Compact {
+                    message_id, run_id, ..
+                } => {
+                    return Self::Compact {
+                        id,
+                        message_id,
+                        queued_run: run_id,
+                    };
+                }
                 QueueItem::Message {
                     text,
                     input,
                     admission,
+                    run_id,
                     ..
                 } => {
+                    prompts.queued_run = run_id;
                     prompts.interrupting |= admission == PromptAdmission::Interrupt;
                     prompts.consumed.push(QueueConsumedItem {
                         id,
@@ -5391,6 +5473,7 @@ struct QueuedPrompts {
     consumed: Vec<QueueConsumedItem>,
     /// An interrupt took the place of the run before it.
     interrupting: bool,
+    queued_run: u64,
 }
 
 impl QueuedPrompts {
@@ -5427,11 +5510,8 @@ struct QueuedRun<'a> {
 }
 
 impl<'a> QueuedRun<'a> {
-    fn start(queue: &'a QueueReceiver, generations: &QueueGenerations) -> Self {
-        Self {
-            queue,
-            generation: generations.run_started(),
-        }
+    fn start(queue: &'a QueueReceiver, generation: u64) -> Self {
+        Self { queue, generation }
     }
 
     /// Steers queued in `mode` reach the run at its boundaries from now on.
@@ -5448,19 +5528,21 @@ impl Drop for QueuedRun<'_> {
 }
 
 /// Waits for what the queue lets the session start next, for a controller to lift its pause,
-/// or for every host to let go of the session while nothing it can claim waits.
+/// or for every host to let go of the session while nothing it can claim waits. It claims
+/// nothing queued below `floor`.
 async fn next_claim(
     queue: &QueueReceiver,
     session_queue: &SessionQueue,
     closed: &flume::Receiver<()>,
     paused: impl Fn() -> bool,
+    floor: impl Fn() -> u64,
 ) -> NextInput {
     let paused_before = paused();
     loop {
         if let Some(input) = queue.claim_adoption() {
             return NextInput::Adopt(Box::new(input));
         }
-        let claimed = queue.claim_idle(session_queue.generations().current());
+        let claimed = queue.claim_idle(floor());
         if !claimed.is_empty() {
             session_queue.hold_gated_turn(queue);
             return NextInput::claimed(claimed);
@@ -5694,17 +5776,20 @@ async fn spawn_prepared_session(
         &mut params.structured_permission_rules,
     ));
     permissions.set_session_mode(params.session_permission_mode);
-    permissions
-        .attach_permission_publication(store.permission_publication().map_err(|error| {
-            InteractiveStartError(format!(
-                "Conversation permission storage unavailable: {error}"
-            ))
-        })?)
-        .map_err(|error| {
-            InteractiveStartError(format!(
-                "Failed to attach conversation permissions: {error}"
-            ))
-        })?;
+    // A client that keeps the record publishes the conversation's permissions too.
+    if params.tab.persistence == Duty::Runtime {
+        permissions
+            .attach_permission_publication(store.permission_publication().map_err(|error| {
+                InteractiveStartError(format!(
+                    "Conversation permission storage unavailable: {error}"
+                ))
+            })?)
+            .map_err(|error| {
+                InteractiveStartError(format!(
+                    "Failed to attach conversation permissions: {error}"
+                ))
+            })?;
+    }
     let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
         session_id: Some(store.session.id),
         epoch: store.session.meta.rewrite_generation,
@@ -6183,6 +6268,7 @@ async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
+            let (runs, scheduler) = (params.tab.runs, params.tab.scheduler);
             let mut run_id: u64 = 0;
             let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
             // The control epoch the last run started under: a stop, an
@@ -6482,29 +6568,33 @@ async fn spawn_prepared_session(
                     .await;
                     NextInput::Automation
                 };
-                let automatic_inputs = futures_lite::future::or(
-                    retry_save,
+                let scheduled = futures_lite::future::or(
                     futures_lite::future::or(
+                        background_wake,
                         futures_lite::future::or(
-                            background_wake,
-                            futures_lite::future::or(
-                                workflow_wake,
-                                futures_lite::future::or(mailbox_wake, peer_wake),
-                            ),
+                            workflow_wake,
+                            futures_lite::future::or(mailbox_wake, peer_wake),
                         ),
-                        futures_lite::future::or(
-                            resume,
-                            futures_lite::future::or(goal_turn, automation),
-                        ),
+                    ),
+                    futures_lite::future::or(
+                        resume,
+                        futures_lite::future::or(goal_turn, automation),
                     ),
                 );
                 // Picked and armed under the queue's dispatch lock, so a goal admitted
                 // meanwhile finds the picked run current instead of naming the id it takes.
                 let automatic_run = async {
-                    let mut automatic_inputs = pin!(automatic_inputs);
+                    let mut retry_save = pin!(retry_save);
+                    let mut scheduled = pin!(scheduled);
                     futures_lite::future::poll_fn(|cx| {
                         let _dispatch = queue_tx.lock_dispatch();
-                        automatic_inputs.as_mut().poll(cx).map(|next| {
+                        let polled = match retry_save.as_mut().poll(cx) {
+                            Poll::Pending if scheduler == Duty::Runtime => {
+                                scheduled.as_mut().poll(cx)
+                            }
+                            polled => polled,
+                        };
+                        polled.map(|next| {
                             let armed = next.starts_run().then(|| {
                                 #[cfg(test)]
                                 pick_hold.hold();
@@ -6536,11 +6626,17 @@ async fn spawn_prepared_session(
                         }
                         futures_lite::future::or(
                             async {
-                                let claimed =
-                                    next_claim(&queue_rx, &session_queue, &closed, || {
-                                        queue_tx.controller_paused()
-                                    })
-                                    .await;
+                                let claimed = next_claim(
+                                    &queue_rx,
+                                    &session_queue,
+                                    &closed,
+                                    || queue_tx.controller_paused(),
+                                    || match runs {
+                                        Duty::Runtime => generations.current(),
+                                        Duty::Client => cancels.min_run_id(),
+                                    },
+                                )
+                                .await;
                                 (claimed, None)
                             },
                             futures_lite::future::or(
@@ -6557,6 +6653,11 @@ async fn spawn_prepared_session(
                     },
                 )
                 .await;
+                if runs == Duty::Client
+                    && let Some(queued) = next.queued_run()
+                {
+                    run_id = queued;
+                }
                 // Armed before anything awaits: a cancel naming the run that
                 // just ended stays stale, and one for the current run reaches
                 // this one even before it is announced.
@@ -6564,9 +6665,15 @@ async fn spawn_prepared_session(
                     next.starts_run()
                         .then(|| cancels.arm_as(run_id, next.is_automatic()))
                 });
-                let queued_run = next
-                    .starts_run()
-                    .then(|| QueuedRun::start(&queue_rx, &generations));
+                let queued_run = next.starts_run().then(|| {
+                    QueuedRun::start(
+                        &queue_rx,
+                        match runs {
+                            Duty::Runtime => generations.run_started(),
+                            Duty::Client => run_id,
+                        },
+                    )
+                });
                 let admission = mode_route.admission.lock().await;
                 let _turn = mode_route.turn.lock().await;
                 adopt_mode(&mode_route, &cancels, &permissions, &work, &host_events).await;
@@ -6717,7 +6824,7 @@ async fn spawn_prepared_session(
                         }
                         continue;
                     }
-                    NextInput::Compact { id, message_id } => {
+                    NextInput::Compact { id, message_id, .. } => {
                         let compaction_run = run_id;
                         let event_tx = EventSender::new(agent_tx.clone(), run_id);
                         run_id += 1;
@@ -9571,7 +9678,7 @@ mod tests {
         let lease = Arc::new(SessionLease::acquire(&dir, session_id()).unwrap());
         let mut session = StoredSession::new(MODEL_SPEC, CWD);
         session.id = session_id();
-        let mut store = SessionStore::from_session(dir, session, true, lease);
+        let mut store = SessionStore::from_session(dir, session, true, lease, Duty::Runtime);
         let publication = store.permission_publication().unwrap();
         let initial = publication.snapshot().unwrap();
         assert!(initial.revision.row_present);
@@ -9952,6 +10059,7 @@ mod tests {
             MODEL_SPEC,
             lease,
             expected_remote.then_some(&remote),
+            Duty::Runtime,
         );
         assert!(matches!(
             result,
@@ -9971,7 +10079,7 @@ mod tests {
         current.set_title("current".into());
         current.save(&dir).unwrap();
         let lease = Arc::new(SessionLease::acquire(&dir, stale.id).unwrap());
-        let mut store = SessionStore::from_session(dir, stale, false, lease);
+        let mut store = SessionStore::from_session(dir, stale, false, lease, Duty::Runtime);
         store.session.set_title("stale".into());
 
         let error = store.save().unwrap_err();
@@ -11035,6 +11143,7 @@ return { report: first.output };
                 MODEL_SPEC,
                 Arc::clone(&lease),
                 binding.as_ref(),
+                self.tab.persistence,
             )
             .unwrap();
             let params = InteractiveParams {
@@ -13470,7 +13579,7 @@ return { report: first.output };
     #[test_case(NextInput::Automation, true, true ; "an_automation_keeps_the_route")]
     #[test_case(NextInput::Implement, true, false ; "implementing_a_plan_picks_a_fresh_route")]
     #[test_case(NextInput::Prompt(QueuedPrompts::default()), false, false ; "a_prompt_picks_a_fresh_route")]
-    #[test_case(NextInput::Compact { id: QueueItemId::new(), message_id: None }, false, false ; "a_compaction_is_not_a_continuation")]
+    #[test_case(NextInput::Compact { id: QueueItemId::new(), message_id: None, queued_run: 0 }, false, false ; "a_compaction_is_not_a_continuation")]
     #[test_case(NextInput::Transition(rewind_request()), false, false ; "a_rewind_is_not_a_continuation")]
     #[test_case(NextInput::Transition(TransitionRequest::Apply { transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local { cwd: PathBuf::new(), permissions: PermissionsConfig::default() })), reply: ControlReply::ignored() }), false, false ; "a_workspace_change_is_not_a_continuation")]
     #[test_case(NextInput::Stop, false, false ; "a_stop_is_not_a_continuation")]
@@ -16939,8 +17048,13 @@ return { report: first.output };
             let unsaved = StoredSession::new(MODEL_SPEC, &fixture.project().to_string_lossy());
             let session = unsaved.id;
             let lease = Arc::new(SessionLease::acquire(fixture.state_dir(), session).unwrap());
-            let store =
-                SessionStore::from_session(fixture.state_dir().clone(), unsaved, true, lease);
+            let store = SessionStore::from_session(
+                fixture.state_dir().clone(),
+                unsaved,
+                true,
+                lease,
+                Duty::Runtime,
+            );
             let (work, automations, host, store) = served(&fixture, store).await;
 
             automations.handle().request(arm(GREETER)).await.unwrap();
@@ -17869,6 +17983,89 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert!(!system.is_empty(), "{PUBLISHED}");
+        });
+    }
+
+    const CLIENT_RUN: u64 = 7;
+    const NUMBERED: &str =
+        "a run takes the id its client queued it under only when the client numbers the runs";
+    const RECORD_KEPT: &str = "a session writes its record only when its client does not";
+    const WAKES_LEFT: &str = "a session starts a woken run only when its client does not";
+
+    #[test_case(Duty::Runtime ; "the_runtime_numbers_the_runs")]
+    #[test_case(Duty::Client ; "the_client_numbers_them")]
+    fn a_run_takes_the_id_whoever_numbers_the_runs_gave_it(runs: Duty) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                runs,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            handle.queue.sender().push(QueueItem::prepared(
+                prompt(PROMPT),
+                CLIENT_RUN,
+                PromptAdmission::Queue,
+                None,
+            ));
+            let run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(run == CLIENT_RUN, runs == Duty::Client, "{NUMBERED}: {run}");
+        });
+    }
+
+    #[test_case(Duty::Runtime ; "the_runtime_stores_the_session")]
+    #[test_case(Duty::Client ; "the_client_keeps_the_record")]
+    fn a_session_writes_its_record_unless_its_client_does(persistence: Duty) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir);
+            match persistence {
+                Duty::Runtime => assert!(!stored.unwrap().messages().is_empty(), "{RECORD_KEPT}"),
+                Duty::Client => assert!(
+                    matches!(
+                        stored,
+                        Err(SessionError::Storage(StorageError::NotFound(_)))
+                    ),
+                    "{RECORD_KEPT}"
+                ),
+            }
+        });
+    }
+
+    #[test_case(Duty::Runtime ; "the_runtime_starts_the_woken_run")]
+    #[test_case(Duty::Client ; "the_client_starts_it")]
+    fn a_mailbox_wake_runs_only_under_the_runtimes_scheduler(scheduler: Duty) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                scheduler,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn_session(false, None, true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            if scheduler == Duty::Runtime {
+                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            }
+            // The loop answers a rewind only once nothing it may claim waits.
+            for _ in 0..2 {
+                let _ = handle.rewind(None).await;
+            }
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            let expected: &[bool] = match scheduler {
+                Duty::Runtime => &[true],
+                Duty::Client => &[],
+            };
+            assert_eq!(runs, expected, "{WAKES_LEFT}");
         });
     }
 }

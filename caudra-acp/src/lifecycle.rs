@@ -55,7 +55,7 @@ use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
 use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
-    Restored, load_history_from, replay, restored_cost, restored_mode, restored_plan,
+    Restored, load_history_from, never_stored, replay, restored_cost, restored_mode, restored_plan,
     restored_usage, stored_bytes, stored_model,
 };
 use crate::server::{Incoming, SharedMcp, TabMcp, TabParams, TabWorkspace};
@@ -323,6 +323,11 @@ pub(crate) enum StartRequest {
         before: Option<CaudraId>,
     },
     LiveFork(Box<LiveFork>),
+    /// A tab's own session, under the lease the tab holds.
+    Attach {
+        cwd: PathBuf,
+        lease: Arc<SessionLease>,
+    },
 }
 
 /// A fork of a session this server runs, which the source's runtime writes
@@ -359,7 +364,7 @@ impl StartRequest {
     pub(crate) fn cwd(&self) -> &Path {
         match self {
             Self::New(request) => &request.cwd,
-            Self::Load { cwd, .. } | Self::Resume { cwd, .. } => cwd,
+            Self::Load { cwd, .. } | Self::Resume { cwd, .. } | Self::Attach { cwd, .. } => cwd,
             Self::Fork { request, .. } => &request.cwd,
             Self::LiveFork(fork) => &fork.request.cwd,
         }
@@ -525,7 +530,7 @@ async fn start(
         resolved,
     };
     match request {
-        StartRequest::New(request) => starter.new_session(&session, request).await,
+        StartRequest::New(request) => starter.new_session(&session, request, None).await,
         StartRequest::Load {
             cwd,
             mcp_servers,
@@ -554,6 +559,7 @@ async fn start(
             before,
         } => starter.fork(&session, &source, request, before).await,
         StartRequest::LiveFork(fork) => Box::pin(starter.live_fork(&session, *fork)).await,
+        StartRequest::Attach { cwd, lease } => Box::pin(starter.attach(&session, lease, cwd)).await,
     }
 }
 
@@ -817,17 +823,22 @@ fn reached(ctx: &StartContext, session: &SessionRef, step: StartStep) {
 }
 
 impl Starter<'_> {
+    /// Opens the session as new, under `held` when its opener holds its lease already.
     async fn new_session(
         &mut self,
         session: &SessionRef,
         request: NewSessionRequest,
+        held: Option<Arc<SessionLease>>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let model = requested_model(ctx, request.meta.as_ref())?;
         require_credentials(ctx, &model).await?;
         #[cfg(test)]
         reached(ctx, session, StartStep::Opening);
-        let lease = acquire_session_lease(&ctx.storage, session.id())?;
+        let lease = match held {
+            Some(lease) => lease,
+            None => acquire_session_lease(&ctx.storage, session.id())?,
+        };
         let runtime = resolve_runtime(
             &ctx.params.runtime_resolver,
             request.cwd.clone(),
@@ -943,6 +954,24 @@ impl Starter<'_> {
             mcp_servers,
         };
         Box::pin(self.restore(session, restore, restoring)).await
+    }
+
+    /// Opens a tab's own session under the lease the tab holds: as a resume does once storage
+    /// holds it, else as a new session under its id.
+    async fn attach(
+        &mut self,
+        session: &SessionRef,
+        lease: Arc<SessionLease>,
+        cwd: PathBuf,
+    ) -> Result<Started, AcpError> {
+        if never_stored(&self.ctx.storage, session.id()) {
+            let request = NewSessionRequest::new(cwd);
+            return self.new_session(session, request, Some(lease)).await;
+        }
+        let resume = Restoring::Resume {
+            leaves_notice: false,
+        };
+        Box::pin(self.reopen_leased(session, lease, resume, cwd, Vec::new())).await
     }
 
     /// Forks into `session` on the request's cwd, then resumes the fork.

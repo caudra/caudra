@@ -4,13 +4,13 @@ use std::io;
 use std::mem;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
-use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
+use caudra_agent::headless::{InteractiveHandle, RemoteEnvironment, TabRuntime};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::peers::PeerHost;
@@ -24,11 +24,11 @@ use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
-use caudra_storage::sessions::OpenSession;
+use caudra_storage::sessions::{OpenSession, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
 use color_eyre::eyre::{Context, eyre};
-use flume::{Receiver, Sender, WeakSender};
+use flume::{Receiver, SendError, Sender, WeakSender};
 use serde_json::{Value, json};
 use smol::io::{AsyncBufRead, AsyncWrite, BufReader};
 use smol::{Task, Timer, Unblock, future};
@@ -46,8 +46,8 @@ use crate::claims::{
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
 use crate::errors::{
-    LINE_TOO_LONG, SHUTTING_DOWN, internal, invalid_request, request_cancelled, source_settling,
-    still_stopping,
+    LINE_TOO_LONG, SHUTTING_DOWN, START_FAILED, internal, invalid_request, request_cancelled,
+    source_settling, still_stopping,
 };
 use crate::fork::{Forked, WriteFork};
 use crate::lifecycle::{
@@ -74,6 +74,7 @@ const CUT_OFF: &str = "cut off an ACP connection that fell behind reading";
 /// How long a stopping host waits for its clients to read what it still owes them.
 const HANG_UP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const ALREADY_OPEN: &str = "the host already runs this session";
+pub(crate) const FOREIGN_LEASE: &str = "the lease handed over is another session's";
 
 type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
@@ -326,7 +327,9 @@ pub(crate) struct Server {
     /// Told what each shared session does, for a host that shows it.
     pub(crate) activity: Option<ActivitySink>,
     /// Where each session starting for a native client is handed over.
-    pub(crate) native_opens: HashMap<SessionId, Sender<Result<NativeAttachment, AcpError>>>,
+    pub(crate) native_opens: HashMap<SessionId, NativeReply>,
+    /// The sessions tabs attached, which the host hands over and never runs, while each runs.
+    pub(crate) attached: HashMap<SessionId, Weak<InteractiveHandle>>,
 }
 
 /// What a native client opens a session from.
@@ -340,6 +343,14 @@ pub enum Open {
     Fork {
         source: CaudraId,
         item_id: Option<CaudraId>,
+        cwd: PathBuf,
+    },
+    /// The tab's own `session`, stored or not yet, working in `cwd` under the `lease` the tab
+    /// holds. The host hands the session over and never runs it, so the tab alone keeps it
+    /// running and registers it for ACP clients itself.
+    Attach {
+        session: CaudraId,
+        lease: Arc<SessionLease>,
         cwd: PathBuf,
     },
 }
@@ -408,6 +419,13 @@ pub(crate) struct NativeOpen {
     open: Open,
     tab: TabParams,
     reply: Sender<Result<NativeAttachment, AcpError>>,
+}
+
+/// Where a session starting for a native client is handed over, and whether the client
+/// attached a session of its own.
+pub(crate) struct NativeReply {
+    pub(crate) reply: Sender<Result<NativeAttachment, AcpError>>,
+    pub(crate) attaches: bool,
 }
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
@@ -940,6 +958,7 @@ impl Server {
             drained: None,
             activity: None,
             native_opens: HashMap::new(),
+            attached: HashMap::new(),
         };
         server.reread_favorites();
         server
@@ -1186,6 +1205,7 @@ impl Server {
     /// Starts the session a native client opens as an ACP client's start would, refusing one
     /// the host already runs. The client hears how it went once it settles.
     fn open_native(&mut self, NativeOpen { open, tab, reply }: NativeOpen) {
+        let attaches = matches!(open, Open::Attach { .. });
         let opened = match open {
             Open::New { cwd } => Ok((
                 SessionRef::generate(),
@@ -1206,14 +1226,21 @@ impl Server {
             } => self
                 .native_fork(source, item_id, cwd)
                 .map(|request| (SessionRef::generate(), request)),
+            Open::Attach {
+                session,
+                lease,
+                cwd,
+            } if lease.id() == session => Ok((
+                SessionRef::from_id(session),
+                StartRequest::Attach { cwd, lease },
+            )),
+            Open::Attach { .. } => Err(invalid_request(FOREIGN_LEASE)),
         };
         let admitted = opened.and_then(|(session, request)| {
             let sid = SessionId::from(session.to_string());
             match self.events.upgrade().filter(|_| !self.stopping) {
                 None => Err(internal(SHUTTING_DOWN)),
-                Some(_) if self.sessions.contains_key(&sid) || self.failed.contains_key(&sid) => {
-                    Err(invalid_request(ALREADY_OPEN))
-                }
+                Some(_) if self.runs(&sid) => Err(invalid_request(ALREADY_OPEN)),
                 Some(events) => self
                     .admit_start(request.cwd())
                     .map(|()| (events, sid, session, request)),
@@ -1248,12 +1275,23 @@ impl Server {
                 closes_unclaimed: false,
             },
         );
-        self.native_opens.insert(sid, reply);
+        self.native_opens
+            .insert(sid, NativeReply { reply, attaches });
         let caller = Caller {
             connection: opener,
             request: RequestId::Null,
         };
         spawn_start(ctx, caller, session, request);
+    }
+
+    /// Whether the host runs `session`, or hands it to the tab that attached it while it runs.
+    fn runs(&self, session: &SessionId) -> bool {
+        self.sessions.contains_key(session)
+            || self.failed.contains_key(session)
+            || self
+                .attached
+                .get(session)
+                .is_some_and(|handle| handle.strong_count() > 0)
     }
 
     /// The start of a fork of `source`, which a session this host runs writes from its
@@ -1454,7 +1492,7 @@ impl Server {
         match (result, native) {
             (Ok(started), native) => self.activate(&session, caller, started, native),
             (Err(error), Some(native)) => {
-                let _ = native.send(Err(error));
+                let _ = native.reply.send(Err(error));
             }
             (Err(error), None) => self.respond(caller, Err(error)),
         }
@@ -1473,8 +1511,15 @@ impl Server {
         session: &SessionId,
         caller: Caller,
         started: Started,
-        native: Option<Sender<Result<NativeAttachment, AcpError>>>,
+        native: Option<NativeReply>,
     ) {
+        let native = match native {
+            Some(NativeReply {
+                reply,
+                attaches: true,
+            }) => return self.hand_over(session, started.state, &reply),
+            native => native.map(|native| native.reply),
+        };
         let Started {
             mut state,
             response,
@@ -1526,6 +1571,35 @@ impl Server {
         }
         self.sessions
             .insert(session.clone(), SessionSlot::Active(Box::new(state)));
+    }
+
+    /// Hands a tab the session it attached, which the host keeps no slot of. One the tab left
+    /// while it started stops.
+    fn hand_over(
+        &mut self,
+        session: &SessionId,
+        state: SessionState,
+        reply: &Sender<Result<NativeAttachment, AcpError>>,
+    ) {
+        let running = match &state.owner {
+            Owner::Spawned { handle, .. } => Arc::downgrade(handle),
+            Owner::Adopted { .. } => Weak::new(),
+        };
+        match NativeAttachment::attached(state) {
+            Ok(attachment) => {
+                self.attached.retain(|_, handle| handle.strong_count() > 0);
+                self.attached.insert(session.clone(), running);
+                if let Err(SendError(Ok(attachment))) = reply.send(Ok(attachment)) {
+                    warn!(%session, "stopping a session whose tab left while it attached");
+                    drop(attachment);
+                }
+            }
+            Err(state) => {
+                error!(%session, "an attached session started without its first events");
+                let _ = reply.send(Err(internal(START_FAILED)));
+                smol::spawn(close_unrun(*state)).detach();
+            }
+        }
     }
 
     /// The session is gone by now, so what waited on it sees that, and one
@@ -2007,7 +2081,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        AcpHost, CUT_OFF, Discovery, Hosting, Inbound, Incoming, SessionSlot, shutdown_result,
+        AcpHost, CUT_OFF, Discovery, Hosting, Inbound, Incoming, NativeReply, SessionSlot,
+        shutdown_result,
     };
     use crate::activity::ActivityChange;
     use crate::adopting::{NewSessionError, NewSessionHandoff, SessionOwnership};
@@ -3756,7 +3831,13 @@ mod tests {
         state.headless_mut().events = hub;
         event_tx.send(text(BEFORE_START)).unwrap();
         let (reply, attached) = flume::bounded(1);
-        test.server.native_opens.insert(sid.clone(), reply);
+        test.server.native_opens.insert(
+            sid.clone(),
+            NativeReply {
+                reply,
+                attaches: false,
+            },
+        );
         test.server.settle_start(StartOutcome {
             caller: caller(START_REQUEST_ID),
             session: sid.clone(),

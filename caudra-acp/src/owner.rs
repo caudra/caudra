@@ -41,9 +41,11 @@ use smol::Task;
 
 use crate::claims::ClaimedRoots;
 use crate::errors::{control_error, invalid_request};
+use crate::lifecycle::close_unrun;
 use crate::locked;
 use crate::outbound::Outbound;
 use crate::server::Incoming;
+use crate::session::SessionState;
 use crate::{AcpRuntime, AcpRuntimeGuard};
 
 const REWIND_NOT_APPLIED: &str = "the session did not rewind";
@@ -230,6 +232,56 @@ pub struct NativeAttachment {
     pub control: Arc<dyn SessionControl>,
     pub events: NativeSubscription,
     pub reads: NativeReads,
+    /// The session a tab attached, which the host does not run: `None` for one it does.
+    pub session: Option<AttachedSession>,
+}
+
+impl NativeAttachment {
+    /// Hands a tab the session it attached, which no pump reads: the tab takes the subscription
+    /// taken before the session started, and with it every event the session published. A
+    /// session the host did not spawn, or whose first subscription is gone, comes back.
+    pub(crate) fn attached(mut state: SessionState) -> Result<Self, Box<SessionState>> {
+        let Owner::Spawned {
+            handle,
+            first_events,
+            ..
+        } = &mut state.owner
+        else {
+            return Err(Box::new(state));
+        };
+        let Some(events) = first_events.take() else {
+            return Err(Box::new(state));
+        };
+        let control = Arc::new(NativeControl(Arc::downgrade(handle)));
+        let reads = NativeReads::from(handle.as_ref());
+        Ok(Self {
+            control,
+            events,
+            reads,
+            session: Some(AttachedSession(Some(state))),
+        })
+    }
+}
+
+/// A tab's own session, which only this keeps running. Dropping it stops the session without
+/// waiting; [`Self::close`] waits.
+pub struct AttachedSession(Option<SessionState>);
+
+impl AttachedSession {
+    /// Stops the session, and waits until it has.
+    pub async fn close(mut self) {
+        if let Some(state) = self.0.take() {
+            close_unrun(state).await;
+        }
+    }
+}
+
+impl Drop for AttachedSession {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            smol::spawn(close_unrun(state)).detach();
+        }
+    }
 }
 
 /// The live handles a native client reads a session through besides its events. A native
@@ -413,6 +465,7 @@ impl Owner {
             control: Arc::new(NativeControl(Arc::downgrade(handle))),
             events: handle.events.subscribe_beside(first),
             reads: NativeReads::from(handle.as_ref()),
+            session: None,
         })
     }
 

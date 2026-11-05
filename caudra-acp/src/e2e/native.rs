@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::Permissions;
 use std::future::{Future, ready};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -16,18 +16,21 @@ use caudra_agent::mcp::config::{
 use caudra_agent::mcp::{McpCommand, McpHandle, start_with_config};
 use caudra_agent::peers::{PeerDescriptor, PeerHost};
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
-use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::control::{ControlError, ControlReply, QueueRequest, SessionCommand};
 use caudra_agent::session::turn::PromptSlotSource;
+use caudra_agent::session::{
+    NativeSubscription, SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
+};
 use caudra_agent::types::AgentEvent;
 use caudra_agent::{AgentConfig, AgentInput, AgentMode};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_config::{Feature, InboundPolicy};
+use caudra_providers::model::Model;
 use caudra_providers::{ContentBlock, Message, ThinkingConfig};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::PermissionMode;
+use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::sessions::{PermissionMode, SessionLease};
 use serde_json::{Value, json};
 use smol::{Timer, future};
 use test_case::test_case;
@@ -35,9 +38,10 @@ use test_case::test_case;
 use super::{Host, PRIVATE_DIR_MODE, Reply, is_response, methods, params, update_kind, updates};
 use crate::AcpParams;
 use crate::locked;
-use crate::owner::NativeAttachment;
+use crate::owner::{AdoptedSession, NativeAttachment, SessionResources, SessionView};
 use crate::server::{
-    ALREADY_OPEN, CONNECTION_BUDGET_BYTES, Open, SharedMcp, SharedMcpStart, TabMcp, TabParams,
+    ALREADY_OPEN, CONNECTION_BUDGET_BYTES, FOREIGN_LEASE, Open, SharedMcp, SharedMcpStart, TabMcp,
+    TabParams,
 };
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
 
@@ -52,6 +56,8 @@ const SECOND_SLOT: &str = "Name every variable in camel case.";
 const TAB_DECISION_TIMEOUT_MS: u64 = 4321;
 const MCP_SERVER: &str = "shared";
 const PEER_NAME: &str = "elsewhere";
+const NOT_HOSTED: &str = "the host hands an attached session over and never lists it as its own";
+const ADOPTED: &str = "the tab's adoption registers the session it attached";
 
 /// The text of every event `events` hears up to and including `REPLY`, after checking each
 /// follows the one before it, from the first event after `heard`, which moves to the last.
@@ -154,6 +160,124 @@ fn a_native_client_loads_a_stored_session_the_host_does_not_run() {
         assert_eq!(loaded.events.snapshot.session_id, Some(id));
         assert_eq!(again.message, ALREADY_OPEN);
     });
+}
+
+/// A tab attaches its own session, stored or not yet, under the lease it holds: the host opens
+/// it under that id without leasing it again, hands it over unlisted, and refuses to open it
+/// once more while it runs. The tab's adoption then lists it.
+#[test_case(true; "stored")]
+#[test_case(false; "never_stored")]
+fn a_tab_attaches_its_own_session_under_the_lease_it_holds(stored: bool) {
+    super::isolated(|| {
+        let host = Host::start();
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let id = if stored {
+            let (sid, _) = client.open(&cwd);
+            let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
+            client.response(close);
+            sid.as_str().unwrap().parse().unwrap()
+        } else {
+            CaudraId::generate()
+        };
+        let storage = StateDir::resolve().unwrap();
+        let lease = Arc::new(SessionLease::acquire(&storage, id).unwrap());
+        let attach = || {
+            smol::block_on(host.host.open_native(
+                Open::Attach {
+                    session: id,
+                    lease: Arc::clone(&lease),
+                    cwd: cwd.clone(),
+                },
+                TabParams::default(),
+            ))
+        };
+
+        let attachment = attach().unwrap();
+        queue(&attachment, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        let heard = texts_until_reply(
+            &attachment.events,
+            &mut attachment.events.snapshot.sequence.clone(),
+        );
+        let listed_attached = listed(&host, id);
+        let again = attach().err().unwrap();
+        let adoption = smol::block_on(host.host.adopt(adopted(&attachment, id, &cwd))).unwrap();
+        let listed_adopted = listed(&host, id);
+        drop(adoption);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        assert_eq!(attachment.events.snapshot.session_id, Some(id));
+        assert_eq!(heard, [REPLY]);
+        assert!(!listed_attached, "{NOT_HOSTED}");
+        assert_eq!(again.message, ALREADY_OPEN);
+        assert!(listed_adopted, "{ADOPTED}");
+    });
+}
+
+/// A tab attaches a session only under that session's own lease.
+#[test]
+fn a_tab_cannot_attach_a_session_under_another_sessions_lease() {
+    super::isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let storage = StateDir::resolve().unwrap();
+        let other = Arc::new(SessionLease::acquire(&storage, CaudraId::generate()).unwrap());
+
+        let refused = smol::block_on(host.host.open_native(
+            Open::Attach {
+                session: CaudraId::generate(),
+                lease: other,
+                cwd,
+            },
+            TabParams::default(),
+        ))
+        .err()
+        .unwrap();
+        host.shutdown();
+
+        assert_eq!(refused.message, FOREIGN_LEASE);
+    });
+}
+
+/// Whether the host lists `id` among the sessions it hosts.
+fn listed(host: &Host, id: CaudraId) -> bool {
+    smol::block_on(host.host.sessions())
+        .iter()
+        .any(|open| open.id == id)
+}
+
+/// The tab's own adapter over the session it attached, as the link registers it.
+fn adopted(attachment: &NativeAttachment, id: CaudraId, cwd: &Path) -> AdoptedSession {
+    AdoptedSession {
+        control: Arc::clone(&attachment.control),
+        events: SessionEvents::new(SessionSnapshot {
+            session_id: Some(id),
+            ..SessionSnapshot::default()
+        }),
+        resources: SessionResources {
+            session: SessionRef::from_id(id),
+            live: SessionResourceSlot::new(SessionReadResources {
+                history: Arc::default(),
+                answers: Arc::clone(&attachment.reads.answers),
+                background: None,
+                workflow: None,
+            }),
+            storage: StateDir::resolve().unwrap(),
+            permissions: Arc::clone(&attachment.reads.permissions),
+        },
+        cwd: cwd.to_path_buf(),
+        remote: false,
+        model: Model::from_spec(SELECTED_SPEC).unwrap(),
+        mode: AgentMode::Build,
+        thinking: ThinkingConfig::Off,
+        fast: false,
+        mcp: None,
+        runtime: SessionView::default(),
+        fork: None,
+    }
 }
 
 /// What the host opens for a native client that opens `opened` for a tab asking `tab`.

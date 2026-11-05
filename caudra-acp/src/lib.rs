@@ -79,8 +79,8 @@ pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use outbound::ConnectionId;
 pub use owner::{
-    AdoptError, AdoptedSession, Adopter, Adoption, ForkFuture, ForkHandoff, NativeAttachment,
-    NativeReads, SessionResources, SessionView,
+    AdoptError, AdoptedSession, Adopter, Adoption, AttachedSession, ForkFuture, ForkHandoff,
+    NativeAttachment, NativeReads, SessionResources, SessionView,
 };
 pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 pub use server::{AcpHost, Open, SharedMcp, SharedMcpStart, TabMcp, TabParams, TabWorkspace, host};
