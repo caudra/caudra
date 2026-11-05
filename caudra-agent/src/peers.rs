@@ -43,9 +43,9 @@ pub use observe::{
 #[cfg(all(any(test, feature = "test-support"), unix))]
 pub use release::release_session_in;
 pub use release::{
-    NOT_LISTED, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_SAVE_LIMIT, RELEASE_SUPPORTED,
-    RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, RELEASE_UNSUPPORTED, ReleaseFailure, ReleaseRequest,
-    ReleaseStep, ReleaseWhen, TOO_MANY_RELEASES, UNKNOWN_SESSION, release_session,
+    NOT_LISTED, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_SUPPORTED, RELEASE_TIMED_OUT,
+    RELEASE_UNSAVED_EDITS, RELEASE_UNSUPPORTED, ReleaseFailure, ReleaseRequest, ReleaseStep,
+    ReleaseWhen, TOO_MANY_RELEASES, UNKNOWN_SESSION, release_session,
 };
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]

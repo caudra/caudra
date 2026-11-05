@@ -11,9 +11,7 @@ use std::time::Duration;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use caudra_agent::peers::{
-    RELEASE_LIMIT, RELEASE_SAVE_LIMIT, RELEASE_SUPPORTED, ReleaseFailure, ReleaseWhen,
-};
+use caudra_agent::peers::{RELEASE_LIMIT, RELEASE_SUPPORTED, ReleaseFailure, ReleaseWhen};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
     OpenSession, SessionDatabase, SessionError, private_sessions_within, session_holder,
@@ -46,13 +44,15 @@ const TERMINAL_WITHIN: Duration = if cfg!(test) {
 /// be free.
 const TAKE_OVER_WITHIN: Duration = TERMINAL_WITHIN.saturating_add(LEASE_MARGIN);
 /// What a take-over keeps back from the terminal's deadline to watch its
-/// lease free: the bound on its last save and the slack a lease takes to
-/// free once its process lets go.
+/// lease free: the time a terminal that went away while asked takes to
+/// store its last save, and the slack a lease takes to free once its
+/// process lets go. A terminal that answers has stored its save already.
 const LEASE_MARGIN: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
-    RELEASE_SAVE_LIMIT.saturating_add(LEASE_SLACK)
+    EXIT_SAVE_SLACK.saturating_add(LEASE_SLACK)
 };
+const EXIT_SAVE_SLACK: Duration = Duration::from_secs(2);
 const LEASE_SLACK: Duration = Duration::from_secs(1);
 /// How long the server's host gets to open a session freed for it.
 const OPEN_WITHIN: Duration = if cfg!(test) {

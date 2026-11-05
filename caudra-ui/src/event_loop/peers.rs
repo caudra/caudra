@@ -4,13 +4,13 @@ use std::future::Future;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::peers::{
     AssignedWork, ChannelPage, ChannelSummary, HistoryVersion, MAX_HISTORY_PAGE, ManagedWork,
     PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerReviewToken, PeerSession,
-    PeerStatus, PeerSummary, PolicyHold, RELEASE_SAVE_LIMIT, RELEASE_UNSAVED_EDITS, ReleaseRequest,
+    PeerStatus, PeerSummary, PolicyHold, RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, ReleaseRequest,
     ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, bound_label,
     handle_address, literal,
 };
@@ -93,7 +93,6 @@ const TAKEN_OVER: &str = "Another Caudra took over the session";
 const RELEASE_KEPT: &str = "This session stays open here, as the take-over was refused:";
 pub(super) const RELEASE_TRANSITION: &str =
     "A sandbox transfer or workspace change is under way in this terminal";
-const RELEASE_SAVE_TIMED_OUT: &str = "The session was not saved in time to be taken over";
 const RELEASE_WRITER_GONE: &str = "The session store stopped before the session was saved";
 const RELEASE_RESET_TIMED_OUT: &str =
     "A new session to take this tab's place could not be reserved in time";
@@ -107,6 +106,8 @@ const VACATE_ONLY_TAB: &str = "The worktree is not removed, because closing this
 /// The longest a session letting go of its only tab waits for the fresh
 /// session that takes its place.
 const RELEASE_RESET_LIMIT: Duration = Duration::from_secs(2);
+/// The longest a session leaving for a worktree removal waits for its save.
+const VACATE_SAVE_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct PeerRegistration {
     session: PeerSession,
@@ -1369,11 +1370,10 @@ enum Stage {
 }
 
 /// The last save of a session letting go: what it saved, so a change made
-/// meanwhile is saved too, its result, and how long it is waited for.
+/// meanwhile is saved too, and its result.
 struct ReleaseSave {
     saved: Arc<AppSession>,
     done: Receiver<Result<(), SessionError>>,
-    until: Instant,
 }
 
 /// The fresh session reserved for the only tab of a session letting go,
@@ -1390,12 +1390,19 @@ pub(super) struct Replacement {
     lease: SessionLease,
 }
 
+/// The last save of a session leaving for a removal, and how long it is
+/// waited for.
+struct VacateSave {
+    save: ReleaseSave,
+    until: Instant,
+}
+
 /// A session leaving `root` for its removal, for its counterpart under
 /// `destination` when there is one, with the save it last started.
 pub(super) struct Vacating {
     root: PathBuf,
     destination: Option<PathBuf>,
-    saving: ReleaseSave,
+    saving: VacateSave,
     stage: VacateStage,
 }
 
@@ -1457,13 +1464,26 @@ impl SessionRuntime {
     /// now. Once the session may go it is saved without blocking, and closes
     /// only if, the save stored, the asker still waits. The `only_tab`
     /// waits for a fresh session to take its place, reserved without
-    /// blocking too.
+    /// blocking too. All of it waits at most until the deadline the asker
+    /// set.
     pub(super) fn advance_release(
+        &mut self,
+        release: Release,
+        transition: Option<&'static str>,
+        only_tab: bool,
+        ctx: &SpawnCtx,
+    ) -> ReleaseProgress {
+        self.advance_release_at(release, transition, only_tab, ctx, SystemTime::now())
+    }
+
+    /// [`Self::advance_release`] with the clock reading `now`.
+    fn advance_release_at(
         &mut self,
         mut release: Release,
         transition: Option<&'static str>,
         only_tab: bool,
         ctx: &SpawnCtx,
+        now: SystemTime,
     ) -> ReleaseProgress {
         if self.lease.is_private() {
             release.refuse(UNKNOWN_SESSION.into());
@@ -1477,16 +1497,16 @@ impl SessionRuntime {
                     transition,
                     only_tab,
                     ctx,
+                    now,
                 );
             }
             Stage::Replacing(replacing) => {
-                return self.finish_replacement(release.request, replacing, transition, ctx);
+                return self.finish_replacement(release.request, replacing, transition, ctx, now);
             }
             Stage::Asked => {}
         }
-        if release.request.abandoned() {
-            self.peer_notice(RELEASE_ABANDONED.into());
-            return ReleaseProgress::Ended;
+        if release.request.abandoned_at(now) {
+            return self.given_up(release.request);
         }
         if let Some(blocker) = self.release_blocker(transition) {
             return self.held_back(release, blocker);
@@ -1536,12 +1556,20 @@ impl SessionRuntime {
         ReleaseSave {
             done: writer.save_answered(Arc::clone(&saved)),
             saved,
-            until: Instant::now() + RELEASE_SAVE_LIMIT,
         }
     }
 
+    /// The asker of `request` stopped waiting, so the session stays here.
+    /// It is answered that the terminal did not let go in time, as its own
+    /// wait ending would say, should it still be listening.
+    fn given_up(&mut self, request: ReleaseRequest) -> ReleaseProgress {
+        self.peer_notice(RELEASE_ABANDONED.into());
+        request.refuse(RELEASE_TIMED_OUT.into());
+        ReleaseProgress::Ended
+    }
+
     /// Closes the session once its save is stored, as [`Self::may_close`]
-    /// says.
+    /// says, waiting for the save as long as the asker waits.
     fn finish_release_save(
         &mut self,
         request: ReleaseRequest,
@@ -1549,9 +1577,10 @@ impl SessionRuntime {
         transition: Option<&'static str>,
         only_tab: bool,
         ctx: &SpawnCtx,
+        now: SystemTime,
     ) -> ReleaseProgress {
         let stored = match saving.done.try_recv() {
-            Err(TryRecvError::Empty) if Instant::now() < saving.until && !request.abandoned() => {
+            Err(TryRecvError::Empty) if !request.abandoned_at(now) => {
                 return ReleaseProgress::Pending(
                     Release {
                         request,
@@ -1560,11 +1589,14 @@ impl SessionRuntime {
                     Vec::new(),
                 );
             }
-            Err(TryRecvError::Empty) => Err(RELEASE_SAVE_TIMED_OUT.to_owned()),
+            Err(TryRecvError::Empty) => {
+                self.install_peer(ctx);
+                return self.given_up(request);
+            }
             Err(TryRecvError::Disconnected) => Err(RELEASE_WRITER_GONE.to_owned()),
             Ok(stored) => stored.map_err(|error| error.to_string()),
         };
-        let request = match self.may_close(request, &saving.saved, stored, transition, ctx) {
+        let request = match self.may_close(request, &saving.saved, stored, transition, ctx, now) {
             ReleaseProgress::Close(request, _) => request,
             stays => return stays,
         };
@@ -1601,10 +1633,11 @@ impl SessionRuntime {
         replacing: Replacing,
         transition: Option<&'static str>,
         ctx: &SpawnCtx,
+        now: SystemTime,
     ) -> ReleaseProgress {
         let reserved = match replacing.reservation.lease.try_take() {
             Err(TryRecvError::Empty)
-                if Instant::now() < replacing.until && !request.abandoned() =>
+                if Instant::now() < replacing.until && !request.abandoned_at(now) =>
             {
                 return ReleaseProgress::Pending(
                     Release {
@@ -1619,7 +1652,7 @@ impl SessionRuntime {
             Ok(reserved) => reserved,
         };
         let waited = reserved.as_ref().map(|_| ()).map_err(String::clone);
-        match self.may_close(request, &replacing.saved, waited, transition, ctx) {
+        match self.may_close(request, &replacing.saved, waited, transition, ctx, now) {
             ReleaseProgress::Close(request, _) => ReleaseProgress::Close(
                 request,
                 reserved.ok().map(|lease| Replacement {
@@ -1650,10 +1683,10 @@ impl SessionRuntime {
         waited: Result<(), String>,
         transition: Option<&'static str>,
         ctx: &SpawnCtx,
+        now: SystemTime,
     ) -> ReleaseProgress {
-        let stays = if request.abandoned() {
-            self.peer_notice(RELEASE_ABANDONED.into());
-            ReleaseProgress::Ended
+        let stays = if request.abandoned_at(now) {
+            self.given_up(request)
         } else if let Err(error) = waited {
             self.app.flash(error.clone());
             request.refuse(error);
@@ -1733,7 +1766,7 @@ impl SessionRuntime {
             }));
         }
         self.app.being_removed = true;
-        let saving = self.save_for_release(&ctx.storage_writer);
+        let saving = self.save_for_vacate(&ctx.storage_writer);
         self.vacating = Some(Vacating {
             root,
             destination,
@@ -1781,7 +1814,7 @@ impl SessionRuntime {
             },
             stage => stage,
         };
-        let stored = match saving.done.try_recv() {
+        let stored = match saving.save.done.try_recv() {
             Err(TryRecvError::Empty) if Instant::now() < saving.until => {
                 self.vacating = Some(Vacating {
                     root,
@@ -1828,7 +1861,7 @@ impl SessionRuntime {
             return None;
         }
         self.app.checkpoint_now();
-        let (saving, stage) = if Arc::ptr_eq(&saving.saved, &self.app.state.session) {
+        let (saving, stage) = if Arc::ptr_eq(&saving.save.saved, &self.app.state.session) {
             match stage {
                 VacateStage::Going(gone) => {
                     return Some(Departing {
@@ -1844,7 +1877,7 @@ impl SessionRuntime {
                 agreed @ VacateStage::Agreed(_) => (saving, agreed),
             }
         } else {
-            (self.save_for_release(&ctx.storage_writer), stage)
+            (self.save_for_vacate(&ctx.storage_writer), stage)
         };
         self.vacating = Some(Vacating {
             root,
@@ -1901,6 +1934,15 @@ impl SessionRuntime {
         Ok(ctx
             .storage_writer
             .save_answered(Arc::clone(&self.app.state.session)))
+    }
+
+    /// Starts saving what the session holds now, for the removal it
+    /// leaves for.
+    fn save_for_vacate(&mut self, writer: &SessionWriter) -> VacateSave {
+        VacateSave {
+            save: self.save_for_release(writer),
+            until: Instant::now() + VACATE_SAVE_LIMIT,
+        }
     }
 
     /// Takes prompts again, the removal it agreed to leave for not going
@@ -2442,8 +2484,9 @@ mod tests {
         use std::time::{Duration, Instant, SystemTime};
 
         use caudra_agent::peers::{
-            PeerHost, PeerPresence, PeerStatus, RELEASE_UNSAVED_EDITS, ReleaseFailure,
-            ReleaseRequest, ReleaseStep, ReleaseWhen, UNKNOWN_SESSION, release_session_in,
+            PeerHost, PeerPresence, PeerStatus, RELEASE_LIMIT, RELEASE_TIMED_OUT,
+            RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseRequest, ReleaseStep, ReleaseWhen,
+            UNKNOWN_SESSION, release_session_in,
         };
         use caudra_providers::Message;
         use caudra_storage::StateDir;
@@ -2456,10 +2499,10 @@ mod tests {
         use tempfile::{Builder, TempDir};
         use test_case::test_case;
 
-        use super::super::super::SessionRuntime;
         use super::super::super::tests::{
             idle_runtime, idle_runtime_with_context, open_a_permission_prompt, start_a_run,
         };
+        use super::super::super::{SessionRuntime, SpawnCtx};
         use super::super::{
             RELEASE_RESET_LIMIT, RELEASE_TRANSITION, Release, ReleaseProgress, Stage,
             answer_once_stored, stored_write_version,
@@ -2474,6 +2517,9 @@ mod tests {
         const UNSAVED: &str = "an edit not yet saved";
         const SAVED_BYTES: &str = "saved on disk";
         const WAIT: Duration = Duration::from_secs(5);
+        /// About as long as a commit took under disk load when a browser
+        /// take-over failed, past the two seconds terminals once allowed.
+        const SLOW_SAVE: Duration = Duration::from_secs(4);
         const PRIVATE: u32 = 0o700;
         const NOT_HEARD: &str = "the terminal never heard the take-over";
         const NOT_SAVED: &str = "the session's save never landed";
@@ -2752,6 +2798,76 @@ mod tests {
             assert!(Arc::ptr_eq(&runtime.lease, &lease));
             runtime.handles.cancel();
             other.handles.cancel();
+        }
+
+        /// A take-over asked at `asked_at` with the longest deadline a
+        /// terminal accepts, its last save held until the sender sends.
+        fn held_save(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            asked_at: SystemTime,
+        ) -> (Release, Answer, Sender<()>) {
+            let (request, answer) =
+                ReleaseRequest::asked(runtime.id(), ReleaseWhen::Now, asked_at + RELEASE_LIMIT);
+            let resume = pause(&ctx.storage_writer);
+            let (release, _) = pending(runtime.advance_release_at(
+                Release::new(request),
+                None,
+                false,
+                ctx,
+                asked_at,
+            ));
+            (release, answer, resume)
+        }
+
+        /// The last save is waited for as long as the asker waits, so one
+        /// the disk holds up for seconds still lets the session go.
+        #[test]
+        fn a_save_held_up_for_seconds_lets_go_within_the_deadline() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let asked_at = SystemTime::now();
+            let (release, answer, resume) = held_save(&mut runtime, &ctx, asked_at);
+
+            let (mut release, _) = pending(runtime.advance_release_at(
+                release,
+                None,
+                false,
+                &ctx,
+                asked_at + SLOW_SAVE,
+            ));
+            assert!(matches!(release.stage, Stage::Saving(_)), "{STILL_SAVING}");
+            resume.send(()).unwrap();
+            landed(&mut release);
+            let progress =
+                runtime.advance_release_at(release, None, false, &ctx, asked_at + SLOW_SAVE);
+
+            let ReleaseProgress::Close(request, None) = progress else {
+                panic!("{NOT_CLOSED}");
+            };
+            answer_once_stored(request, &ctx);
+            let answered = answer.recv_timeout(WAIT).expect(NOT_ANSWERED);
+            assert!(matches!(answered, Ok(Some(_))));
+            runtime.handles.cancel();
+        }
+
+        /// A save still under way at the deadline keeps the session here,
+        /// answering as a terminal that did not let go in time.
+        #[test]
+        fn a_save_outlasting_the_deadline_keeps_the_session_here() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
+            let asked_at = SystemTime::now();
+            let (release, answer, resume) = held_save(&mut runtime, &ctx, asked_at);
+
+            let progress =
+                runtime.advance_release_at(release, None, false, &ctx, asked_at + RELEASE_LIMIT);
+
+            assert!(matches!(progress, ReleaseProgress::Ended));
+            assert_eq!(answer.try_recv(), Ok(Err(RELEASE_TIMED_OUT.into())));
+            assert_eq!(runtime.id(), id);
+            assert!(Arc::ptr_eq(&runtime.lease, &lease));
+            resume.send(()).unwrap();
+            runtime.handles.cancel();
         }
 
         /// Unsaved workbench edits keep the session here: a take-over once

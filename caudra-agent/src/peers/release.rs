@@ -15,8 +15,6 @@ use serde::{Deserialize, Serialize};
 pub const RELEASE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 /// The longest a take-over waits for a terminal to let go of a session.
 pub const RELEASE_LIMIT: Duration = Duration::from_secs(10);
-/// The longest a terminal letting go of a session waits for its last save.
-pub const RELEASE_SAVE_LIMIT: Duration = Duration::from_secs(2);
 pub const RELEASE_UNSAVED_EDITS: &str =
     "This terminal has unsaved edits in its workbench. Save or discard them there first";
 pub const UNKNOWN_SESSION: &str = "This terminal does not have that session open";
@@ -121,7 +119,14 @@ impl ReleaseRequest {
 
     /// Whether the asker stopped waiting, so the session stays here.
     pub fn abandoned(&self) -> bool {
-        self.reply.is_disconnected() || SystemTime::now() >= self.deadline
+        self.abandoned_at(SystemTime::now())
+    }
+
+    /// Whether the asker stopped waiting by `now`: it hung up, or `now` is
+    /// past the deadline it asked by, which bounds everything the terminal
+    /// does to let go, its last save included.
+    pub fn abandoned_at(&self, now: SystemTime) -> bool {
+        self.reply.is_disconnected() || now >= self.deadline
     }
 
     /// What to do with the session, `idle` saying whether it runs nothing
