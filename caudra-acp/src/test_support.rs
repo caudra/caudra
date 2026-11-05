@@ -500,6 +500,8 @@ pub(crate) struct TestAccounts {
     /// A model with an account even while signed out, which resolution names
     /// once set, as a keyless custom provider's listing does.
     found: Mutex<Option<&'static str>>,
+    /// Holds the next read of the models until the test lets it go.
+    held: Mutex<Option<Receiver<()>>>,
 }
 
 impl TestAccounts {
@@ -507,7 +509,15 @@ impl TestAccounts {
         Arc::new(Self {
             signed_in: AtomicBool::new(signed_in),
             found: Mutex::new(None),
+            held: Mutex::new(None),
         })
+    }
+
+    /// Holds the next read of the models until the returned sender sends.
+    pub(crate) fn hold_models(&self) -> Sender<()> {
+        let (release, held) = flume::bounded(1);
+        *locked(&self.held) = Some(held);
+        release
     }
 
     pub(crate) fn sign_in(&self) {
@@ -534,6 +544,10 @@ impl AcpAccounts for TestAccounts {
     }
 
     fn model_specs(&self) -> Vec<String> {
+        let held = locked(&self.held).take();
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
         vec![OFFLINE_SPEC.to_owned()]
     }
 }
@@ -655,7 +669,7 @@ impl TestServer {
             default_model: params.model.clone(),
             params: Arc::new(params),
             storage: state_dir(),
-            model_specs: ModelSpecs::new(Arc::clone(&accounts) as Arc<dyn AcpAccounts>),
+            model_specs: ModelSpecs::default(),
             favorites: Vec::new(),
             sessions: HashMap::new(),
             failed: HashMap::new(),

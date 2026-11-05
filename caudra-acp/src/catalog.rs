@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::mem;
 use std::ops::Not;
 use std::sync::Arc;
 
@@ -10,12 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
-use crate::auth::AcpAccounts;
 use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, parse_params};
 use crate::methods::{effort_levels, split_spec};
-use crate::outbound::Caller;
-use crate::server::{Incoming, Server};
+use crate::outbound::{Caller, ConnectionId};
+use crate::server::{Incoming, Queued, Server};
 
 pub(crate) const MODELS_LIST: &str = "_caudra/models/list";
 pub(crate) const MODELS_CHANGED: &str = "_caudra/models/changed";
@@ -91,49 +90,78 @@ impl ModelCatalog {
     }
 }
 
-/// The models a client can pick. Reading them from the accounts walks every
-/// provider's catalog and credentials, so it waits for the first client that
-/// needs them, and a host nobody asks never reads them. What discovery finds
-/// before then joins the list once read.
+/// The models a client can pick, and the messages waiting for them. Reading
+/// them from the accounts walks every provider's catalog and credentials, so
+/// it runs off the server's loop: from the start in a process that serves
+/// clients, else once the first client needs them. What discovery finds
+/// before then follows the models read.
+#[derive(Default)]
 pub(crate) struct ModelSpecs {
-    accounts: Arc<dyn AcpAccounts>,
-    listed: OnceCell<Vec<String>>,
-    found: Vec<String>,
+    specs: Vec<String>,
+    reading: Reading,
+    waiting: Vec<Queued>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum Reading {
+    #[default]
+    Unread,
+    Running,
+    Done,
 }
 
 impl ModelSpecs {
-    pub(crate) fn new(accounts: Arc<dyn AcpAccounts>) -> Self {
-        Self {
-            accounts,
-            listed: OnceCell::new(),
-            found: Vec::new(),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn set(&mut self, specs: Vec<String>) {
-        self.listed = OnceCell::from(specs);
+        self.specs = specs;
+        self.reading = Reading::Done;
     }
 
     pub(crate) fn get(&self) -> &[String] {
-        self.listed.get_or_init(|| {
-            let mut specs = self.accounts.model_specs();
-            merge(&mut specs, self.found.iter().cloned());
-            specs
-        })
+        &self.specs
     }
 
-    /// The list, if a client has needed it yet.
-    pub(crate) fn read(&self) -> Option<&[String]> {
-        self.listed.get().map(Vec::as_slice)
+    pub(crate) fn is_read(&self) -> bool {
+        self.reading == Reading::Done
     }
 
     /// Whether `batch` added a model.
     pub(crate) fn merge(&mut self, batch: Vec<String>) -> bool {
-        match self.listed.get_mut() {
-            Some(listed) => merge(listed, batch),
-            None => merge(&mut self.found, batch),
+        merge(&mut self.specs, batch)
+    }
+
+    pub(crate) fn wait(&mut self, queued: Queued) {
+        self.waiting.push(queued);
+    }
+
+    pub(crate) fn waits_on(&self, connection: ConnectionId) -> bool {
+        self.waiting.iter().any(|queued| queued.from == connection)
+    }
+
+    pub(crate) fn forget(&mut self, connection: ConnectionId) {
+        self.waiting.retain(|queued| queued.from != connection);
+    }
+
+    pub(crate) fn take_waiting(&mut self) -> Vec<Queued> {
+        mem::take(&mut self.waiting)
+    }
+
+    /// Whether a read starts now, as none has yet.
+    fn begin_read(&mut self) -> bool {
+        let unread = self.reading == Reading::Unread;
+        if unread {
+            self.reading = Reading::Running;
         }
+        unread
+    }
+
+    /// Takes `read` ahead of what discovery found meanwhile, handing back
+    /// the messages that waited for it.
+    fn settle(&mut self, mut read: Vec<String>) -> Vec<Queued> {
+        merge(&mut read, mem::take(&mut self.specs));
+        self.specs = read;
+        self.reading = Reading::Done;
+        self.take_waiting()
     }
 }
 
@@ -167,6 +195,29 @@ impl CatalogModel {
 }
 
 impl Server {
+    /// Reads the models off the loop, unless a read ran already.
+    pub(crate) fn read_models(&mut self) {
+        if !self.model_specs.begin_read() {
+            return;
+        }
+        let accounts = Arc::clone(&self.params.accounts);
+        let events = self.events.clone();
+        smol::spawn(async move {
+            let specs = smol::unblock(move || accounts.model_specs()).await;
+            if let Some(events) = events.upgrade() {
+                let _ = events.send(Incoming::ModelsRead(specs));
+            }
+        })
+        .detach();
+    }
+
+    /// Takes the models read, then handles in order what waited for them.
+    pub(crate) fn settle_models(&mut self, read: Vec<String>) {
+        for queued in self.model_specs.settle(read) {
+            self.handle_message(queued.from, queued.message);
+        }
+    }
+
     pub(crate) fn model_catalog(&self) -> ModelCatalog {
         ModelCatalog::new(self.model_specs.get(), &self.default_model, &self.favorites)
     }
@@ -265,21 +316,28 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_storage::model::toggle_favorite;
     use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::dispatch::INITIALIZE;
+    use crate::tasks::TASK_LIST;
     use crate::test_support::{
-        DISCOVERED_SPEC, FAST_SPEC, OFFLINE_SPEC, PROMPT_ID, SELECTED_SPEC, TestServer, web_fixture,
+        DISCOVERED_SPEC, FAST_SPEC, FRAME_TIMEOUT, OFFLINE_SPEC, PROMPT_ID, SELECTED_SPEC,
+        TestServer, web_fixture,
     };
+    use crate::translate::META_NAMESPACE;
 
     const UNKNOWN_SPEC: &str = "nobody/no-model";
     const FAVORITE_FIELD: &str = "favorite";
-    const UNREAD: &str = "no client needed the models yet, so the accounts stay unread";
+    const UNREAD: &str = "no client needed the models yet, so none are read";
+    const ANSWERED_MEANWHILE: &str = "another session's request is answered while the read is held";
+    const HELD: &str = "what needs the models waits for the read";
+    const INITIALIZE_ID: i64 = 1;
+    const LIST_ID: i64 = 2;
+    const TASKS_ID: i64 = 3;
 
     fn catalog(specs: &[&str], default: &str) -> Value {
         let specs: Vec<String> = specs.iter().map(|spec| (*spec).to_owned()).collect();
@@ -291,8 +349,12 @@ mod tests {
         .unwrap()
     }
 
+    fn message(id: i64, method: &str, params: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
     fn request(method: &str, params: Value) -> Value {
-        json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": method, "params": params})
+        message(PROMPT_ID, method, params)
     }
 
     fn favorite(spec: &str, favorite: bool) -> Value {
@@ -419,60 +481,70 @@ mod tests {
         );
     }
 
-    /// Accounts that count how often their models are read.
-    #[derive(Default)]
-    struct Counted(AtomicUsize);
-
-    impl Counted {
-        fn reads(&self) -> usize {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-
-    impl AcpAccounts for Counted {
-        fn check(&self, _model: &Model) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn default_model(&self) -> Result<Model, String> {
-            Model::from_spec(OFFLINE_SPEC).map_err(|error| error.to_string())
-        }
-
-        fn model_specs(&self) -> Vec<String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            vec![OFFLINE_SPEC.to_owned()]
-        }
-    }
-
     #[test]
-    fn models_are_read_once_when_first_needed_with_what_discovery_found_before() {
-        let accounts = Arc::new(Counted::default());
-        let mut specs = ModelSpecs::new(Arc::clone(&accounts) as Arc<dyn AcpAccounts>);
+    fn what_discovery_finds_before_the_read_follows_the_models_read() {
+        let mut specs = ModelSpecs::default();
 
         assert!(specs.merge(vec![DISCOVERED_SPEC.to_owned(), OFFLINE_SPEC.to_owned()]));
         assert!(!specs.merge(vec![DISCOVERED_SPEC.to_owned()]));
-        assert_eq!(specs.read(), None);
-        assert_eq!(accounts.reads(), 0, "{UNREAD}");
+        assert!(!specs.is_read());
+        specs.settle(vec![OFFLINE_SPEC.to_owned()]);
 
+        assert!(specs.is_read());
         assert_eq!(specs.get(), [OFFLINE_SPEC, DISCOVERED_SPEC]);
-        assert_eq!(
-            specs.read(),
-            Some([OFFLINE_SPEC, DISCOVERED_SPEC].map(String::from).as_slice())
-        );
-        assert!(!specs.merge(vec![OFFLINE_SPEC.to_owned()]));
-        assert_eq!(accounts.reads(), 1);
     }
 
     #[test]
-    fn a_listing_with_no_client_to_tell_leaves_the_models_unread() {
+    fn a_listing_with_no_client_to_tell_reads_no_models() {
         let mut test = TestServer::initialized();
-        let accounts = Arc::new(Counted::default());
-        test.server.model_specs = ModelSpecs::new(Arc::clone(&accounts) as Arc<dyn AcpAccounts>);
+        test.server.model_specs = ModelSpecs::default();
         *test.server.client() = None;
 
         test.server.refresh_models(vec![DISCOVERED_SPEC.to_owned()]);
 
-        assert_eq!(accounts.reads(), 0, "{UNREAD}");
+        assert_eq!(test.server.model_specs.reading, Reading::Unread, "{UNREAD}");
         assert!(test.frames.is_empty());
+    }
+
+    /// The read is held inside the accounts, so a read on the server's loop
+    /// would hang the test before the other session's answer.
+    #[test]
+    fn a_held_read_holds_only_what_needs_the_models() {
+        let mut test = TestServer::with_session();
+        test.server.model_specs = ModelSpecs::default();
+        let release = test.accounts.hold_models();
+        let (other, other_frames) = test.connect();
+
+        test.server.server.handle_message(
+            other,
+            message(
+                INITIALIZE_ID,
+                INITIALIZE,
+                json!({"protocolVersion": 1, "clientCapabilities": {}}),
+            ),
+        );
+        test.server
+            .server
+            .handle_message(other, message(LIST_ID, MODELS_LIST, json!({})));
+        test.server
+            .handle_message(message(TASKS_ID, TASK_LIST, json!({"sessionId": test.sid})));
+
+        let tasks = test.next_message();
+        assert_eq!(tasks["id"], TASKS_ID, "{ANSWERED_MEANWHILE}");
+        assert!(tasks["error"].is_null(), "{tasks}");
+        assert!(other_frames.is_empty(), "{HELD}");
+
+        release.send(()).unwrap();
+        test.settle_next();
+
+        let initialized = other_frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+        assert_eq!(initialized["id"], INITIALIZE_ID);
+        assert_eq!(
+            ids(&initialized["result"]["_meta"][META_NAMESPACE]),
+            [SELECTED_SPEC, OFFLINE_SPEC]
+        );
+        let listed = other_frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+        assert_eq!(listed["id"], LIST_ID);
+        assert_eq!(ids(&listed["result"]), [SELECTED_SPEC, OFFLINE_SPEC]);
     }
 }

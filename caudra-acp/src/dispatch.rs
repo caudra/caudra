@@ -60,7 +60,7 @@ use crate::session::SessionState;
 use crate::translate::META_NAMESPACE;
 use crate::{btw, changes, controls, locked, mcp_resources, rename, rewind, tasks};
 
-const INITIALIZE: &str = "initialize";
+pub(crate) const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
 pub(crate) const SESSION_LOAD: &str = "session/load";
 const SESSION_RESUME: &str = "session/resume";
@@ -204,6 +204,11 @@ impl Drop for Replaying {
 
 impl Server {
     pub(crate) fn handle_message(&mut self, from: ConnectionId, raw: Value) {
+        if self.awaits_models(from, &raw) {
+            self.model_specs.wait(Queued { from, message: raw });
+            self.read_models();
+            return;
+        }
         let id = raw.get("id").map(request_id);
         let remote = self.connections.get_mut(&from).and_then(|connection| {
             let current = connection.policy_source.as_ref()?();
@@ -261,6 +266,18 @@ impl Server {
             Some(caller) => self.handle_request(&method, caller, raw),
             None => self.handle_notification(from, &method, raw),
         }
+    }
+
+    /// Whether `raw` waits for the models to be read: it answers with them,
+    /// or an earlier message from `from` waits, which it must not overtake.
+    fn awaits_models(&self, from: ConnectionId, raw: &Value) -> bool {
+        !self.stopping
+            && !self.model_specs.is_read()
+            && (self.model_specs.waits_on(from)
+                || matches!(
+                    raw.get("method").and_then(Value::as_str),
+                    Some(INITIALIZE | MODELS_LIST | MODELS_FAVORITE)
+                ))
     }
 
     fn read_only_request(&self, method: &str, raw: &Value) -> bool {

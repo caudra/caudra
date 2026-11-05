@@ -84,6 +84,8 @@ pub(crate) enum Incoming {
     /// The connection stopped taking frames.
     OutputClosed(ConnectionId, io::Error),
     Models(Vec<String>),
+    /// The models the accounts offer, read off the loop.
+    ModelsRead(Vec<String>),
     /// The favorite models as storage holds them now.
     Favorites(Vec<String>),
     /// The agent moved the session's conversation onto another model.
@@ -317,7 +319,8 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     .await
 }
 
-/// Whether the server lists models over the wire in the background.
+/// Whether the server lists models from the start, reading the accounts'
+/// models and listing them over the wire in the background.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Discovery {
     Live,
@@ -339,10 +342,8 @@ pub(crate) async fn serve_on(
         Outbound::connection(connection, STDIO_BUDGET_BYTES, UNLIMITED_LINE_BYTES);
     let writer = spawn_writer(connection, frames, output, events.downgrade());
     let reader = smol::spawn(read_from(connection, input, events.clone()));
-    if discovery == Discovery::Live {
-        discover_models(Arc::clone(&params.model_policy), events.downgrade());
-    }
     let mut server = Server::new(params, storage, events.downgrade(), Hosting::Single);
+    server.list_models_now(discovery);
     server.connections.insert(
         connection,
         Connection {
@@ -476,15 +477,13 @@ impl AcpHost {
         ownership: SessionOwnership,
     ) -> Self {
         let (events, inbox) = flume::unbounded();
-        if discovery == Discovery::Live {
-            discover_models(Arc::clone(&params.model_policy), events.downgrade());
-        }
         let mut server = Server::new(
             params,
             storage,
             events.downgrade(),
             Hosting::Shared { budget },
         );
+        server.list_models_now(discovery);
         server.stop_within = stop_within;
         server.activity = activity;
         server.ownership = ownership;
@@ -779,7 +778,7 @@ impl Server {
             connections: HashMap::new(),
             hosting,
             ownership: SessionOwnership::Spawned,
-            model_specs: ModelSpecs::new(Arc::clone(&params.accounts)),
+            model_specs: ModelSpecs::default(),
             favorites: Vec::new(),
             default_model: params.model.clone(),
             params: Arc::new(params),
@@ -819,11 +818,25 @@ impl Server {
         (stop, failures)
     }
 
-    /// Refuses every request from now on, and tells each removal the host
-    /// is stopping, so none closes a session or claims a worktree.
+    /// Refuses every request from now on, those waiting for the models
+    /// too, and tells each removal the host is stopping, so none closes a
+    /// session or claims a worktree.
     fn begin_stopping(&mut self) {
         self.stopping = true;
         self.claims.stop();
+        for queued in self.model_specs.take_waiting() {
+            self.handle_message(queued.from, queued.message);
+        }
+    }
+
+    /// A process that serves clients reads its models and lists them over
+    /// the wire from the start, so both are usually done before the first
+    /// client asks.
+    fn list_models_now(&mut self, discovery: Discovery) {
+        if discovery == Discovery::Live {
+            discover_models(Arc::clone(&self.params.model_policy), self.events.clone());
+            self.read_models();
+        }
     }
 
     /// Waits for every start and close still running: a session that starts
@@ -929,6 +942,7 @@ impl Server {
                 }
             },
             Incoming::Models(specs) => self.refresh_models(specs),
+            Incoming::ModelsRead(specs) => self.settle_models(specs),
             Incoming::Favorites(favorites) => self.follow_favorites(favorites),
             Incoming::ModelRerouted { session, spec } => self.follow_reroute(&session, &spec),
             Incoming::CommandsChanged(session) => {
@@ -1088,6 +1102,7 @@ impl Server {
         let Some(gone) = self.connections.remove(&connection) else {
             return;
         };
+        self.model_specs.forget(connection);
         if let Some(queued_bytes) = gone.outbound.fell_behind() {
             let sessions: Vec<&SessionId> = self
                 .sessions
@@ -1116,11 +1131,9 @@ impl Server {
         if !self.model_specs.merge(batch) {
             return;
         }
-        if let Some(specs) = self.model_specs.read() {
-            for slot in self.sessions.values_mut() {
-                if let SessionSlot::Active(session) = slot {
-                    session.announce_options(specs);
-                }
+        for slot in self.sessions.values_mut() {
+            if let SessionSlot::Active(session) = slot {
+                session.announce_options(self.model_specs.get());
             }
         }
         self.announce_catalog();
