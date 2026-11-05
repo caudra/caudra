@@ -129,9 +129,9 @@ use crate::session::control::{
     CancelOutcome, CancelTarget, ClientState, ControlCapabilities, ControlError, ControlReply,
     Departed, ForkInto, ForkedSession, GoalRequest, LearnerControl, Leave, LiveControl,
     RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
-    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    SessionModel, SessionRequest, SessionSettings, TaskControl, TaskFuture, TaskGuideReceipt,
+    TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
@@ -156,10 +156,10 @@ use crate::session::turn::{
 };
 use crate::session::work::drain_work;
 use crate::session::{
-    ArmedRun, Compaction, LiveSettings, ObservedSession, PlanEntry, PrefixPublisher, RunCancels,
-    SaveResponder, Selection, SessionAutomations, SessionRuntimes, SessionSave, SessionSidecars,
-    SharedBtwPrompt, SidecarDeps, ToolsPreviewSource, WorkStart, WorkflowStart,
-    compact_between_runs,
+    ArmedRun, Compaction, HeldAutomationEvents, LiveSettings, ObservedSession, PlanEntry,
+    PrefixPublisher, RunCancels, SaveResponder, Selection, SessionAutomations, SessionRuntimes,
+    SessionSave, SessionSidecars, SharedBtwPrompt, SidecarDeps, ToolsPreviewSource, WorkStart,
+    WorkflowStart, compact_between_runs,
 };
 use crate::session_fork::{
     BeforePrompt, ForkTarget, ReachableTasks, SessionForkError, before_prompt, fork_stored_session,
@@ -2305,7 +2305,8 @@ pub struct TabRuntime {
     pub persistence: Duty,
     /// Who starts the runs nobody prompted: background and workflow wakes, mailbox and peer
     /// wakes, an interrupted turn's resume, goal check-ins and automation deliveries. With
-    /// [`Duty::Client`], the session starts none of them. Strangler step: RT5-9a and RT5-9b
+    /// [`Duty::Client`], the session starts none of them, and holds its automation events for
+    /// the client in [`InteractiveHandle::automation_feed`]. Strangler step: RT5-9a and RT5-9b
     /// delete it, once the runtime's scheduler drives the tab.
     pub scheduler: Duty,
 }
@@ -2364,8 +2365,6 @@ pub struct InteractiveHandle {
     /// Keeps the session open: once every clone is gone, the session ends as
     /// soon as nothing it can still claim waits.
     pub open: flume::Sender<()>,
-    /// Settings the next run adopts.
-    settings: LiveSettings,
     pub answers: Arc<AnswerBroker>,
     /// The session's runs, each armed under its id before it is announced.
     pub cancels: Arc<RunCancels>,
@@ -2379,8 +2378,6 @@ pub struct InteractiveHandle {
     pub subagent_cancels: Arc<CancelMap<String>>,
     pub model_tx: flume::Sender<Model>,
     pub model_route: Option<InteractiveModelRoute>,
-    /// Stopped by a model change, which leaves the warmed prefix behind.
-    cache_warmer: WarmerRef,
     /// The context gauge's snapshots of the session and its tasks.
     context: ContextStore,
     tools_preview: Arc<ToolsPreviewSource>,
@@ -2401,6 +2398,10 @@ pub struct InteractiveHandle {
     pub goal: GoalHandle,
     /// The session's automation runtime, when `automations` asked for one and it started.
     pub automations: Live<AutomationHandle>,
+    /// Every automation event since the session's runtimes started, for the client that
+    /// schedules the session's runs while [`TabRuntime::scheduler`] is [`Duty::Client`]. Under
+    /// the runtime's own scheduler it holds none.
+    pub automation_feed: HeldAutomationEvents,
     /// The session's MCP servers.
     pub mcp: Live<McpHandle>,
     /// The session's events from before it started, apart from `event_rx`, so a test reads
@@ -3825,6 +3826,19 @@ pub struct SessionShares {
     /// for one and it could be built.
     pub task_host: Option<Arc<WorkflowHostContext>>,
     pub swaps: SessionSwaps,
+    /// Settings the next run adopts.
+    settings: LiveSettings,
+    /// Stopped by a model change, which leaves the warmed prefix behind.
+    cache_warmer: WarmerRef,
+}
+
+impl SessionShares {
+    /// Hands the session new settings: its cache warming takes their mode at once, and its
+    /// next run adopts the rest.
+    pub fn publish_settings(&self, settings: SessionSettings) {
+        self.cache_warmer.set_mode(settings.config.cache_warming);
+        self.settings.publish(settings);
+    }
 }
 
 /// What a revert or unrevert answers, with the conversation the session
@@ -3890,8 +3904,8 @@ impl RunControl for InteractiveHandle {
             AgentCommand::CancelSubagent { tool_use_id } => {
                 self.subagent_cancels.cancel_or_precancel(tool_use_id);
             }
-            AgentCommand::PrefixChanged => self.cache_warmer.stop(WarmStop::PrefixChanged),
-            AgentCommand::CacheWarming(mode) => self.cache_warmer.set_mode(mode),
+            AgentCommand::PrefixChanged => self.shares.cache_warmer.stop(WarmStop::PrefixChanged),
+            AgentCommand::CacheWarming(mode) => self.shares.cache_warmer.set_mode(mode),
         }
         Ok(())
     }
@@ -4096,8 +4110,7 @@ impl InteractiveHandle {
                 reply.send(self.queue.prompt(*input).map(drop));
             }
             SessionCommand::ReloadSettings { settings, reply } => {
-                self.cache_warmer.set_mode(settings.config.cache_warming);
-                self.settings.publish(*settings);
+                self.shares.publish_settings(*settings);
                 reply.send(Ok(()));
             }
             SessionCommand::RunLearner { reply } => {
@@ -4268,6 +4281,12 @@ impl InteractiveHandle {
     /// one serving where the session is now, after any `cd`.
     pub fn workflow(&self) -> Option<WorkflowHandle> {
         self.work.workflow()
+    }
+
+    /// The session's workflow and automation runtimes and the binding of its background tasks,
+    /// which the session alone starts.
+    pub fn runtimes(&self) -> SessionRuntimes {
+        self.work.clone()
     }
 
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
@@ -4477,6 +4496,8 @@ impl InteractiveHandle {
             learner: Arc::default(),
             task_host: None,
             swaps: SessionSwaps(transition_tx.clone()),
+            settings: LiveSettings::default(),
+            cache_warmer: WarmerRef::default(),
         };
         let resources = SessionResourceSlot::new(SessionReadResources {
             history: Arc::clone(&shares.history),
@@ -4495,7 +4516,6 @@ impl InteractiveHandle {
             tool_names: Vec::new(),
             queue: detached_queue().0,
             open: flume::unbounded().0,
-            settings: LiveSettings::default(),
             answers,
             cancels: Arc::default(),
             task_conversations: Arc::default(),
@@ -4515,7 +4535,6 @@ impl InteractiveHandle {
             subagent_cancels: Arc::default(),
             model_tx: flume::unbounded().0,
             model_route: None,
-            cache_warmer: WarmerRef::default(),
             context: ContextStore::new(),
             tools_preview: Arc::new(ToolsPreviewSource::detached(
                 Arc::default(),
@@ -4539,6 +4558,7 @@ impl InteractiveHandle {
             work,
             goal: GoalHandle::default(),
             automations: Live::default(),
+            automation_feed: HeldAutomationEvents::default(),
             mcp: Live::default(),
             #[cfg(test)]
             automation_events: NativeSubscription::closed(),
@@ -4593,7 +4613,7 @@ impl InteractiveHandle {
     }
 
     pub fn cache_warmer(&self) -> WarmerRef {
-        self.cache_warmer.clone()
+        self.shares.cache_warmer.clone()
     }
 
     pub fn btw_prompt(&self) -> SharedBtwPrompt {
@@ -4636,7 +4656,7 @@ impl InteractiveHandle {
     ) -> impl Future<Output = Result<SessionModel, AgentError>> + Send + 'static + use<> {
         let route = self.model_route.clone();
         let model_tx = self.model_tx.clone();
-        let cache_warmer = self.cache_warmer.clone();
+        let cache_warmer = self.shares.cache_warmer.clone();
         let news = self.selection_news();
         async move {
             let model = match &route {
@@ -6139,6 +6159,10 @@ async fn spawn_prepared_session(
         SaveResponder::Await(session_save(&store, raw_tx.clone())),
     );
     let host_feed = work.subscribe();
+    let automation_feed = match params.tab.scheduler {
+        Duty::Client => work.subscribe_held(),
+        Duty::Runtime => HeldAutomationEvents::default(),
+    };
     if let Err(error) = work
         .start(WorkStart {
             workflow: workflow_start,
@@ -6280,7 +6304,6 @@ async fn spawn_prepared_session(
         &history,
         &assembler.effective_model_slot().load_full(),
     );
-    let warmer_ref = sidecars.warmer_ref();
     let learner = sidecars.learner_handle();
     let tools_preview = sidecars.tools_preview();
     let btw_prompt = sidecars.prompt();
@@ -6317,6 +6340,8 @@ async fn spawn_prepared_session(
         learner,
         task_host,
         swaps: SessionSwaps(transition_tx.clone()),
+        settings,
+        cache_warmer: sidecars.warmer_ref(),
     };
     let render_host = params
         .tab
@@ -8052,7 +8077,6 @@ async fn spawn_prepared_session(
         tool_names,
         queue: session_queue,
         open,
-        settings,
         answers,
         cancels,
         task_conversations,
@@ -8061,7 +8085,6 @@ async fn spawn_prepared_session(
         subagent_cancels,
         model_tx,
         model_route,
-        cache_warmer: warmer_ref,
         context,
         tools_preview,
         btw_prompt,
@@ -8073,6 +8096,7 @@ async fn spawn_prepared_session(
         saved_run,
         goal,
         automations: live_automations,
+        automation_feed,
         mcp: live_mcp,
         #[cfg(test)]
         automation_events,
@@ -9166,36 +9190,51 @@ mod tests {
         assert_eq!(probe.asked_to_run_now(), running);
     }
 
-    #[test_case(false; "mode_command")]
-    #[test_case(true; "reloaded_settings")]
-    fn cache_warming_mode_changes_reach_the_session_warmer(reload: bool) {
+    /// How a front end hands a running session its settings.
+    #[derive(Clone, Copy)]
+    enum SettingsPath {
+        Request,
+        Shares,
+    }
+
+    fn hand_settings(handle: &InteractiveHandle, path: SettingsPath, settings: SessionSettings) {
+        match path {
+            SettingsPath::Request => {
+                let (reply, response) = ControlReply::channel();
+                let reload = SessionCommand::ReloadSettings {
+                    settings: Box::new(settings),
+                    reply,
+                };
+                handle.request(reload.into()).unwrap();
+                await_control(response).unwrap();
+            }
+            SettingsPath::Shares => handle.shares().publish_settings(settings),
+        }
+    }
+
+    #[test_case(None; "mode_command")]
+    #[test_case(Some(SettingsPath::Request); "reloaded_settings")]
+    #[test_case(Some(SettingsPath::Shares); "settings_published_through_the_shares")]
+    fn cache_warming_mode_changes_reach_the_session_warmer(settings: Option<SettingsPath>) {
         let (_temp, mut handle, _cancel) = control_handle();
         let warmer = CacheWarmer::new(CacheWarmingMode::Off, WarmerContext::default());
-        handle.cache_warmer = warmer.downgrade();
-        if reload {
-            let (reply, response) = ControlReply::channel();
-            let settings = SessionSettings {
-                config: AgentConfig {
-                    cache_warming: CacheWarmingMode::Idle,
-                    ..AgentConfig::default()
+        handle.shares.cache_warmer = warmer.downgrade();
+        match settings {
+            Some(path) => hand_settings(
+                &handle,
+                path,
+                SessionSettings {
+                    config: AgentConfig {
+                        cache_warming: CacheWarmingMode::Idle,
+                        ..AgentConfig::default()
+                    },
+                    prompt_profiles: Arc::default(),
+                    mcp: None,
                 },
-                prompt_profiles: Arc::default(),
-                mcp: None,
-            };
-            handle
-                .request(
-                    SessionCommand::ReloadSettings {
-                        settings: Box::new(settings),
-                        reply,
-                    }
-                    .into(),
-                )
-                .unwrap();
-            await_control(response).unwrap();
-        } else {
-            handle
+            ),
+            None => handle
                 .run_command(AgentCommand::CacheWarming(CacheWarmingMode::Idle))
-                .unwrap();
+                .unwrap(),
         }
         assert!(warmer.sends());
     }
@@ -13955,9 +13994,10 @@ return { report: first.output };
     }
 
     #[cfg(unix)]
-    #[test_case(false; "the_tool_runs_without_a_reload")]
-    #[test_case(true; "a_reloaded_setting_applies_at_the_next_turn")]
-    fn reloaded_settings_apply_from_the_next_turn(reload: bool) {
+    #[test_case(None; "the_tool_runs_without_a_reload")]
+    #[test_case(Some(SettingsPath::Request); "a_reloaded_setting_applies_at_the_next_turn")]
+    #[test_case(Some(SettingsPath::Shares); "a_setting_published_through_the_shares_applies_at_the_next_turn")]
+    fn reloaded_settings_apply_from_the_next_turn(reload: Option<SettingsPath>) {
         const SESSION_TOOL: &str = "session_scoped";
         const SESSION_CALL: &str = "session-call";
         smol::block_on(async {
@@ -13970,8 +14010,7 @@ return { report: first.output };
                 )
                 .unwrap();
             let handle = session.spawn(false).await;
-            if reload {
-                let (reply, response) = ControlReply::channel();
+            if let Some(path) = reload {
                 let settings = SessionSettings {
                     config: AgentConfig {
                         disabled_tools: vec![SESSION_TOOL.into()],
@@ -13980,16 +14019,7 @@ return { report: first.output };
                     prompt_profiles: Arc::new(PromptProfileCatalog::default()),
                     mcp: None,
                 };
-                handle
-                    .request(
-                        SessionCommand::ReloadSettings {
-                            settings: Box::new(settings),
-                            reply,
-                        }
-                        .into(),
-                    )
-                    .unwrap();
-                response.recv_async().await.unwrap().unwrap();
+                hand_settings(&handle, path, settings);
             }
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
@@ -14012,7 +14042,7 @@ return { report: first.output };
 
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let done = tool_done(&handle.event_rx, SESSION_CALL).await;
-            assert_eq!(done.is_error, reload, "{:?}", done.output);
+            assert_eq!(done.is_error, reload.is_some(), "{:?}", done.output);
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
         });
@@ -16705,6 +16735,40 @@ return { report: first.output };
             eof(handle).await;
 
             assert_eq!(first.fire_id, second.fire_id, "{FANNED_OUT}");
+        });
+    }
+
+    /// A client that schedules the session's runs reads the automations the session started
+    /// itself, and takes once every event they announced since, also one announced before it
+    /// looked. Under the runtime's own scheduler nothing is held for a client.
+    #[test_case(Duty::Client; "a_client_scheduler")]
+    #[test_case(Duty::Runtime; "the_runtime_scheduler")]
+    fn a_scheduling_client_reads_the_automations_the_session_started(scheduler: Duty) {
+        const FED_SINCE_START: &str =
+            "a scheduling client must take every automation event since the start, once";
+        smol::block_on(async {
+            let mut session = AutomatedSession::new();
+            session.session.tab.scheduler = scheduler;
+            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
+            let handle = session.spawn(AutomationsConfig::default()).await;
+
+            let fired = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            let heard = match handle.automation_feed.take() {
+                Some(feed) => Some(
+                    firing(&feed, GREETER, FiringStatus::Completed)
+                        .await
+                        .fire_id,
+                ),
+                None => None,
+            };
+            let taken_again = handle.automation_feed.take().is_some();
+            let served = handle.runtimes().automations().is_some();
+            eof(handle).await;
+
+            let fed = (scheduler == Duty::Client).then_some(fired.fire_id);
+            assert_eq!(heard, fed, "{FED_SINCE_START}");
+            assert!(!taken_again, "{FED_SINCE_START}");
+            assert!(served, "{NO_AUTOMATIONS}");
         });
     }
 

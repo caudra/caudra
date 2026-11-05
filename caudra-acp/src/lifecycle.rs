@@ -1578,8 +1578,16 @@ pub(crate) fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result
 
 /// Refuses a start whose model no account can serve before anything is
 /// started for it, so the client is asked to sign in up front rather than
-/// failing the first prompt.
+/// failing the first prompt. A tab that hands over its model is never refused: the session
+/// runs on that model's provider, whatever account `model` would need.
 pub(crate) async fn require_credentials(ctx: &StartContext, model: &Model) -> Result<(), AcpError> {
+    if ctx
+        .tab
+        .as_ref()
+        .is_some_and(|tab| tab.runtime.model.is_some())
+    {
+        return Ok(());
+    }
     let accounts = Arc::clone(&ctx.params.accounts);
     let model = model.clone();
     smol::unblock(move || accounts.check(&model))

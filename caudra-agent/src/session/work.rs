@@ -122,6 +122,18 @@ struct EventsTask {
     task: Task<()>,
 }
 
+/// A session's automation events from when they were subscribed, for the one client that takes
+/// them.
+#[derive(Clone, Default)]
+pub struct HeldAutomationEvents(Arc<StdMutex<Option<Receiver<AutomationEvent>>>>);
+
+impl HeldAutomationEvents {
+    /// The events for the first caller, `None` for every later one.
+    pub fn take(&self) -> Option<Receiver<AutomationEvent>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 /// The in-process subscribers, each lossless.
 #[derive(Default)]
 struct Subscribers(StdMutex<Vec<flume::Sender<AutomationEvent>>>);
@@ -165,6 +177,11 @@ impl SessionRuntimes {
     /// Subscribe before the runtime starts to see its first events.
     pub fn subscribe(&self) -> Receiver<AutomationEvent> {
         self.0.subscribers.subscribe()
+    }
+
+    /// [`Self::subscribe`] now, for a client that takes the events later.
+    pub fn subscribe_held(&self) -> HeldAutomationEvents {
+        HeldAutomationEvents(Arc::new(StdMutex::new(Some(self.subscribe()))))
     }
 
     /// Takes the background tasks, starts the workflow runtime unless one runs, binds the

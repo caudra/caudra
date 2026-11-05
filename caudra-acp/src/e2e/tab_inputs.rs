@@ -1,20 +1,25 @@
 //! What a tab hands the host in place of what the host resolves is what the session opened for
-//! it runs with: a sandbox workspace, change stores, automation and autopilot limits, and the
-//! resolver of its directories.
+//! it runs with: a sandbox workspace, change stores, automation and autopilot limits, the
+//! resolver of its directories, and the model it runs on.
 
 use std::fs;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use agent_client_protocol_schema::v1::ErrorCode;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use caudra_agent::headless::RemoteEnvironment;
+use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
 use caudra_agent::prompt::WORKING_DIRECTORY_LABEL;
 use caudra_agent::remote_project_context::load_remote_project_context;
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
+use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::{AgentMode, StoredSession};
 use caudra_automation::request::{AutomationRequest, AutomationResponse};
 use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags};
+use caudra_providers::model::Model;
+use caudra_providers::provider::Provider;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
@@ -37,7 +42,7 @@ use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_r
 use super::{Host, Reply, isolated, methods, params};
 use crate::lifecycle::WORKSPACE_IDENTITY_CHANGED;
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams, TabWorkspace};
-use crate::test_support::SELECTED_SPEC;
+use crate::test_support::{SELECTED_SPEC, TestAccounts};
 use crate::{AcpParams, AcpRuntimeResolver, locked};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
@@ -60,6 +65,7 @@ const LOCAL_RULE: &str = "Rule from the directory the tab opened.";
 const TAB_TURNS_PER_HOUR: u32 = 7;
 const TAB_AUTOPILOT_MINUTES: u32 = 11;
 const HOST_REFUSES: &str = "this host opens its tabs' sessions only";
+const UNREAD_AUTOMATIONS: &str = "the tab reads the automations the session started";
 /// A directory of the sandbox only the tab resolved, which the sandbox the tests hand over
 /// resolves no more.
 const RESUMED_CWD: &str = "resumed";
@@ -551,7 +557,8 @@ fn automating(mut params: AcpParams) -> AcpParams {
     params
 }
 
-/// A session's automations run under the limits its tab hands the host.
+/// A session's automations run under the limits its tab hands the host, and the tab reads the
+/// same automations the session started.
 #[test]
 fn a_tab_session_runs_its_automations_under_the_tabs_limits() {
     isolated(|| {
@@ -574,12 +581,18 @@ fn a_tab_session_runs_its_automations_under_the_tabs_limits() {
                 .control
                 .automation_control(AutomationRequest::Resume),
         );
+        let read = attachment.reads.runtimes.automations();
+        let read_controls = read.map(|automations| {
+            smol::block_on(automations.handle().request(AutomationRequest::Resume))
+        });
         host.shutdown();
 
-        let Ok(AutomationResponse::Controls(view)) = controls else {
-            panic!("{controls:?}");
-        };
-        assert_eq!(view.turns_per_hour, TAB_TURNS_PER_HOUR);
+        for controls in [controls, read_controls.expect(UNREAD_AUTOMATIONS)] {
+            let Ok(AutomationResponse::Controls(view)) = controls else {
+                panic!("{controls:?}");
+            };
+            assert_eq!(view.turns_per_hour, TAB_TURNS_PER_HOUR);
+        }
     });
 }
 
@@ -608,5 +621,56 @@ fn a_tab_session_runs_autopilot_under_the_tabs_limits() {
         host.shutdown();
 
         assert_eq!(running, Some(limits));
+    });
+}
+
+/// A host whose user is signed out attaches a tab's session on the model the tab hands over,
+/// which needs no account of the host's, and refuses to attach one it would pick the model for.
+#[test_case(true; "the_tabs_model")]
+#[test_case(false; "the_stored_model")]
+fn a_signed_out_host_attaches_a_session_on_the_model_its_tab_hands_over(handed: bool) {
+    isolated(|| {
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| AcpParams {
+            accounts: TestAccounts::new(false),
+            ..params(SELECTED_SPEC, models)
+        });
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let provider: Arc<dyn Provider> = locked(&host.models)[&cwd].clone();
+        let model = handed.then(|| {
+            Arc::new(ArcSwap::from_pointee(ModelSlot {
+                model: Model::from_spec(SELECTED_SPEC).unwrap(),
+                provider,
+                home: None,
+            }))
+        });
+        let storage = StateDir::resolve().unwrap();
+        let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
+        let lease = Arc::new(SessionLease::acquire(&storage, session.id).unwrap());
+        let attach = Open::Attach {
+            session: Box::new(session),
+            lease,
+            cwd,
+        };
+        let tab = TabParams {
+            runtime: TabRuntime {
+                model,
+                ..TabRuntime::default()
+            },
+            ..TabParams::default()
+        };
+
+        let opened = smol::block_on(host.host.open_native(attach, tab));
+        let refused = opened.as_ref().err().map(|error| error.code);
+        if let Ok(attachment) = opened {
+            queue(&attachment, PROMPT, AgentMode::Build);
+            script.reply(Reply::Text(REPLY));
+            let mut heard = attachment.events.snapshot.sequence;
+            texts_until_reply(&attachment.events, &mut heard);
+            smol::block_on(attachment.session.unwrap().close());
+        }
+        host.shutdown();
+
+        assert_eq!(refused, (!handed).then_some(ErrorCode::AuthRequired));
     });
 }

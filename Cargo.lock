@@ -885,6 +885,7 @@ name = "caudra-acp"
 version = "0.2.0-preview.17"
 dependencies = [
  "agent-client-protocol-schema",
+ "arc-swap",
  "async-trait",
  "caudra-agent",
  "caudra-automation",

@@ -19,8 +19,8 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
-    NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot, SessionSnapshot,
-    SharedBtwPrompt, ToolsPreviewSource,
+    HeldAutomationEvents, NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot,
+    SessionRuntimes, SessionSnapshot, SharedBtwPrompt, ToolsPreviewSource,
 };
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::tools::ToolRegistry;
@@ -310,6 +310,11 @@ pub struct NativeReads {
     pub tools_preview: Arc<ToolsPreviewSource>,
     pub background: Option<BackgroundTasks>,
     pub workflow: Option<WorkflowHandle>,
+    /// The session's workflow and automation runtimes, which the session alone starts.
+    pub runtimes: SessionRuntimes,
+    /// Every automation event since the runtimes started, which a tab that schedules the
+    /// session's runs takes once.
+    pub automation_events: HeldAutomationEvents,
     pub mcp: Live<McpHandle>,
     /// The work the session restored cut off and the calls it closed, which the first reader
     /// takes.
@@ -318,7 +323,8 @@ pub struct NativeReads {
     /// incarnation.
     pub resources: SessionResourceSlot,
     /// What the session's loop shares with its turns: its history, models, mode, learner,
-    /// subagent histories, path locks, mailbox and task host, and where its swaps go.
+    /// subagent histories, path locks, mailbox and task host, and where its swaps and settings
+    /// go.
     pub shares: SessionShares,
 }
 
@@ -338,6 +344,8 @@ impl From<&InteractiveHandle> for NativeReads {
             tools_preview: Arc::clone(handle.tools_preview()),
             background: handle.background.clone(),
             workflow: handle.workflow(),
+            runtimes: handle.runtimes(),
+            automation_events: handle.automation_feed.clone(),
             mcp: handle.mcp.clone(),
             restored: handle.restored.clone(),
             resources: handle.resources.clone(),

@@ -9,7 +9,7 @@ use flume::{Receiver, RecvError, RecvTimeoutError, Selector, SendError, Sender, 
 use tracing::warn;
 
 use crate::types::LEARNING_EVENT_RUN_ID;
-use crate::{AgentEvent, Envelope, QueueRevision};
+use crate::{AgentEvent, Envelope, EventSender, QueueRevision};
 
 use super::session_queue::SessionQueue;
 use super::{EnvelopeSender, SessionSnapshot};
@@ -261,6 +261,12 @@ impl SessionEvents {
         let subscription = hub.subscribe_envelopes();
         let sender = EnvelopeSender::session(hub.clone());
         (sender, hub, subscription)
+    }
+
+    /// Publishes here as `run_id`, for a client that announces what the session does not.
+    /// Dropping it never closes the events, which the session's own sender does.
+    pub fn sender(&self, run_id: u64) -> EventSender {
+        EventSender::new(EnvelopeSender::beside(self.clone()), run_id)
     }
 
     pub fn subscribe(&self) -> NativeSubscription {
@@ -1081,5 +1087,34 @@ mod tests {
         assert_eq!(subscription.try_recv_sequenced().unwrap().sequence, 1);
         assert!(subscription.is_disconnected());
         assert!(hub.subscribe().is_disconnected());
+    }
+
+    /// What a client sends beside the session reaches every subscriber under its run, and the
+    /// session's events stay open once the client lets go of the sender, until the session's own
+    /// sender is gone, which the client's cannot keep alive.
+    #[test]
+    fn a_client_sends_under_its_run_and_never_closes_the_events() {
+        let (session, hub, subscription) = SessionEvents::channel(SessionSnapshot::default());
+        let client = hub.sender(NEXT_RUN);
+        let kept = client.downgrade();
+
+        client
+            .send(AgentEvent::TextDelta { text: TEXT.into() })
+            .unwrap();
+        drop(client);
+        session.send(envelope(FIRST_RUN)).unwrap();
+        let heard = [
+            subscription.try_recv().unwrap(),
+            subscription.try_recv().unwrap(),
+        ];
+        drop(session);
+        let after_close = kept
+            .upgrade()
+            .unwrap()
+            .send(AgentEvent::TextDelta { text: TEXT.into() });
+
+        assert_eq!(heard.map(|envelope| envelope.run_id), [NEXT_RUN, FIRST_RUN]);
+        assert!(after_close.is_err());
+        assert!(subscription.is_disconnected());
     }
 }
