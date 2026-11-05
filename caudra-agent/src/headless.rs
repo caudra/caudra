@@ -5633,13 +5633,11 @@ async fn spawn_prepared_session(
                         {
                             warn!(%error, "background stop after persistence failure failed");
                         }
-                        if let Some(envelope) = run_end.hold(envelope)
-                            && raw_tx.send_async(envelope).await.is_err()
-                        {
-                            break;
+                        if let Some(envelope) = run_end.hold(envelope) {
+                            let _ = raw_tx.send_async(envelope).await;
                         }
-                        if let Some(error) = persistence_error
-                            && raw_tx
+                        if let Some(error) = persistence_error {
+                            let _ = raw_tx
                                 .send_async(Envelope {
                                     event: AgentEvent::Error {
                                         message: format!("{PERSIST_FAILED}: {error}"),
@@ -5649,10 +5647,7 @@ async fn spawn_prepared_session(
                                     task: None,
                                     workflow: None,
                                 })
-                                .await
-                                .is_err()
-                        {
-                            break;
+                                .await;
                         }
                     }
                 }
@@ -10768,6 +10763,58 @@ return { report: first.output };
                     .background_event_accepted(session_id(), &second.task_event_ids[0])
                     .unwrap()
             );
+        });
+    }
+
+    /// A session records what a turn spent and said whether or not anyone
+    /// reads its events: a client stream that drops mid-turn still leaves
+    /// the turn's spend in the ledger once and its answer saved.
+    #[test]
+    fn a_turn_whose_client_stream_drops_is_ledgered_once_and_saved() {
+        const INPUT_TOKENS: u32 = 120;
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, scripted) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(scripted);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            drop(handle.event_rx);
+            responses
+                .send(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: ANSWER.into(),
+                        }],
+                        ..Default::default()
+                    },
+                    usage: TokenUsage {
+                        input: INPUT_TOKENS,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                })
+                .unwrap();
+            let InteractiveHandle { open, task, .. } = handle;
+            drop(open);
+            task.await;
+
+            let chat = UsageLedger::open(&session.state_dir)
+                .unwrap()
+                .lifetime()
+                .unwrap()
+                .by_purpose
+                .into_iter()
+                .find(|slice| slice.label == LedgerPurpose::Chat.storage_name())
+                .unwrap();
+            assert_eq!((chat.turns, chat.input), (1, u64::from(INPUT_TOKENS)));
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert!(stored.messages().iter().any(|item| matches!(
+                &item.kind,
+                HistoryItemKind::AssistantText { text, .. } if text == ANSWER
+            )));
         });
     }
 
