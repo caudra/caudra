@@ -3,8 +3,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use test_case::test_case;
+use wasmtime::{Config, Engine};
 
-use crate::engine::{GUEST_WASM, check_globals};
+use crate::checker::WASM_STACK_BYTES;
+use crate::engine::{
+    GUEST_WASM, MAX_WASM_STACK_BYTES, Origin, PRECOMPILED_GUEST, check_globals, engine,
+    guest_module,
+};
 use crate::host::UNSETTLED_SHARE;
 use crate::{
     CallId, Error, HostCall, Image, Limits, Progress, Run, RunOptions, Runtime, State, Stop,
@@ -689,6 +694,35 @@ fn the_shared_runtime_compiles_once() {
     let first = smol::block_on(Runtime::shared()).expect("shared runtime");
     let second = smol::block_on(Runtime::shared()).expect("shared runtime");
     assert!(first.same(&second));
+}
+
+#[test_case(MAX_WASM_STACK_BYTES ; "runtime")]
+#[test_case(WASM_STACK_BYTES ; "checker")]
+fn the_embedded_artifact_loads_without_compiling(max_wasm_stack: usize) {
+    let engine = engine(max_wasm_stack).expect("engine");
+    let (_, origin) = guest_module(&engine, GUEST_WASM, PRECOMPILED_GUEST).expect("load the guest");
+    assert_eq!(origin, Origin::Precompiled);
+}
+
+#[test_case(Vec::new() ; "empty")]
+#[test_case(fuelled_artifact() ; "another_engine_configuration")]
+fn a_refused_artifact_falls_back_to_compiling_the_guest(artifact: Vec<u8>) {
+    let engine = engine(MAX_WASM_STACK_BYTES).expect("engine");
+    let (module, origin) = guest_module(&engine, GUEST_WASM, &artifact).expect("compile the guest");
+    assert_eq!(origin, Origin::Compiled);
+    let runtime = Runtime::assemble(engine, module).expect("assemble the runtime");
+    let image = Image::prepare(&runtime, PRELUDE, Limits::default()).expect("prepare the prelude");
+    let (_, progress) = start(&image, SEED, "return 1 + 1;", Recorder::default().host());
+    assert_eq!(fulfilled(&progress.state), json!(2));
+}
+
+/// A module wasmtime precompiled with fuel metering, which the runtime's engines leave off.
+fn fuelled_artifact() -> Vec<u8> {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    Engine::new(&config)
+        .and_then(|engine| engine.precompile_module(WASM_HEADER))
+        .expect("precompile an empty module")
 }
 
 #[test]

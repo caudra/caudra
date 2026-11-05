@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::digest::sha256_hex;
-use crate::engine::{GUEST_WASM, initialized};
+use crate::engine::initialized;
 use crate::{Error, Image, Limits, Phase, PhaseSink, Run, RunOptions, Runtime, State, Stop};
 
 const TYPESCRIPT_GZ: &[u8] = include_bytes!(env!("WORKCELL_TYPESCRIPT_JS_GZ"));
@@ -31,7 +31,7 @@ const LIB: &str = include_str!("lib.es2022.d.ts");
 const MAX_PREPARED: usize = 2;
 /// tsc recurses deeply through QuickJS's native frames: 1 MiB overflows at about 100 nested
 /// array literals.
-const WASM_STACK_BYTES: usize = 8 << 20;
+pub(crate) const WASM_STACK_BYTES: usize = 8 << 20;
 const THREAD_STACK_BYTES: usize = WASM_STACK_BYTES + (2 << 20);
 const THREAD_NAME: &str = "js-runtime-checker";
 const LIMITS: Limits = Limits {
@@ -189,10 +189,9 @@ struct Prepared {
 }
 
 impl Checker {
-    /// Compiles the checker's own guest runtime, which takes about a second of one core; prefer
-    /// [`Self::shared`].
+    /// Loads the checker's own guest runtime, as [`Runtime::new`] does; prefer [`Self::shared`].
     pub fn new() -> Result<Self, Error> {
-        let runtime = Runtime::from_wasm(GUEST_WASM, WASM_STACK_BYTES)?;
+        let runtime = Runtime::with_stack(WASM_STACK_BYTES)?;
         let digest = sha256_hex(&[[
             runtime.engine_sha256(),
             runtime.wasm_sha256(),

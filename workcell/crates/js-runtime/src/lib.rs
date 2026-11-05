@@ -5,6 +5,7 @@
 //! (interrupt polls, guest wall time, linear memory, host calls) end a run uncatchably.
 
 mod checker;
+mod compilation;
 mod delivery;
 mod digest;
 mod durable;

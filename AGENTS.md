@@ -116,12 +116,18 @@ call from `[automations] allow_private_network`. Policy checks, secrets, and red
 
 `workcell/crates/js-guest` is QuickJS-NG on rquickjs, built for `wasm32-unknown-unknown` by
 `scripts/build-js-guest.py` from its own `Cargo.lock`, outside the workspace. Building it needs that
-rustup target and a clang with the WebAssembly backend. It holds all of Caudra's unsafe code, in
-`src/abi.rs`, guarded by its own `[lints]` and the wasm32 Clippy run in `make lint`.
-`workcell-js-runtime` embeds the guest and the gzipped `typescript.js`, compiles the guest once per
-process, and keeps it in memory, never on disk. The TypeScript checker keeps its prepared tsc
-snapshots in memory too. Never commit either artifact: Nix builds them as `packages.js-guest` and
-`packages.typescript-js`, and CI through `.github/actions/js-guest`.
+rustup target and a clang with the WebAssembly backend. Caudra's unsafe code lives in two places:
+the guest's `src/abi.rs`, guarded by its own `[lints]` and the wasm32 Clippy run in `make lint`, and
+one `#[allow(unsafe_code)]` function in `workcell-js-runtime`'s `src/engine.rs` that calls
+`Module::deserialize`. That crate's `[lints]` lower `unsafe_code` from forbid to deny for it.
+`workcell-js-runtime` embeds the guest and the gzipped `typescript.js`. Its `build.rs` compiles the
+guest with wasmtime for the build's `TARGET` into `OUT_DIR`, and the crate embeds that too. Each
+process loads the precompiled guest once and keeps it in memory, never on disk. If the engine refuses
+the artifact (another wasmtime version, engine configuration, or missing CPU feature), the process
+compiles the embedded wasm instead. Engine settings that change the compiled code belong in
+`src/compilation.rs`, which `build.rs` shares. The TypeScript checker keeps its prepared tsc
+snapshots in memory too. Never commit any of these artifacts: Nix builds the guest and TypeScript as
+`packages.js-guest` and `packages.typescript-js`, and CI through `.github/actions/js-guest`.
 
 Development and release builds use the same local Workcell workspace members and root `Cargo.lock`.
 Edit `workcell/` directly. There are no sibling checkout overrides or separate Workcell revision bumps.

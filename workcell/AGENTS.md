@@ -52,9 +52,12 @@ deployment controllers, lease brokers, ontology tools, or harness-specific state
   only resolver in the process. Do not add a write verb to it — `file_edit` and `file_apply_patch`
   already own mutation, with revalidation and atomic publication.
 - `crates/js-runtime` owns the Wasmtime engine, the guest's host imports, limits, snapshots, replay,
-  and the TypeScript checker. It forbids unsafe code and never caches compiled modules on disk.
+  and the TypeScript checker. Its `build.rs` precompiles the guest for the build's `TARGET`, and one
+  `#[allow(unsafe_code)]` function in `src/engine.rs` loads that embedded artifact with
+  `Module::deserialize`. It is the crate's only unsafe code, and the crate never caches compiled
+  modules on disk.
 - `crates/js-guest` is the QuickJS guest, built for `wasm32-unknown-unknown` by
-  `scripts/build-js-guest.py` from its own `Cargo.lock`, outside the workspace. It holds all of
+  `scripts/build-js-guest.py` from its own `Cargo.lock`, outside the workspace. It holds the rest of
   Workcell's unsafe code, confined to `src/abi.rs` and checked by its own `[lints]` and the wasm32
   Clippy run in the root `make lint`.
 - `crates/output-filter` owns the declarative rule corpus and the engine that renders command output
@@ -134,7 +137,7 @@ container APIs, tenant identity, or host authentication.
 
 ## Coding Rules
 
-- Use stable Rust 1.99 and forbid unsafe code.
+- Use stable Rust 1.99 and forbid unsafe code outside the two places named above.
 - Keep changes minimal and focused; avoid speculative abstractions.
 - Prefer bounded inputs, outputs, queues, concurrency, deadlines, and retained state.
 - Use structured, redacted error variants instead of attaching arbitrary I/O or parser errors.

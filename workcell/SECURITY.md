@@ -546,7 +546,10 @@ appropriate. Protocol headers are routing and consistency checks, not authentica
   Wasmtime and its Cranelift compiler, and the poll and epoch limits. Wasmtime, Cranelift, and the
   QuickJS C sources contribute third-party unsafe and native code that `forbid(unsafe_code)` in this
   workspace does not cover. Workcell's own FFI is confined to `crates/js-guest`, which runs inside the
-  sandbox and denies undocumented unsafe blocks under its own lints.
+  sandbox and denies undocumented unsafe blocks under its own lints. Outside the sandbox,
+  `crates/js-runtime` has one unsafe call: `Module::deserialize` on the guest that its `build.rs`
+  compiled with the same Wasmtime version. Wasmtime trusts that machine code, so the artifact must
+  only ever come from the build, never from a file or the network.
 - The code tool's isolation comes from what the guest is not given, not from a kernel boundary. A
   defect in Wasmtime or in Workcell's host functions could expose host capability that the design
   intends to withhold. Treat interpreter escape as possible and do not rely on the code tool as the
