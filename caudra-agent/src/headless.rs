@@ -10999,6 +10999,8 @@ return { report: first.output };
     /// request so a test can wait for an agent to be in flight.
     struct ScriptedProvider {
         hang: bool,
+        /// Bound by each request before it signals `started`, so swapping it
+        /// afterwards never reaches a request already out.
         responses: StdMutex<Option<Receiver<StreamResponse>>>,
         started: flume::Sender<()>,
         requests: std::sync::Mutex<Vec<Vec<Message>>>,
@@ -11066,6 +11068,7 @@ return { report: first.output };
                 self.models.lock().unwrap().push(model.id.clone());
                 self.systems.lock().unwrap().push(system.to_owned());
                 self.thinking.lock().unwrap().push(options.thinking);
+                let responses = self.responses.lock().unwrap().clone();
                 let _ = self.started.send(());
                 if let Some(error) = self.errors.lock().unwrap().pop() {
                     return Err(error);
@@ -11073,7 +11076,6 @@ return { report: first.output };
                 if self.hang {
                     futures_lite::future::pending().await
                 }
-                let responses = self.responses.lock().unwrap().clone();
                 if let Some(responses) = responses {
                     return Ok(responses.recv_async().await.unwrap());
                 }
@@ -14150,7 +14152,8 @@ return { report: first.output };
 
     /// Two controllers share the one side question a session answers at a
     /// time: the second is told the session is busy, may stop the first's
-    /// run, and then asks in the same thread.
+    /// run, and then asks in the same thread. The answer goes out while the
+    /// stopped run's request may still be waiting, on a channel it never held.
     #[test]
     fn controllers_racing_for_a_side_question_take_turns() {
         smol::block_on(async {
@@ -14158,8 +14161,8 @@ return { report: first.output };
             let handle = session.spawn(false).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
-            let (respond, responses) = flume::unbounded();
-            *session.provider.responses.lock().unwrap() = Some(responses);
+            let (_unanswered, stopped_responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(stopped_responses);
             session.started.drain();
             let [first, second] = [CONTROLLER_LABEL, CONTROL_LABEL].map(|label| Controller {
                 id: CaudraId::generate(),
@@ -14182,6 +14185,9 @@ return { report: first.output };
                 Some(&second),
             );
             let stopped_by_second = stop_aside(&handle, stopped_run);
+            let (respond, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            respond.send(text_answer()).unwrap();
             let stopped_reply = within(ASIDE_NEVER_ENDED, stopped.recv_async())
                 .await
                 .unwrap();
@@ -14194,7 +14200,6 @@ return { report: first.output };
             within(ASIDE_NEVER_ASKED, session.started.recv_async())
                 .await
                 .unwrap();
-            respond.send(text_answer()).unwrap();
             let answer = within(ASIDE_NEVER_ENDED, answering.recv_async())
                 .await
                 .unwrap();
