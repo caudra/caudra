@@ -10,6 +10,7 @@ use caudra_agent::session::control::{
     BEING_REMOVED, Controller, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
     QueueRemoval,
 };
+use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use caudra_agent::{AgentEvent, AgentInput, AgentMode};
 use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_marker};
 use caudra_automation::event::StartedBy;
@@ -44,7 +45,6 @@ pub(crate) const MODE_DECISION_ERR: &str =
     "Plan submission needs a choice: keep editing, queue in Plan, or stop work and submit in Plan";
 const MODE_DECISION_STALE: &str = "Session work changed; submit again to choose how to enter Plan";
 const PLAN_TARGET_ERR: &str = "Plan target is unavailable; select Plan again before submitting";
-const GOAL_SUBMISSION_ERR: &str = "Could not set the submitted goal";
 pub(crate) const GOAL_SET: &str = "Goal set";
 pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
@@ -1532,15 +1532,16 @@ impl App {
             return SubmitOutcome::Rejected(PERMISSION_PUBLISH_ERR);
         }
         if let Some(goal) = &submission.goal {
-            let set = if deferred {
-                self.state.goal.set_pending_kickoff(goal)
-            } else {
-                self.state.goal.set(goal)
-            };
-            if set.is_err() {
+            if goal_admission::admit(
+                &self.state.goal,
+                Some(&self.state.autopilot),
+                goal,
+                deferred,
+            )
+            .is_err()
+            {
                 return SubmitOutcome::Rejected(GOAL_SUBMISSION_ERR);
             }
-            self.state.autopilot.drop_goal_ownership();
             self.flush_goal_log();
             self.flash(GOAL_SET.into());
         }
@@ -1730,9 +1731,7 @@ impl App {
         submission
             .input
             .preamble
-            .push(caudra_providers::Message::synthetic(
-                caudra_agent::goal_kickoff_message(condition),
-            ));
+            .push(goal_admission::kickoff_preamble(condition));
         self.admit_submission(submission, PromptAdmission::Queue)
     }
 
@@ -2110,9 +2109,9 @@ impl App {
             commits: Vec::new(),
             paste_ranges: Vec::new(),
         });
-        input.preamble.push(caudra_providers::Message::synthetic(
-            caudra_agent::goal_kickoff_message(condition),
-        ));
+        input
+            .preamble
+            .push(goal_admission::kickoff_preamble(condition));
         let actions = self.start_run(input, condition.to_owned(), StartedBy::User);
         if !actions.is_empty() {
             self.state.goal.take_kickoff();

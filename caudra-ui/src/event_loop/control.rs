@@ -13,6 +13,7 @@ use caudra_agent::session::control::{
     TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
     WorkspaceRebindTarget,
 };
+use caudra_agent::session::goal::autopilot_owns;
 use caudra_agent::session::transition::{Swap, WorkspaceReservation};
 use caudra_agent::workflow::WorkspaceRebind;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
@@ -448,9 +449,8 @@ impl SessionRuntime {
                     } => {
                         let condition = condition.trim();
                         let outcome = self.app.admit_goal(condition);
-                        let owns_goal =
-                            self.app.state.goal.active_condition().as_deref() == Some(condition);
-                        self.app.engage_autopilot(owns_goal);
+                        self.app
+                            .engage_autopilot(autopilot_owns(&self.app.state.goal, condition));
                         Some(self.finish_goal_submission(outcome))
                     }
                     AutopilotRequest::Engage { goal: None } => {

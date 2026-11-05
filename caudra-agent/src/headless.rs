@@ -118,9 +118,10 @@ use crate::session::control::{
     TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
-    QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
-    QueueRemoval, QueueRequest, QueuedMessage,
+    GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
+    QueueReceipt, QueueRefusal, QueueRemoval, QueueRequest, QueuedMessage,
 };
+use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, WarmingWrite,
     acknowledged, answered, tool_calls, turn_usage,
@@ -2255,6 +2256,8 @@ pub struct InteractiveHandle {
     mode_route: Arc<InteractiveModeRoute>,
     transition_tx: flume::Sender<TransitionRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
+    /// Wakes the session's loop to weigh the goal's kickoff a busy session owes.
+    goal_deferral: Arc<GoalDeferral>,
     pub task: smol::Task<()>,
 }
 
@@ -2508,6 +2511,11 @@ impl GoalDeferral {
         if matches!(envelope.event, AgentEvent::GoalDeferred { .. }) {
             *self.lock() = Some(envelope.run_id);
         }
+        self.wake();
+    }
+
+    /// Has the check-in and the settle watch look again.
+    fn wake(&self) {
         self.changed.notify(usize::MAX);
     }
 
@@ -2931,6 +2939,21 @@ fn drafted_input(message: QueuedMessage) -> AgentInput {
         resume: false,
         message_id: None,
     }
+}
+
+/// A goal's first run, which takes its condition as the prompt.
+fn goal_kickoff_input(condition: &str) -> AgentInput {
+    let mut input = drafted_input(QueuedMessage {
+        text: condition.to_owned(),
+        images: Vec::new(),
+        mentions: Vec::new(),
+        commits: Vec::new(),
+        paste_ranges: Vec::new(),
+    });
+    input
+        .preamble
+        .push(goal_admission::kickoff_preamble(condition));
+    input
 }
 
 /// The main agent records its own turns into the goal; what its subagents
@@ -3705,8 +3728,8 @@ impl InteractiveHandle {
                 }
             }
             SessionCommand::Goal(request) => match request {
-                GoalRequest::Set { reply, .. } => {
-                    reply.send(Err(ControlError::Unsupported(capability)));
+                GoalRequest::Set { condition, reply } => {
+                    reply.send(Ok(self.admit_goal(condition.trim())));
                 }
                 GoalRequest::Clear { reply } => {
                     if let Some(autopilot) = &self.autopilot {
@@ -3726,19 +3749,29 @@ impl InteractiveHandle {
                     reply.send(Err(ControlError::Unsupported(capability)));
                     return;
                 };
-                match request {
-                    AutopilotRequest::Engage { goal: Some(_) } => {
-                        reply.send(Err(ControlError::Unsupported(capability)));
-                        return;
+                let goal = match request {
+                    AutopilotRequest::Engage {
+                        goal: Some(condition),
+                    } => {
+                        let condition = condition.trim();
+                        let admission = self.admit_goal(condition);
+                        self.engage_autopilot(goal_admission::autopilot_owns(
+                            &self.goal, condition,
+                        ));
+                        Some(admission)
                     }
-                    AutopilotRequest::Engage { goal: None } => self.engage_autopilot(false),
+                    AutopilotRequest::Engage { goal: None } => {
+                        self.engage_autopilot(false);
+                        None
+                    }
                     AutopilotRequest::Stop => {
                         self.end_autopilot(AutopilotStopper::Command);
+                        None
                     }
-                }
+                };
                 reply.send(Ok(AutopilotReceipt {
                     engaged: autopilot.is_engaged(),
-                    goal: None,
+                    goal,
                 }));
             }
             SessionCommand::GuideTask {
@@ -3920,7 +3953,6 @@ impl InteractiveHandle {
     fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
         let supported = match capability {
             UnsupportedControl::TaskAttachments
-            | UnsupportedControl::GoalAdmission
             | UnsupportedControl::AsideThreads
             | UnsupportedControl::Fork
             | UnsupportedControl::Mcp => false,
@@ -3950,6 +3982,7 @@ impl InteractiveHandle {
             | UnsupportedControl::Learner
             | UnsupportedControl::TaskGuidance
             | UnsupportedControl::GoalState
+            | UnsupportedControl::GoalAdmission
             | UnsupportedControl::SelectSettings
             | UnsupportedControl::Vacate => true,
         };
@@ -4162,6 +4195,7 @@ impl InteractiveHandle {
             mode_route: Arc::default(),
             transition_tx: flume::unbounded().0,
             remote_workspace: None,
+            goal_deferral: Arc::default(),
             task: smol::spawn(async {}),
         }
     }
@@ -4376,6 +4410,47 @@ impl InteractiveHandle {
             Err(TrySendError::Disconnected(())) => Err(ControlError::Closed),
             Ok(()) | Err(TrySendError::Full(())) => Ok(()),
         }
+    }
+
+    /// Admits a goal as the TUI does. Idle, its kickoff is the prompt the session starts next.
+    /// Busy, the goal is set at once and its kickoff waits, unqueued, for the work in hand to
+    /// settle. Admissions take turns under the queue's dispatch lock, so of two at once the
+    /// later replaces the earlier and waits behind its run.
+    fn admit_goal(&self, condition: &str) -> GoalAdmission {
+        let sender = self.queue.sender();
+        let dispatch = sender.lock_dispatch();
+        if sender.controller_paused() {
+            return GoalAdmission::Refused(QueueRefusal::Held);
+        }
+        let workflow = self.workflow();
+        let deferred = self.cancels.current().is_some()
+            || sender.is_processing()
+            || !sender.is_empty()
+            || SessionWork::capture(
+                self.background.as_ref(),
+                workflow.as_ref(),
+                self.subagent_cancels.active_count(),
+            )
+            .pending();
+        if goal_admission::admit(&self.goal, self.autopilot.as_ref(), condition, deferred).is_err()
+        {
+            return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(
+                GOAL_SUBMISSION_ERR.into(),
+            ));
+        }
+        let admission = if deferred {
+            self.goal_deferral.wake();
+            GoalAdmission::Pending
+        } else {
+            let next_run = self.cancels.min_run_id();
+            match self.queue.prompt(goal_kickoff_input(condition)) {
+                Ok(_) => GoalAdmission::Started { run_id: next_run },
+                Err(_) => GoalAdmission::Refused(QueueRefusal::Closed),
+            }
+        };
+        drop(dispatch);
+        self.write_goal_log();
+        admission
     }
 
     /// Engages the session's autopilot, owning the active goal when the caller set it.
@@ -4854,6 +4929,9 @@ enum NextInput {
     Peer,
     /// The turn a restart cut off, picked back up.
     Resume,
+    /// The first run of a goal set while the session was busy, which the queue starts as the
+    /// prompt it would have been had the session been idle.
+    GoalKickoff,
     GoalCheckin,
     Implement,
     Automation,
@@ -4885,7 +4963,12 @@ impl NextInput {
     fn starts_run(&self) -> bool {
         !matches!(
             self,
-            Self::Stop | Self::Closed | Self::Transition(_) | Self::RetrySave | Self::PauseLifted
+            Self::Stop
+                | Self::Closed
+                | Self::Transition(_)
+                | Self::RetrySave
+                | Self::PauseLifted
+                | Self::GoalKickoff
         )
     }
 
@@ -5082,6 +5165,7 @@ async fn spawn_prepared_session(
     let subagent_history = store.subagent_history.clone();
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
+    let host_goal_deferral = Arc::clone(&goal_deferral);
     let mut held_wakes = WakeSuppression::restored(&store.session.meta);
     let run_end = Arc::new(RunEndHold::default());
 
@@ -5557,6 +5641,7 @@ async fn spawn_prepared_session(
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
         let queue_tx = session_queue.sender().clone();
+        let kickoff_queue = session_queue.clone();
         let mailbox = assembler.base().mailbox.clone();
         let selected = Arc::clone(&choices.selected);
         let cancels = Arc::clone(&cancels);
@@ -5715,6 +5800,10 @@ async fn spawn_prepared_session(
                         && goal.snapshot().is_some()
                         && admitted(AutomaticInput::GoalCheckin)
                 };
+                // The first run a goal set while the session was busy owes, gated as its
+                // check-in is.
+                let kickoff_due =
+                    || goal.kickoff_pending() && admitted(AutomaticInput::GoalCheckin);
                 let goal_waits = || {
                     goal.wait_left().is_some_and(|left| !left.is_zero())
                         && cancels.epoch() == run_epoch
@@ -5769,8 +5858,9 @@ async fn spawn_prepared_session(
                             ((wakes_deliver && completions)
                                 || mailbox.as_ref().is_some_and(SessionMailbox::wake_pending))
                             .then_some(SettleBlocker::MailboxWake),
-                            ((background_enabled || resumed_checkin) && checkin_due())
-                                .then_some(SettleBlocker::GoalCheckin),
+                            (kickoff_due()
+                                || ((background_enabled || resumed_checkin) && checkin_due()))
+                            .then_some(SettleBlocker::GoalCheckin),
                             (background_enabled && goal_waits())
                                 .then_some(SettleBlocker::GoalWaiting),
                         ]
@@ -5883,7 +5973,8 @@ async fn spawn_prepared_session(
                 let goal_turn = async {
                     until_due(
                         || {
-                            implement_due()
+                            kickoff_due()
+                                || implement_due()
                                 || ((background_enabled || resumed_checkin) && checkin_due())
                         },
                         &goal_deferral,
@@ -5892,7 +5983,9 @@ async fn spawn_prepared_session(
                         &subagent_cancels,
                     )
                     .await;
-                    if implement_due() {
+                    if kickoff_due() {
+                        NextInput::GoalKickoff
+                    } else if implement_due() {
                         NextInput::Implement
                     } else {
                         NextInput::GoalCheckin
@@ -6035,6 +6128,15 @@ async fn spawn_prepared_session(
                     }
                     NextInput::Closed => break,
                     NextInput::PauseLifted => continue,
+                    NextInput::GoalKickoff => {
+                        let _dispatch = queue_tx.lock_dispatch();
+                        if let Some(active) = goal.snapshot()
+                            && goal.take_kickoff()
+                        {
+                            let _ = kickoff_queue.prompt(goal_kickoff_input(&active.condition));
+                        }
+                        continue;
+                    }
                     NextInput::Stop => {
                         cancels.bump_epoch();
                         goal.end_wait();
@@ -7140,6 +7242,7 @@ async fn spawn_prepared_session(
         mode_route,
         transition_tx,
         remote_workspace,
+        goal_deferral: host_goal_deferral,
         task,
     })
 }
@@ -7677,11 +7780,12 @@ mod tests {
 
     #[test_case(false; "set_goal")]
     #[test_case(true; "engage_with_goal")]
-    fn goal_admission_without_host_prompt_context_is_unsupported(autopilot: bool) {
+    fn an_idle_session_admits_a_goal_and_queues_its_kickoff(autopilot: bool) {
         let (_temp, mut handle, cancel) = control_handle();
+        let _claims = handle.take_queue();
         handle.autopilot = Some(AutopilotHandle::default());
         handle.goal.set(CONTROL_LABEL).unwrap();
-        if autopilot {
+        let admission = if autopilot {
             let (reply, response) = ControlReply::channel();
             handle
                 .request(
@@ -7694,36 +7798,89 @@ mod tests {
                     .into(),
                 )
                 .unwrap();
-            assert!(matches!(
-                response.try_recv(),
-                Ok(Err(ControlError::Unsupported(
-                    UnsupportedControl::GoalAdmission
-                )))
-            ));
+            let receipt = response.try_recv().unwrap().unwrap();
+            assert!(receipt.engaged);
+            receipt.goal.unwrap()
         } else {
-            let (reply, response) = ControlReply::channel();
-            handle
-                .request(
-                    SessionCommand::Goal(GoalRequest::Set {
-                        condition: CONTROL_ANSWER.into(),
-                        reply,
-                    })
-                    .into(),
-                )
-                .unwrap();
-            assert!(matches!(
-                response.try_recv(),
-                Ok(Err(ControlError::Unsupported(
-                    UnsupportedControl::GoalAdmission
-                )))
-            ));
-        }
+            set_goal(&handle, CONTROL_ANSWER)
+        };
+        assert!(matches!(admission, GoalAdmission::Started { .. }));
+        assert_eq!(
+            handle.goal.active_condition().as_deref(),
+            Some(CONTROL_ANSWER)
+        );
+        assert!(!handle.goal.kickoff_pending());
+        assert_eq!(
+            handle.queue.sender().text_messages(),
+            [CONTROL_ANSWER.to_owned()]
+        );
+        let autopilot_state = handle.autopilot.as_ref().unwrap();
+        assert_eq!(autopilot_state.is_engaged(), autopilot);
+        assert_eq!(autopilot_state.owns_goal(), autopilot);
+        assert!(cancel.is_empty());
+    }
+
+    fn set_goal(handle: &InteractiveHandle, condition: &str) -> GoalAdmission {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Goal(GoalRequest::Set {
+                    condition: condition.into(),
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        await_control(response).unwrap()
+    }
+
+    #[test]
+    fn a_busy_session_sets_the_goal_at_once_and_owes_its_kickoff_unqueued() {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let _claims = handle.take_queue();
+        handle.goal.set(CONTROL_LABEL).unwrap();
+        handle
+            .queue
+            .prompt(drafted_input(QueuedMessage {
+                text: CONTROL_LABEL.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }))
+            .unwrap();
+
+        assert_eq!(set_goal(&handle, CONTROL_ANSWER), GoalAdmission::Pending);
+
+        assert_eq!(
+            handle.goal.active_condition().as_deref(),
+            Some(CONTROL_ANSWER)
+        );
+        assert!(handle.goal.kickoff_pending());
+        assert_eq!(
+            handle.queue.sender().text_messages(),
+            [CONTROL_LABEL.to_owned()]
+        );
+    }
+
+    #[test_case(false, " ", QueueRefusal::AdmissionBlocked(GOAL_SUBMISSION_ERR.into()); "empty_condition")]
+    #[test_case(true, CONTROL_ANSWER, QueueRefusal::Held; "held_queue")]
+    fn a_refused_goal_keeps_the_active_one(paused: bool, condition: &str, refusal: QueueRefusal) {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let _claims = handle.take_queue();
+        handle.goal.set(CONTROL_LABEL).unwrap();
+        handle.queue.sender().set_paused(paused);
+
+        assert_eq!(
+            set_goal(&handle, condition),
+            GoalAdmission::Refused(refusal)
+        );
+
         assert_eq!(
             handle.goal.active_condition().as_deref(),
             Some(CONTROL_LABEL)
         );
-        assert!(!handle.autopilot.as_ref().unwrap().is_engaged());
-        assert!(cancel.is_empty());
+        assert!(handle.queue.sender().text_messages().is_empty());
     }
 
     #[test]
@@ -11895,6 +12052,152 @@ return { report: first.output };
                     .iter()
                     .any(|event| matches!(event, AgentEvent::GoalFinished { .. })),
                 "{EVALUATED_AFTER_PROMPT}"
+            );
+        });
+    }
+
+    const LATER_GOAL_WINS: &str =
+        "of two goals set at once the later must replace the earlier and kick off after its run";
+    const ENGAGED_GOAL_RUNS: &str = "autopilot engaged with a goal must run the goal's first turn";
+
+    fn kicks_off(request: &[Message], condition: &str) -> bool {
+        let kickoff = agent::goal_kickoff_message(condition);
+        request
+            .iter()
+            .any(|message| message.first_text_content() == Some(kickoff.as_str()))
+            && user_texts(request).contains(&condition)
+    }
+
+    fn consumed(events: &[AgentEvent], condition: &str) -> bool {
+        events.iter().any(
+            |event| matches!(event, AgentEvent::QueueItemConsumed { text, .. } if text == condition),
+        )
+    }
+
+    fn finished(events: &[AgentEvent], condition: &str) -> bool {
+        events.iter().any(|event| {
+            matches!(event, AgentEvent::GoalFinished { result, .. } if &*result.condition == condition)
+        })
+    }
+
+    #[test]
+    fn of_two_goals_set_at_once_the_later_replaces_the_earlier_and_kicks_off_after_its_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            let controllers = [handle.events.subscribe(), handle.events.subscribe()];
+            let barrier = std::sync::Barrier::new(controllers.len());
+
+            let admissions = std::thread::scope(|scope| {
+                [GOAL, OTHER_GOAL]
+                    .map(|condition| {
+                        let (handle, barrier) = (&handle, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            (condition, set_goal(handle, condition))
+                        })
+                    })
+                    .map(|thread| thread.join().unwrap())
+            });
+            let [earlier] = admissions
+                .iter()
+                .filter(|(_, admission)| matches!(admission, GoalAdmission::Started { .. }))
+                .map(|(condition, _)| *condition)
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect(LATER_GOAL_WINS);
+            let [later] = admissions
+                .iter()
+                .filter(|(_, admission)| *admission == GoalAdmission::Pending)
+                .map(|(condition, _)| *condition)
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect(LATER_GOAL_WINS);
+            assert_eq!(handle.goal.active_condition().as_deref(), Some(later));
+
+            session.started.recv_async().await.unwrap();
+            responses.send(text_answer()).unwrap();
+            session.started.recv_async().await.unwrap();
+            let kickoff = session.provider.requests.lock().unwrap()[1].clone();
+            responses.send(text_answer()).unwrap();
+            responses.send(goal_met()).unwrap();
+            let mut seen = Vec::new();
+            for controller in &controllers {
+                seen.push((turn_events(controller).await, turn_events(controller).await));
+            }
+            shutdown_interactive(handle).await;
+
+            assert!(kicks_off(&kickoff, later), "{LATER_GOAL_WINS}");
+            for (first, second) in &seen {
+                assert!(consumed(first, earlier), "{LATER_GOAL_WINS}");
+                assert!(
+                    !first
+                        .iter()
+                        .any(|event| matches!(event, AgentEvent::GoalEvaluating { .. })),
+                    "{LATER_GOAL_WINS}"
+                );
+                assert!(consumed(second, later), "{LATER_GOAL_WINS}");
+                assert!(finished(second, later), "{LATER_GOAL_WINS}");
+            }
+            assert_eq!(
+                logged_goals(&session.state_dir),
+                [
+                    (FIRST_GOAL, earlier.to_owned(), Some(GoalEnd::Replaced)),
+                    (FIRST_GOAL + 1, later.to_owned(), Some(GoalEnd::Met)),
+                ],
+                "{LATER_GOAL_WINS}"
+            );
+        });
+    }
+
+    #[test]
+    fn engaging_autopilot_with_a_goal_runs_the_goals_first_turn() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::Autopilot {
+                        request: AutopilotRequest::Engage {
+                            goal: Some(GOAL.into()),
+                        },
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            let receipt = await_control(response).unwrap();
+            let owned = handle
+                .autopilot
+                .as_ref()
+                .is_some_and(AutopilotHandle::owns_goal);
+
+            session.started.recv_async().await.unwrap();
+            let kickoff = session.provider.requests.lock().unwrap()[0].clone();
+            responses.send(text_answer()).unwrap();
+            responses.send(goal_met()).unwrap();
+            let run = turn_events(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert!(
+                receipt.engaged && matches!(receipt.goal, Some(GoalAdmission::Started { .. })),
+                "{ENGAGED_GOAL_RUNS}"
+            );
+            assert!(owned, "{ENGAGED_GOAL_RUNS}");
+            assert!(kicks_off(&kickoff, GOAL), "{ENGAGED_GOAL_RUNS}");
+            assert!(
+                run.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::GoalFinished { result, autopilot_owned: true } if &*result.condition == GOAL
+                )),
+                "{ENGAGED_GOAL_RUNS}"
             );
         });
     }

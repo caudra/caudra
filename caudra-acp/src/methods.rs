@@ -404,11 +404,11 @@ mod tests {
             "session/retryNow",
             "session/revert",
             "session/unrevert",
+            "goal",
         ] {
             assert!(features.contains(&feature), "{feature}");
         }
         for feature in [
-            "goal",
             "autopilot",
             "btw",
             "btw/shared",
