@@ -27,6 +27,7 @@ use crate::activity::ActivitySink;
 use crate::adopting::{Created, NewSessionHandoff, SessionOwnership};
 use crate::asks::ClientProfile;
 use crate::auth::AuthOutcome;
+use crate::catalog::ModelSpecs;
 use crate::claims::{
     Activity, Agreement, ClaimedRoot, ClaimedRoots, Claims, IdleClose, Left, SESSION_CLOSED_METHOD,
     Vacated, WorktreeClaim, asked_activity,
@@ -274,7 +275,7 @@ pub(crate) struct Server {
     pub(crate) ownership: SessionOwnership,
     pub(crate) params: Arc<AcpParams>,
     pub(crate) storage: StateDir,
-    pub(crate) model_specs: Vec<String>,
+    pub(crate) model_specs: ModelSpecs,
     /// The models starred in the TUI or by a client, as last read.
     pub(crate) favorites: Vec<String>,
     /// What a new session opens on: the startup model, until a sign-in
@@ -320,7 +321,6 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Discovery {
     Live,
-    #[cfg(any(all(test, unix), feature = "test-support"))]
     Off,
 }
 
@@ -416,6 +416,8 @@ pub fn host(params: AcpParams, storage: StateDir, activity: Option<ActivitySink>
 impl AcpHost {
     /// Serves only sessions registered by their owner. Stored sessions cannot
     /// be opened, and new sessions are handed back to the owner, never spawned here.
+    /// It runs no model discovery of its own: the owner hands it what its own
+    /// discovery finds through [`AcpHost::models_listed`].
     pub fn adopting(
         params: AcpParams,
         storage: StateDir,
@@ -425,7 +427,7 @@ impl AcpHost {
         Self::start_as(
             params,
             storage,
-            Discovery::Live,
+            Discovery::Off,
             CONNECTION_BUDGET_BYTES,
             STOP_WITHIN,
             activity,
@@ -583,6 +585,18 @@ impl AcpHost {
         session: AdoptedSession,
     ) -> impl Future<Output = Result<Adoption, AdoptError>> + Send + use<> {
         self.adopter().adopt(session)
+    }
+
+    /// Where a process that discovers models itself tells the host what each
+    /// listing found, for its clients to pick from. Calls once the host
+    /// stopped do nothing.
+    pub fn models_listed(&self) -> impl Fn(Vec<String>) + Send + Sync + 'static {
+        let events = self.events.downgrade();
+        move |specs| {
+            if let Some(events) = events.upgrade() {
+                let _ = events.send(Incoming::Models(specs));
+            }
+        }
     }
 
     pub fn adopter(&self) -> Adopter {
@@ -765,7 +779,7 @@ impl Server {
             connections: HashMap::new(),
             hosting,
             ownership: SessionOwnership::Spawned,
-            model_specs: params.accounts.model_specs(),
+            model_specs: ModelSpecs::new(Arc::clone(&params.accounts)),
             favorites: Vec::new(),
             default_model: params.model.clone(),
             params: Arc::new(params),
@@ -1098,19 +1112,15 @@ impl Server {
     /// A listing can also bring the first model with an account, so the
     /// default is looked at again.
     pub(crate) fn refresh_models(&mut self, batch: Vec<String>) {
-        let known = self.model_specs.len();
-        for spec in batch {
-            if !self.model_specs.contains(&spec) {
-                self.model_specs.push(spec);
-            }
-        }
-        if self.model_specs.len() == known {
+        // Merged even with no session yet, since session/new builds its selector from this list.
+        if !self.model_specs.merge(batch) {
             return;
         }
-        // Merged even with no session yet, since session/new builds its selector from this list.
-        for slot in self.sessions.values_mut() {
-            if let SessionSlot::Active(session) = slot {
-                session.announce_options(&self.model_specs);
+        if let Some(specs) = self.model_specs.read() {
+            for slot in self.sessions.values_mut() {
+                if let SessionSlot::Active(session) = slot {
+                    session.announce_options(specs);
+                }
             }
         }
         self.announce_catalog();
@@ -1126,7 +1136,7 @@ impl Server {
         match Model::from_spec(spec) {
             Ok(model) => {
                 state.follow_model(model);
-                state.announce_options(&self.model_specs);
+                state.announce_options(self.model_specs.get());
             }
             Err(error) => warn!(%session, spec, %error, "rerouted model does not resolve"),
         }
@@ -3112,7 +3122,7 @@ mod tests {
     #[test]
     fn discovered_models_are_pushed_to_the_client() {
         let mut test = TestServer::with_ask(crate::test_support::elicitation_ask());
-        test.server.model_specs = vec![OFFLINE_SPEC.to_owned()];
+        test.server.model_specs.set(vec![OFFLINE_SPEC.to_owned()]);
         let batch = vec![DISCOVERED_SPEC.to_owned()];
 
         test.server.refresh_models(batch.clone());

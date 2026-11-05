@@ -160,7 +160,7 @@ impl Server {
             }
             let response = methods::new_session_response(&adoption.session.0)
                 .meta(methods::session_meta(state, None))
-                .config_options(state.hand_over_options(&self.model_specs));
+                .config_options(state.hand_over_options(self.model_specs.get()));
             adopted
                 .send(adoption)
                 .map_err(|_| internal(&AdoptError::Closed))?;

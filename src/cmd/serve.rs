@@ -58,7 +58,7 @@ pub(super) struct SharedHost {
 }
 
 impl SharedHost {
-    fn new(host: AcpHost) -> Self {
+    pub(super) fn new(host: AcpHost) -> Self {
         Self {
             host: Mutex::new(Some(host)),
             stopping: Arc::default(),

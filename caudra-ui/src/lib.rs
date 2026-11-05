@@ -260,7 +260,8 @@ pub(crate) fn push_history_message(session: &mut AppSession, message: Message) {
 pub(crate) use agent::AgentCommand;
 pub use components::link_modal::{HubPhase, LinkCondition, LinkStatus, LinkedHub};
 pub use event_loop::{
-    EventLoopParams, LinkCommand, LinkControl, LinkedTabs, SettingsReloader, TabHandoff,
+    EventLoopParams, LinkCommand, LinkControl, LinkedTabs, ModelsListed, SettingsReloader,
+    TabHandoff,
 };
 
 pub struct SessionTab {

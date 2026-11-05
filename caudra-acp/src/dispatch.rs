@@ -520,7 +520,7 @@ impl Server {
                     Reopen::Resume => {
                         let unsent = state.outbound.join(connection);
                         cancel_unsent(state, &unsent);
-                        Ok(resume_for(leaves_notice)(state, &self.model_specs))
+                        Ok(resume_for(leaves_notice)(state, self.model_specs.get()))
                     }
                 };
                 let reopened = result.is_ok();
@@ -734,7 +734,7 @@ impl Server {
                         }
                     };
                     cancel_unsent(state, &unsent);
-                    let mut response = load_response(state, &self.model_specs);
+                    let mut response = load_response(state, self.model_specs.get());
                     if let Some(queue) = queue
                         && let AgentResponse::LoadSessionResponse(loaded) = &mut response
                     {
@@ -984,7 +984,7 @@ impl Server {
             client: connection.client.clone()?,
             connection: connection.outbound.clone(),
             storage: self.storage.clone(),
-            model_specs: self.model_specs.clone(),
+            model_specs: self.model_specs.get().to_vec(),
             default_model: self.default_model.clone(),
             events: self.events.upgrade()?,
             claimed: self.claims.roots(),
@@ -1083,7 +1083,7 @@ impl Server {
                         SelectedSetting::Fast(fast) => state.fast = fast,
                         SelectedSetting::Permissions => {}
                     }
-                    let options = state.announce_options(&self.model_specs);
+                    let options = state.announce_options(self.model_specs.get());
                     if mode_response {
                         AgentResponse::SetSessionModeResponse(SetSessionModeResponse::new())
                     } else {
@@ -4306,7 +4306,7 @@ mod tests {
     #[test]
     fn the_model_catalog_is_listed_without_a_session() {
         let mut test = TestServer::initialized();
-        test.server.model_specs = vec![OFFLINE_SPEC.to_owned()];
+        test.server.model_specs.set(vec![OFFLINE_SPEC.to_owned()]);
 
         test.server
             .handle_message(request(PROMPT_ID, MODELS_LIST, json!({})));

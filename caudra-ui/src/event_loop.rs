@@ -354,8 +354,14 @@ pub(crate) struct ShutdownReport {
     pub sandbox_control: Option<SandboxControl>,
 }
 
+/// Hears the models each discovery listing finds.
+pub type ModelsListed = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
 pub struct EventLoopParams {
     pub linked: Option<LinkedTabs>,
+    /// The process's embedded host, which lists what this loop's discovery
+    /// finds rather than running its own.
+    pub models_listed: ModelsListed,
     pub peer_host: Option<Arc<PeerHost>>,
     pub model: Model,
     pub needs_login: bool,
@@ -1433,6 +1439,7 @@ struct SpawnCtx {
     /// The model a new tab starts on.
     model_slot: Arc<ArcSwap<ModelSlot>>,
     available_models: Arc<ArcSwapOption<Vec<String>>>,
+    models_listed: ModelsListed,
     storage_writer: Arc<SessionWriter>,
     model_policy: Arc<ModelPolicy>,
     prompt_profiles: Arc<PromptProfileCatalog>,
@@ -2104,6 +2111,7 @@ struct BackgroundModels {
 
 fn merge_batch(
     available: &Arc<ArcSwapOption<Vec<String>>>,
+    listed: &ModelsListed,
     batch: caudra_providers::provider::ModelBatch,
     warn_tx: &flume::Sender<String>,
 ) {
@@ -2120,6 +2128,7 @@ fn merge_batch(
         }
     }
     available.store(Some(Arc::new(merged)));
+    listed(batch.models);
 }
 
 /// Resolves the model `slot` holds again, with the provider built anew, as
@@ -2150,7 +2159,11 @@ fn reresolve_model_slot(slot: &ArcSwap<ModelSlot>, timeouts: Timeouts) {
 
 /// `discovered` hears once every provider has answered, for the loop to
 /// resolve each tab's model again.
-fn spawn_model_fetch(policy: Arc<ModelPolicy>, discovered: flume::Sender<()>) -> BackgroundModels {
+fn spawn_model_fetch(
+    policy: Arc<ModelPolicy>,
+    listed: ModelsListed,
+    discovered: flume::Sender<()>,
+) -> BackgroundModels {
     let available: Arc<ArcSwapOption<Vec<String>>> = Arc::new(ArcSwapOption::empty());
     let bg = Arc::clone(&available);
     let (warn_tx, warn_rx) = flume::unbounded::<String>();
@@ -2162,7 +2175,7 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>, discovered: flume::Sender<()>) ->
         });
         fetch_all_models(
             &policy,
-            |batch| merge_batch(&bg, batch, &warn_tx),
+            |batch| merge_batch(&bg, &listed, batch, &warn_tx),
             Some(done),
         )
         .await;
@@ -2231,6 +2244,7 @@ impl<'t> EventLoop<'t> {
     ) -> Result<Self> {
         let EventLoopParams {
             linked,
+            models_listed,
             peer_host,
             mut model,
             needs_login,
@@ -2321,7 +2335,11 @@ impl<'t> EventLoop<'t> {
             home: None,
         }));
         let (discovered, models_discovered) = flume::bounded(1);
-        let bg = spawn_model_fetch(Arc::clone(&model_policy), discovered);
+        let bg = spawn_model_fetch(
+            Arc::clone(&model_policy),
+            Arc::clone(&models_listed),
+            discovered,
+        );
         let storage_writer = session_writer(&storage, bg.warn_tx.clone());
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
@@ -2384,6 +2402,7 @@ impl<'t> EventLoop<'t> {
             start_mcp: RootMcp::start,
             model_slot,
             available_models: bg.available,
+            models_listed,
             storage_writer,
             model_policy,
             prompt_profiles,
@@ -5656,13 +5675,14 @@ impl<'t> EventLoop<'t> {
 
     fn refresh_models(&self) {
         let available = Arc::clone(&self.ctx.available_models);
+        let listed = Arc::clone(&self.ctx.models_listed);
         let warn_tx = self.warn_tx.clone();
         let policy = Arc::clone(&self.ctx.model_policy);
         available.store(None);
         smol::spawn(async move {
             fetch_all_models(
                 &policy,
-                |batch| merge_batch(&available, batch, &warn_tx),
+                |batch| merge_batch(&available, &listed, batch, &warn_tx),
                 None,
             )
             .await;
@@ -6315,6 +6335,7 @@ mod tests {
                 home: None,
             })),
             available_models: Arc::new(ArcSwapOption::empty()),
+            models_listed: Arc::new(|_| {}),
             storage_writer: Arc::new(SessionWriter::new(
                 source.storage.clone(),
                 flume::unbounded().0,

@@ -1923,7 +1923,12 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         let change_stores = workcell_runtime.change_stores(&storage, &ChangeStores::default());
         let host_workspaces = terminal_host.as_ref().and_then(|host| host.workspaces());
         let worktrees = Backend::select(&stack.config.worktrees, host_workspaces.clone());
-        let (linked_process, linked_tabs) = linked::start(
+        let linked::Embedded {
+            host,
+            models_listed,
+            process: linked_process,
+            tabs: linked_tabs,
+        } = linked::start(
             &stack.config,
             &model,
             &storage,
@@ -1934,6 +1939,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         let outcome = caudra_ui::run(
             caudra_ui::EventLoopParams {
                 linked: linked_tabs,
+                models_listed,
                 model,
                 needs_login: stack.needs_login,
                 commands: std::mem::take(&mut stack.commands),
@@ -2016,6 +2022,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 tracing::warn!(%error, "TUI links did not disconnect cleanly");
             }
         }
+        drop(host);
         drop(pattern_suggestions);
         let outcome = outcome.wrap_err_with(|| match &committed_relocation {
             Some(committed) => format!(

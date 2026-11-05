@@ -1,4 +1,6 @@
+use std::cell::OnceCell;
 use std::ops::Not;
+use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_providers::model::Model;
@@ -8,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
+use crate::auth::AcpAccounts;
 use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, parse_params};
 use crate::methods::{effort_levels, split_spec};
@@ -88,6 +91,62 @@ impl ModelCatalog {
     }
 }
 
+/// The models a client can pick. Reading them from the accounts walks every
+/// provider's catalog and credentials, so it waits for the first client that
+/// needs them, and a host nobody asks never reads them. What discovery finds
+/// before then joins the list once read.
+pub(crate) struct ModelSpecs {
+    accounts: Arc<dyn AcpAccounts>,
+    listed: OnceCell<Vec<String>>,
+    found: Vec<String>,
+}
+
+impl ModelSpecs {
+    pub(crate) fn new(accounts: Arc<dyn AcpAccounts>) -> Self {
+        Self {
+            accounts,
+            listed: OnceCell::new(),
+            found: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&mut self, specs: Vec<String>) {
+        self.listed = OnceCell::from(specs);
+    }
+
+    pub(crate) fn get(&self) -> &[String] {
+        self.listed.get_or_init(|| {
+            let mut specs = self.accounts.model_specs();
+            merge(&mut specs, self.found.iter().cloned());
+            specs
+        })
+    }
+
+    /// The list, if a client has needed it yet.
+    pub(crate) fn read(&self) -> Option<&[String]> {
+        self.listed.get().map(Vec::as_slice)
+    }
+
+    /// Whether `batch` added a model.
+    pub(crate) fn merge(&mut self, batch: Vec<String>) -> bool {
+        match self.listed.get_mut() {
+            Some(listed) => merge(listed, batch),
+            None => merge(&mut self.found, batch),
+        }
+    }
+}
+
+fn merge(specs: &mut Vec<String>, batch: impl IntoIterator<Item = String>) -> bool {
+    let known = specs.len();
+    for spec in batch {
+        if !specs.contains(&spec) {
+            specs.push(spec);
+        }
+    }
+    specs.len() > known
+}
+
 impl CatalogModel {
     fn of(model: &Model) -> Self {
         let id = model.spec();
@@ -109,7 +168,7 @@ impl CatalogModel {
 
 impl Server {
     pub(crate) fn model_catalog(&self) -> ModelCatalog {
-        ModelCatalog::new(&self.model_specs, &self.default_model, &self.favorites)
+        ModelCatalog::new(self.model_specs.get(), &self.default_model, &self.favorites)
     }
 
     /// Answers with the favorites as stored now, since the TUI may have
@@ -181,24 +240,33 @@ impl Server {
         .detach();
     }
 
-    /// Sends the catalog as it now stands to every initialized client.
+    /// Sends the catalog as it now stands to every initialized client. With
+    /// none, the models stay unread.
     pub(crate) fn announce_catalog(&self) {
+        let mut told = self
+            .connections
+            .values()
+            .filter(|connection| connection.client.is_some())
+            .peekable();
+        if told.peek().is_none() {
+            return;
+        }
         let catalog = match serde_json::to_value(self.model_catalog()) {
             Ok(catalog) => catalog,
             Err(error) => return warn!(%error, "model catalog does not serialize"),
         };
-        for connection in self.connections.values() {
-            if connection.client.is_some() {
-                connection
-                    .outbound
-                    .notify_ext(MODELS_CHANGED, catalog.clone());
-            }
+        for connection in told {
+            connection
+                .outbound
+                .notify_ext(MODELS_CHANGED, catalog.clone());
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_storage::model::toggle_favorite;
     use serde_json::json;
@@ -206,11 +274,12 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        FAST_SPEC, OFFLINE_SPEC, PROMPT_ID, SELECTED_SPEC, TestServer, web_fixture,
+        DISCOVERED_SPEC, FAST_SPEC, OFFLINE_SPEC, PROMPT_ID, SELECTED_SPEC, TestServer, web_fixture,
     };
 
     const UNKNOWN_SPEC: &str = "nobody/no-model";
     const FAVORITE_FIELD: &str = "favorite";
+    const UNREAD: &str = "no client needed the models yet, so the accounts stay unread";
 
     fn catalog(specs: &[&str], default: &str) -> Value {
         let specs: Vec<String> = specs.iter().map(|spec| (*spec).to_owned()).collect();
@@ -249,7 +318,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let mut test = TestServer::initialized();
         test.server.storage = StateDir::from_path(temp.path().to_path_buf());
-        test.server.model_specs = vec![OFFLINE_SPEC.to_owned()];
+        test.server.model_specs.set(vec![OFFLINE_SPEC.to_owned()]);
         (temp, test)
     }
 
@@ -348,5 +417,62 @@ mod tests {
             ids(&catalog(&[OFFLINE_SPEC, SELECTED_SPEC], SELECTED_SPEC)),
             [OFFLINE_SPEC, SELECTED_SPEC]
         );
+    }
+
+    /// Accounts that count how often their models are read.
+    #[derive(Default)]
+    struct Counted(AtomicUsize);
+
+    impl Counted {
+        fn reads(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AcpAccounts for Counted {
+        fn check(&self, _model: &Model) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn default_model(&self) -> Result<Model, String> {
+            Model::from_spec(OFFLINE_SPEC).map_err(|error| error.to_string())
+        }
+
+        fn model_specs(&self) -> Vec<String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            vec![OFFLINE_SPEC.to_owned()]
+        }
+    }
+
+    #[test]
+    fn models_are_read_once_when_first_needed_with_what_discovery_found_before() {
+        let accounts = Arc::new(Counted::default());
+        let mut specs = ModelSpecs::new(Arc::clone(&accounts) as Arc<dyn AcpAccounts>);
+
+        assert!(specs.merge(vec![DISCOVERED_SPEC.to_owned(), OFFLINE_SPEC.to_owned()]));
+        assert!(!specs.merge(vec![DISCOVERED_SPEC.to_owned()]));
+        assert_eq!(specs.read(), None);
+        assert_eq!(accounts.reads(), 0, "{UNREAD}");
+
+        assert_eq!(specs.get(), [OFFLINE_SPEC, DISCOVERED_SPEC]);
+        assert_eq!(
+            specs.read(),
+            Some([OFFLINE_SPEC, DISCOVERED_SPEC].map(String::from).as_slice())
+        );
+        assert!(!specs.merge(vec![OFFLINE_SPEC.to_owned()]));
+        assert_eq!(accounts.reads(), 1);
+    }
+
+    #[test]
+    fn a_listing_with_no_client_to_tell_leaves_the_models_unread() {
+        let mut test = TestServer::initialized();
+        let accounts = Arc::new(Counted::default());
+        test.server.model_specs = ModelSpecs::new(Arc::clone(&accounts) as Arc<dyn AcpAccounts>);
+        *test.server.client() = None;
+
+        test.server.refresh_models(vec![DISCOVERED_SPEC.to_owned()]);
+
+        assert_eq!(accounts.reads(), 0, "{UNREAD}");
+        assert!(test.frames.is_empty());
     }
 }

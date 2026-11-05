@@ -46,6 +46,7 @@ use tracing::subscriber;
 use crate::adopting::SessionOwnership;
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::btw::Btw;
+use crate::catalog::ModelSpecs;
 use crate::child_work::Children;
 use crate::claims::Claims;
 use crate::elicitation::ReplyFormat;
@@ -647,14 +648,14 @@ impl TestServer {
             policy: None,
             policy_source: None,
         };
-        let server = Server {
+        let mut server = Server {
             connections: HashMap::from([(ConnectionId::TEST, connection)]),
             hosting: Hosting::Single,
             ownership: SessionOwnership::Spawned,
             default_model: params.model.clone(),
             params: Arc::new(params),
             storage: state_dir(),
-            model_specs: Vec::new(),
+            model_specs: ModelSpecs::new(Arc::clone(&accounts) as Arc<dyn AcpAccounts>),
             favorites: Vec::new(),
             sessions: HashMap::new(),
             failed: HashMap::new(),
@@ -667,6 +668,7 @@ impl TestServer {
             drained: None,
             activity: None,
         };
+        server.model_specs.set(Vec::new());
         Self {
             server: Connected { server, outbound },
             frames,
