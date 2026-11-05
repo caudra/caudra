@@ -14,6 +14,7 @@ use caudra_storage::{StateDir, StorageError};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::session::control::ForkPlace;
 use crate::{
     History, StoredSession, active_task_history_versions_with_outputs, recover_session_activity,
 };
@@ -58,6 +59,28 @@ pub struct ForkTarget<'a> {
     /// Conversation approval rules never carry over; the mode does only when
     /// the caller passes one.
     pub permission_mode: Option<PermissionMode>,
+}
+
+impl<'a> ForkTarget<'a> {
+    /// The fork of `source` into `id`: in `place` when given, on the
+    /// workspace bound there, else in its source's directory and workspace.
+    pub fn placed(
+        id: &'a SessionRef,
+        source: &'a StoredSession,
+        place: Option<&'a ForkPlace>,
+        permission_mode: Option<PermissionMode>,
+    ) -> Self {
+        let (cwd, workspace_binding) = match place {
+            Some(place) => (place.cwd.as_str(), place.workspace_binding.as_ref()),
+            None => (source.cwd.as_str(), source.workspace_binding()),
+        };
+        Self {
+            id,
+            cwd,
+            workspace_binding,
+            permission_mode,
+        }
+    }
 }
 
 /// Where a conversation stood before one of its prompts: the item that

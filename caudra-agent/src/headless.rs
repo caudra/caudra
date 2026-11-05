@@ -4895,16 +4895,7 @@ fn fork_session(
             }
         }
     };
-    let (cwd, workspace_binding) = match &place {
-        Some(place) => (place.cwd.as_str(), place.workspace_binding.as_ref()),
-        None => (source.cwd.as_str(), source.workspace_binding()),
-    };
-    let target = ForkTarget {
-        id: &fork,
-        cwd,
-        workspace_binding,
-        permission_mode: Some(permission_mode),
-    };
+    let target = ForkTarget::placed(&fork, source, place.as_ref(), Some(permission_mode));
     match before {
         Some(message) => fork_stored_session_before(dir, source, target, message),
         None => fork_stored_session(dir, source, target),

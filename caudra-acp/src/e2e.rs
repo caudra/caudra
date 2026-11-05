@@ -1789,13 +1789,28 @@ mod tests {
         client.response(id)["result"]["sessionId"].take()
     }
 
-    #[test]
-    fn a_live_fork_in_its_sources_directory_keeps_its_workspace() {
+    fn close(client: &mut Client, sid: &Value) {
+        let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
+        assert!(client.response(close)["result"].is_object());
+    }
+
+    /// A session that answered one prompt, still running or closed.
+    fn fork_source(client: &mut Client, cwd: &Path, script: &Script, running: bool) -> Value {
+        let sid = prompted(client, cwd, script);
+        if !running {
+            close(client, &sid);
+        }
+        sid
+    }
+
+    #[test_case(true ; "running")]
+    #[test_case(false ; "stored")]
+    fn a_fork_in_its_sources_directory_keeps_its_workspace(running: bool) {
         isolated(|| {
             let mut client = Client::serving(|models| bound_apart(params(SELECTED_SPEC, models)));
             client.initialize();
             let (cwd, script) = client.project(PROJECT);
-            let sid = prompted(&mut client, &cwd, &script);
+            let sid = fork_source(&mut client, &cwd, &script, running);
 
             let forked = fork_into(&mut client, &sid, &cwd);
 
@@ -1808,18 +1823,18 @@ mod tests {
 
     /// A reload reopens a session where it is listed, so a fork into
     /// another directory is stored there, on a workspace of its own.
-    #[test]
-    fn a_live_fork_elsewhere_is_stored_and_reopened_there() {
+    #[test_case(true ; "running")]
+    #[test_case(false ; "stored")]
+    fn a_fork_elsewhere_is_stored_and_reopened_there(running: bool) {
         isolated(|| {
             let mut client = Client::serving(|models| bound_apart(params(SELECTED_SPEC, models)));
             client.initialize();
             let (cwd, script) = client.project(PROJECT);
             let (elsewhere, _) = client.project(OTHER_PROJECT);
-            let sid = prompted(&mut client, &cwd, &script);
+            let sid = fork_source(&mut client, &cwd, &script, running);
 
             let forked = fork_into(&mut client, &sid, &elsewhere);
-            let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": forked}));
-            assert!(client.response(close)["result"].is_object());
+            close(&mut client, &forked);
             let list = client.request(methods::SESSION_LIST, json!({}));
             let listed = client.response(list)["result"].take();
             let reopened = client.load(&forked, &elsewhere);
@@ -5236,7 +5251,7 @@ mod tests {
     /// lets its session go, and shuts that runtime down once, as a failed
     /// start does.
     #[test_case(methods::SESSION_LOAD, StartStep::Launching ; "load")]
-    #[test_case(methods::SESSION_FORK, StartStep::ReadingHistory ; "fork")]
+    #[test_case(methods::SESSION_FORK, StartStep::Launching ; "fork")]
     fn a_start_that_panics_past_its_runtime_shuts_it_down_once(method: &str, step: StartStep) {
         isolated(|| {
             let stops = Arc::new(AtomicUsize::new(0));
@@ -5280,9 +5295,9 @@ mod tests {
     /// A runtime that would not stop for a start that panicked is kept, as
     /// one is for a start that failed, and the start is still answered.
     #[test_case(methods::SESSION_LOAD, StartStep::Launching, WouldNotStop::Refuses ; "load_on_a_runtime_that_refuses")]
-    #[test_case(methods::SESSION_FORK, StartStep::ReadingHistory, WouldNotStop::Refuses ; "fork_on_a_runtime_that_refuses")]
+    #[test_case(methods::SESSION_FORK, StartStep::Launching, WouldNotStop::Refuses ; "fork_on_a_runtime_that_refuses")]
     #[test_case(methods::SESSION_LOAD, StartStep::Launching, WouldNotStop::Panics ; "load_on_a_runtime_that_panics")]
-    #[test_case(methods::SESSION_FORK, StartStep::ReadingHistory, WouldNotStop::Panics ; "fork_on_a_runtime_that_panics")]
+    #[test_case(methods::SESSION_FORK, StartStep::Launching, WouldNotStop::Panics ; "fork_on_a_runtime_that_panics")]
     fn a_panicked_start_keeps_a_runtime_that_would_not_stop(
         method: &str,
         step: StartStep,

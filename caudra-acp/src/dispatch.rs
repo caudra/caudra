@@ -855,7 +855,7 @@ impl Server {
             Ok(Target::Active(state)) => StartRequest::LiveFork(Box::new(LiveFork {
                 source: state.id(),
                 model: state.model.clone(),
-                in_place: request.cwd == state.cwd,
+                cwd: state.cwd.clone(),
                 request,
                 before,
             })),
