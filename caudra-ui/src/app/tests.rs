@@ -17839,7 +17839,7 @@ fn finish_fork_request(app: &mut App, actions: Vec<Action>) -> Vec<Action> {
     let [Action::RequestFork(item_id)] = actions.as_slice() else {
         panic!("expected fork request");
     };
-    match app.control_fork(*item_id) {
+    match app.control_fork(*item_id, None) {
         Ok(forked) => vec![Action::ForkSession(Box::new(forked))],
         Err(error) => {
             app.flash(error);

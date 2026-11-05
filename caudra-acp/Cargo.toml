@@ -33,6 +33,7 @@ url = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+async-trait = { workspace = true }
 caudra-agent = { workspace = true, features = ["test-support"] }
 caudra-link = { workspace = true }
 caudra-workcell = { workspace = true }

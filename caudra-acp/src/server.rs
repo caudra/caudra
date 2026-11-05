@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
-use caudra_agent::headless::TabRuntime;
+use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::peers::PeerHost;
+use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::{ControlError, Departed, Leave, SessionCommand};
 use caudra_agent::session::persist::SessionWriter;
@@ -24,6 +25,8 @@ use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::OpenSession;
+use caudra_storage::workspace_binding::StoredWorkspaceBinding;
+use caudra_workspace::WorkspaceSession;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
@@ -31,7 +34,6 @@ use smol::io::{AsyncBufRead, AsyncWrite, BufReader};
 use smol::{Task, Timer, Unblock, future};
 use tracing::{debug, error, info, warn};
 
-use crate::AcpParams;
 use crate::activity::ActivitySink;
 use crate::adopting::{Created, NewSessionHandoff, SessionOwnership};
 use crate::asks::{ClientProfile, ClientUpdates};
@@ -60,6 +62,7 @@ use crate::session::SessionState;
 use crate::transport::{
     Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
 };
+use crate::{AcpParams, AcpRuntime};
 
 /// What a host connection may queue that its client has not read yet, on
 /// top of the stored conversations it asked to load. A client further
@@ -354,6 +357,32 @@ pub struct TabParams {
     pub automations: Option<AutomationsConfig>,
     pub autopilot: Option<AutopilotConfig>,
     pub peer_host: Option<Arc<PeerHost>>,
+    pub workspace: Option<TabWorkspace>,
+}
+
+/// The sandbox workspace a tab's session works in, in place of whatever the host resolves for
+/// its directory. Its parts come as one, so a session never runs with some of them from the tab
+/// and the rest from the host.
+#[derive(Clone)]
+pub struct TabWorkspace {
+    pub session: WorkspaceSession,
+    pub project_context: Arc<RemoteProjectContext>,
+    /// What the session is stored against, naming `session`'s workspace and cursor.
+    pub binding: StoredWorkspaceBinding,
+    /// The directory and platform inside the sandbox, which the session's `{cwd}` names.
+    pub environment: RemoteEnvironment,
+    /// The directory Caudra itself runs in, whose instruction files the session also reads.
+    pub host_cwd: PathBuf,
+}
+
+impl TabWorkspace {
+    /// Hands `runtime` this workspace in place of its own.
+    pub(crate) fn apply(&self, runtime: &mut AcpRuntime) {
+        runtime.workspace_session = Some(self.session.clone());
+        runtime.remote_project_context = Some(Arc::clone(&self.project_context));
+        runtime.workspace_binding = Some(self.binding.clone());
+        runtime.remote_environment = Some(self.environment.clone());
+    }
 }
 
 /// MCP servers a front end shares among the tabs open in one root. The session runs with
@@ -1958,7 +1987,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
+    use agent_client_protocol_schema::v1::{AgentResponse, ErrorCode, SessionId};
     use caudra_agent::session::control::{
         ControlCapabilities, ControlError, ControlReply, Departed, Leave, QueueRequest,
         SessionCommand, SessionControl, SessionController, SessionRequest, Verdict,
@@ -1989,7 +2018,8 @@ mod tests {
     };
     use crate::commands::COMPACT_COMMAND;
     use crate::errors::{
-        BEING_REMOVED, DATA_DETAILS, SHUTTING_DOWN, START_FAILED, STILL_STOPPING, internal,
+        BEING_REMOVED, DATA_DETAILS, SHUTTING_DOWN, SOURCE_SETTLING, START_FAILED, STILL_STOPPING,
+        TRY_AGAIN_ERROR_CODE, internal,
     };
     use crate::lifecycle::{
         CloseOf, CloseOutcome, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, StartStep,
@@ -2328,6 +2358,42 @@ mod tests {
         });
         expected.sort_by_key(|session| session.id);
         assert_eq!(open, expected);
+    }
+
+    /// A native fork of a session still starting or closing is refused as one to ask for again
+    /// once the source settled.
+    #[test_case(true; "starting")]
+    #[test_case(false; "closing")]
+    fn a_native_fork_of_a_settling_source_is_refused_for_now(starting: bool) {
+        let mut test = TestServer::initialized();
+        let source = CaudraId::generate();
+        let slot = if starting {
+            SessionSlot::Starting {
+                cwd: PathBuf::from(STARTING_DIR),
+                queued: Vec::new(),
+                opener: ConnectionId::TEST,
+                closes_unclaimed: false,
+            }
+        } else {
+            SessionSlot::Closing {
+                cwd: Some(PathBuf::from(CLOSING_DIR)),
+                queued: Vec::new(),
+                incarnation: Incarnation::default(),
+            }
+        };
+        test.server.sessions.insert(
+            SessionId::from(SessionRef::from_id(source).to_string()),
+            slot,
+        );
+
+        let refused = test
+            .server
+            .native_fork(source, None, PathBuf::from(ACTIVE_DIR))
+            .err()
+            .expect("a settling source is refused");
+
+        assert_eq!(refused.code, ErrorCode::Other(TRY_AGAIN_ERROR_CODE));
+        assert_eq!(refused.data.unwrap()[DATA_DETAILS], SOURCE_SETTLING);
     }
 
     /// Claims the worktree the tests close sessions for, as a removal does,

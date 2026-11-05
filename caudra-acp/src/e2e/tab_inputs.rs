@@ -1,0 +1,406 @@
+//! What a tab hands the host in place of what the host resolves is what the session opened for
+//! it runs with: a sandbox workspace, change stores, and automation and autopilot limits.
+
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use caudra_agent::headless::RemoteEnvironment;
+use caudra_agent::prompt::WORKING_DIRECTORY_LABEL;
+use caudra_agent::remote_project_context::load_remote_project_context;
+use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
+use caudra_agent::{AgentMode, StoredSession};
+use caudra_automation::request::{AutomationRequest, AutomationResponse};
+use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags};
+use caudra_storage::StateDir;
+use caudra_storage::workspace_binding::StoredWorkspaceBinding;
+use caudra_workspace::{
+    AuthenticatedPrincipalId, AuthorityIdentity, ByteContent, CollectionRevision, CwdHandle,
+    ListPage, ListRequest, OperationId, ProjectAsset, ProjectAssetContent, ProjectAssetKind,
+    ProjectAssetManifest, ProjectAssetTrust, ProjectIdentity, ProjectKey, ReadBytesRequest,
+    ReadTextRequest, ResolvedWorkspaceDirectory, ResourceId, ResourceKind, ResourceRevision,
+    ResourceScope, ResourceSelector, SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor,
+    TextContent, WorkspaceAssetService, WorkspaceCapabilities, WorkspaceCapability,
+    WorkspaceCursor, WorkspaceError, WorkspaceHandle, WorkspacePath, WorkspaceReadService,
+    WorkspaceResource, WorkspaceServices, WorkspaceSession,
+};
+use tempfile::TempDir;
+use test_case::test_case;
+
+use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
+use super::{Host, Reply, isolated, params};
+use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams, TabWorkspace};
+use crate::test_support::SELECTED_SPEC;
+use crate::{AcpParams, locked};
+
+const INSTRUCTIONS_FILE: &str = "AGENTS.md";
+const MANIFEST_VERSION: &str = "project-assets.v1";
+const MANIFEST_REVISION: &str = "manifest-1";
+const ASSET_REVISION: &str = "revision-1";
+const SANDBOX_CWD: &str = ".";
+const TAB_SANDBOX: Sandbox = Sandbox {
+    subject: "tab",
+    rule: "Rule from the tab's sandbox.",
+    platform: "tab-sandbox-os",
+};
+const RESOLVED_SANDBOX: Sandbox = Sandbox {
+    subject: "resolved",
+    rule: "Rule from the host's sandbox.",
+    platform: "host-sandbox-os",
+};
+const HOST_RULE: &str = "Rule from the checkout Caudra runs in.";
+const LOCAL_RULE: &str = "Rule from the directory the tab opened.";
+const TAB_TURNS_PER_HOUR: u32 = 7;
+const TAB_AUTOPILOT_MINUTES: u32 = 11;
+
+/// A sandbox whose project holds one instruction file, saying `rule`.
+struct Sandbox {
+    subject: &'static str,
+    rule: &'static str,
+    platform: &'static str,
+}
+
+impl Sandbox {
+    /// The workspace a tab hands the host for this sandbox, with Caudra running in `host_cwd`.
+    fn workspace(&self, host_cwd: &Path) -> TabWorkspace {
+        let authority = AuthorityIdentity::new(
+            SourceTrustAnchor::new(self.subject).unwrap(),
+            "authority",
+            "workspace",
+            "generation",
+            "namespace",
+        )
+        .unwrap();
+        let principal = AuthenticatedPrincipalId::new(authority.clone(), self.subject).unwrap();
+        let project = ProjectIdentity::new(authority.clone(), ProjectKey::new(PROJECT).unwrap());
+        let binding = SessionWorkspaceBinding::new(
+            SessionBindingId::new(format!("binding-{}", self.subject)).unwrap(),
+            authority.clone(),
+            principal,
+            project,
+        )
+        .unwrap();
+        let cursor = WorkspaceCursor::new(
+            &binding,
+            ResourceScope::root(ResourceId::new("root").unwrap()),
+            1,
+            CwdHandle::new("cwd").unwrap(),
+        );
+        let project = Arc::new(SandboxProject(self.rule));
+        let handle = WorkspaceHandle::new(
+            authority,
+            WorkspaceCapabilities::from([
+                WorkspaceCapability::ProjectAssetsDiscover,
+                WorkspaceCapability::ProjectAssetsRead,
+            ]),
+            WorkspaceServices {
+                assets: Some(Arc::clone(&project) as Arc<dyn WorkspaceAssetService>),
+                read: Some(project),
+                ..WorkspaceServices::default()
+            },
+        )
+        .unwrap();
+        let session = WorkspaceSession::new(handle, binding, cursor).unwrap();
+        let project_context =
+            smol::block_on(load_remote_project_context(&session, FeatureFlags::all())).unwrap();
+        TabWorkspace {
+            binding: StoredWorkspaceBinding::new_with_cursor(
+                session.binding().clone(),
+                session.cursor().clone(),
+                None,
+            )
+            .unwrap(),
+            session,
+            project_context,
+            environment: RemoteEnvironment {
+                cwd: SANDBOX_CWD.into(),
+                platform: self.platform.into(),
+            },
+            host_cwd: host_cwd.to_path_buf(),
+        }
+    }
+}
+
+/// A sandbox project rooted at [`SANDBOX_CWD`], whose one instruction file holds the text it
+/// carries. It reads nothing else.
+struct SandboxProject(&'static str);
+
+impl SandboxProject {
+    fn instructions(&self) -> ProjectAsset {
+        ProjectAsset {
+            path: WorkspacePath::new(INSTRUCTIONS_FILE).unwrap(),
+            resource_id: ResourceId::new("instructions").unwrap(),
+            revision: ResourceRevision::new(ASSET_REVISION).unwrap(),
+            kind: ProjectAssetKind::Instructions,
+            trust: ProjectAssetTrust::Declarative,
+            size_bytes: self.0.len() as u64,
+        }
+    }
+}
+
+#[async_trait]
+impl WorkspaceReadService for SandboxProject {
+    async fn resolve(
+        &self,
+        _: &SessionWorkspaceBinding,
+        _: &WorkspaceCursor,
+        _: &WorkspacePath,
+    ) -> Result<WorkspaceResource, WorkspaceError> {
+        Err(WorkspaceError::Unavailable)
+    }
+
+    async fn resolve_directory(
+        &self,
+        binding: &SessionWorkspaceBinding,
+        cursor: &WorkspaceCursor,
+        path: &WorkspacePath,
+    ) -> Result<ResolvedWorkspaceDirectory, WorkspaceError> {
+        if !path.is_root() {
+            return Err(WorkspaceError::Unavailable);
+        }
+        Ok(ResolvedWorkspaceDirectory {
+            resource: WorkspaceResource {
+                project: binding.project().clone(),
+                scope: cursor.scope().clone(),
+                path: Some(WorkspacePath::root()),
+                kind: ResourceKind::Directory,
+                revision: None,
+                size_bytes: None,
+            },
+            cursor: cursor.clone(),
+        })
+    }
+
+    async fn stat(
+        &self,
+        _: &SessionWorkspaceBinding,
+        _: &WorkspaceCursor,
+        _: &ResourceSelector,
+    ) -> Result<WorkspaceResource, WorkspaceError> {
+        Err(WorkspaceError::Unavailable)
+    }
+
+    async fn list(
+        &self,
+        _: &SessionWorkspaceBinding,
+        _: &WorkspaceCursor,
+        _: &ListRequest,
+    ) -> Result<ListPage, WorkspaceError> {
+        Err(WorkspaceError::Unavailable)
+    }
+
+    async fn read_text(
+        &self,
+        _: &SessionWorkspaceBinding,
+        _: &WorkspaceCursor,
+        _: &ReadTextRequest,
+    ) -> Result<TextContent, WorkspaceError> {
+        Err(WorkspaceError::Unavailable)
+    }
+
+    async fn read_bytes(
+        &self,
+        _: &SessionWorkspaceBinding,
+        _: &WorkspaceCursor,
+        _: &ReadBytesRequest,
+    ) -> Result<ByteContent, WorkspaceError> {
+        Err(WorkspaceError::Unavailable)
+    }
+}
+
+#[async_trait]
+impl WorkspaceAssetService for SandboxProject {
+    async fn discover(
+        &self,
+        _: &SessionWorkspaceBinding,
+        _: &WorkspaceCursor,
+    ) -> Result<ProjectAssetManifest, WorkspaceError> {
+        Ok(ProjectAssetManifest {
+            version: OperationId::new(MANIFEST_VERSION).unwrap(),
+            revision: CollectionRevision::new(MANIFEST_REVISION).unwrap(),
+            assets: vec![self.instructions()],
+            unreadable: Vec::new(),
+        })
+    }
+
+    async fn read(
+        &self,
+        _: &SessionWorkspaceBinding,
+        _: &WorkspaceCursor,
+        asset: &ProjectAsset,
+        _: u32,
+    ) -> Result<ProjectAssetContent, WorkspaceError> {
+        Ok(ProjectAssetContent {
+            asset: asset.clone(),
+            content: self.0.to_owned(),
+            truncated: false,
+        })
+    }
+}
+
+/// A session works in the sandbox workspace its tab hands the host: it reads that project's
+/// instructions and those of the checkout Caudra runs in, names the sandbox's directory and
+/// platform, and is stored against that workspace. Nothing comes from the directory the tab
+/// opened, nor from a sandbox the host resolved for it.
+#[test_case(false; "host_resolves_its_directory")]
+#[test_case(true; "host_resolves_another_sandbox")]
+fn a_tab_session_works_in_the_tabs_sandbox_workspace(resolves_sandbox: bool) {
+    isolated(|| {
+        let checkout = TempDir::new().unwrap();
+        fs::write(checkout.path().join(INSTRUCTIONS_FILE), HOST_RULE).unwrap();
+        let resolved = RESOLVED_SANDBOX.workspace(checkout.path());
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, move |models| {
+            let mut params = params(SELECTED_SPEC, models);
+            if resolves_sandbox {
+                let resolve = Arc::clone(&params.runtime_resolver);
+                params.runtime_resolver = Arc::new(move |cwd, stored| {
+                    let mut runtime = resolve(cwd, stored)?;
+                    resolved.apply(&mut runtime);
+                    Ok(runtime)
+                });
+            }
+            params
+        });
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        fs::write(cwd.join(INSTRUCTIONS_FILE), LOCAL_RULE).unwrap();
+        let workspace = TAB_SANDBOX.workspace(checkout.path());
+        let binding = workspace.binding.clone();
+        let tab = TabParams {
+            workspace: Some(workspace),
+            ..TabParams::default()
+        };
+
+        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        queue(&attachment, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        texts_until_reply(
+            &attachment.events,
+            &mut attachment.events.snapshot.sequence.clone(),
+        );
+        let system = script.last_system();
+        let sent = script.last_sent();
+        let id = attachment.events.snapshot.session_id.unwrap();
+        host.shutdown();
+
+        let prompt = [system.as_str()]
+            .into_iter()
+            .chain(said(&sent))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let directory = format!("{WORKING_DIRECTORY_LABEL}{SANDBOX_CWD}\n");
+        for expected in [
+            TAB_SANDBOX.rule,
+            HOST_RULE,
+            TAB_SANDBOX.platform,
+            &directory,
+        ] {
+            assert!(prompt.contains(expected), "{expected:?} in {prompt}");
+        }
+        for absent in [LOCAL_RULE, RESOLVED_SANDBOX.rule, RESOLVED_SANDBOX.platform] {
+            assert!(!prompt.contains(absent), "{absent:?} in {prompt}");
+        }
+        let stored = StoredSession::load(id, &StateDir::resolve().unwrap()).unwrap();
+        assert_eq!(stored.workspace_binding(), Some(&binding));
+        assert_eq!(stored.cwd, SANDBOX_CWD);
+    });
+}
+
+/// A session asks the change stores its tab hands the host for the records of the directory it
+/// opened in.
+#[test]
+fn a_tab_session_records_its_changes_in_the_tabs_stores() {
+    isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let asking = Arc::clone(&asked);
+        let factory: ChangeServiceFactory = Arc::new(move |dir: &Path| {
+            locked(&asking).push(dir.to_path_buf());
+            None
+        });
+        let tab = TabParams {
+            change_stores: Some(ChangeStores::new(Some(factory))),
+            ..TabParams::default()
+        };
+
+        let _attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+        host.shutdown();
+
+        let asked = locked(&asked);
+        assert!(asked.contains(&cwd), "{asked:?}");
+    });
+}
+
+/// `params` whose sessions have automations switched on.
+fn automating(mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let mut runtime = resolve(cwd, stored)?;
+        runtime.config.features = FeatureFlags::NONE.with(Feature::Automations);
+        Ok(runtime)
+    });
+    params
+}
+
+/// A session's automations run under the limits its tab hands the host.
+#[test]
+fn a_tab_session_runs_its_automations_under_the_tabs_limits() {
+    isolated(|| {
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            automating(params(SELECTED_SPEC, models))
+        });
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let tab = TabParams {
+            automations: Some(AutomationsConfig {
+                turns_per_hour: TAB_TURNS_PER_HOUR,
+                ..AutomationsConfig::default()
+            }),
+            ..TabParams::default()
+        };
+
+        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let controls = smol::block_on(
+            attachment
+                .control
+                .automation_control(AutomationRequest::Resume),
+        );
+        host.shutdown();
+
+        let Ok(AutomationResponse::Controls(view)) = controls else {
+            panic!("{controls:?}");
+        };
+        assert_eq!(view.turns_per_hour, TAB_TURNS_PER_HOUR);
+    });
+}
+
+/// A session's autopilot runs under the limits its tab hands the host.
+#[test]
+fn a_tab_session_runs_autopilot_under_the_tabs_limits() {
+    isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let limits = AutopilotConfig {
+            max_minutes: Some(TAB_AUTOPILOT_MINUTES),
+            ..AutopilotConfig::default()
+        };
+        let tab = TabParams {
+            autopilot: Some(limits.clone()),
+            ..TabParams::default()
+        };
+
+        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let running = attachment
+            .reads
+            .autopilot
+            .as_ref()
+            .map(|autopilot| autopilot.limits());
+        host.shutdown();
+
+        assert_eq!(running, Some(limits));
+    });
+}

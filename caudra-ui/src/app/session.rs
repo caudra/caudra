@@ -32,11 +32,11 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
 use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ClientState, ControlReply, RecoveredQueue, RestoreOutcome, RestoreRefusal,
-    SessionCommand, SessionControl, TransitionReceipt,
+    BEING_REMOVED, ClientState, ControlReply, ForkInto, RecoveredQueue, RestoreOutcome,
+    RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
 };
 use caudra_agent::session::persist::SessionRecord;
-use caudra_agent::session_fork::{before_prompt, history_output_ids, last_prompt};
+use caudra_agent::session_fork::{ForkTarget, before_prompt, history_output_ids, last_prompt};
 use caudra_agent::worktree::ClosePlan;
 use caudra_config::Feature;
 use caudra_providers::{
@@ -44,7 +44,7 @@ use caudra_providers::{
     UserOrigin, active_history_items, project_messages,
 };
 use caudra_storage::engine_decisions::StoredEngineDecision;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
     SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation, SessionMeta,
     StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
@@ -1539,7 +1539,7 @@ impl App {
     }
 
     pub fn fork_at(&self, source: DisplaySource) -> Result<ForkedSession, String> {
-        self.fork_at_item(source_target_id(source))
+        self.fork_at_item(source_target_id(source), None)
     }
 
     /// `/fork`: the whole visible conversation when idle, else everything
@@ -1549,9 +1549,12 @@ impl App {
         vec![Action::RequestFork(None)]
     }
 
+    /// Forks into `into` when the caller reserved the session, else into a
+    /// fresh one in this session's directory and workspace.
     pub(crate) fn control_fork(
         &mut self,
         item_id: Option<CaudraId>,
+        into: Option<ForkInto>,
     ) -> Result<ForkedSession, String> {
         let busy = self.status == Status::Streaming || self.awaiting_input();
         let item = item_id.or_else(|| {
@@ -1572,7 +1575,7 @@ impl App {
         let Some(item) = item else {
             return Err(NOTHING_TO_FORK.into());
         };
-        let mut forked = self.fork_at_item(item)?;
+        let mut forked = self.fork_at_item(item, into)?;
         if let Some(draft) = &forked.draft {
             forked.session.meta.input_draft = Some(draft.text.clone());
             forked.session.meta.input_draft_images =
@@ -1584,7 +1587,11 @@ impl App {
         Ok(forked)
     }
 
-    fn fork_at_item(&self, item_id: CaudraId) -> Result<ForkedSession, String> {
+    fn fork_at_item(
+        &self,
+        item_id: CaudraId,
+        into: Option<ForkInto>,
+    ) -> Result<ForkedSession, String> {
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
@@ -1592,20 +1599,35 @@ impl App {
         let target = resolve_revert_target(self.state.session.messages(), current_head, item_id)?;
         let ancestor = active_history_items(self.state.session.messages(), target.head)
             .map_err(|error| format!("Failed to read session history: {error}"))?;
-        let mut child = self.state.session.workspace_binding().map_or_else(
-            || AppSession::new(&self.state.session.model, &self.state.session.cwd),
+        let ForkInto {
+            session: fork,
+            lease,
+            place,
+        } = match into {
+            Some(into) => into,
+            None => {
+                let session = SessionRef::generate();
+                let lease = SessionLease::acquire(&self.storage, session.id())
+                    .map_err(|error| format!("Failed to reserve fork session: {error}"))?;
+                ForkInto {
+                    session,
+                    lease: Arc::new(lease),
+                    place: None,
+                }
+            }
+        };
+        let placed = ForkTarget::placed(&fork, &self.state.session, place.as_ref(), None);
+        let mut child = placed.workspace_binding.map_or_else(
+            || AppSession::new(&self.state.session.model, placed.cwd),
             |binding| {
                 AppSession::new_with_workspace(
                     &self.state.session.model,
-                    &self.state.session.cwd,
+                    placed.cwd,
                     binding.clone(),
                 )
             },
         );
-        let lease = Arc::new(
-            SessionLease::acquire(&self.storage, child.id)
-                .map_err(|error| format!("Failed to reserve fork session: {error}"))?,
-        );
+        child.id = fork.id();
         child.meta = SessionMeta {
             system_prompt_profile: if self.state.system_prompt_profile_override {
                 self.state.session.meta.system_prompt_profile.clone()

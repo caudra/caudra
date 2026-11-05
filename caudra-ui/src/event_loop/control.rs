@@ -436,16 +436,15 @@ impl SessionRuntime {
             }
             SessionCommand::Fork {
                 item_id,
-                into: None,
+                into,
                 reply,
             } => {
-                reply.send(self.app.control_fork(item_id).map_err(ControlError::Failed));
+                reply.send(
+                    self.app
+                        .control_fork(item_id, into.map(|into| *into))
+                        .map_err(ControlError::Failed),
+                );
             }
-            SessionCommand::Fork {
-                into: Some(_),
-                reply,
-                ..
-            } => reply.send(Err(ControlError::Unsupported(UnsupportedControl::Fork))),
             SessionCommand::Transition { transition, reply } => {
                 reply.send(self.transition(transition, ctx));
             }
@@ -1241,11 +1240,11 @@ mod tests {
     use caudra_agent::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlError, ControlReply, Controller,
-        GoalAdmission, GoalRequest, Leave, LiveCommand, QueueAdmission, QueueControl, QueueItem,
-        QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
-        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, SessionCommand,
-        SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState, TaskOperation,
-        TaskTarget, Transition, WorkspaceRebindTarget,
+        ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave, LiveCommand, QueueAdmission,
+        QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
+        QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
+        SessionCommand, SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState,
+        TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
     };
     use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{
@@ -1258,9 +1257,9 @@ mod tests {
     use caudra_providers::{
         ContentBlock, DocumentSource, HistoryItem, Message, Model, Role, ThinkingConfig,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
-    use caudra_storage::sessions::{MAX_TITLE_BYTES, StoredMode};
+    use caudra_storage::sessions::{MAX_TITLE_BYTES, SessionLease, StoredMode};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
@@ -1313,6 +1312,7 @@ mod tests {
     const NEXT_DIRECTORY: &str = "nested";
     const HISTORY_REPLY: &str = "previous reply";
     const FORK_COMMAND: &str = "/fork";
+    const REMOTE_FORK_CWD: &str = "src";
     const DOCUMENT_NAME: &str = "queued.pdf";
     const DOCUMENT_DATA: &str = "JVBERi0=";
     const MCP_PROMPT: &str = "test:queued";
@@ -2045,6 +2045,79 @@ mod tests {
             child.handles.cancel();
         }
         assert_eq!(sessions[0].app.state.session.messages(), items);
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    enum Placement {
+        Source,
+        Local,
+        Remote,
+    }
+
+    #[test_case(Placement::Source; "source_directory")]
+    #[test_case(Placement::Local; "requested_directory")]
+    #[test_case(Placement::Remote; "requested_workspace")]
+    fn history_control_fork_into_saves_the_reserved_session_where_placed(placement: Placement) {
+        let (runtime, ctx, items) = history_runtime();
+        let mut sessions = vec![runtime];
+        let elsewhere = TempDir::new().unwrap();
+        let place = match placement {
+            Placement::Source => None,
+            Placement::Local => Some(ForkPlace {
+                cwd: elsewhere.path().to_string_lossy().into_owned(),
+                workspace_binding: None,
+            }),
+            Placement::Remote => {
+                let workspace = remote_workspace_session();
+                Some(ForkPlace {
+                    cwd: REMOTE_FORK_CWD.into(),
+                    workspace_binding: Some(
+                        StoredWorkspaceBinding::new_with_cursor(
+                            workspace.binding().clone(),
+                            workspace.cursor().clone(),
+                            None,
+                        )
+                        .unwrap(),
+                    ),
+                })
+            }
+        };
+        let (expected_cwd, expected_binding) = place.as_ref().map_or_else(
+            || {
+                let source = &sessions[0].app.state.session;
+                (source.cwd.clone(), source.workspace_binding().cloned())
+            },
+            |place| {
+                let binding = place
+                    .workspace_binding
+                    .clone()
+                    .unwrap_or_else(|| StoredWorkspaceBinding::local_from_cwd(&place.cwd));
+                (place.cwd.clone(), Some(binding))
+            },
+        );
+        let reserved = SessionRef::generate();
+        let lease = SessionLease::acquire(&sessions[0].app.storage, reserved.id()).unwrap();
+        let forked = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        }
+        .control(0, |reply| SessionCommand::Fork {
+            item_id: None,
+            into: Some(Box::new(ForkInto {
+                session: reserved.clone(),
+                lease: Arc::new(lease),
+                place,
+            })),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(forked.session.id, reserved.id());
+        let persisted = crate::load_app_session(reserved.id(), &sessions[0].app.storage).unwrap();
+        assert_eq!(persisted.cwd, expected_cwd);
+        assert_eq!(persisted.workspace_binding().cloned(), expected_binding);
+        assert_eq!(persisted.messages(), &items[..2]);
         for runtime in sessions {
             runtime.handles.cancel();
         }

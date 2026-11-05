@@ -83,7 +83,7 @@ pub use owner::{
     NativeReads, SessionResources, SessionView,
 };
 pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
-pub use server::{AcpHost, Open, SharedMcp, SharedMcpStart, TabMcp, TabParams, host};
+pub use server::{AcpHost, Open, SharedMcp, SharedMcpStart, TabMcp, TabParams, TabWorkspace, host};
 
 pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.

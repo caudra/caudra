@@ -41,10 +41,10 @@ use crate::server::{
 };
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
 
-const PROJECT: &str = "project";
-const PROMPT: &str = "rename foo to bar";
+pub(super) const PROJECT: &str = "project";
+pub(super) const PROMPT: &str = "rename foo to bar";
 const FORK_PROMPT: &str = "now rename bar to baz";
-const REPLY: &str = "Renamed.";
+pub(super) const REPLY: &str = "Renamed.";
 const NO_EVENT: &str = "the native client hears the session's events";
 const SLOT_PLUGIN: &str = "tab";
 const FIRST_SLOT: &str = "Name every variable in snake case.";
@@ -55,7 +55,7 @@ const PEER_NAME: &str = "elsewhere";
 
 /// The text of every event `events` hears up to and including `REPLY`, after checking each
 /// follows the one before it, from the first event after `heard`, which moves to the last.
-fn texts_until_reply(events: &NativeSubscription, heard: &mut u64) -> Vec<String> {
+pub(super) fn texts_until_reply(events: &NativeSubscription, heard: &mut u64) -> Vec<String> {
     let mut texts = Vec::new();
     loop {
         let event = smol::block_on(future::or(
@@ -157,12 +157,12 @@ fn a_native_client_loads_a_stored_session_the_host_does_not_run() {
 }
 
 /// What the host opens for a native client that opens `opened` for a tab asking `tab`.
-fn open_tab(host: &Host, opened: Open, tab: TabParams) -> NativeAttachment {
+pub(super) fn open_tab(host: &Host, opened: Open, tab: TabParams) -> NativeAttachment {
     smol::block_on(host.host.open_native(opened, tab)).unwrap()
 }
 
 /// Queues `message` in `mode` as a tab does, past the ACP clients.
-fn queue(attachment: &NativeAttachment, message: &str, mode: AgentMode) {
+pub(super) fn queue(attachment: &NativeAttachment, message: &str, mode: AgentMode) {
     attachment
         .reads
         .queue
@@ -185,7 +185,7 @@ fn queue(attachment: &NativeAttachment, message: &str, mode: AgentMode) {
 }
 
 /// The text the user said in `messages`, in order.
-fn said(messages: &[Message]) -> Vec<&str> {
+pub(super) fn said(messages: &[Message]) -> Vec<&str> {
     messages
         .iter()
         .flat_map(|message| &message.content)

@@ -1153,7 +1153,10 @@ impl Starter<'_> {
         #[cfg(test)]
         reached(self.ctx, &launch.session, StartStep::Launching);
         let params = &self.ctx.params;
-        let runtime = launch.runtime;
+        let mut runtime = launch.runtime;
+        if let Some(workspace) = self.ctx.tab.as_ref().and_then(|tab| tab.workspace.as_ref()) {
+            workspace.apply(&mut runtime);
+        }
         let profile = resolve_prompt_profile(params, &runtime, launch.stored_profile.as_deref())?;
         let remote = runtime.remote_environment.is_some();
         preflight_mcp(&launch.cwd, &launch.mcp_servers, remote).await?;
@@ -1439,8 +1442,10 @@ fn interactive_params(
         workspace_session: runtime.workspace_session.clone(),
         remote_project_context: runtime.remote_project_context.clone(),
         // An editor launches ACP from a directory that need not be the project
-        // the sandbox holds, so a host overlay here would be a guess.
-        host_cwd: None,
+        // the sandbox holds, so only a tab's own workspace names a host overlay.
+        host_cwd: tab
+            .and_then(|tab| tab.workspace.as_ref())
+            .map(|workspace| workspace.host_cwd.clone()),
         local_documents: runtime.local_documents.clone(),
         automations: runtime
             .config

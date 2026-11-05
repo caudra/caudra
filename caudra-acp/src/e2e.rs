@@ -54,6 +54,7 @@ mod automations;
 mod native;
 mod reverts;
 mod start_stack;
+mod tab_inputs;
 mod tool_paths;
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
