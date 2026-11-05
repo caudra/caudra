@@ -419,6 +419,16 @@ impl LinkHub {
             .collect()
     }
 
+    /// The sessions announced by processes that share the server's state,
+    /// so that they save them in the server's own store.
+    pub(crate) fn sharing_state(&self) -> Vec<CaudraId> {
+        self.linked()
+            .values()
+            .filter(|node| node.kind == NodeKind::Local)
+            .flat_map(|node| node.sessions.keys().copied())
+            .collect()
+    }
+
     pub(crate) fn presences(&self) -> BTreeMap<String, NodePresence> {
         self.noted_presences().clone()
     }

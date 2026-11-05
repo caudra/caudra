@@ -239,7 +239,8 @@ pub(crate) struct SessionStatus {
     #[serde(default, skip_serializing_if = "Not::not")]
     pub offline: bool,
     /// The server's own store saved the session, so its lists hold it. A
-    /// session is told open before its holder first saves it.
+    /// session is told open before its holder first saves it. Never set for
+    /// a remote node's session, which its node saves in its own store.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub saved: bool,
 }
@@ -514,19 +515,17 @@ impl Sources {
     }
 
     /// Asks the host, the leases, the terminals and the store, off the hub.
-    /// The sessions in `saved` were saved when asked before.
+    /// The sessions in `saved` were saved when asked before. A remote node's
+    /// sessions are never read: they are saved in its own store.
     fn ask(&self, polls: &mut JoinSet<(Instant, Seen)>, saved: HashSet<CaudraId>) {
         let host = Arc::clone(&self.host);
         let state_dir = self.state_dir.clone();
         let terminals = Arc::clone(&self.feed.0.terminals);
-        let linked: Vec<CaudraId> = self
+        let sharing = self
             .links
             .as_ref()
-            .map(|links| links.statuses())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|status| status.session)
-            .collect();
+            .map(|links| links.sharing_state())
+            .unwrap_or_default();
         let asked_at = Instant::now();
         polls.spawn_blocking(move || {
             let visible = host
@@ -562,7 +561,7 @@ impl Sources {
                 .iter()
                 .chain(&seen.elsewhere)
                 .chain(seen.listed.iter().map(|session| &session.id))
-                .chain(&linked)
+                .chain(&sharing)
                 .copied();
             seen.saved = saved_open(&state_dir, open, &saved);
             (asked_at, seen)

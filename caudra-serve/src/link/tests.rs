@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -52,7 +52,9 @@ use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::registry::node_id;
-use super::{LINK_PATH, LinkHub, hello, now_ms, parse_state};
+use super::{
+    Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
+};
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
 };
@@ -92,6 +94,9 @@ const PROBED_PATH: &str = "/probed";
 const SPOOFED: &str = "spoofed";
 const SOME_COOKIE: &str = "session=browser";
 const UNPAIRED_NODE: &str = "unpaired";
+const SHARING_NODE: &str = "sharing";
+const REMOTE_NODE: &str = "remote";
+const HOLDER_PID: u32 = 7;
 const SELF_FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
 const LINK_LOST: u16 = 4001;
 const REVOKED: u16 = 4003;
@@ -1272,6 +1277,40 @@ fn link_hub(state: &Path) -> LinkHub {
     .unwrap();
     let auth = Arc::new(Auth::new(Secret::generate().unwrap(), devices));
     LinkHub::open(state, auth, CancellationToken::new()).unwrap()
+}
+
+/// Only a process that shares the server's state saves its sessions in the
+/// server's own store, so a remote node's are never read from it.
+#[tokio::test]
+async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() {
+    let state = private_dir();
+    let hub = link_hub(&state.path().canonicalize().unwrap());
+    let shared = CaudraId::generate();
+    let remote = CaudraId::generate();
+    for (node, kind, session) in [
+        (SHARING_NODE, NodeKind::Local, shared),
+        (REMOTE_NODE, NodeKind::Remote, remote),
+    ] {
+        let announced = Announced {
+            holder: Holder {
+                instance: random_id().unwrap(),
+                kind: ProcessKind::Tui,
+            },
+            pid: HOLDER_PID,
+            state: None,
+            offline: false,
+        };
+        hub.linked().insert(
+            node.to_owned(),
+            LinkedNode {
+                kind,
+                instances: Vec::new(),
+                sessions: BTreeMap::from([(session, announced)]),
+            },
+        );
+    }
+
+    assert_eq!(hub.sharing_state(), [shared]);
 }
 
 /// The link records of the next WebSocket dialed to `listener`.

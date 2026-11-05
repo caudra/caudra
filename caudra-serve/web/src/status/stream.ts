@@ -57,7 +57,8 @@ export interface SessionStatus {
   /** The link of the process that holds it ended; it may still run there. */
   offline?: boolean
   /** The server's own store saved the session, so its lists hold it. A
-   * session is told open before its holder first saves it. */
+   * session is told open before its holder first saves it. Never set for a
+   * remote node's session, which its node saves in its own store. */
   saved?: boolean
 }
 
