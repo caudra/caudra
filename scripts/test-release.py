@@ -1246,7 +1246,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn("uses: ./.github/actions/web-ui", rust[job])
         for job in ("test", "build", "macos"):
             self.assertIn("uses: ./.github/actions/web-ui", rust[job])
-        self.assertIn("make test ARGS=--locked", rust["test"])
+        self.assertIn("make test-all ARGS=--locked", rust["test"])
         self.assertIn("cargo run --locked -p caudra-docgen -- --check", rust["test"])
         self.assertEqual(rust["test"].count("name: Run make gen-docs-check"), 1)
         self.assertIn("make check build workcell-build ARGS=--locked", rust["build"])

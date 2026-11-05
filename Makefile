@@ -17,7 +17,7 @@ export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-.PHONY: help js-guest incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help js-guest incremental-sweep install install-fast build check run test test-all test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -31,7 +31,8 @@ help:
 		'  make check          Type-check workspace tests' \
 		'  make lint           Run workspace Clippy with warnings denied' \
 		'  make lint-fix       Apply Clippy fixes' \
-		'  make test           Run workspace tests with nextest' \
+		'  make test           Build every test, then run those of changed crates and their dependents' \
+		'  make test-all       Run every workspace test with nextest' \
 		'  make test-mcp-servers  Run the MCP server tests against pinned servers in Docker' \
 		'  make fmt            Format Rust, Lua, and Python' \
 		'  make fmt-check      Check Rust, Lua, and Python formatting' \
@@ -56,6 +57,7 @@ help:
 		'  make ci             Run local application CI checks' \
 		'Cargo flags: make build ARGS="--release"' \
 		'Program arguments: make run ARGS="-- auth login"' \
+		'Test base: make test diffs against TEST_BASE, else the upstream branch, else main' \
 		'Web UI: Make builds embed it with bun, or from CAUDRA_WEB_UI_DIST; opt out with WEB_UI=0' \
 		'Compiler cache: Cargo runs through sccache when installed; opt out with SCCACHE='
 
@@ -80,7 +82,12 @@ check: js-guest incremental-sweep
 run: js-guest incremental-sweep
 	$(CARGO) run --package caudra $(WEB_UI_FEATURES) $(ARGS)
 
+test: export CARGO := $(CARGO)
 test: js-guest incremental-sweep
+	$(CARGO) nextest run --workspace --no-run $(WEB_UI_FEATURES) $(ARGS)
+	$(PYTHON) scripts/changed-tests.py $(WEB_UI_FEATURES) $(ARGS)
+
+test-all: js-guest incremental-sweep
 	$(CARGO) nextest run --workspace $(WEB_UI_FEATURES) $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
@@ -115,6 +122,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-sweep-incremental.py
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
+	$(PYTHON) scripts/test-changed-tests.py
 	$(PYTHON) scripts/test-build-js-guest.py
 	$(PYTHON) scripts/test-build-attribution.py
 	$(PYTHON) scripts/test-install.py
@@ -175,4 +183,4 @@ web-dev:
 web-e2e:
 	cd $(WEB_DIR) && $(BUN) run build && $(BUN) e2e/run.ts
 
-ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test workcell-doc-test gen-docs-check machete hakari
+ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari

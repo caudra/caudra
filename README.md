@@ -582,7 +582,8 @@ Caudra is a Rust workspace, and the `Makefile` holds the everyday commands. It r
 ```sh
 make check         # type-check the workspace
 make lint          # clippy, with warnings as errors
-make test          # the test suite
+make test          # the tests your changes reach
+make test-all      # the whole test suite
 make ci            # most application CI checks
 make install       # install from your checkout
 ```

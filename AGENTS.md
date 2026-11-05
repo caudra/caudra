@@ -36,7 +36,11 @@ Cheapest first, and scope to the crate you touched while iterating:
 
 - `make check` (or `cargo check -p <crate> --tests`)
 - `make lint` - `cargo clippy --all --tests -- -D warnings`
-- `make test` - `cargo nextest run --workspace`
+- `cargo nextest run -p <crate> -E 'test(/<pattern>/)'` while iterating
+- `make test` before handoff. It builds every test binary, then runs the tests of the crates you changed and of every crate that depends on them
+- `make test-all` - `cargo nextest run --workspace`, for CI and integration gates
+
+`make test` diffs against the merge base with `TEST_BASE`. When `TEST_BASE` is unset, it uses the branch's upstream, else `main`. It also counts uncommitted and untracked files. It runs every test when the change touches `Cargo.lock`, a `Cargo.toml`, a `build.rs`, `.config/`, `scripts/`, or `workcell/crates/js-guest/`. Its `rdeps` filter follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that spawn the binary and tests that read `docs/content`. `make test-all` still runs them.
 
 Read `Makefile` for more. It requires GNU Make, Bash, and Python 3. On Windows, use Git Bash and install GNU Make separately. Python defaults to `python3`, overridable with `make PYTHON=python <target>`. Pass Cargo flags through `ARGS='...'`, such as `make build ARGS='--release'`. `run` passes arguments to Cargo, so use `make run ARGS='-- auth login'` for Caudra arguments.
 

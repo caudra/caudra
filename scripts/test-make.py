@@ -15,7 +15,7 @@ COMPILING_TARGETS = (
     "build",
     "check",
     "run",
-    "test",
+    "test-all",
     "lint",
     "lint-fix",
     "install",
@@ -52,7 +52,9 @@ UNCACHED = dict.fromkeys(SCCACHE_DEFAULTS)
 SCCACHE_RAN = "sccache-ran"
 SWEEP = "sweep"
 WEB_UI = ["--features", "caudra-serve/web-ui"]
-PROBE = f"""import json, os, sys, tempfile
+NEXTEST_RUN = ["nextest", "run", "--workspace"]
+FULL_SUITE = "running the full suite"
+PROBE = f"""import json, os, subprocess, sys, tempfile
 from pathlib import Path
 kind, *args = sys.argv[1:]
 guest = os.environ.get('WORKCELL_JS_GUEST_WASM')
@@ -70,6 +72,10 @@ if is_guest:
         sys.exit(7)
     Path(guest).parent.mkdir(parents=True, exist_ok=True)
     Path(guest).write_text('fixture guest')
+elif kind == 'python' and args[:1] == ['scripts/changed-tests.py']:
+    sys.exit(subprocess.run([sys.executable, *args]).returncode)
+elif kind == 'cargo' and args[0] == 'metadata':
+    sys.stdout.write(Path(os.environ['TEST_METADATA']).read_text())
 elif kind == 'cargo' and args[0] not in ('machete', 'fmt'):
     if guest and not Path(guest).is_file():
         sys.exit('Cargo ran before the JS guest was ready')
@@ -84,12 +90,16 @@ class MakeTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         shutil.copyfile(ROOT / "Makefile", self.root / "Makefile")
         (self.root / "scripts").mkdir()
-        shutil.copyfile(
-            ROOT / "scripts/cargo-cache.mk", self.root / "scripts/cargo-cache.mk"
-        )
+        for script in ("cargo-cache.mk", "changed-tests.py"):
+            shutil.copyfile(ROOT / "scripts" / script, self.root / "scripts" / script)
         self.probe = self.root / "probe.py"
         self.probe.write_text(PROBE)
         self.env: dict[str, str] = dict(os.environ)
+        self.env |= {
+            "GIT_CEILING_DIRECTORIES": str(self.root.parent),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
         for key in (
             "MAKEFLAGS",
             "MFLAGS",
@@ -97,6 +107,7 @@ class MakeTests(unittest.TestCase):
             "MAKEOVERRIDES",
             "ARGS",
             "SCCACHE",
+            "TEST_BASE",
             *CACHE_VARIABLES,
             *WRAPPER_VARIABLES,
         ):
@@ -188,7 +199,7 @@ class MakeTests(unittest.TestCase):
                     )
 
     def test_compiling_targets_sweep_incremental_caches_once(self):
-        result = self.run_make("-j4", "build", "check", "test", "workcell-build")
+        result = self.run_make("-j4", "build", "check", "test-all", "workcell-build")
         self.assertEqual(result.returncode, 0, result.stderr)
         sweeps = [r for r in self.all_records() if r["kind"] == SWEEP]
         self.assertEqual(len(sweeps), 1)
@@ -197,7 +208,7 @@ class MakeTests(unittest.TestCase):
         self.assertNotIn(SWEEP, [r["kind"] for r in self.all_records()])
 
     def test_parallel_targets_share_one_completed_guest_preparation(self):
-        result = self.run_make("-j4", "build", "check", "test", "workcell-build")
+        result = self.run_make("-j4", "build", "check", "test-all", "workcell-build")
         self.assertEqual(result.returncode, 0, result.stderr)
         records = self.records()
         self.assertCountEqual(
@@ -211,6 +222,63 @@ class MakeTests(unittest.TestCase):
                 ["check", "--workspace", "--tests", *WEB_UI],
                 ["nextest", "run", "--workspace", *WEB_UI],
                 ["build", "--locked", "--package", "workcell-mcp"],
+            ],
+        )
+
+    def cargo_args(self):
+        return [r["args"] for r in self.records() if r["kind"] == "cargo"]
+
+    def test_test_without_git_builds_every_test_then_runs_the_full_suite(self):
+        result = self.run_make("test", "ARGS=--no-fail-fast")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(FULL_SUITE, result.stderr)
+        self.assertCountEqual(
+            self.cargo_args(),
+            [
+                [*NEXTEST_RUN, "--no-run", *WEB_UI, "--no-fail-fast"],
+                [*NEXTEST_RUN, *WEB_UI, "--no-fail-fast"],
+            ],
+        )
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_test_runs_the_changed_crate_and_its_reverse_dependencies(self):
+        metadata = self.root / "metadata.json"
+        metadata.write_text(
+            json.dumps(
+                {
+                    "packages": [
+                        {
+                            "name": "caudra",
+                            "manifest_path": str(self.root / "Cargo.toml"),
+                        },
+                        {
+                            "name": "leaf",
+                            "manifest_path": str(self.root / "leaf/Cargo.toml"),
+                        },
+                    ]
+                }
+            )
+        )
+        (self.root / ".gitignore").write_text("records */\ntarget/\n")
+        for args in (["init", "--quiet"], ["add", "--all"], ["commit", "-qm", "base"]):
+            subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                cwd=self.root,
+                check=True,
+                capture_output=True,
+            )
+        (self.root / "leaf/src").mkdir(parents=True)
+        (self.root / "leaf/src/lib.rs").touch()
+        self.env |= {"TEST_BASE": "HEAD", "TEST_METADATA": str(metadata)}
+        result = self.run_make("test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(FULL_SUITE, result.stderr)
+        self.assertCountEqual(
+            self.cargo_args(),
+            [
+                [*NEXTEST_RUN, "--no-run", *WEB_UI],
+                ["metadata", "--no-deps", "--format-version", "1"],
+                [*NEXTEST_RUN, "-E", "rdeps(leaf)", *WEB_UI],
             ],
         )
 

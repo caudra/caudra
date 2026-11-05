@@ -45,7 +45,7 @@ cd caudra
 make run           # start a debug build
 ```
 
-Cargo-compiling targets depend on `js-guest` automatically: `build`, `check`, `run`, `test`, `lint`, `install`, `install-fast`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. It builds the QuickJS WebAssembly module and downloads the pinned TypeScript compiler that `workcell-js-runtime` embeds, so no manual bootstrap is needed. Later runs reuse both until their sources or the toolchain change. Run `make js-guest` for an optional warmup.
+Cargo-compiling targets depend on `js-guest` automatically: `build`, `check`, `run`, `test`, `test-all`, `lint`, `install`, `install-fast`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. It builds the QuickJS WebAssembly module and downloads the pinned TypeScript compiler that `workcell-js-runtime` embeds, so no manual bootstrap is needed. Later runs reuse both until their sources or the toolchain change. Run `make js-guest` for an optional warmup.
 
 A debug build keeps its own config, sessions, sign-ins, and logs in `caudra-debug` directories, such as `~/.config/caudra-debug/`. Your everyday Caudra keeps using its own, and the two share only project `.caudra/` directories. Sign in once inside the debug build with `make run ARGS='-- auth login'`. The `run` target passes `ARGS` to Cargo, so arguments for Caudra go after the `--`. To choose another directory name, set `CAUDRA_NAMESPACE`.
 
@@ -56,7 +56,8 @@ The `Makefile` holds the commands that CI runs:
 ```sh
 make check      # type-check every crate, without codegen
 make lint       # clippy over every crate, warnings are errors
-make test       # every test, under nextest
+make test       # build every test, run the ones your changes reach
+make test-all   # every test, under nextest
 make fmt        # format the Rust, Lua, and Python sources
 make gen-docs   # regenerate the generated docs
 make ci         # most application CI checks in one go
@@ -64,7 +65,7 @@ make ci         # most application CI checks in one go
 
 Pass extra Cargo flags with `ARGS='...'`, such as `make build ARGS='--release'`, `make check ARGS='--all-targets'`, or `make test ARGS='--no-fail-fast'`.
 
-`make check` and `make test` always cover the whole workspace, even if you add `-p` through `ARGS`, and `make lint` does too. The full test suite takes a while, so run Cargo directly while you work on one crate:
+`make check` and `make lint` always cover the whole workspace, even if you add `-p` through `ARGS`. `make test` builds every test binary, then runs the tests of the crates your branch changed and of every crate that depends on them. It compares against the merge base with the branch's upstream, else `main`, and counts uncommitted and untracked files. Set `TEST_BASE` to compare against another branch, as in `make test TEST_BASE=origin/main`. A change to `Cargo.lock`, a `Cargo.toml`, a `build.rs`, `.config/`, `scripts/`, or `workcell/crates/js-guest/` runs every test, and so does a branch with no changes. The selection follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that start the binary. `make test-all` runs every test, as CI does. The full suite takes a while, so run Cargo directly while you work on one crate:
 
 ```sh
 cargo check -p caudra-ui --tests
@@ -87,7 +88,7 @@ Before you ask for review, run `make ci`. CI also runs the macOS and Windows bui
 
 ## MCP server tests
 
-`make test-mcp-servers` runs the `code` tool against real MCP servers: server-everything, Executor, and Home Assistant, each pinned in a Dockerfile under `tests/mcp-servers/`. It needs Docker, and a remote daemon works through `DOCKER_HOST`. CI never runs these tests, and `make test` skips them. `scripts/mcp-servers.py` builds the images, starts and onboards Home Assistant, runs the tests, and then removes every container labelled `caudra-mcp-it`.
+`make test-mcp-servers` runs the `code` tool against real MCP servers: server-everything, Executor, and Home Assistant, each pinned in a Dockerfile under `tests/mcp-servers/`. It needs Docker, and a remote daemon works through `DOCKER_HOST`. CI never runs these tests, and neither `make test` nor `make test-all` runs them. `scripts/mcp-servers.py` builds the images, starts and onboards Home Assistant, runs the tests, and then removes every container labelled `caudra-mcp-it`.
 
 The tests in `caudra-workcell/tests/mcp_servers/` run fixed snippets through the `code` gateway. The ones in `tests/mcp_sessions/` drive the `caudra` binary over stream-json, as an SDK client would, and answer its permission prompts. Their model answers come from cassettes in `tests/mcp_sessions/cassettes/`, so they need no model and no credentials. When a change alters what Caudra asks the model, record them again with a real model:
 
