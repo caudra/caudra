@@ -155,7 +155,7 @@ use crate::session::sidecars::task_host;
 use crate::session::transition::{BoundarySwap, LiveSession, Swap, WorkspaceReservation};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
-    TurnWiring, is_automatic_input, run_inputs, spawn_mcp_oauth, tool_names,
+    TurnWiring, is_automatic_input, is_peer_wake, run_inputs, spawn_mcp_oauth, tool_names,
 };
 use crate::session::work::drain_work;
 use crate::session::{
@@ -2329,8 +2329,11 @@ pub struct TabRuntime {
     /// Who starts the runs nobody prompted: background and workflow wakes, mailbox and peer
     /// wakes, an interrupted turn's resume, goal check-ins and automation deliveries. With
     /// [`Duty::Client`], the session starts none of them, and holds its automation events for
-    /// the client in [`InteractiveHandle::automation_feed`]. Strangler step: RT5-9a and RT5-9b
-    /// delete it, once the runtime's scheduler drives the tab.
+    /// the client in [`InteractiveHandle::automation_feed`]. The client queues its wakes as
+    /// prompts instead, so a run keeps the route when all it took is automatic and runs as a
+    /// peer wake when that is all it took, and a failed run pauses the queue until the client
+    /// clears it. Strangler step: RT5-9a and RT5-9b delete it, once the runtime's scheduler
+    /// drives the tab.
     pub scheduler: Duty,
     /// Holds back the runs of a session whose client delivers its wakes and stops its work: each
     /// run but a compaction waits for it before it starts and fails as `session_stop` while it
@@ -5681,8 +5684,10 @@ impl NextInput {
     }
 
     /// What the queue let the session take: a compaction alone, or prompts
-    /// one run takes in order.
+    /// one run takes in order. A prompt its client already shows runs unannounced when claimed
+    /// alone, and never joins a batch.
     fn claimed(claimed: Vec<(QueueItemId, QueueItem)>) -> Self {
+        let alone = claimed.len() == 1;
         let mut prompts = QueuedPrompts::default();
         for (id, item) in claimed {
             match item {
@@ -5700,16 +5705,22 @@ impl NextInput {
                     input,
                     admission,
                     run_id,
+                    displayed,
                     ..
                 } => {
                     prompts.queued_run = run_id;
                     prompts.interrupting |= admission == PromptAdmission::Interrupt;
-                    prompts.consumed.push(QueueConsumedItem {
-                        id,
-                        message_id: input.message_id,
-                        text,
-                        images: input.images.clone(),
-                    });
+                    if displayed && !alone {
+                        continue;
+                    }
+                    if !displayed {
+                        prompts.consumed.push(QueueConsumedItem {
+                            id,
+                            message_id: input.message_id,
+                            text,
+                            images: input.images.clone(),
+                        });
+                    }
                     prompts.inputs.push(*input);
                 }
             }
@@ -5731,6 +5742,9 @@ struct QueuedPrompts {
 impl QueuedPrompts {
     /// Tells the session's hosts the run took these prompts.
     fn announce(self, event_tx: &EventSender) -> Vec<AgentInput> {
+        if self.consumed.is_empty() {
+            return self.inputs;
+        }
         let event = match <[QueueConsumedItem; 1]>::try_from(self.consumed) {
             Ok(
                 [
@@ -5759,23 +5773,38 @@ impl QueuedPrompts {
 struct QueuedRun<'a> {
     queue: &'a QueueReceiver,
     generation: u64,
+    /// Whether a failure pauses the queue. Only a client that schedules the session's runs
+    /// lifts that pause, by clearing the queue once it saw the error; no other host can.
+    /// Strangler step: RT5-9b deletes it with [`TabRuntime::scheduler`].
+    pauses_on_failure: bool,
+    failed: bool,
 }
 
 impl<'a> QueuedRun<'a> {
-    fn start(queue: &'a QueueReceiver, generation: u64) -> Self {
-        Self { queue, generation }
+    fn start(queue: &'a QueueReceiver, generation: u64, pauses_on_failure: bool) -> Self {
+        Self {
+            queue,
+            generation,
+            pauses_on_failure,
+            failed: false,
+        }
     }
 
     /// Steers queued in `mode` reach the run at its boundaries from now on.
     fn steer_in(&self, mode: AgentMode) {
         self.queue.begin_run(self.generation, mode);
     }
+
+    fn fail(&mut self) {
+        self.failed = self.pauses_on_failure;
+    }
 }
 
 impl Drop for QueuedRun<'_> {
-    /// A failed run leaves the queue running: no host here resumes a paused one.
+    /// Pauses the queue after a failure that `pauses_on_failure` lets pause it, unless
+    /// an interrupt queued after the run waits.
     fn drop(&mut self) {
-        self.queue.finish_run(self.generation, false);
+        self.queue.finish_run(self.generation, self.failed);
     }
 }
 
@@ -6946,13 +6975,14 @@ async fn spawn_prepared_session(
                     next.starts_run()
                         .then(|| cancels.arm_as(run_id, next.is_automatic()))
                 });
-                let queued_run = next.starts_run().then(|| {
+                let mut queued_run = next.starts_run().then(|| {
                     QueuedRun::start(
                         &queue_rx,
                         match runs {
                             Duty::Runtime => generations.run_started(),
                             Duty::Client => run_id,
                         },
+                        scheduler == Duty::Client,
                     )
                 });
                 let _pass = match &run_gate {
@@ -6967,7 +6997,18 @@ async fn spawn_prepared_session(
                 let _turn = mode_route.turn.lock().await;
                 adopt_mode(&mode_route, &cancels, &permissions, &work, &host_events).await;
                 let automatic = next.is_automatic();
-                let keeps_route = next.keeps_route();
+                // A client that schedules the session's runs queues its wakes as prompts: one keeps
+                // the route and runs as the wake it is. Strangler step: RT5-9b deletes it.
+                let client_queued = match &next {
+                    NextInput::Prompt(prompts) if scheduler == Duty::Client => {
+                        Some(prompts.inputs.as_slice())
+                    }
+                    _ => None,
+                };
+                let keeps_route = client_queued.map_or_else(
+                    || next.keeps_route(),
+                    |inputs| inputs.iter().all(is_automatic_input),
+                );
                 let autopilots_run = match next {
                     NextInput::GoalCheckin => resumed_checkin,
                     NextInput::Implement => true,
@@ -6987,6 +7028,7 @@ async fn spawn_prepared_session(
                 let peer_woken = matches!(next, NextInput::Peer);
                 let delivering = matches!(next, NextInput::Automation);
                 let run_kind = match &next {
+                    _ if client_queued.is_some_and(is_peer_wake) => RunKind::PeerWake,
                     NextInput::Prompt(prompts) if prompts.interrupting => RunKind::Initial,
                     NextInput::Peer => RunKind::PeerWake,
                     _ => RunKind::Queued,
@@ -7211,6 +7253,7 @@ async fn spawn_prepared_session(
                                     reason: DoneReason::Cancelled,
                                 });
                             } else {
+                                queued_run.iter_mut().for_each(QueuedRun::fail);
                                 error!(%error, "compaction failed");
                                 let _ = event_tx.send(AgentEvent::Error {
                                     message: error.user_message(),
@@ -7963,6 +8006,7 @@ async fn spawn_prepared_session(
                         let _ = error_tx.send(AgentEvent::Error {
                             message: error.user_message(),
                         });
+                        queued_run.iter_mut().for_each(QueuedRun::fail);
                         stop.cancel().await;
                         run.finish();
                         cancel_rx.drain();
@@ -8018,6 +8062,7 @@ async fn spawn_prepared_session(
                     let _ = error_tx.send(AgentEvent::Error {
                         message: e.user_message(),
                     });
+                    queued_run.iter_mut().for_each(QueuedRun::fail);
                 }
 
                 let ended_badly = match &result {
@@ -18836,6 +18881,201 @@ return { report: first.output };
         });
     }
 
+    const DISPLAYED_UNANNOUNCED: &str =
+        "a prompt its client already shows runs without being announced as consumed";
+    const DISPLAYED_UNBATCHED: &str = "a prompt its client already shows never joins a batch";
+    const RUN_FAILED: &str = "the run failed";
+    const PAUSED_AFTER_FAILURE: &str =
+        "a failed run pauses the queue only for a client that schedules the runs";
+    const WOKEN_AS_PEER: &str = "a peer wake a client queued runs as a peer wake";
+    const ROUTE_KEPT: &str = "a wake a client queued keeps the route in force";
+    const SELECTED_MODEL_ID: &str = "claude-selected";
+    const COMMITTED_MODEL_ID: &str = "claude-committed";
+
+    /// A prompt its client queued already shown, as the TUI queues one.
+    fn displayed(input: AgentInput, run_id: u64) -> QueueItem {
+        QueueItem::Message {
+            text: input.message.clone(),
+            prepared: true,
+            image_count: 0,
+            paste_ranges: Vec::new(),
+            input: Box::new(input),
+            run_id,
+            admission: PromptAdmission::Queue,
+            displayed: true,
+            controller: None,
+        }
+    }
+
+    /// An input nobody wrote, as a client queues a wake. With no preamble it only wakes the
+    /// conversation for its peers.
+    fn wake(preamble: Vec<Message>) -> AgentInput {
+        AgentInput {
+            preamble,
+            ..prompt("")
+        }
+    }
+
+    #[test]
+    fn a_prompt_its_client_already_shows_runs_unannounced() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle
+                .queue
+                .sender()
+                .push(displayed(prompt(PROMPT), handle.cancels.min_run_id()));
+            let mut announced = false;
+            loop {
+                let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                match envelope.event {
+                    AgentEvent::QueueItemConsumed { .. }
+                    | AgentEvent::QueueBatchConsumed { .. } => {
+                        announced = true;
+                    }
+                    AgentEvent::Done { .. } if envelope.subagent.is_none() => break,
+                    AgentEvent::Error { message } => panic!("turn failed: {message}"),
+                    _ => {}
+                }
+            }
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                session.provider.user_prompts(),
+                [PROMPT],
+                "{DISPLAYED_UNANNOUNCED}"
+            );
+            assert!(!announced, "{DISPLAYED_UNANNOUNCED}");
+        });
+    }
+
+    #[test]
+    fn a_batch_leaves_out_a_prompt_its_client_already_shows() {
+        let claimed = NextInput::claimed(vec![
+            (QueueItemId::new(), displayed(prompt(PROMPT), 1)),
+            (
+                QueueItemId::new(),
+                QueueItem::prepared(prompt(SECOND_PROMPT), 1, PromptAdmission::Queue, None),
+            ),
+        ]);
+
+        let NextInput::Prompt(prompts) = claimed else {
+            panic!("{DISPLAYED_UNBATCHED}");
+        };
+        let messages: Vec<_> = prompts
+            .inputs
+            .iter()
+            .map(|input| input.message.as_str())
+            .collect();
+        assert_eq!(messages, [SECOND_PROMPT], "{DISPLAYED_UNBATCHED}");
+        assert_eq!(prompts.consumed.len(), 1, "{DISPLAYED_UNBATCHED}");
+    }
+
+    #[test_case(Duty::Runtime ; "the_runtime_scheduler_runs_on")]
+    #[test_case(Duty::Client ; "a_client_scheduler_pauses")]
+    fn a_failed_run_pauses_the_queue_for_a_client_scheduler(scheduler: Duty) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                scheduler,
+                ..TabRuntime::default()
+            });
+            session
+                .provider
+                .errors
+                .lock()
+                .unwrap()
+                .push(AgentError::Config {
+                    message: RUN_FAILED.into(),
+                });
+            let handle = session.spawn(false).await;
+            handle.queue.sender().set_paused(true);
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            handle.queue.sender().set_paused(false);
+            while !matches!(
+                handle
+                    .event_rx
+                    .recv_async()
+                    .await
+                    .expect(EVENTS_CLOSED)
+                    .event,
+                AgentEvent::Error { .. }
+            ) {}
+            // The loop answers a rewind only once nothing it may claim waits.
+            let rewound = handle.rewind(None).await;
+            shutdown_interactive(handle).await;
+
+            let prompts = session.provider.user_prompts();
+            match scheduler {
+                Duty::Runtime => {
+                    assert_eq!(prompts, [PROMPT, SECOND_PROMPT], "{PAUSED_AFTER_FAILURE}");
+                }
+                Duty::Client => {
+                    assert_eq!(prompts, [PROMPT], "{PAUSED_AFTER_FAILURE}");
+                    assert!(
+                        matches!(rewound, Err(RewindError::PromptsWaiting)),
+                        "{PAUSED_AFTER_FAILURE}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test_case(Duty::Runtime ; "the_runtime_scheduler_asks_the_model")]
+    #[test_case(Duty::Client ; "a_client_scheduler_wakes_for_peers")]
+    fn a_peer_wake_a_client_queued_runs_as_one(scheduler: Duty) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                scheduler,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(wake(Vec::new())).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            let requests = session.provider.requests.lock().unwrap().len();
+            let expected = match scheduler {
+                Duty::Runtime => 1,
+                Duty::Client => 0,
+            };
+            assert_eq!(requests, expected, "{WOKEN_AS_PEER}");
+        });
+    }
+
+    #[test_case(Duty::Runtime, SELECTED_MODEL_ID ; "the_runtime_scheduler_takes_the_selected_route")]
+    #[test_case(Duty::Client, COMMITTED_MODEL_ID ; "a_client_scheduler_keeps_the_route")]
+    fn a_wake_a_client_queued_keeps_the_route(scheduler: Duty, expected: &str) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                scheduler,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let shares = handle.shares();
+            let slot = |id: &str| {
+                let current = shares.model_slot.load_full();
+                let mut model = current.model.clone();
+                model.id = id.into();
+                Arc::new(ModelSlot {
+                    model,
+                    provider: Arc::clone(&current.provider),
+                    home: None,
+                })
+            };
+            shares.effective_model_slot.store(slot(COMMITTED_MODEL_ID));
+            shares.model_slot.store(slot(SELECTED_MODEL_ID));
+            handle
+                .queue
+                .prompt(wake(vec![Message::observation(PROMPT.into())]))
+                .unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(session.provider.models(), [expected], "{ROUTE_KEPT}");
+        });
+    }
+
     const SHARED: &str = "a tab reads what the session's loop holds now";
     const SWAP_TAKEN: &str = "a client's swap is taken up before the runs behind its boundary, as the tab's loop took it";
     const SHARED_TASK: &str = "task-shared";
@@ -19117,8 +19357,9 @@ return { report: first.output };
             .unwrap();
     }
 
-    #[test]
-    fn a_resumed_session_keeps_what_its_compaction_archived() {
+    #[test_case(false ; "resumed")]
+    #[test_case(true ; "resumed_then_rewound")]
+    fn a_resumed_session_keeps_what_its_compaction_archived(rewound: bool) {
         smol::block_on(async {
             let mut session = WorkflowSession::new(false);
             session.seed_store = Some(compacted_store);
@@ -19133,6 +19374,12 @@ return { report: first.output };
             let handle = session.spawn(false).await;
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
+            if rewound {
+                responses.send(text_answer()).unwrap();
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+                handle.rewind(None).await.unwrap();
+            }
             responses
                 .send(StreamResponse {
                     message: Message {
@@ -19155,7 +19402,11 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             let stored = crate::load_stored_session(session_id(), &session.state_dir).unwrap();
-            let head = resolve_history_head(stored.messages(), stored.meta.history_head, false);
+            let head = resolve_history_head(
+                stored.messages(),
+                stored.meta.history_head,
+                stored.meta.pending_revert.is_some(),
+            );
             let calls: Vec<String> = transcript_history_items(stored.messages(), head)
                 .unwrap()
                 .into_iter()
