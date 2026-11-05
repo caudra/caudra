@@ -434,9 +434,18 @@ impl SessionRuntime {
                 let result = self.app.control_unrevert();
                 reply.send(self.finish_history_control(Ok(result), ctx));
             }
-            SessionCommand::Fork { item_id, reply } => {
+            SessionCommand::Fork {
+                item_id,
+                into: None,
+                reply,
+            } => {
                 reply.send(self.app.control_fork(item_id).map_err(ControlError::Failed));
             }
+            SessionCommand::Fork {
+                into: Some(_),
+                reply,
+                ..
+            } => reply.send(Err(ControlError::Unsupported(UnsupportedControl::Fork))),
             SessionCommand::Transition { transition, reply } => {
                 reply.send(self.transition(transition, ctx));
             }
@@ -2000,7 +2009,11 @@ mod tests {
             sessions: &mut sessions,
             ctx: &ctx,
         }
-        .control(0, |reply| SessionCommand::Fork { item_id, reply })
+        .control(0, |reply| SessionCommand::Fork {
+            item_id,
+            into: None,
+            reply,
+        })
         .unwrap();
         assert_ne!(forked.session.id, sessions[0].id());
         assert_eq!(forked.session.messages(), &items[..2]);

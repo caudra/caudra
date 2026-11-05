@@ -48,7 +48,7 @@ impl ConnectionPolicy {
     pub(crate) fn admit(&self, request: &StartRequest) -> Result<(), AcpError> {
         let creates = matches!(
             request,
-            StartRequest::New(_) | StartRequest::Fork { .. } | StartRequest::Forked { .. }
+            StartRequest::New(_) | StartRequest::Fork { .. } | StartRequest::LiveFork(_)
         );
         if creates {
             return self.admit_new(request.cwd());

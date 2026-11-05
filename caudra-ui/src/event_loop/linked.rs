@@ -714,6 +714,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Fork {
                         item_id: None,
+                        into: None,
                         reply,
                     },
                     &ctx,

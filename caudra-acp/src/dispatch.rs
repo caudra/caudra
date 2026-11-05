@@ -37,12 +37,11 @@ use crate::errors::{
     internal, invalid_params, invalid_request, not_served, params, parse_params, replay_changed,
     request_cancelled, session_ended, still_replaying, still_stopping, unknown_session,
 };
-use crate::fork::{ForkAdmitted, ForkWritten, admit_live_fork, fork_live};
 #[cfg(test)]
 use crate::lifecycle::StartStep;
 use crate::lifecycle::{
-    CloseContext, Closing, FailedRuntime, Incarnation, Reopen, StartContext, StartRequest,
-    asks_to_leave_notice, load_response, resume_for, spawn_close, spawn_start,
+    CloseContext, Closing, FailedRuntime, Incarnation, LiveFork, Reopen, StartContext,
+    StartRequest, asks_to_leave_notice, load_response, resume_for, spawn_close, spawn_start,
 };
 use crate::listing::list_sessions;
 use crate::methods;
@@ -818,9 +817,10 @@ impl Server {
         }
     }
 
-    /// A session this process runs forks through its runtime, with its live
-    /// permission mode; a stored one carries the mode it saved. One `before`
-    /// a prompt keeps only what came before it.
+    /// A session this process runs forks through its runtime, as it holds
+    /// its conversation, with its live permission mode; a stored one carries
+    /// the mode it saved. One `before` a prompt keeps only what came before
+    /// it. Either starts as a new session in the request's directory would.
     pub(crate) fn fork_session(&mut self, caller: Caller, raw: Value, before: Option<CaudraId>) {
         let request: ForkSessionRequest = match parse_params(&raw) {
             Ok(request) => request,
@@ -841,77 +841,32 @@ impl Server {
         ) {
             return self.respond(caller, Err(error));
         }
-        let policy = self
-            .connections
-            .get(&caller.connection)
-            .and_then(|connection| connection.policy.clone());
         let queued = Queued {
             from: caller.connection,
-            message: raw.clone(),
+            message: raw,
         };
-        let events = self.events.clone();
-        let source = match target(
+        let start = match target(
             &mut self.sessions,
             &self.failed,
             &request.session_id,
             queued,
         ) {
             Ok(Target::Queued) => return,
-            Ok(Target::Active(state)) => {
-                return match policy {
-                    Some(policy) => {
-                        admit_live_fork(policy, request.cwd, caller, raw, before, events)
-                    }
-                    None => fork_live(state, caller, request, before, events),
-                };
-            }
-            Ok(Target::Stored(source)) => source,
+            Ok(Target::Active(state)) => StartRequest::LiveFork(Box::new(LiveFork {
+                source: state.id(),
+                model: state.model.clone(),
+                in_place: request.cwd == state.cwd,
+                request,
+                before,
+            })),
+            Ok(Target::Stored(source)) => StartRequest::Fork {
+                source,
+                request,
+                before,
+            },
             Err(error) => return self.respond(caller, Err(error)),
-        };
-        let start = StartRequest::Fork {
-            source,
-            request,
-            before,
         };
         self.start(caller, fork, start);
-    }
-
-    /// Forks the session the policy admitted a fork of through its runtime
-    /// while it still runs one, else as [`Self::fork_session`] would now.
-    pub(crate) fn fork_admitted(&mut self, admission: ForkAdmitted) {
-        let ForkAdmitted {
-            caller,
-            raw,
-            before,
-            admitted,
-        } = admission;
-        if let Err(error) = admitted {
-            return self.respond(caller, Err(error));
-        }
-        let request: ForkSessionRequest = match parse_params(&raw) {
-            Ok(request) => request,
-            Err(error) => return self.respond(caller, Err(error)),
-        };
-        match self.sessions.get(&request.session_id) {
-            Some(SessionSlot::Active(state)) if state.owner.spawned().is_some() => {
-                fork_live(state, caller, request, before, self.events.clone());
-            }
-            _ => self.fork_session(caller, raw, before),
-        }
-    }
-
-    /// Starts the fork a session's runtime wrote, as any fork starts.
-    pub(crate) fn start_written_fork(&mut self, written: ForkWritten) {
-        let ForkWritten {
-            caller,
-            request,
-            forked,
-        } = written;
-        let start = StartRequest::Forked {
-            lease: forked.lease,
-            request,
-        };
-        self.start(caller, SessionRef::from(forked.session.id), start);
     }
 
     /// Lists stored sessions off the loop: opening storage may wait on a
@@ -1613,6 +1568,7 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role, TokenUsage};
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
+    use caudra_storage::StateDir;
     use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::{
         OpenSession, PermissionMode, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, Session,
@@ -1643,7 +1599,7 @@ mod tests {
     use crate::outbound::{
         AskKind, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED, REQUEST_RESOLVED_METHOD, Rendering,
     };
-    use crate::policy::{ABOVE_CAP, NEW_SESSIONS_OFF, RemotePolicy};
+    use crate::policy::{ABOVE_CAP, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, RemotePolicy};
     use crate::prompt_queue::QUEUE_CHANGED;
     use crate::server::Hosting;
     use crate::session::{EventPump, LINK_OUTSIDE_TREE};
@@ -4254,34 +4210,77 @@ mod tests {
         assert!(test.server.sessions.is_empty());
     }
 
-    /// A hub held from new sessions is refused a fork of a running session
-    /// before its runtime is asked to write one.
-    #[test]
-    fn a_hub_held_from_new_sessions_is_refused_a_live_fork_first() {
+    /// What `test` stores lands in the returned directory instead.
+    fn storing_apart(test: &mut TestServer) -> TempDir {
+        let storage = TempDir::new().unwrap();
+        test.server.storage = StateDir::from_path(storage.path().to_path_buf());
+        storage
+    }
+
+    fn stored_entries(storage: &TempDir) -> usize {
+        fs::read_dir(storage.path()).unwrap().count()
+    }
+
+    /// A hub is refused a fork of a running session wherever it could not
+    /// start a new one, before the runtime is asked to write it.
+    #[test_case(false, true, NEW_SESSIONS_OFF ; "new_sessions_off")]
+    #[test_case(true, false, OUTSIDE_ROOTS ; "outside_every_root")]
+    fn a_hub_refused_a_live_fork_stores_nothing(
+        allow_new_sessions: bool,
+        inside_root: bool,
+        reason: &str,
+    ) {
         let mut test = TestServer::with_session();
+        let storage = storing_apart(&mut test);
         let sid = test.sid.clone();
-        let cwd = test.session().cwd.clone();
+        let (root, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         test.server
             .connections
             .get_mut(&ConnectionId::TEST)
             .unwrap()
             .policy = Some(Arc::new(ConnectionPolicy {
-            allow_new_sessions: false,
-            roots: Vec::new(),
+            allow_new_sessions,
+            roots: vec![root.path().canonicalize().unwrap()],
             max_permission_mode: PermissionMode::Auto,
         }));
+        let cwd = if inside_root { &root } else { &elsewhere };
 
         test.server.handle_message(request(
             PROMPT_ID,
             SESSION_FORK,
-            json!({"sessionId": sid, "cwd": cwd}),
+            json!({"sessionId": sid, "cwd": cwd.path()}),
         ));
         assert!(test.frames.is_empty(), "the policy answers off the loop");
         test.settle_next();
 
         let refused = test.next_message();
-        assert_eq!(error_of(&refused).1, NEW_SESSIONS_OFF);
+        let message = error_of(&refused).1;
+        assert!(message.ends_with(reason), "{message}");
         assert!(test.frames.is_empty(), "the runtime never answers a fork");
+        assert_eq!(stored_entries(&storage), 0);
+    }
+
+    #[test]
+    fn a_live_fork_without_credentials_stores_nothing() {
+        let mut test = TestServer::signed_out();
+        test.sid = test.add_session();
+        let storage = storing_apart(&mut test);
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_FORK,
+            json!({"sessionId": test.sid, "cwd": project_dir()}),
+        ));
+        test.settle_next();
+
+        let refused = test.next_message();
+        assert_eq!(
+            error_of(&refused),
+            (i32::from(ErrorCode::AuthRequired), LOGIN_MISSING)
+        );
+        assert!(test.frames.is_empty(), "the runtime never answers a fork");
+        assert_eq!(stored_entries(&storage), 0);
+        assert_eq!(test.server.sessions.len(), 1);
     }
 
     /// The client learns it must sign in from the request that opens the

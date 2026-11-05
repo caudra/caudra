@@ -402,6 +402,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/cancel` | Run-fenced cancellation through `_caudra/session/cancel` |
 | `queue/lanes` | The revisioned [queue listing](#prompt-queue-experimental), with lanes, admission, and batch delivery |
 | `btw/tasks` | Native side questions targeted at a task |
+| `btw/newThread` | `newThread: true` on `_caudra/btw/ask`. Only sessions started by ACP list it |
 
 ### Bounded output pages
 

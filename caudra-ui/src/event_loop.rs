@@ -5132,7 +5132,11 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::RequestFork(item_id) => {
-                match self.session_control(idx, |reply| ControlRequest::Fork { item_id, reply }) {
+                match self.session_control(idx, |reply| ControlRequest::Fork {
+                    item_id,
+                    into: None,
+                    reply,
+                }) {
                     Ok(forked) => self.handle_action(idx, Action::ForkSession(Box::new(forked))),
                     Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }

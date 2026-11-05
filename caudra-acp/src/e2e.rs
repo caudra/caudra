@@ -11,6 +11,7 @@ use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -36,6 +37,7 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::sessions::SessionLease;
+use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use color_eyre::Result as ServeResult;
 use flume::{Receiver, RecvTimeoutError, Sender};
 use serde_json::{Value, json};
@@ -520,6 +522,21 @@ fn titling(mut params: AcpParams) -> AcpParams {
     params.runtime_resolver = Arc::new(move |cwd, stored| {
         let mut runtime = resolve(cwd, stored)?;
         runtime.config.generate_titles = true;
+        Ok(runtime)
+    });
+    params
+}
+
+/// `params` whose every resolved runtime is on a workspace of its own, so a
+/// stored session's binding tells which resolution it came from.
+fn bound_apart(mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    let resolutions = AtomicUsize::new(0);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let mut runtime = resolve(cwd.clone(), stored)?;
+        let nth = resolutions.fetch_add(1, Ordering::SeqCst);
+        let workspace = format!("{}#{nth}", cwd.display());
+        runtime.workspace_binding = Some(StoredWorkspaceBinding::local_from_cwd(&workspace));
         Ok(runtime)
     });
     params
@@ -1134,10 +1151,10 @@ mod tests {
     use super::{
         Client, Ending, FAKE_API_KEY, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models,
         OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
-        SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, delegating, is_response,
-        isolated, isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params,
-        parse, prompt_params, reading_files, resuming_interrupted, script_for, stopping_slowly,
-        titling, update_kind, updates, viewing_images, writing_files,
+        SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, bound_apart, delegating,
+        is_response, isolated, isolated_with, lease_is_free, methods, option_of_kind,
+        orca_initialize, params, parse, prompt_params, reading_files, resuming_interrupted,
+        script_for, stopping_slowly, titling, update_kind, updates, viewing_images, writing_files,
     };
     use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
     use crate::changes::{SESSION_CHANGES, SESSION_CHANGES_DIFF, UNKNOWN_TURN};
@@ -1756,6 +1773,63 @@ mod tests {
             for frame in frames.iter().filter(|frame| update_kind(frame).is_some()) {
                 assert_eq!(frame["params"]["sessionId"], forked);
             }
+        });
+    }
+
+    fn stored(sid: &Value) -> StoredSession {
+        let id = sid.as_str().unwrap().parse().unwrap();
+        StoredSession::load(id, &StateDir::resolve().unwrap()).unwrap()
+    }
+
+    fn fork_into(client: &mut Client, sid: &Value, cwd: &Path) -> Value {
+        let id = client.request(
+            methods::SESSION_FORK,
+            json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+        );
+        client.response(id)["result"]["sessionId"].take()
+    }
+
+    #[test]
+    fn a_live_fork_in_its_sources_directory_keeps_its_workspace() {
+        isolated(|| {
+            let mut client = Client::serving(|models| bound_apart(params(SELECTED_SPEC, models)));
+            client.initialize();
+            let (cwd, script) = client.project(PROJECT);
+            let sid = prompted(&mut client, &cwd, &script);
+
+            let forked = fork_into(&mut client, &sid, &cwd);
+
+            let (source, fork) = (stored(&sid), stored(&forked));
+            assert_eq!(fork.cwd, source.cwd);
+            assert!(source.workspace_binding().is_some());
+            assert_eq!(fork.workspace_binding(), source.workspace_binding());
+        });
+    }
+
+    /// A reload reopens a session where it is listed, so a fork into
+    /// another directory is stored there, on a workspace of its own.
+    #[test]
+    fn a_live_fork_elsewhere_is_stored_and_reopened_there() {
+        isolated(|| {
+            let mut client = Client::serving(|models| bound_apart(params(SELECTED_SPEC, models)));
+            client.initialize();
+            let (cwd, script) = client.project(PROJECT);
+            let (elsewhere, _) = client.project(OTHER_PROJECT);
+            let sid = prompted(&mut client, &cwd, &script);
+
+            let forked = fork_into(&mut client, &sid, &elsewhere);
+            let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": forked}));
+            assert!(client.response(close)["result"].is_object());
+            let list = client.request(methods::SESSION_LIST, json!({}));
+            let listed = client.response(list)["result"].take();
+            let reopened = client.load(&forked, &elsewhere);
+
+            let (source, fork) = (stored(&sid), stored(&forked));
+            assert_eq!(fork.cwd, elsewhere.to_str().unwrap());
+            assert_ne!(fork.workspace_binding(), source.workspace_binding());
+            let entry = option(&listed["sessions"], "sessionId", forked.as_str().unwrap());
+            assert_eq!(entry["cwd"], json!(elsewhere));
+            assert_eq!(prompts(&reopened), [PROMPT]);
         });
     }
 

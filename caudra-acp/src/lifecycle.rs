@@ -18,6 +18,7 @@ use caudra_agent::headless::{
     PreparedInteractive, TabRuntime,
 };
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
+use caudra_agent::session::control::{ForkInto, ForkPlace};
 use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
 };
@@ -42,9 +43,10 @@ use crate::child_work::Children;
 use crate::claims::{ClaimedRoot, resolved_holder};
 use crate::dispatch::MODEL_NOT_ALLOWED;
 use crate::errors::{
-    START_FAILED, agent_failure, auth_required, being_removed, internal, invalid_params, json_str,
-    still_replaying, still_stopping, unknown_session,
+    SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, internal,
+    invalid_params, json_str, request_cancelled, still_replaying, still_stopping, unknown_session,
 };
+use crate::fork::WriteFork;
 use crate::mcp_servers::{preflight_mcp, start_mcp};
 use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
 use crate::owner::{Owner, SessionView};
@@ -308,12 +310,19 @@ pub(crate) enum StartRequest {
         /// The prompt the fork stops short of; `None` forks the whole conversation.
         before: Option<CaudraId>,
     },
-    /// A fork the source's runtime wrote, which starts under the lease that
-    /// runtime took for it.
-    Forked {
-        lease: Arc<SessionLease>,
-        request: ForkSessionRequest,
-    },
+    LiveFork(Box<LiveFork>),
+}
+
+/// A fork of a session this server runs, which the source's runtime writes
+/// from the conversation as it holds it.
+pub(crate) struct LiveFork {
+    pub(crate) source: SessionId,
+    /// The source's model, whose credentials the fork needs.
+    pub(crate) model: Model,
+    /// The fork runs in its source's directory, keeping its workspace.
+    pub(crate) in_place: bool,
+    pub(crate) request: ForkSessionRequest,
+    pub(crate) before: Option<CaudraId>,
 }
 
 impl StartRequest {
@@ -322,7 +331,8 @@ impl StartRequest {
         match self {
             Self::New(request) => &request.cwd,
             Self::Load { cwd, .. } | Self::Resume { cwd, .. } => cwd,
-            Self::Fork { request, .. } | Self::Forked { request, .. } => &request.cwd,
+            Self::Fork { request, .. } => &request.cwd,
+            Self::LiveFork(fork) => &fork.request.cwd,
         }
     }
 }
@@ -514,16 +524,7 @@ async fn start(
             request,
             before,
         } => starter.fork(&session, &source, request, before).await,
-        StartRequest::Forked { lease, request } => {
-            Box::pin(starter.reopen_leased(
-                &session,
-                lease,
-                Restoring::Fork,
-                request.cwd,
-                request.mcp_servers,
-            ))
-            .await
-        }
+        StartRequest::LiveFork(fork) => Box::pin(starter.live_fork(&session, *fork)).await,
     }
 }
 
@@ -643,6 +644,39 @@ fn open_source(storage: &StateDir, source: &SessionRef) -> Result<StoredSession,
     open_stored_session(source.id(), storage).map_err(|error| {
         AcpError::resource_not_found(Some(source.to_string())).data(json_str(&error))
     })
+}
+
+/// What a session on `runtime` stores as its directory: its remote
+/// environment's, else `cwd`.
+fn stored_cwd(runtime: &AcpRuntime, cwd: &Path) -> String {
+    runtime.remote_environment.as_ref().map_or_else(
+        || cwd.to_string_lossy().into_owned(),
+        |environment| environment.cwd.clone(),
+    )
+}
+
+/// Has the server ask the running `source` to write its fork as `into`
+/// says, and waits until it has.
+async fn write_fork(
+    ctx: &StartContext,
+    source: SessionId,
+    before: Option<CaudraId>,
+    into: ForkInto,
+) -> Result<(), AcpError> {
+    let (reply, written) = flume::bounded(1);
+    let write = WriteFork {
+        source,
+        before,
+        into,
+        reply,
+    };
+    ctx.events
+        .send(Incoming::WriteFork(Box::new(write)))
+        .map_err(|_| internal(SHUTTING_DOWN))?;
+    written
+        .recv_async()
+        .await
+        .map_err(|_| request_cancelled())?
 }
 
 /// Writes the fork of `stored` that `target` will resume, all of it or only
@@ -903,20 +937,86 @@ impl Starter<'_> {
             self.resolved,
         )
         .await?;
-        let stored_cwd = runtime.remote_environment.as_ref().map_or_else(
-            || request.cwd.to_string_lossy().into_owned(),
-            |environment| environment.cwd.clone(),
-        );
         let target = ForkTarget {
             id: session,
-            cwd: &stored_cwd,
+            cwd: &stored_cwd(&runtime, &request.cwd),
             workspace_binding: runtime.workspace_binding.as_ref(),
             permission_mode: None,
         };
         create_fork(&ctx.storage, &stored, target, before)?;
+        Box::pin(self.resume_fork(session, lease, runtime, request)).await
+    }
+
+    /// Has the running source write its fork into `session`, then resumes
+    /// it. Nothing is written before the fork's credentials hold. A fork in
+    /// its source's directory keeps the source's workspace; one elsewhere is
+    /// stored there, on the workspace a new session there gets.
+    async fn live_fork(
+        &mut self,
+        session: &SessionRef,
+        fork: LiveFork,
+    ) -> Result<Started, AcpError> {
+        let ctx = self.ctx;
+        #[cfg(test)]
+        reached(ctx, session, StartStep::Opening);
+        let LiveFork {
+            source,
+            model,
+            in_place,
+            request,
+            before,
+        } = fork;
+        require_credentials(ctx, &model).await?;
+        let lease = acquire_session_lease(&ctx.storage, session.id())?;
+        let mut into = ForkInto {
+            session: session.clone(),
+            lease: Arc::clone(&lease),
+            place: None,
+        };
+        if in_place {
+            write_fork(ctx, source, before, into).await?;
+            return Box::pin(self.reopen_leased(
+                session,
+                lease,
+                Restoring::Fork,
+                request.cwd,
+                request.mcp_servers,
+            ))
+            .await;
+        }
+        let runtime = resolve_runtime(
+            &ctx.params.runtime_resolver,
+            request.cwd.clone(),
+            None,
+            false,
+            self.resolved,
+        )
+        .await?;
+        into.place = Some(ForkPlace {
+            cwd: stored_cwd(&runtime, &request.cwd),
+            workspace_binding: runtime.workspace_binding.clone(),
+        });
+        write_fork(ctx, source, before, into).await?;
+        Box::pin(self.resume_fork(session, lease, runtime, request)).await
+    }
+
+    /// Resumes the fork written into `session` on the runtime resolved for it.
+    async fn resume_fork(
+        &mut self,
+        session: &SessionRef,
+        lease: Arc<SessionLease>,
+        runtime: AcpRuntime,
+        request: ForkSessionRequest,
+    ) -> Result<Started, AcpError> {
+        let ctx = self.ctx;
         #[cfg(test)]
         reached(ctx, session, StartStep::ReadingHistory);
         let mut restored = load_history_from(&ctx.storage, session.id())?;
+        let model = stored_model(
+            &ctx.params.model_policy,
+            &restored.model,
+            &ctx.default_model,
+        );
         let history =
             History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
         let restore = Restore {

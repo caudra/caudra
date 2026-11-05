@@ -11,7 +11,7 @@ use caudra_automation::request::{
 };
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{SessionLease, StoredMode};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
@@ -645,6 +645,20 @@ pub struct ForkedSession {
     pub warning: Option<String>,
 }
 
+/// The session a fork becomes when its caller names it, under the lease the
+/// caller holds for it. `place`, when given, is where the fork runs instead
+/// of where its source does: the directory and the workspace bound there.
+pub struct ForkInto {
+    pub session: SessionRef,
+    pub lease: Arc<SessionLease>,
+    pub place: Option<ForkPlace>,
+}
+
+pub struct ForkPlace {
+    pub cwd: String,
+    pub workspace_binding: Option<StoredWorkspaceBinding>,
+}
+
 pub struct ForkDraft {
     pub text: String,
     pub images: Vec<ImageSource>,
@@ -681,6 +695,7 @@ pub enum SessionCommand {
     },
     Fork {
         item_id: Option<CaudraId>,
+        into: Option<Box<ForkInto>>,
         reply: ControlReply<ForkedSession>,
     },
     Transition {

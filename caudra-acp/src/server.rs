@@ -35,7 +35,7 @@ use crate::claims::{
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
 use crate::errors::{LINE_TOO_LONG, invalid_request, request_cancelled};
-use crate::fork::{ForkAdmitted, ForkWritten, Forked};
+use crate::fork::{Forked, WriteFork};
 use crate::lifecycle::{
     CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, Started,
     close_session, close_unrun, spawn_quiet_close, stop_on,
@@ -64,8 +64,7 @@ type Output = Box<dyn AsyncWrite + Unpin + Send>;
 pub(crate) enum Incoming {
     Adopt(Box<AdoptedSession>, Sender<Result<Adoption, AdoptError>>),
     Forked(Box<Forked>),
-    ForkAdmitted(Box<ForkAdmitted>),
-    ForkWritten(Box<ForkWritten>),
+    WriteFork(Box<WriteFork>),
     Created(Box<Created>),
     Withdraw {
         session: SessionId,
@@ -884,11 +883,8 @@ impl Server {
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
             Incoming::SettingsSelected(outcome) => self.settle_settings(*outcome),
             Incoming::Forked(outcome) => self.settle_fork(*outcome),
-            Incoming::ForkAdmitted(admission) => {
-                self.respond(admission.caller, Err(request_cancelled()));
-            }
-            Incoming::ForkWritten(written) => {
-                self.respond(written.caller, Err(request_cancelled()));
+            Incoming::WriteFork(write) => {
+                let _ = write.reply.send(Err(request_cancelled()));
             }
             Incoming::Created(outcome) => self.settle_created(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
@@ -932,8 +928,7 @@ impl Server {
                 let _ = reply.send(self.adopt(*session));
             }
             Incoming::Forked(outcome) => self.settle_fork(*outcome),
-            Incoming::ForkAdmitted(admission) => self.fork_admitted(*admission),
-            Incoming::ForkWritten(written) => self.start_written_fork(*written),
+            Incoming::WriteFork(write) => self.write_fork(*write),
             Incoming::Created(outcome) => self.settle_created(*outcome),
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
             Incoming::Connected {

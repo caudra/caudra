@@ -120,10 +120,10 @@ use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlCapabilities, ControlError, ControlReply, Departed,
-    ForkedSession, GoalRequest, LearnerControl, Leave, LiveControl, RemoteDirectoryChange,
-    RestoreMode, RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel,
-    SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
-    Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
+    ForkInto, ForkedSession, GoalRequest, LearnerControl, Leave, LiveControl,
+    RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand, SessionControl,
+    SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
+    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
     WorkspaceRebindTarget,
 };
 use crate::session::control::{
@@ -4005,15 +4005,18 @@ impl InteractiveHandle {
                 }
                 reply.send(Ok(()));
             }
-            SessionCommand::Fork { item_id, reply } => {
-                let forking = self.fork(item_id);
+            SessionCommand::Fork {
+                item_id,
+                into,
+                reply,
+            } => {
+                let forking = self.fork(item_id, into);
                 smol::spawn(async move { reply.send(forking.await) }).detach();
             }
             SessionCommand::Aside(request) => match &self.aside {
                 Some(aside) => aside.apply(request),
                 None => request.reject(ControlError::Unsupported(capability)),
             },
-            }
         }
     }
 
@@ -4660,12 +4663,14 @@ impl InteractiveHandle {
     }
 
     /// Forks the conversation as the session holds it, whole or as far as
-    /// the prompt committed as `before`, into a new session under a lease of
-    /// its own. What the session queued to storage is stored first. The fork
-    /// keeps the session's directory, workspace and permission mode.
+    /// the prompt committed as `before`, into the session `into` names, else
+    /// a new one under a lease of its own. What the session queued to storage
+    /// is stored first. The fork keeps the session's permission mode, and its
+    /// directory and workspace unless `into` places it elsewhere.
     pub fn fork(
         &self,
         before: Option<CaudraId>,
+        into: Option<Box<ForkInto>>,
     ) -> impl Future<Output = Result<ForkedSession, ControlError>> + Send + 'static + use<> {
         let store = self.store.clone();
         let permission_mode = self.permissions.mode();
@@ -4683,7 +4688,7 @@ impl InteractiveHandle {
                     .map_err(|error| ControlError::Failed(error.to_string()))?;
                 (store.dir.clone(), store.session.clone())
             };
-            smol::unblock(move || fork_session(&dir, &source, before, permission_mode)).await
+            smol::unblock(move || fork_session(&dir, &source, before, into, permission_mode)).await
         }
     }
 
@@ -4870,15 +4875,34 @@ fn fork_session(
     dir: &StateDir,
     source: &StoredSession,
     before: Option<CaudraId>,
+    into: Option<Box<ForkInto>>,
     permission_mode: PermissionMode,
 ) -> Result<ForkedSession, ControlError> {
     let failed = |error: &dyn Display| ControlError::Failed(error.to_string());
-    let fork = SessionRef::generate();
-    let lease = SessionLease::acquire(dir, fork.id()).map_err(|error| failed(&error))?;
+    let ForkInto {
+        session: fork,
+        lease,
+        place,
+    } = match into {
+        Some(into) => *into,
+        None => {
+            let session = SessionRef::generate();
+            let lease = SessionLease::acquire(dir, session.id()).map_err(|error| failed(&error))?;
+            ForkInto {
+                session,
+                lease: Arc::new(lease),
+                place: None,
+            }
+        }
+    };
+    let (cwd, workspace_binding) = match &place {
+        Some(place) => (place.cwd.as_str(), place.workspace_binding.as_ref()),
+        None => (source.cwd.as_str(), source.workspace_binding()),
+    };
     let target = ForkTarget {
         id: &fork,
-        cwd: &source.cwd,
-        workspace_binding: source.workspace_binding(),
+        cwd,
+        workspace_binding,
         permission_mode: Some(permission_mode),
     };
     match before {
@@ -4894,7 +4918,7 @@ fn fork_session(
     let session = crate::load_stored_session(fork.id(), dir).map_err(|error| failed(&error))?;
     Ok(ForkedSession {
         session,
-        lease: Arc::new(lease),
+        lease,
         draft: None,
         warning: None,
     })
@@ -13851,7 +13875,14 @@ return { report: first.output };
             let fork = |item_id| {
                 let (reply, response) = ControlReply::channel();
                 handle
-                    .request(SessionCommand::Fork { item_id, reply }.into())
+                    .request(
+                        SessionCommand::Fork {
+                            item_id,
+                            into: None,
+                            reply,
+                        }
+                        .into(),
+                    )
                     .unwrap();
                 response
             };
