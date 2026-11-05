@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -2258,6 +2259,8 @@ pub struct InteractiveHandle {
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
     /// Wakes the session's loop to weigh the goal's kickoff a busy session owes.
     goal_deferral: Arc<GoalDeferral>,
+    #[cfg(test)]
+    pick_hold: Arc<PickHold>,
     pub task: smol::Task<()>,
 }
 
@@ -2494,6 +2497,31 @@ struct CloseAnswers(Arc<AnswerBroker>);
 impl Drop for CloseAnswers {
     fn drop(&mut self) {
         self.0.close();
+    }
+}
+
+/// Holds the loop between picking an automatic input and arming its run, so a test acts inside
+/// that window.
+#[cfg(test)]
+#[derive(Default)]
+struct PickHold(StdMutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>);
+
+#[cfg(test)]
+impl PickHold {
+    /// Holds the next pick: the receiver hears it held, and the sender lets it go.
+    fn arm(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
+        let (held_tx, held_rx) = flume::bounded(1);
+        let (release_tx, release_rx) = flume::bounded(1);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((held_tx, release_rx));
+        (held_rx, release_tx)
+    }
+
+    fn hold(&self) {
+        let armed = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((held, release)) = armed {
+            let _ = held.send(());
+            let _ = release.recv();
+        }
     }
 }
 
@@ -4196,6 +4224,8 @@ impl InteractiveHandle {
             transition_tx: flume::unbounded().0,
             remote_workspace: None,
             goal_deferral: Arc::default(),
+            #[cfg(test)]
+            pick_hold: Arc::default(),
             task: smol::spawn(async {}),
         }
     }
@@ -5172,6 +5202,10 @@ async fn spawn_prepared_session(
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
+    #[cfg(test)]
+    let pick_hold = Arc::new(PickHold::default());
+    #[cfg(test)]
+    let host_pick_hold = Arc::clone(&pick_hold);
     let mut held_wakes = WakeSuppression::restored(&store.session.meta);
     let run_end = Arc::new(RunEndHold::default());
 
@@ -6039,12 +6073,29 @@ async fn spawn_prepared_session(
                         ),
                     ),
                 );
-                let next = futures_lite::future::or(
+                // Picked and armed under the queue's dispatch lock, so a goal admitted
+                // meanwhile finds the picked run current instead of naming the id it takes.
+                let automatic_run = async {
+                    let mut automatic_inputs = pin!(automatic_inputs);
+                    futures_lite::future::poll_fn(|cx| {
+                        let _dispatch = queue_tx.lock_dispatch();
+                        automatic_inputs.as_mut().poll(cx).map(|next| {
+                            let armed = next.starts_run().then(|| {
+                                #[cfg(test)]
+                                pick_hold.hold();
+                                cancels.arm_as(run_id, next.is_automatic())
+                            });
+                            (next, armed)
+                        })
+                    })
+                    .await
+                };
+                let (next, armed) = futures_lite::future::or(
                     async {
                         if cancel_rx.recv_async().await.is_err() {
                             futures_lite::future::pending::<()>().await;
                         }
-                        NextInput::Stop
+                        (NextInput::Stop, None)
                     },
                     async {
                         // What follows a run reaches the runtime after the run's end does.
@@ -6059,17 +6110,21 @@ async fn spawn_prepared_session(
                             .await;
                         }
                         futures_lite::future::or(
-                            next_claim(&queue_rx, &generations, &closed, || {
-                                queue_tx.controller_paused()
-                            }),
+                            async {
+                                let claimed = next_claim(&queue_rx, &generations, &closed, || {
+                                    queue_tx.controller_paused()
+                                })
+                                .await;
+                                (claimed, None)
+                            },
                             futures_lite::future::or(
                                 async {
                                     match transition_rx.recv_async().await {
-                                        Ok(request) => NextInput::Transition(request),
+                                        Ok(request) => (NextInput::Transition(request), None),
                                         Err(_) => futures_lite::future::pending().await,
                                     }
                                 },
-                                automatic_inputs,
+                                automatic_run,
                             ),
                         )
                         .await
@@ -6079,9 +6134,10 @@ async fn spawn_prepared_session(
                 // Armed before anything awaits: a cancel naming the run that
                 // just ended stays stale, and one for the current run reaches
                 // this one even before it is announced.
-                let armed = next
-                    .starts_run()
-                    .then(|| cancels.arm_as(run_id, next.is_automatic()));
+                let armed = armed.or_else(|| {
+                    next.starts_run()
+                        .then(|| cancels.arm_as(run_id, next.is_automatic()))
+                });
                 let queued_run = next
                     .starts_run()
                     .then(|| QueuedRun::start(&queue_rx, &generations));
@@ -7255,6 +7311,8 @@ async fn spawn_prepared_session(
         transition_tx,
         remote_workspace,
         goal_deferral: host_goal_deferral,
+        #[cfg(test)]
+        pick_hold: host_pick_hold,
         task,
     })
 }
@@ -12080,6 +12138,8 @@ return { report: first.output };
     const ENGAGED_GOAL_RUNS: &str = "autopilot engaged with a goal must run the goal's first turn";
     const STARTED_NAMES_ITS_RUN: &str =
         "a goal admitted as started must name the run its kickoff takes";
+    const PICKED_RUN_FIRST: &str =
+        "a goal set once an automatic run is picked must wait for that run and kick off after it";
     const CANCEL_LANDING_REFUSES: &str =
         "a goal set while a cancel waits for the next run must be refused as busy";
 
@@ -12227,6 +12287,46 @@ return { report: first.output };
                 )),
                 "{ENGAGED_GOAL_RUNS}"
             );
+        });
+    }
+
+    #[test]
+    fn a_goal_set_while_an_automatic_run_is_picked_waits_for_that_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn_session(false, None, true).await;
+            let (held, release) = handle.pick_hold.arm();
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            held.recv_async().await.unwrap();
+            let gated = handle.queue.sender().dispatch_locked();
+
+            let admission = std::thread::scope(|scope| {
+                let (admitting_tx, admitting) = flume::bounded(1);
+                let handle = &handle;
+                let admitted = scope.spawn(move || {
+                    admitting_tx.send(()).unwrap();
+                    set_goal(handle, GOAL)
+                });
+                admitting.recv().unwrap();
+                release.send(()).unwrap();
+                admitted.join().unwrap()
+            });
+            for response in [text_answer(), text_answer(), goal_met()] {
+                responses.send(response).unwrap();
+            }
+            turn_events(&handle.event_rx).await;
+            let kickoff_turn = turn_events(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let kickoff = session.provider.requests.lock().unwrap()[1].clone();
+            shutdown_interactive(handle).await;
+
+            assert!(gated, "{PICKED_RUN_FIRST}");
+            assert_eq!(admission, GoalAdmission::Pending, "{PICKED_RUN_FIRST}");
+            assert_eq!(runs, [true, false], "{PICKED_RUN_FIRST}");
+            assert!(kicks_off(&kickoff, GOAL), "{PICKED_RUN_FIRST}");
+            assert!(finished(&kickoff_turn, GOAL), "{PICKED_RUN_FIRST}");
         });
     }
 

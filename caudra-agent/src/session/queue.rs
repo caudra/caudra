@@ -675,6 +675,11 @@ impl QueueSender {
         lock(&self.claim_gate)
     }
 
+    #[cfg(test)]
+    pub(crate) fn dispatch_locked(&self) -> bool {
+        self.claim_gate.try_lock().is_err()
+    }
+
     pub fn has_priority_input(&self) -> bool {
         let execution_mode = lock(&self.execution_mode);
         let next_ready = self.next_ready.load(Ordering::Acquire);
