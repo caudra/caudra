@@ -2240,7 +2240,7 @@ pub struct InteractiveParams {
     /// The session as the front end holds it, prepared for its runtime, which the session
     /// starts from in place of what storage holds. Its workspace comes resumed, so the session
     /// runs in the one these params name as it stands, and its file reverts come reconciled.
-    pub prepared_session: Option<Box<StoredSession>>,
+    pub prepared_session: Option<HandedSession>,
     pub seed_permission_mode: Option<PermissionMode>,
     pub structured_permission_rules: Vec<PermissionRuleRecord>,
     pub session_permission_mode: Option<PermissionMode>,
@@ -2275,6 +2275,13 @@ pub struct InteractiveParams {
     pub peer_host: Option<Arc<PeerHost>>,
     /// What a front end that shows the session in a tab of its own asks of the runtime.
     pub tab: TabRuntime,
+}
+
+/// A session its front end hands over, and the state directory the front end keeps it in,
+/// where the session runs its storage from in place of the process's.
+pub struct HandedSession {
+    pub session: Box<StoredSession>,
+    pub storage: StateDir,
 }
 
 /// What a front end showing the session in a tab of its own asks of the runtime beyond what a
@@ -2324,7 +2331,9 @@ pub struct TabRuntime {
     /// mirrors the runtime's run ids.
     pub runs: Duty,
     /// Who writes the session's record and ledgers. With [`Duty::Client`], the session
-    /// writes neither. Strangler step: RT5-10 deletes it, once the runtime is the only writer.
+    /// writes neither, and its automations ask the client for a save, which signals `Saved`
+    /// once the record is written. Strangler step: RT5-10 deletes it, once the runtime is the
+    /// only writer.
     pub persistence: Duty,
     /// Who starts the runs nobody prompted: background and workflow wakes, mailbox and peer
     /// wakes, an interrupted turn's resume, goal check-ins and automation deliveries. With
@@ -2340,6 +2349,14 @@ pub struct TabRuntime {
     /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-9a
     /// deletes it, once the runtime delivers the tab's wakes and stops its work.
     pub run_gate: Option<Arc<dyn RunGate>>,
+    /// Starts the session without background tasks, as a front end that exits once its work
+    /// is done asks.
+    pub without_background: bool,
+    /// Whether a move into plan mode stops the session's background tasks and workflow runs.
+    pub plan_entry: PlanEntry,
+    /// Who registers the session's peer for cross-session messaging. With [`Duty::Client`],
+    /// the session registers none, and keeps the peer tools for the peer its client registers.
+    pub peer: Duty,
 }
 
 /// Who does one of a session's duties: the runtime itself, or the client of a tab that still
@@ -5424,11 +5441,15 @@ pub async fn prepare_interactive(
             .validate_bindings(params.registry.iter().iter().map(|entry| entry.name()))
             .map_err(InteractiveStartError)?;
     }
-    if !messaging_eligible(&params) {
-        params.peer_host = None;
-        params
-            .excluded_tools
-            .extend_from_slice(crate::tools::native::peers::TOOL_NAMES);
+    match params.tab.peer {
+        Duty::Client => params.peer_host = None,
+        Duty::Runtime if !messaging_eligible(&params) => {
+            params.peer_host = None;
+            params
+                .excluded_tools
+                .extend_from_slice(crate::tools::native::peers::TOOL_NAMES);
+        }
+        Duty::Runtime => {}
     }
     if params.remote_environment.is_some() != params.workspace_session.is_some() {
         return Err(InteractiveStartError(
@@ -5454,8 +5475,8 @@ pub async fn prepare_interactive(
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let session_id = params.session_id.id();
     let reconciles = params.prepared_session.is_none();
-    let mut store = if let Some(session) = params.prepared_session.take() {
-        prepared_store(&params, *session)?
+    let mut store = if let Some(handed) = params.prepared_session.take() {
+        prepared_store(&params, handed)?
     } else if let Some(workspace) = params.workspace_session.clone() {
         let dir = StateDir::resolve().map_err(|error| InteractiveStartError(error.to_string()))?;
         params
@@ -5566,17 +5587,16 @@ pub async fn prepare_interactive(
 /// is not read, and the workspace is not resumed again.
 fn prepared_store(
     params: &InteractiveParams,
-    session: StoredSession,
+    HandedSession { session, storage }: HandedSession,
 ) -> Result<SessionStore, InteractiveStartError> {
-    let dir = StateDir::resolve().map_err(|error| InteractiveStartError(error.to_string()))?;
     params
         .session_lease
-        .validate(&dir, session.id)
+        .validate(&storage, session.id)
         .map_err(|error| InteractiveStartError(error.to_string()))?;
     let created = session.persisted_write_version().is_none();
     Ok(SessionStore::from_session(
-        dir,
-        session,
+        storage,
+        *session,
         created,
         Arc::clone(&params.session_lease),
         params.tab.persistence,
@@ -5862,6 +5882,7 @@ async fn spawn_prepared_session(
         mut store,
         mut changes,
     } = prepared;
+    let background_enabled = background_enabled && !params.tab.without_background;
     let session_ref = params.session_id.clone();
     let session_id = session_ref.id();
     let state_dir = store.dir.clone();
@@ -6239,11 +6260,11 @@ async fn spawn_prepared_session(
         }
     };
     let workflow_start = workflow_start_at(&assembler, params.initial_wd.clone());
-    let work = SessionRuntimes::new(
-        session_id,
-        PlanEntry::Drain,
-        SaveResponder::Await(session_save(&store, raw_tx.clone())),
-    );
+    let save = match params.tab.persistence {
+        Duty::Client => SaveResponder::Subscribers,
+        Duty::Runtime => SaveResponder::Await(session_save(&store, raw_tx.clone())),
+    };
+    let work = SessionRuntimes::new(session_id, params.tab.plan_entry, save);
     let host_feed = work.subscribe();
     let automation_feed = match params.tab.scheduler {
         Duty::Client => work.subscribe_held(),
@@ -11360,6 +11381,7 @@ return { report: first.output };
         requests: std::sync::Mutex<Vec<Vec<Message>>>,
         models: std::sync::Mutex<Vec<String>>,
         systems: std::sync::Mutex<Vec<String>>,
+        tools: StdMutex<Vec<Value>>,
         thinking: StdMutex<Vec<ThinkingConfig>>,
         /// Answered before any response, last first.
         errors: StdMutex<Vec<AgentError>>,
@@ -11405,7 +11427,7 @@ return { report: first.output };
             model: &'a Model,
             messages: &'a [Message],
             system: &'a str,
-            _: &'a Value,
+            tools: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
             options: RequestOptions,
             _: Option<&'a CacheKey>,
@@ -11421,6 +11443,7 @@ return { report: first.output };
                 self.requests.lock().unwrap().push(messages.to_vec());
                 self.models.lock().unwrap().push(model.id.clone());
                 self.systems.lock().unwrap().push(system.to_owned());
+                self.tools.lock().unwrap().push(tools.clone());
                 self.thinking.lock().unwrap().push(options.thinking);
                 let responses = self.responses.lock().unwrap().clone();
                 let _ = self.started.send(());
@@ -11489,6 +11512,9 @@ return { report: first.output };
         seed_store: Option<fn(&mut SessionStore)>,
         /// Resumes the store's active conversation, as a load does, in place of `history`.
         resume_stored: bool,
+        /// Hands the session over as a front end prepares it, kept in the harness's storage, so
+        /// it starts as an attached one does.
+        handed: bool,
     }
 
     impl WorkflowSession {
@@ -11513,6 +11539,7 @@ return { report: first.output };
                     requests: std::sync::Mutex::new(Vec::new()),
                     models: std::sync::Mutex::new(Vec::new()),
                     systems: std::sync::Mutex::new(Vec::new()),
+                    tools: StdMutex::default(),
                     thinking: StdMutex::default(),
                     errors: StdMutex::new(Vec::new()),
                     title_hold: StdMutex::new(None),
@@ -11537,6 +11564,7 @@ return { report: first.output };
                 duplicated_history: false,
                 seed_store: None,
                 resume_stored: false,
+                handed: false,
                 _temp: temp,
             }
         }
@@ -11628,13 +11656,18 @@ return { report: first.output };
                 MODEL_SPEC,
                 Arc::clone(&lease),
                 binding.as_ref(),
-                self.tab.persistence,
+                // A front end hands its session over before it ever wrote it.
+                if self.handed {
+                    Duty::Client
+                } else {
+                    self.tab.persistence
+                },
             )
             .unwrap();
             if let Some(seed) = self.seed_store {
                 seed(&mut store);
             }
-            let params = InteractiveParams {
+            let mut params = InteractiveParams {
                 model: self.model.clone(),
                 config: self.config(),
                 permissions_config: PermissionsConfig::default(),
@@ -11693,6 +11726,23 @@ return { report: first.output };
             };
             if self.duplicated_history {
                 items.extend(items.first().cloned());
+            }
+            if self.handed {
+                params.prepared_session = Some(HandedSession {
+                    session: Box::new(store.session.clone()),
+                    storage: self.state_dir.clone(),
+                });
+                params.initial_history = items;
+                params.tab.model.get_or_insert_with(|| {
+                    Arc::new(ArcSwap::from_pointee(ModelSlot {
+                        model: self.model.clone(),
+                        provider: Arc::clone(&self.provider) as Arc<dyn Provider>,
+                        home: None,
+                    }))
+                });
+                drop(store);
+                return spawn_prepared_session(prepare_interactive(params).await?, background)
+                    .await;
             }
             spawn_prepared_session(
                 PreparedInteractive {
@@ -19802,6 +19852,195 @@ return { report: first.output };
             let closed: Vec<&str> = dangling.iter().map(|call| call.call_id.as_str()).collect();
             assert_eq!(closed, [OPEN_CALL], "{RESTORED_ONCE}");
             assert!(again.is_none(), "{RESTORED_ONCE}");
+        });
+    }
+
+    const NO_BACKGROUND: &str = "a tab that asks for no background tasks must start without them";
+    const CLIENT_SAVES: &str =
+        "a session whose client writes its record must leave its automations' saves to the client";
+    const PLAN_ENTRY: &str = "a move into plan must stop workflow runs only where the tab drains";
+    const HANDED_STORAGE: &str =
+        "an attached session must keep its record where its front end keeps it";
+    #[cfg(unix)]
+    const CLIENT_PEER_TOOLS: &str =
+        "a session whose client registers its peer must keep the peer tools";
+    #[cfg(unix)]
+    const OWN_PEER: &str = "a session must register a peer of its own only when the runtime does";
+    #[cfg(unix)]
+    const CLIENT_PEER: &str = "client-peer";
+
+    #[test_case(true ; "a_tab_without_them")]
+    #[test_case(false ; "the_hosts_default")]
+    fn a_tab_can_start_its_session_without_background_tasks(without_background: bool) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                without_background,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn_session(false, None, true).await;
+            let started = handle.background.is_some();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(started, !without_background, "{NO_BACKGROUND}");
+        });
+    }
+
+    #[test]
+    fn a_client_that_writes_the_record_saves_it_before_an_arming_binds() {
+        smol::block_on(async {
+            let mut session = AutomatedSession::new();
+            session.session.tab.persistence = Duty::Client;
+            session.session.tab.scheduler = Duty::Client;
+            session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let feed = handle.automation_feed.take().expect(CLIENT_SAVES);
+            let automations = handle.runtimes().automations().expect(NO_AUTOMATIONS);
+            automations.handle().request(arm(GREETER)).await.unwrap();
+            within(CLIENT_SAVES, async {
+                while !matches!(feed.next_automation().await, AutomationEvent::SaveSession) {}
+            })
+            .await;
+            let state_dir = &session.session.state_dir;
+            let saved_before = StoredSession::load(session_id(), state_dir).is_ok();
+            let mut record =
+                StoredSession::new(MODEL_SPEC, &session.session.project.to_string_lossy());
+            record.id = session_id();
+            record.save(state_dir).unwrap();
+            automations.handle().signal(SessionSignal::Saved);
+            within(
+                CLIENT_SAVES,
+                firing(&feed, GREETER, FiringStatus::Completed),
+            )
+            .await;
+            eof(handle).await;
+
+            assert!(!saved_before, "{CLIENT_SAVES}");
+        });
+    }
+
+    #[test_case(PlanEntry::Keep, 1 ; "a_tab_keeps_them")]
+    #[test_case(PlanEntry::Drain, 0 ; "headless_drains_them")]
+    fn a_move_into_plan_stops_workflow_runs_as_the_tab_says(plan_entry: PlanEntry, running: usize) {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                tab: TabRuntime {
+                    plan_entry,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(true)
+            };
+            let handle = session.spawn_session(true, None, true).await;
+            let workflow = &handle.workflow().unwrap();
+            trust_and_start(workflow).await;
+            session.started.recv_async().await.unwrap();
+            handle
+                .set_mode(
+                    AgentMode::Plan(session.project.join(PLAN_FILE_NAME)),
+                    PermissionMode::Ask,
+                )
+                .await
+                .unwrap();
+            let active = workflow.active_count();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(active, running, "{PLAN_ENTRY}");
+        });
+    }
+
+    #[test]
+    fn an_attached_session_keeps_its_record_where_its_front_end_keeps_it() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                handed: true,
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            let stored = crate::load_stored_session(session_id(), &session.state_dir).unwrap();
+            assert!(
+                format!("{:?}", stored.messages()).contains(PROMPT),
+                "{HANDED_STORAGE}"
+            );
+        });
+    }
+
+    /// The process holds one live registration per session, so the client's, made once the
+    /// session has started, succeeds only where the runtime registered none.
+    #[cfg(unix)]
+    #[test_case(Duty::Runtime, true ; "the_runtime_registers_it")]
+    #[test_case(Duty::Client, true ; "its_client_registers_it_beside_a_handed_host")]
+    #[test_case(Duty::Client, false ; "its_client_registers_it")]
+    fn a_session_whose_client_registers_its_peer_keeps_the_peer_tools_and_registers_none(
+        peer: Duty,
+        hands_host: bool,
+    ) {
+        smol::block_on(async {
+            let directory = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
+                .tempdir()
+                .unwrap();
+            let cwd = directory.path().canonicalize().unwrap();
+            let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
+            let registry = ToolRegistry::default();
+            crate::tools::native::register(
+                &registry,
+                FeatureFlags::NONE.with(Feature::CrossSessionMessaging),
+            )
+            .unwrap();
+            let session = WorkflowSession {
+                registry: Arc::new(registry),
+                peer_host: hands_host.then(|| Arc::clone(&host)),
+                handed: true,
+                tab: TabRuntime {
+                    peer,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let descriptor = |session_id, name: &str, cwd: PathBuf| PeerDescriptor {
+                session_id,
+                name: name.into(),
+                cwd,
+                mode: AgentMode::Build,
+                permission_mode: PermissionMode::Ask,
+                inbound: caudra_config::InboundPolicy::Auto,
+                blocked: false,
+                busy: false,
+            };
+            let handle = session.spawn(false).await;
+            let client_peer = (peer == Duty::Client).then(|| {
+                host.register(descriptor(
+                    session_id(),
+                    CLIENT_PEER,
+                    session.project.clone(),
+                ))
+            });
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let observer = host
+                .register(descriptor(CaudraId::generate(), PEER_REQUEST, cwd))
+                .unwrap();
+            let listed = observer
+                .list_named()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|listed| listed.cwd == session.project)
+                .count();
+            shutdown_interactive(handle).await;
+
+            let tools = session.provider.tools.lock().unwrap();
+            let offered = tools[0]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tool| tool["name"] == crate::tools::native::peers::LIST_NAME);
+            assert!(offered, "{CLIENT_PEER_TOOLS}");
+            assert!(client_peer.as_ref().is_none_or(Result::is_ok), "{OWN_PEER}");
+            assert_eq!(listed, 1, "{OWN_PEER}");
         });
     }
 }

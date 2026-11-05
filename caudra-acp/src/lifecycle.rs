@@ -14,7 +14,7 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::headless::{
-    self, AutomationParams, AutopilotParams, InteractiveHandle, InteractiveParams,
+    self, AutomationParams, AutopilotParams, HandedSession, InteractiveHandle, InteractiveParams,
     PreparedInteractive, TabRuntime,
 };
 use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
@@ -1506,7 +1506,10 @@ fn interactive_params(
         session_lease: start.lease,
         expected_write_version: start.expected_write_version,
         initial_history: start.history,
-        prepared_session: start.prepared,
+        prepared_session: start.prepared.map(|session| HandedSession {
+            session,
+            storage: ctx.storage.clone(),
+        }),
         seed_permission_mode: runtime.seed_permission_mode.clone(),
         structured_permission_rules,
         session_permission_mode: params.permission_mode.clone().or(session_permission_mode),

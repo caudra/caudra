@@ -46,9 +46,10 @@ const WORKFLOW_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKFLOW_STATUS_UNAVAILABLE: &str = "Workflow status unavailable while stopping session";
 
 /// Whether a move into plan mode stops the work build mode admitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlanEntry {
     /// Background tasks are suspended and stopped, and every live workflow run stops.
+    #[default]
     Drain,
     /// The work keeps going.
     Keep,
