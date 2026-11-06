@@ -2364,6 +2364,9 @@ pub struct TabRuntime {
     /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-9a
     /// deletes it, once the runtime delivers the tab's wakes and stops its work.
     pub run_gate: Option<Arc<dyn RunGate>>,
+    /// What a person still has to choose before the front end admits what they submit, such as
+    /// how a Plan submission runs. A goal set meanwhile is refused with it.
+    pub pending_choice: Option<PendingChoice>,
     /// Starts the session without background tasks, as a front end that exits once its work
     /// is done asks.
     pub without_background: bool,
@@ -2373,6 +2376,9 @@ pub struct TabRuntime {
     /// the session registers none, and keeps the peer tools for the peer its client registers.
     pub peer: Duty,
 }
+
+/// Why the front end refuses what a person submits now, `None` while it refuses nothing.
+pub type PendingChoice = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
 
 /// Who does one of a session's duties: the runtime itself, or the client of a tab that still
 /// does it for the session.
@@ -2494,6 +2500,10 @@ pub struct InteractiveHandle {
     writer: Weak<SessionWriter>,
     /// Who writes the session's record; see [`TabRuntime::persistence`].
     persistence: Duty,
+    /// See [`TabRuntime::run_gate`].
+    run_gate: Option<Arc<dyn RunGate>>,
+    /// See [`TabRuntime::pending_choice`].
+    pending_choice: Option<PendingChoice>,
     mode_route: Arc<InteractiveModeRoute>,
     transition_tx: flume::Sender<TransitionRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
@@ -4817,6 +4827,8 @@ impl InteractiveHandle {
             store: Weak::new(),
             writer: Weak::new(),
             persistence: Duty::default(),
+            run_gate: None,
+            pending_choice: None,
             mode_route: Arc::default(),
             transition_tx,
             remote_workspace: None,
@@ -5185,23 +5197,36 @@ impl InteractiveHandle {
     /// Admits a goal as the TUI does. Idle, its kickoff is the prompt the session starts next.
     /// Busy, the goal is set at once and its kickoff waits, unqueued, for the work in hand to
     /// settle. Admissions take turns under the queue's dispatch lock, so of two at once the
-    /// later replaces the earlier and waits behind its run.
+    /// later replaces the earlier and waits behind its run. It is refused, as the TUI refuses
+    /// it, while the front end waits on a person's choice or refuses runs, and while a Plan
+    /// goal would follow work running outside Plan, which the TUI asks a person about.
     fn admit_goal(&self, condition: &str) -> GoalAdmission {
         let sender = self.queue.sender();
         let dispatch = sender.lock_dispatch();
         if sender.controller_paused() {
             return GoalAdmission::Refused(QueueRefusal::Held);
         }
+        if let Some(refusal) = self
+            .pending_choice
+            .as_ref()
+            .and_then(|choice| choice())
+            .or_else(|| self.run_gate.as_deref().and_then(RunGate::admission_error))
+        {
+            return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal.into()));
+        }
         let workflow = self.workflow();
-        let deferred = self.cancels.current().is_some()
+        let busy = self.cancels.current().is_some()
             || sender.is_processing()
-            || !sender.is_empty()
             || SessionWork::capture(
                 self.background.as_ref(),
                 workflow.as_ref(),
                 self.subagent_cancels.active_count(),
             )
             .pending();
+        if busy && self.plans_after_other_work() {
+            return GoalAdmission::Refused(QueueRefusal::PlanChoice);
+        }
+        let deferred = busy || !sender.is_empty();
         // Idle under the dispatch lock, the loop's next run takes this id: an ended run retires
         // below its successor before the queue lets go of it, and the queue claims under this lock.
         let next_run = self.cancels.min_run_id();
@@ -5231,6 +5256,16 @@ impl InteractiveHandle {
         admission
     }
 
+    /// Whether the session's next prompted run plans while the run in hand does not.
+    fn plans_after_other_work(&self) -> bool {
+        self.mode_route
+            .mode
+            .load()
+            .as_deref()
+            .is_some_and(AgentMode::is_planning)
+            && !self.shares.execution_mode.load().is_planning()
+    }
+
     /// Engages the session's autopilot, owning the active goal when the caller set it.
     /// Already engaged, it only takes such a goal on, and announces nothing.
     pub fn engage_autopilot(&self, owns_goal: bool) {
@@ -5247,28 +5282,37 @@ impl InteractiveHandle {
         }
     }
 
-    /// Writes the goal log rows a goal the host set or cleared owes, so they land without
-    /// waiting for the session's next event or save, and returns once the writer took them,
-    /// so a read of the log that follows sees them.
+    /// Queues the goal log rows a goal the host set or cleared owes, so they land without
+    /// waiting for the session's next event or save. It never waits: while another holds the
+    /// record, the rows wait in the goal for [`Self::written`] or the next save, and a client
+    /// that writes the record takes them itself. A read of the log awaits [`Self::written`].
     pub fn write_goal_log(&self) {
-        if !self.goal.has_unlogged() {
-            return;
-        }
-        if let Some(store) = self.store.upgrade()
-            && let Some(store) = &mut *store.lock_blocking()
+        if let Some(store) = self.unlogged_goal_store().and_then(|store| store.upgrade())
+            && let Some(mut store) = store.try_lock()
+            && let Some(store) = &mut *store
         {
             store.write_goal_log();
         }
-        smol::block_on(self.written());
     }
 
-    /// Answers once every row the session queued so far is written, so a
-    /// read of its logs that follows sees what its events recorded.
+    /// The record the goal owes log rows to, unless its client writes them.
+    fn unlogged_goal_store(&self) -> Option<Weak<Mutex<Option<SessionStore>>>> {
+        (self.persistence == Duty::Runtime && self.goal.has_unlogged()).then(|| self.store.clone())
+    }
+
+    /// Answers once every row the session queued so far is written, the goal's own included, so
+    /// a read of its logs that follows sees what its events recorded.
     pub fn written(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
-        let pass = self.writer.upgrade().map(|writer| writer.flushed());
+        let store = self.unlogged_goal_store();
+        let writer = self.writer.clone();
         async move {
-            if let Some(pass) = pass
-                && let Err(error) = acknowledged(pass).await
+            if let Some(store) = store.and_then(|store| store.upgrade())
+                && let Some(store) = &mut *store.lock().await
+            {
+                store.write_goal_log();
+            }
+            if let Some(writer) = writer.upgrade()
+                && let Err(error) = acknowledged(writer.flushed()).await
             {
                 warn!(%error, "session rows may not be written");
             }
@@ -6562,6 +6606,8 @@ async fn spawn_prepared_session(
     let store_cwd = store.session.cwd.clone();
     let host_writer = Arc::downgrade(&store.writer);
     let host_persistence = params.tab.persistence;
+    let host_run_gate = params.tab.run_gate.clone();
+    let host_pending_choice = params.tab.pending_choice.clone();
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
     let context = ContextStore::new();
@@ -8769,6 +8815,8 @@ async fn spawn_prepared_session(
         store: host_store,
         writer: host_writer,
         persistence: host_persistence,
+        run_gate: host_run_gate,
+        pending_choice: host_pending_choice,
         mode_route,
         transition_tx,
         remote_workspace,
@@ -9379,6 +9427,9 @@ mod tests {
     const MCP_SERVER: &str = "control-server";
     /// What the server loop publishes for two toggles and its own stop.
     const COMMANDS_AND_SHUTDOWN: u64 = 3;
+    const CHOICE_PENDING: &str = "Finish the pending Plan submission choice first";
+    const REFUSED_AS_THE_TUI_DOES: &str =
+        "a goal the TUI refuses is refused by the runtime too, and the active one stays";
 
     fn control_handle() -> (TempDir, InteractiveHandle, Receiver<()>) {
         let temp = TempDir::new().unwrap();
@@ -9604,6 +9655,38 @@ mod tests {
             Some(CONTROL_LABEL)
         );
         assert!(handle.queue.sender().text_messages().is_empty());
+    }
+
+    /// The TUI asks a person how a Plan goal set over Build work starts, so it refuses a
+    /// controller's.
+    #[test]
+    fn a_plan_goal_over_build_work_is_refused_for_a_choice() {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let claims = handle.take_queue();
+        handle.goal.set(CONTROL_LABEL).unwrap();
+        handle
+            .mode_route
+            .mode
+            .store(Some(Arc::new(AgentMode::Plan(PLAN_FILE_NAME.into()))));
+        handle.queue.prompt(prompt(PROMPT)).unwrap();
+        assert!(!claims.claim_idle(FIRST_RUN).is_empty());
+
+        assert_eq!(
+            set_goal(&handle, CONTROL_ANSWER),
+            GoalAdmission::Refused(QueueRefusal::PlanChoice),
+            "{REFUSED_AS_THE_TUI_DOES}"
+        );
+
+        assert_eq!(
+            handle.goal.active_condition().as_deref(),
+            Some(CONTROL_LABEL),
+            "{REFUSED_AS_THE_TUI_DOES}"
+        );
+        assert!(!handle.goal.kickoff_pending(), "{REFUSED_AS_THE_TUI_DOES}");
+        assert!(
+            handle.queue.sender().text_messages().is_empty(),
+            "{REFUSED_AS_THE_TUI_DOES}"
+        );
     }
 
     #[test]
@@ -13995,6 +14078,7 @@ return { report: first.output };
 
             handle.goal.set(GOAL).unwrap();
             handle.write_goal_log();
+            handle.written().await;
             assert_eq!(
                 logged_goals(&session.state_dir),
                 [(FIRST_GOAL, GOAL.to_owned(), None)],
@@ -14009,6 +14093,7 @@ return { report: first.output };
             handle.write_goal_log();
             handle.goal.clear();
             handle.write_goal_log();
+            handle.written().await;
 
             assert_eq!(
                 logged_goals(&session.state_dir),
@@ -19514,6 +19599,54 @@ return { report: first.output };
         (Arc::new(gate), entries)
     }
 
+    #[test_case(true ; "while_a_person_chooses")]
+    #[test_case(false ; "while_its_client_refuses_runs")]
+    fn a_tab_refuses_a_goal_as_its_client_does(choosing: bool) {
+        smol::block_on(async {
+            let (refusal, tab) = if choosing {
+                let choice: PendingChoice = Arc::new(|| Some(CHOICE_PENDING));
+                (
+                    CHOICE_PENDING,
+                    TabRuntime {
+                        pending_choice: Some(choice),
+                        ..TabRuntime::default()
+                    },
+                )
+            } else {
+                (
+                    STOP_REFUSED,
+                    TabRuntime {
+                        run_gate: Some(client_gate(Some(STOP_REFUSED)).0),
+                        ..TabRuntime::default()
+                    },
+                )
+            };
+            let session = tab_session(tab);
+            let handle = session.spawn(false).await;
+            handle.goal.set(GOAL).unwrap();
+
+            let admitted = command(&handle, |reply| {
+                SessionCommand::Goal(GoalRequest::Set {
+                    condition: OTHER_GOAL.into(),
+                    reply,
+                })
+            })
+            .await;
+            let active = handle.goal.active_condition();
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(
+                    admitted,
+                    Ok(GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(ref message)))
+                        if message == refusal
+                ),
+                "{REFUSED_AS_THE_TUI_DOES}: {admitted:?}"
+            );
+            assert_eq!(active.as_deref(), Some(GOAL), "{REFUSED_AS_THE_TUI_DOES}");
+        });
+    }
+
     #[test]
     fn a_run_waits_while_its_client_holds_the_gate() {
         smol::block_on(async {
@@ -19928,6 +20061,74 @@ return { report: first.output };
             drop((held, paused));
             state_changes(&controller, TITLE).await;
             shutdown_interactive(handle).await;
+        });
+    }
+
+    /// What the session answered `request` with before the caller's next step, if it did.
+    fn answered_at_once<T: Send + 'static>(
+        handle: &InteractiveHandle,
+        request: impl FnOnce(ControlReply<T>) -> GoalRequest,
+    ) -> Option<T> {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(SessionCommand::Goal(request(reply)).into())
+            .unwrap();
+        response.try_recv().ok()?.ok()
+    }
+
+    #[test_case(Duty::Client, true, true ; "set_while_another_holds_the_record_its_client_stores")]
+    #[test_case(Duty::Client, true, false ; "set_while_the_writer_its_client_saves_through_stalls")]
+    #[test_case(Duty::Client, false, true ; "cleared_while_another_holds_the_record_its_client_stores")]
+    #[test_case(Duty::Client, false, false ; "cleared_while_the_writer_its_client_saves_through_stalls")]
+    #[test_case(Duty::Runtime, true, true ; "set_while_another_holds_its_record")]
+    #[test_case(Duty::Runtime, true, false ; "set_while_its_writer_stalls")]
+    #[test_case(Duty::Runtime, false, true ; "cleared_while_another_holds_its_record")]
+    #[test_case(Duty::Runtime, false, false ; "cleared_while_its_writer_stalls")]
+    fn a_goal_change_never_waits_on_the_record(persistence: Duty, set: bool, record_held: bool) {
+        const CHANGED_AT_ONCE: &str =
+            "a goal set or cleared must never wait on the record or a save to answer";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            handle.goal.set(GOAL).unwrap();
+            let store = handle.store.upgrade().unwrap();
+            let held = if record_held {
+                Some(store.lock().await)
+            } else {
+                None
+            };
+            let paused = (!record_held).then(|| handle.writer.upgrade().unwrap().pause());
+
+            let answered = if set {
+                let admitted = answered_at_once(&handle, |reply| GoalRequest::Set {
+                    condition: OTHER_GOAL.into(),
+                    reply,
+                });
+                matches!(admitted, Some(GoalAdmission::Started { .. }))
+            } else {
+                answered_at_once(&handle, |reply| GoalRequest::Clear { reply })
+                    .flatten()
+                    .is_some()
+            };
+            handle.goal.clear();
+            drop((held, paused));
+            handle.written().await;
+            let logged: Vec<String> = logged_goals(&session.state_dir)
+                .into_iter()
+                .map(|(_, condition, _)| condition)
+                .collect();
+            shutdown_interactive(handle).await;
+
+            assert!(answered, "{CHANGED_AT_ONCE}");
+            let expected: &[&str] = match (persistence, set) {
+                (Duty::Client, _) => &[],
+                (Duty::Runtime, true) => &[GOAL, OTHER_GOAL],
+                (Duty::Runtime, false) => &[GOAL],
+            };
+            assert_eq!(logged, expected, "{GOAL_SET_LOGGED}");
         });
     }
 
