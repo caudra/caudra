@@ -138,7 +138,7 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
         Ok(links) => links,
         Err(refusal) => return *refusal,
     };
-    match links.views() {
+    match links.views().await {
         Ok(views) => Json(views).into_response(),
         Err(error) => {
             tracing::error!(%error, "could not read the paired nodes");
@@ -162,7 +162,7 @@ async fn invite(State(state): State<Arc<AppState>>) -> Response {
     .iter()
     .filter_map(|address| dial_url(*address))
     .collect();
-    match links.invite(&addresses) {
+    match links.invite(&addresses).await {
         Ok(invitation) => Json(invitation).into_response(),
         Err(error) => {
             tracing::error!(%error, "could not mint a node invitation");
@@ -191,7 +191,7 @@ async fn relabel(
         Ok(links) => links,
         Err(refusal) => return *refusal,
     };
-    match links.relabel(&id, &relabel.label) {
+    match links.relabel(&id, &relabel.label).await {
         Ok(Some(view)) => Json(view).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
         Err(error) => {
@@ -208,7 +208,7 @@ async fn revoke(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> R
         Ok(links) => links,
         Err(refusal) => return *refusal,
     };
-    match links.revoke(&id) {
+    match links.revoke(&id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
         Err(error) => {

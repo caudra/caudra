@@ -202,7 +202,7 @@ async fn addressed(
         selection.cwd = directory.cwd.or(directory.path);
         *request.body_mut() = Body::from(body);
     }
-    let node = reach(nodes, &id, &selection, caller.principal.as_ref())?;
+    let node = reach(nodes, &id, &selection, caller.principal.as_ref()).await?;
     let relative = match request.uri().query() {
         Some(query) => format!("/{path}?{query}"),
         None => format!("/{path}"),
@@ -228,13 +228,13 @@ async fn addressed(
 /// The node `id` names, or what a request for one the hub cannot reach
 /// hears: only that it lacks a credential, unless it carries one, so no one
 /// learns which ids are paired.
-pub(crate) fn reach(
+pub(crate) async fn reach(
     nodes: &Nodes,
     id: &str,
     selection: &Selection,
     principal: Option<&Principal>,
 ) -> Result<Arc<dyn Node>, Box<Response>> {
-    let refusal = match (nodes.lookup(id, selection), principal) {
+    let refusal = match (nodes.lookup(id, selection).await, principal) {
         (NodeLookup::Found(node), _) => return Ok(node),
         (_, None) => auth::unauthorized(),
         (NodeLookup::Offline, Some(_)) => {

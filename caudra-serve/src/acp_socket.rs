@@ -276,7 +276,7 @@ pub(crate) async fn upgrade(
     };
     let holder = offered_ticket(request.headers())
         .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()));
-    let node = match reach(&state.nodes, node, &target, holder.as_ref()) {
+    let node = match reach(&state.nodes, node, &target, holder.as_ref()).await {
         Ok(node) => node,
         Err(refusal) => return *refusal,
     };

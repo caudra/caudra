@@ -1368,7 +1368,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
         listener.local_addr().unwrap()
     ))
     .unwrap();
-    let invitation = Invitation::parse(&hub.invite(&[address]).unwrap().urls[0]).unwrap();
+    let invitation = Invitation::parse(&hub.invite(&[address]).await.unwrap().urls[0]).unwrap();
     let store = LinkStore::open(node_state.path()).unwrap();
     let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
         hub.accept(accepted(&listener).await).await
@@ -1430,6 +1430,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
 }
 
 mod headless;
+mod stalled_disk;
 
 #[cfg(unix)]
 mod over_the_socket {

@@ -115,16 +115,17 @@ impl Nodes {
         Self { own, links }
     }
 
-    pub(crate) fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
+    pub(crate) async fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
         if id == SELF_NODE {
             if selection.instance.is_some() {
                 return NodeLookup::Refused(RoutingRefusal::UnknownInstance);
             }
             return NodeLookup::Found(Arc::clone(&self.own));
         }
-        self.links
-            .as_ref()
-            .map_or(NodeLookup::Unknown, |links| links.lookup(id, selection))
+        match &self.links {
+            Ok(links) => links.lookup(id, selection).await,
+            Err(_) => NodeLookup::Unknown,
+        }
     }
 
     pub(crate) fn links(&self) -> Result<&Arc<LinkHub>, &LinkingUnavailable> {

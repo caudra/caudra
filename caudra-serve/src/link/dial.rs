@@ -27,8 +27,8 @@ use url::Url;
 
 use super::channels::{Served, serve_link};
 use super::controls::{LinkActivity, LinkPhase};
-use super::now_ms;
 use super::policy::LiveNodePolicy;
+use super::{blocking, now_ms};
 use crate::print_line;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -251,7 +251,7 @@ impl Dialer {
     async fn try_link(&self, hub: &Hub) -> Result<Tried, LinkError> {
         let session = match hub {
             Hub::Paired { id, .. } => {
-                let pin = match self.store.pin(id) {
+                let pin = match self.pin(id).await {
                     Ok(Some(pin)) => pin,
                     Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
                     Err(error) => return unreachable(error),
@@ -288,7 +288,7 @@ impl Dialer {
         match (session, hub) {
             (Ok(session), _) => Ok(Tried::Linked(Box::new(session))),
             (Err(LinkError::Closed(CloseCode::Revoked)), Hub::Paired { id, .. }) => {
-                self.revoked(id).map(Tried::Ended)
+                self.revoked(id).await.map(Tried::Ended)
             }
             (Err(error), _) if error.is_storage_refusal() => Err(error),
             (Err(error), _) => {
@@ -344,7 +344,7 @@ impl Dialer {
         let end = tokio::select! {
             ended = &mut driven => match (ended, hub) {
                 (Ok(Err(LinkError::Closed(CloseCode::Revoked))), Hub::Paired { id, .. }) => {
-                    self.revoked(id).map(Some)
+                    self.revoked(id).await.map(Some)
                 }
                 _ => Ok(None),
             },
@@ -379,7 +379,7 @@ impl Dialer {
         let mut reads = time::interval(PINS_READ_EVERY);
         loop {
             reads.tick().await;
-            match self.store.pin(id) {
+            match self.pin(id).await {
                 Ok(Some(pin)) if pin.authorize(now_ms()).is_ok() => {}
                 Ok(Some(_)) => return Ok(HubEnd::Revoked),
                 Ok(None) => return Ok(HubEnd::Removed),
@@ -389,11 +389,18 @@ impl Dialer {
         }
     }
 
-    /// Notes hub `id` as revoked here, so the node never dials it again and
-    /// `caudra link status` says so. Fails only when the node's link
-    /// storage refuses: the link ends either way.
-    fn revoked(&self, id: &str) -> Result<HubEnd, LinkError> {
-        match self.store.revoke(id) {
+    /// Hub `id`'s pin, read off the runtime's workers.
+    async fn pin(&self, id: &str) -> Result<Option<HubPin>, LinkError> {
+        let (store, id) = (Arc::clone(&self.store), id.to_owned());
+        blocking(move || store.pin(&id)).await?
+    }
+
+    /// Notes hub `id` as revoked here, off the runtime's workers, so the
+    /// node never dials it again and `caudra link status` says so. Fails
+    /// only when the node's link storage refuses: the link ends either way.
+    async fn revoked(&self, id: &str) -> Result<HubEnd, LinkError> {
+        let (store, hub) = (Arc::clone(&self.store), id.to_owned());
+        match blocking(move || store.revoke(&hub)).await.flatten() {
             Err(error) if error.is_storage_refusal() => return Err(error),
             Err(error) => tracing::warn!(hub = id, %error, "could not note a hub as revoked"),
             Ok(()) => {}

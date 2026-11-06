@@ -4,10 +4,12 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+#[cfg(test)]
+use std::sync::OnceLock;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_link::{CloseCode, LinkError, PublicIdentity, PublicKey};
-use caudra_storage::private_file::{PrivateFile, PrivateFileError};
+use caudra_storage::private_file::{PrivateFile, PrivateFileError, PrivateFileSnapshot};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const NODES_VERSION: u32 = 1;
@@ -63,10 +65,17 @@ struct Registry {
 }
 
 /// The paired nodes, and the revocations not yet saved, which deny every
-/// link in memory until one is saved.
+/// link in memory until one is saved. Every call reads or writes the file,
+/// so async code calls it off the runtime's workers.
 pub(crate) struct NodeRegistry {
     file: PrivateFile,
     unsaved_revocations: Mutex<BTreeSet<String>>,
+    /// Held by each write, so two writes of this process never meet at the
+    /// file's lock, which refuses the second as busy.
+    writing: Mutex<()>,
+    /// Runs before every read of the file, as a slow disk would stall it.
+    #[cfg(test)]
+    pub(super) stall: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl NodeRegistry {
@@ -74,11 +83,14 @@ impl NodeRegistry {
         Ok(Self {
             file: PrivateFile::new(serve_directory.join(NODES_FILE), REGISTRY_LIMIT)?,
             unsaved_revocations: Mutex::default(),
+            writing: Mutex::default(),
+            #[cfg(test)]
+            stall: OnceLock::new(),
         })
     }
 
     pub(crate) fn list(&self) -> Result<Vec<NodeRecord>, LinkError> {
-        Ok(decode(self.file.load()?.data.as_deref())?.nodes)
+        Ok(decode(self.load()?.data.as_deref())?.nodes)
     }
 
     /// Trusts the node `identity` proved at pairing, once saved, and answers
@@ -206,8 +218,9 @@ impl NodeRegistry {
         &self,
         mut change: impl FnMut(&mut Vec<NodeRecord>) -> Result<T, LinkError>,
     ) -> Result<T, LinkError> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            let snapshot = self.file.load()?;
+            let snapshot = self.load()?;
             let mut registry = decode(snapshot.data.as_deref())?;
             let changed = change(&mut registry.nodes)?;
             match self
@@ -219,6 +232,14 @@ impl NodeRegistry {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    fn load(&self) -> Result<PrivateFileSnapshot, PrivateFileError> {
+        #[cfg(test)]
+        if let Some(stall) = self.stall.get() {
+            stall();
+        }
+        self.file.load()
     }
 
     fn unsaved(&self) -> MutexGuard<'_, BTreeSet<String>> {

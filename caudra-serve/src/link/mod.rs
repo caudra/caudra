@@ -18,6 +18,7 @@ mod routing;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::mem;
 use std::path::Path;
 use std::process;
@@ -41,7 +42,8 @@ use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -104,14 +106,24 @@ pub(crate) enum NodeKind {
 /// handshake asks before it confirms a node.
 struct Pairing {
     registry: NodeRegistry,
-    invitations: Mutex<Invitations>,
+    /// Held by each redemption, on a blocking thread, while it saves the
+    /// node it trusts, so a worker that wants it awaits it instead.
+    invitations: AsyncMutex<Invitations>,
 }
 
 impl Pairing {
-    fn invitations(&self) -> MutexGuard<'_, Invitations> {
-        self.invitations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Whether node `id` may link, saving the name `label` gives it when it
+    /// has none yet.
+    fn admit(&self, id: &str, label: Option<&NodeLabel>) -> bool {
+        if self.registry.revoked(id) {
+            return false;
+        }
+        if let Some(label) = label
+            && let Err(error) = self.registry.name(id, label.as_str())
+        {
+            tracing::warn!(node = %id, %error, "could not save the name a node gave itself");
+        }
+        true
     }
 }
 
@@ -122,32 +134,57 @@ impl HubAuthenticator for Trust {
         &'a self,
         locator: &'a Locator,
     ) -> BoxFuture<'a, caudra_link::Result<[u8; 32]>> {
-        let psk = self.0.invitations().lookup(locator, Instant::now());
-        async move { psk }.boxed()
+        async move {
+            self.0
+                .invitations
+                .lock()
+                .await
+                .lookup(locator, Instant::now())
+        }
+        .boxed()
     }
 
     /// Trusts the node before it spends the invitation, under the lock
     /// every redemption takes, so of two proofs one wins and a node whose
-    /// trust was not saved can redeem the invitation again.
+    /// trust was not saved can redeem the invitation again. A redemption
+    /// its handshake dropped still runs to its end.
     fn commit_pair<'a>(
         &'a self,
         locator: &'a Locator,
         peer: &'a PublicIdentity,
     ) -> BoxFuture<'a, caudra_link::Result<()>> {
-        let committed = self
-            .0
-            .invitations()
-            .redeem(locator, Instant::now(), || {
-                self.0.registry.trust(peer, now_ms())
+        let (pairing, locator, peer) = (Arc::clone(&self.0), locator.clone(), peer.clone());
+        let now = Instant::now();
+        async move {
+            let record = blocking(move || {
+                pairing
+                    .invitations
+                    .blocking_lock()
+                    .redeem(&locator, now, || pairing.registry.trust(&peer, now_ms()))
             })
-            .map(|record| tracing::info!(node = %record.id, "paired a node"));
-        async move { committed }.boxed()
+            .await??;
+            tracing::info!(node = %record.id, "paired a node");
+            Ok(())
+        }
+        .boxed()
     }
 
     fn authorize<'a>(&'a self, peer: &'a PublicIdentity) -> BoxFuture<'a, caudra_link::Result<()>> {
-        let authorized = self.0.registry.authorize(peer, now_ms()).map(drop);
-        async move { authorized }.boxed()
+        let (pairing, peer) = (Arc::clone(&self.0), peer.clone());
+        async move { blocking(move || pairing.registry.authorize(&peer, now_ms()).map(drop)).await? }
+            .boxed()
     }
+}
+
+/// Runs `work`, which reads or writes a link file, on a blocking thread, to
+/// its end even when its caller is dropped: a slow disk holds a write for
+/// as long as its fsync takes.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, LinkError> {
+    task::spawn_blocking(work)
+        .await
+        .map_err(|error| LinkError::Io(io::Error::other(error)))
 }
 
 /// One process of a node with a link open.
@@ -219,7 +256,7 @@ impl LinkHub {
         let public = identity.public().clone();
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
-            invitations: Mutex::default(),
+            invitations: AsyncMutex::default(),
         });
         Ok(Self {
             acceptor: Acceptor::new(identity, Trust(Arc::clone(&pairing))),
@@ -237,12 +274,14 @@ impl LinkHub {
 
     /// Mints an invitation that pairs one node, once, within five minutes,
     /// with a URL for each of `addresses` the node may dial.
-    pub(crate) fn invite(&self, addresses: &[Url]) -> Result<NodeInvitation, LinkError> {
+    pub(crate) async fn invite(&self, addresses: &[Url]) -> Result<NodeInvitation, LinkError> {
         let first = addresses.first().ok_or(LinkError::Invitation)?;
         let invitation =
             Invitation::generate(first.clone(), self.acceptor.identity().fingerprint())?;
         self.pairing
-            .invitations()
+            .invitations
+            .lock()
+            .await
             .insert(&invitation, Instant::now())?;
         let pairing_url = invitation.pairing_url();
         let (_, fragment) = pairing_url
@@ -300,7 +339,7 @@ impl LinkHub {
         let instance = match link.link.ready().await {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
-                if self.attach(&id, kind, epoch, &negotiated.peer, &link) {
+                if self.attach(&id, kind, epoch, &negotiated.peer, &link).await {
                     self.listen(&id, &instance, &link).await;
                 }
                 Some(instance)
@@ -320,9 +359,16 @@ impl LinkHub {
             self.detach(&id, &instance, epoch);
         }
         if kind == NodeKind::Remote {
-            self.note_seen(&id, now_ms());
+            self.note_link_ended(&id).await;
         }
         tracing::info!(node = %id, ?code, "a node's link ended");
+    }
+
+    /// [`Self::note_seen`] for a link that ended now, off the runtime's
+    /// workers.
+    async fn note_link_ended(self: &Arc<Self>, id: &str) {
+        let (hub, id, at) = (Arc::clone(self), id.to_owned(), now_ms());
+        let _ = blocking(move || hub.note_seen(&id, at)).await;
     }
 
     /// Saves that node `id` was linked until `at`. A link the stop ended is
@@ -358,7 +404,7 @@ impl LinkHub {
     }
 
     /// The node by `id`, while one of its processes has a link open.
-    pub(crate) fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
+    pub(crate) async fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
         if let Some(node) = self
             .linked()
             .get(id)
@@ -374,8 +420,9 @@ impl LinkHub {
             ));
             return NodeLookup::Found(node);
         }
-        match self.pairing.registry.list() {
-            Ok(nodes)
+        let pairing = Arc::clone(&self.pairing);
+        match blocking(move || pairing.registry.list()).await {
+            Ok(Ok(nodes))
                 if nodes
                     .iter()
                     .any(|node| node.id == id && node.revoked_at.is_none()) =>
@@ -388,8 +435,14 @@ impl LinkHub {
 
     /// Revokes node `id`: once that is saved, or denied in memory when it
     /// cannot be, every link of the node closes, and none opens again.
-    /// False when no node has that id.
-    pub(crate) fn revoke(&self, id: &str) -> Result<bool, LinkError> {
+    /// False when no node has that id. It runs to its end even when its
+    /// caller is dropped.
+    pub(crate) async fn revoke(self: &Arc<Self>, id: &str) -> Result<bool, LinkError> {
+        let (hub, id) = (Arc::clone(self), id.to_owned());
+        blocking(move || hub.revoke_now(&id)).await?
+    }
+
+    fn revoke_now(&self, id: &str) -> Result<bool, LinkError> {
         let revoked = self.pairing.registry.revoke(id, now_ms());
         if !matches!(revoked, Ok(false)) {
             let mut linked = self.linked();
@@ -407,8 +460,13 @@ impl LinkHub {
 
     /// Names node `id` `label`, and answers it as listed, or `None` when no
     /// node has that id.
-    pub(crate) fn relabel(&self, id: &str, label: &str) -> Result<Option<NodeView>, LinkError> {
-        let Some(record) = self.pairing.registry.relabel(id, label)? else {
+    pub(crate) async fn relabel(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> Result<Option<NodeView>, LinkError> {
+        let (pairing, node, label) = (Arc::clone(&self.pairing), id.to_owned(), label.to_owned());
+        let Some(record) = blocking(move || pairing.registry.relabel(&node, &label)).await?? else {
             return Ok(None);
         };
         Ok(Some(paired_view(record, self.linked().get(id))))
@@ -416,8 +474,9 @@ impl LinkHub {
 
     /// Every node this hub paired, and each process of this machine linked
     /// now.
-    pub(crate) fn views(&self) -> Result<Vec<NodeView>, LinkError> {
-        let records = self.pairing.registry.list()?;
+    pub(crate) async fn views(&self) -> Result<Vec<NodeView>, LinkError> {
+        let pairing = Arc::clone(&self.pairing);
+        let records = blocking(move || pairing.registry.list()).await??;
         let linked = self.linked();
         let mut views: Vec<NodeView> = linked
             .iter()
@@ -477,17 +536,17 @@ impl LinkHub {
     /// had open before, and names a paired node as its hello does when it
     /// has no name yet. Its initial policy is registered with the process.
     /// False when the node was revoked meanwhile.
-    fn attach(&self, id: &str, kind: NodeKind, epoch: u64, hello: &Hello, link: &HubLink) -> bool {
-        if kind == NodeKind::Remote {
-            if self.pairing.registry.revoked(id) {
-                link.close(CloseCode::Revoked);
-                return false;
-            }
-            if let Some(label) = &hello.label
-                && let Err(error) = self.pairing.registry.name(id, label.as_str())
-            {
-                tracing::warn!(node = %id, %error, "could not save the name a node gave itself");
-            }
+    async fn attach(
+        &self,
+        id: &str,
+        kind: NodeKind,
+        epoch: u64,
+        hello: &Hello,
+        link: &HubLink,
+    ) -> bool {
+        if kind == NodeKind::Remote && !self.admit(id, hello.label.clone()).await {
+            link.close(CloseCode::Revoked);
+            return false;
         }
         let mut linked = self.linked();
         let node = linked.entry(id.to_owned()).or_insert_with(|| Linked {
@@ -520,6 +579,14 @@ impl LinkHub {
         tracing::info!(node = %id, ?kind, process = ?hello.process_kind, "a node linked");
         self.changed.notify_one();
         true
+    }
+
+    /// [`Pairing::admit`], off the runtime's workers.
+    async fn admit(&self, id: &str, label: Option<NodeLabel>) -> bool {
+        let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
+        blocking(move || pairing.admit(&id, label.as_ref()))
+            .await
+            .unwrap_or(false)
     }
 
     /// Takes the link of `epoch` off node `id`, and marks the sessions its
