@@ -186,7 +186,19 @@ impl Closed {
 /// Stops `state` and the runtime it ran on, which may take a while, so off
 /// the executor the server and its connections share, for up to `within`.
 pub(crate) async fn close_session(state: SessionState, within: Duration) -> Closed {
-    let mut stopping = smol::spawn(stop_session(state.id(), state));
+    close_releasing(state, within, LeaseRelease::Awaited).await
+}
+
+/// How a stopped session lets go of its lease, which waits on the lock every lease takes.
+enum LeaseRelease {
+    /// The close ends once the lease is free, so no other process resumes the session meanwhile.
+    Awaited,
+    /// The close ends without waiting, for a native tab that never waits on another process.
+    Detached,
+}
+
+async fn close_releasing(state: SessionState, within: Duration, release: LeaseRelease) -> Closed {
+    let mut stopping = smol::spawn(stop_session(state.id(), state, release));
     let stopped = future::or(async { Some((&mut stopping).await) }, async {
         Timer::after(within).await;
         None
@@ -239,32 +251,44 @@ pub(crate) fn stop_on(stopping: Task<Option<FailedRuntime>>) {
 }
 
 /// Stops the session, then its runtime, holding the session's lease until
-/// both have, so no other process resumes it meanwhile. Whoever is told what
-/// it does then hears it ended, and nothing of it after.
-async fn stop_session(session: SessionId, state: SessionState) -> Option<FailedRuntime> {
+/// both have, so no other process resumes it meanwhile, and lets go of the
+/// lease off the executor. Whoever is told what it does then hears it ended,
+/// and nothing of it after.
+async fn stop_session(
+    session: SessionId,
+    state: SessionState,
+    release: LeaseRelease,
+) -> Option<FailedRuntime> {
     let outbound = state.outbound.clone();
     let Some((lease, guard)) = state.stop().await else {
         outbound.end_activity();
         return None;
     };
     let failure = match guard {
-        Some(guard) => {
-            smol::unblock(move || {
-                let failure = shut_down(session, guard);
-                drop(lease);
-                failure
-            })
-            .await
-        }
+        Some(guard) => smol::unblock(move || shut_down(session, guard)).await,
         None => None,
     };
+    let letting_go = smol::unblock(move || drop(lease));
+    match release {
+        LeaseRelease::Awaited => letting_go.await,
+        LeaseRelease::Detached => letting_go.detach(),
+    }
     outbound.end_activity();
     failure
 }
 
 /// Stops a started session no server runs.
 pub(crate) async fn close_unrun(state: SessionState) {
-    match close_session(state, STOP_WITHIN).await {
+    settle(close_session(state, STOP_WITHIN).await);
+}
+
+/// Stops a session a native tab attached without waiting for its lease to come free.
+pub(crate) async fn close_attached(state: SessionState) {
+    settle(close_releasing(state, STOP_WITHIN, LeaseRelease::Detached).await);
+}
+
+fn settle(closed: Closed) {
+    match closed {
         Closed::Stopped(failure) => let_go(failure),
         Closed::StillStopping(stopping) => stop_on(stopping),
     }
@@ -1229,7 +1253,11 @@ impl Starter<'_> {
         let runtime = launch.runtime;
         let profile = resolve_prompt_profile(params, &runtime, launch.stored_profile.as_deref())?;
         let remote = runtime.remote_environment.is_some();
-        preflight_mcp(&launch.cwd, &launch.mcp_servers, remote).await?;
+        let shared = self.ctx.tab.as_ref().and_then(|tab| tab.mcp.clone());
+        // A tab that hands over its MCP servers settled their trust itself.
+        if shared.is_none() {
+            preflight_mcp(&launch.cwd, &launch.mcp_servers, remote).await?;
+        }
         let cwd = runtime.remote_environment.as_ref().map_or_else(
             || launch.cwd.clone(),
             |environment| environment.cwd.clone().into(),
@@ -1268,7 +1296,6 @@ impl Starter<'_> {
             }
             prepared
         });
-        let shared = self.ctx.tab.as_ref().and_then(|tab| tab.mcp.clone());
         let shares_mcp = shared.is_some();
         let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, remote, shared).await?;
         let mcp = handle.mcp.clone();

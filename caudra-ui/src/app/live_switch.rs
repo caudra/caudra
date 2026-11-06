@@ -4,7 +4,7 @@
 //! once. A stopped task keeps the change for its next continuation.
 
 use caudra_agent::SettingsChange;
-use caudra_agent::session::control::{LiveCommand, LiveControl, RunControl};
+use caudra_agent::session::control::{LiveCommand, LiveControl};
 use caudra_providers::{Model, ThinkingConfig};
 use caudra_storage::thinking::StoredThinking;
 

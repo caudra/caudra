@@ -9,13 +9,12 @@ use caudra_agent::session::control::{
     CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, GoalAdmission,
     GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
     QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
-    RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
-    TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
-    WorkspaceRebindTarget,
+    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
+    SessionModel, SessionRequest, TaskOperation, TaskTarget, Transition, TransitionReceipt,
+    UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
-use caudra_agent::session::transition::{Swap, WorkspaceReservation};
-use caudra_agent::workflow::WorkspaceRebind;
+use caudra_agent::session::transition::Swap;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
@@ -23,7 +22,7 @@ use caudra_storage::sessions::{MAX_TITLE_BYTES, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use flume::{Receiver, TryRecvError};
 
-use crate::agent::{AgentHandles, ModelSlot, TransitionDeps, reserve_background_transition};
+use crate::agent::{AgentHandles, ModelSlot, reserve_background_transition};
 use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
 };
@@ -925,7 +924,7 @@ impl SessionRuntime {
     }
 
     pub(super) fn cancel_task(&mut self, task_id: String) {
-        if let Some(background) = &self.handles.background
+        if let Some(background) = self.handles.background()
             && let Some(task) = background.resident_status(&task_id)
         {
             if let Err(error) = smol::block_on(
@@ -1041,7 +1040,7 @@ impl SessionRuntime {
                 self.app.state.system_prompt_profile.clone_from(&profile);
                 self.app.invalidate_permission_authority();
                 self.app.checkpoint_now();
-                let receipt = self.take_transition(Swap::Profile(profile), ctx)?;
+                let receipt = self.take_transition(Swap::Profile(profile))?;
                 self.app.flash(format!("System prompt: {name}"));
                 self.app.sync_automation_profile();
                 Ok(receipt)
@@ -1057,8 +1056,8 @@ impl SessionRuntime {
     }
 
     /// Takes up `history` in place, or runs the session the app switched to
-    /// on a loop of its own.
-    fn restore(
+    /// on a runtime of its own.
+    pub(super) fn restore(
         &mut self,
         history: Vec<HistoryItem>,
         rewrite_generation: u64,
@@ -1073,10 +1072,10 @@ impl SessionRuntime {
             if let Some(slot) = model {
                 self.handles.model_slot.store(slot);
             }
-            return Ok(self.open_session(history, ctx));
+            return self.open_session(ctx).map_err(ControlError::Failed);
         }
-        self.open_transition(ctx, |handles, deps, app| {
-            handles.restore(history, rewrite_generation, model, deps, app)
+        self.open_transition(|handles, app| {
+            handles.restore(history, rewrite_generation, model, app)
         })
     }
 
@@ -1095,7 +1094,7 @@ impl SessionRuntime {
                 }
                 let _reservation = self
                     .handles
-                    .background
+                    .background()
                     .as_ref()
                     .map(reserve_background_transition)
                     .transpose()
@@ -1107,13 +1106,10 @@ impl SessionRuntime {
                 self.handles.mcp_config_errors = mcp.errors();
                 self.app.adopt_mcp_reader(self.handles.mcp_reader());
                 self.app.set_mcp_config_errors(mcp.errors());
-                let receipt = self.take_transition(
-                    Swap::Local {
-                        cwd,
-                        mcp: Some(mcp.handle.clone()),
-                    },
-                    ctx,
-                );
+                let receipt = self.take_transition(Swap::Local {
+                    cwd,
+                    mcp: Some(mcp.handle.clone()),
+                });
                 self.mcp = mcp;
                 receipt
             }
@@ -1131,89 +1127,52 @@ impl SessionRuntime {
                 if !self.quiescent() {
                     return Err(ControlError::Failed(WORKSPACE_ACQUIRED_WORK.into()));
                 }
-                let rebind = || WorkspaceRebind {
-                    workspace: change.workspace.clone(),
-                    context: Arc::clone(&change.context),
-                    cwd: change.display_path.clone(),
-                };
-                let reservation = smol::block_on(WorkspaceReservation::hold(
-                    self.handles.background.as_ref(),
-                    self.handles.workflow_handle().as_ref(),
-                    self.handles.active_background_tasks(),
-                    rebind(),
-                ))
-                .map_err(ControlError::Failed)?;
-                let swap = Swap::Remote(rebind());
-                let (workspace, context) = (change.workspace.clone(), Arc::clone(&change.context));
+                self.reset_run_notifications();
+                let installed = RemoteDirectoryChange::clone(&change);
+                let receipt = self.handles.rebind(
+                    WorkspaceRebindTarget::Remote { previous, change },
+                    &self.app,
+                )?;
                 self.app
-                    .install_remote_working_directory(*change)
+                    .install_remote_working_directory(installed)
                     .map_err(ControlError::Failed)?;
-                self.handles.follow_workspace(workspace, context);
-                let receipt = self.take_transition(swap, ctx)?;
-                smol::block_on(reservation.commit()).map_err(ControlError::Failed)?;
+                self.handles.follow_boundary(&receipt, &mut self.app);
                 Ok(receipt)
             }
         }
     }
 
-    fn take_transition(
-        &mut self,
-        swap: Swap,
-        ctx: &SpawnCtx,
-    ) -> Result<TransitionReceipt, ControlError> {
-        self.open_transition(ctx, |handles, deps, app| {
-            handles.transition(swap, deps, app)
-        })
+    fn take_transition(&mut self, swap: Swap) -> Result<TransitionReceipt, ControlError> {
+        self.open_transition(|handles, app| handles.transition(swap, app))
     }
 
-    /// Opens a transition's boundary through `open`, then serves the
-    /// session's automations again on whatever runtimes it started.
+    /// Opens a transition's boundary through `open`, at which the session
+    /// starts whatever runtimes it now owes.
     fn open_transition(
         &mut self,
-        ctx: &SpawnCtx,
-        open: impl FnOnce(
-            &mut AgentHandles,
-            &TransitionDeps,
-            &mut App,
-        ) -> Result<TransitionReceipt, ControlError>,
+        open: impl FnOnce(&mut AgentHandles, &mut App) -> Result<TransitionReceipt, ControlError>,
     ) -> Result<TransitionReceipt, ControlError> {
         self.reset_run_notifications();
-        let permissions = Arc::clone(&self.app.permissions);
-        let lua_handle = self.app.lua_event_handle.clone();
-        let deps = TransitionDeps {
-            config: &ctx.config,
-            tool_output_lines: ctx.ui_config.tool_output_lines,
-            permissions: &permissions,
-            lua_handle: &lua_handle,
-        };
-        let receipt = open(&mut self.handles, &deps, &mut self.app)?;
-        self.handles
-            .start_automations(&mut self.app, &ctx.automations, Vec::new());
-        Ok(receipt)
+        open(&mut self.handles, &mut self.app)
     }
 
-    /// Runs the session the app holds on a fresh runtime in this tab's slot,
-    /// served by its own automations and re-adopted under its own id.
-    pub(super) fn open_session(
-        &mut self,
-        history: Vec<HistoryItem>,
-        ctx: &SpawnCtx,
-    ) -> TransitionReceipt {
+    /// Opens the session the app holds on the host in this tab's slot, once
+    /// the one it retires has stopped, and re-adopts it under its own id.
+    pub(super) fn open_session(&mut self, ctx: &SpawnCtx) -> Result<TransitionReceipt, String> {
         self.close_peer();
         self.reset_run_notifications();
-        let lua_handle = self.app.lua_event_handle.clone();
-        let permissions = Arc::clone(&self.app.permissions);
-        let receipt = self.handles.open_session(
-            history,
-            ctx.config.clone(),
-            ctx.ui_config.tool_output_lines,
-            &permissions,
-            &mut self.app,
-            lua_handle,
-            Some(Arc::clone(&self.lease)),
+        let open = ctx.attach_open(&self.app, &self.lease);
+        let path_locks = Arc::clone(self.handles.path_locks());
+        let tab = ctx.tab_params(
+            &self.app,
+            &self.mcp,
+            &self.handles.model_slot,
+            path_locks,
+            Vec::new(),
         );
-        self.handles
-            .start_automations(&mut self.app, &ctx.automations, Vec::new());
+        let receipt = self
+            .handles
+            .open_session(&ctx.opener, open, tab, &mut self.app);
         self.install_peer(ctx);
         self.withdraw_link();
         receipt
@@ -1298,6 +1257,7 @@ mod tests {
     const NO_WORKFLOW_REPLY: &str = "workflow control did not reply";
     const NO_AUTOMATION_REPLY: &str = "automation control did not reply";
     const LIVE_TASK: &str = "live-task";
+    const REMOTE_PLATFORM: &str = "linux";
     const OTHER_TASK: &str = "other-task";
     const NO_RETRY_WAKE: &str = "task retry did not wake the pending wait";
     const LEARNER_PROJECT: &str = "controlled-project";
@@ -2123,7 +2083,11 @@ mod tests {
         }
     }
 
-    fn remote_rebind_target(runtime: &mut SessionRuntime) -> WorkspaceRebindTarget {
+    /// A rebind of `runtime`'s session, which the tab reopens on a remote workspace first.
+    fn remote_rebind_target(
+        runtime: &mut SessionRuntime,
+        ctx: &mut SpawnCtx,
+    ) -> WorkspaceRebindTarget {
         let original = remote_workspace_session();
         let workspace = WorkspaceSession::new(
             WorkspaceHandle::new(
@@ -2156,6 +2120,10 @@ mod tests {
             ),
         )
         .unwrap();
+        runtime.app.remote_project_context = Some(Arc::clone(&context));
+        ctx.remote_platform = Some(REMOTE_PLATFORM.into());
+        ctx.host_cwd = Some(env::current_dir().unwrap());
+        runtime.open_session(ctx).unwrap();
         let next = WorkspaceCursor::new(
             workspace.binding(),
             workspace.cursor().scope().clone(),
@@ -2183,8 +2151,8 @@ mod tests {
     #[test_case(true, false; "stale_cursor")]
     #[test_case(false, true; "work_arrived")]
     fn workspace_rebind_remote_preserves_cursor_and_quiescence_fences(stale: bool, busy: bool) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
-        let mut target = remote_rebind_target(&mut runtime);
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let mut target = remote_rebind_target(&mut runtime, &mut ctx);
         if stale && let WorkspaceRebindTarget::Remote { previous, change } = &mut target {
             *previous = change.workspace.cursor().clone();
         }
@@ -2816,13 +2784,14 @@ mod tests {
         use std::sync::Arc;
 
         use caudra_acp::{
-            AcpAccounts, AcpHost, AcpParams, AdoptedSession, Adoption, ForkHandoff,
-            SessionResources, SessionView,
+            AcpHost, AcpParams, AdoptedSession, Adoption, ForkHandoff, SessionResources,
+            SessionView,
         };
         use caudra_agent::permissions::PermissionAnswer;
+        use caudra_agent::session::SessionEvent;
         use caudra_agent::session::control::{
             AsideRequest, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
-            ForkedSession, QueueControl, QueueRequest, SessionCommand, SessionRequest, Transition,
+            ForkedSession, QueueRequest, SessionCommand, SessionRequest, Transition,
             WorkspaceRebindTarget,
         };
         use caudra_agent::tools::PermissionScopes;
@@ -2832,7 +2801,7 @@ mod tests {
             SubagentInfo, steering_queue,
         };
         use caudra_config::{Feature, PermissionsConfig, ToolKey};
-        use caudra_providers::{ContentBlock, Message, Model};
+        use caudra_providers::{ContentBlock, Message};
         use caudra_storage::id::{CaudraId, SessionRef};
         use caudra_storage::sessions::PermissionMode;
         use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
@@ -2846,13 +2815,14 @@ mod tests {
         use smol::{Async, Timer};
         use test_case::test_case;
 
-        use crate::agent::ModelSlot;
+        use crate::agent::{ModelSlot, Settings};
         use crate::app::App;
         use crate::app::tests::{BtwScript, btw_reply, gated_provider};
         use crate::components::{Action, Overlay};
         use crate::event_loop::CWD_BUSY_ERR;
         use crate::event_loop::control::PROFILE_BUSY;
         use crate::inline_image::tests::png_source;
+        use crate::test_host::ModelAccounts;
 
         use super::{
             EDITED_PROMPT, LIVE_TASK, LOCAL_PROMPT, LoadProgress, Mode, Msg, NO_REPLACEMENT,
@@ -2883,6 +2853,7 @@ mod tests {
         const SECOND_PROMPT: u64 = 24;
         const SECOND_REMOTE: &str = "second remote prompt";
         const SCRIPTED_REPLY: &str = "scripted owner answer";
+        const NO_BOUNDARY: &str = "the session never took up the boundary";
         const QUESTION: &str = "which configuration should this session use?";
         const PRIVATE_REPLY: &str = "private configuration answer";
         const LOSING_REPLY: &str = "late losing answer";
@@ -2907,20 +2878,6 @@ mod tests {
             Remove,
             Withdraw,
             Consume,
-        }
-
-        struct Accounts(Model);
-
-        impl AcpAccounts for Accounts {
-            fn check(&self, _model: &Model) -> Result<(), String> {
-                Ok(())
-            }
-            fn default_model(&self) -> Result<Model, String> {
-                Ok(self.0.clone())
-            }
-            fn model_specs(&self) -> Vec<String> {
-                vec![self.0.spec()]
-            }
         }
 
         struct Client {
@@ -3075,7 +3032,7 @@ mod tests {
                                     && !runtime.app.automatic_wakes_suppressed
                                     && !runtime.app.holds_recovery_text()
                                     && runtime.app.shell.active_ids().is_empty();
-                                runtime.handles.queue.allow_next_turn(ready);
+                                runtime.handles.allow_next_turn(ready);
                             }
                         },
                         async {
@@ -3150,7 +3107,7 @@ mod tests {
                     permission_mode: None,
                     model_policy: Arc::clone(&ctx.model_policy),
                     runtime_resolver: Arc::new(|_, _| Err(NO_SPAWN.into())),
-                    accounts: Arc::new(Accounts(model)),
+                    accounts: Arc::new(ModelAccounts(model)),
                     stored_tools: Arc::default(),
                 },
                 runtime.app.storage.clone(),
@@ -3232,7 +3189,7 @@ mod tests {
             runtime.app.state.mode = Mode::Build;
             runtime.app.state.applied_mode = Mode::Build;
             ctx.config.generate_titles = false;
-            runtime.open_session(Vec::new(), &ctx);
+            runtime.open_session(&ctx).unwrap();
             (runtime, ctx, script)
         }
 
@@ -3915,6 +3872,44 @@ mod tests {
             assert!(loaded.get("error").is_none(), "{loaded}");
         }
 
+        /// Applies `transition` and waits for the session to take up the boundary it opened.
+        async fn taken_up(runtime: &mut SessionRuntime, ctx: &SpawnCtx, transition: Transition) {
+            let watcher = runtime.handles.events.subscribe();
+            let receipt = runtime
+                .control(
+                    |reply| SessionCommand::Transition { transition, reply },
+                    ctx,
+                )
+                .unwrap();
+            drive(runtime, ctx, async {
+                while let Ok(event) = watcher.recv_event_async().await {
+                    if let SessionEvent::Boundary(snapshot) = event
+                        && snapshot.first_run_id == receipt.boundary_run_id
+                    {
+                        return;
+                    }
+                }
+                panic!("{NO_BOUNDARY}");
+            })
+            .await;
+        }
+
+        /// Has the tab's session take up `ctx`'s config, as a config reload does.
+        fn enable_workflows(runtime: &mut SessionRuntime, ctx: &mut SpawnCtx) {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+            let settings = Box::new(Settings {
+                config: ctx.config.clone(),
+                prompt_profiles: Arc::clone(&ctx.prompt_profiles),
+                mcp: runtime.mcp.handle.clone(),
+            });
+            runtime
+                .control(
+                    |reply| SessionCommand::ReloadSettings { settings, reply },
+                    ctx,
+                )
+                .unwrap();
+        }
+
         fn restore() -> Transition {
             Transition::Restore {
                 history: Vec::new(),
@@ -4152,7 +4147,7 @@ mod tests {
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
                 assert!(runtime.handles.read_resources.load().workflow.is_none());
-                ctx.config.features = ctx.config.features.with(Feature::Workflows);
+                enable_workflows(&mut runtime, &mut ctx);
                 runtime
                     .app
                     .permissions
@@ -4190,41 +4185,20 @@ mod tests {
                 Arc::make_mut(&mut runtime.app.state.session)
                     .save(&runtime.app.storage)
                     .unwrap();
-                ctx.config.features = ctx.config.features.with(Feature::Workflows);
+                enable_workflows(&mut runtime, &mut ctx);
                 runtime
                     .app
                     .permissions
                     .set_session_mode(Some(PermissionMode::Yolo));
-                runtime
-                    .control(
-                        |reply| SessionCommand::Transition {
-                            transition: Transition::Restore {
-                                history: Vec::new(),
-                                rewrite_generation: 0,
-                                model: None,
-                            },
-                            reply,
-                        },
-                        &ctx,
-                    )
-                    .unwrap();
+                taken_up(&mut runtime, &ctx, restore()).await;
                 assert!(runtime.handles.workflow_handle().is_some());
                 let destination = tempfile::tempdir().unwrap();
                 let cwd = destination.path().canonicalize().unwrap();
-                runtime
-                    .control(
-                        |reply| SessionCommand::Transition {
-                            transition: Transition::Rebind(Box::new(
-                                WorkspaceRebindTarget::Local {
-                                    cwd: cwd.clone(),
-                                    permissions: PermissionsConfig::default(),
-                                },
-                            )),
-                            reply,
-                        },
-                        &ctx,
-                    )
-                    .unwrap();
+                let cd = Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: cwd.clone(),
+                    permissions: PermissionsConfig::default(),
+                }));
+                taken_up(&mut runtime, &ctx, cd).await;
                 let workflow = runtime.handles.workflow_handle().unwrap();
                 let started = workflow
                     .request(WorkflowRequest::Start(LaunchRequest {
@@ -4244,8 +4218,7 @@ mod tests {
                         .first_text_content()
                         .is_some_and(|text| text.contains(&working_directory))
                 }));
-                runtime.handles.shutdown_workflow();
-                runtime.handles.cancel();
+                runtime.handles.close();
             }));
         }
 
@@ -4613,7 +4586,7 @@ mod tests {
                         permission_mode: None,
                         model_policy: Arc::clone(&ctx.model_policy),
                         runtime_resolver: Arc::new(|_, _| Err(NO_SPAWN.into())),
-                        accounts: Arc::new(Accounts(model.clone())),
+                        accounts: Arc::new(ModelAccounts(model.clone())),
                         stored_tools: Arc::default(),
                     },
                     runtime.app.storage.clone(),

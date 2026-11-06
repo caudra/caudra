@@ -5,8 +5,12 @@ use std::borrow::Cow;
 
 use caudra_agent::session::control::QueueDraft;
 pub(crate) use caudra_agent::session::control::{PendingPrompt, QueueItem, QueuedMessage};
-use caudra_agent::session::queue::{COMPACT_LABEL, queue_held_by};
-pub(crate) use caudra_agent::session::queue::{QueueReceiver, QueueSender};
+use caudra_agent::session::queue::COMPACT_LABEL;
+#[cfg(test)]
+pub(crate) use caudra_agent::session::queue::QueueReceiver;
+pub(crate) use caudra_agent::session::queue::QueueSender;
+#[cfg(test)]
+use caudra_agent::session::queue::queue_held_by;
 use caudra_agent::{PromptAdmission, QueueItemId};
 
 use crate::components::input::{InputState, Submission};
@@ -50,7 +54,7 @@ impl From<Submission> for QueuedMessage {
     }
 }
 
-/// Dispatch waits while a sandbox transfer moves the workspace.
+#[cfg(test)]
 pub(crate) fn queue() -> (QueueSender, QueueReceiver) {
     queue_held_by(crate::sandbox::transfer::active)
 }

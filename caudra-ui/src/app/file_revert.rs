@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
-use caudra_agent::agent::change_recording::ChangeRecorder;
 use caudra_agent::session::changes::{
     NO_CHANGE_RECORDS, RECORDING_OFF, RecordIndex, SessionChanges, boundary_item, fetch_index,
     holder_of, resolve_revert_target, select,
@@ -26,10 +24,6 @@ use crate::components::messages::MessageActionTarget;
 use crate::repaint::Dirty;
 
 pub(crate) const SETTLE_FAILED: &str = "Failed to settle reverted files";
-
-/// The recorder every agent of a session reads when its run starts, swapped
-/// whenever the session or its workspace changes.
-pub(crate) type RecorderSlot = Arc<ArcSwapOption<ChangeRecorder>>;
 
 impl App {
     /// The change records of the session's workspace, when it keeps any.
@@ -228,7 +222,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use caudra_agent::agent::change_recording::RecordClient;
+    use caudra_agent::agent::change_recording::{ChangeRecorder, RecordClient};
     use caudra_agent::session::changes::{
         ChangeServiceFactory, ChangeStores, Gaps, INTERRUPTED_RECORD, LEGACY_RESTORE_CLEARED,
         LISTED_CONFLICTS, NO_RECORDED_CHANGES, PARTIAL, RECORDS_EVICTED, RECORDS_UNREACHABLE,

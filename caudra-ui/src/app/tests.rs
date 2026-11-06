@@ -1326,29 +1326,26 @@ mod background_runtime {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use arc_swap::ArcSwap;
     use caudra_agent::background::ShellJobMetadata;
-    use caudra_agent::prompt::profile::PromptProfileCatalog;
     use caudra_agent::session::SessionEvent;
     use caudra_agent::session::control::QueueControl;
     use caudra_agent::tools::native::task::configure_background;
     use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
     use caudra_agent::{
-        AgentConfig, AgentEvent, DoneReason, Envelope, McpConfigErrors, SubagentHistoryStore,
-        SubagentInfo, TaskCard, TaskProvenance,
+        AgentConfig, AgentEvent, DoneReason, Envelope, SubagentHistoryStore, SubagentInfo,
+        TaskCard, TaskProvenance,
     };
     use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
     use caudra_automation::event::StartedBy;
-    use caudra_config::{Feature, FeatureFlags, ModelPolicy};
+    use caudra_config::{Feature, FeatureFlags};
     use caudra_lua::EventHandle;
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent,
-        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, Timeouts,
-        project_messages,
+        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, project_messages,
     };
     use caudra_storage::StorageError;
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError};
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
@@ -1364,9 +1361,7 @@ mod background_runtime {
     };
     use crate::AppSession;
     use crate::agent::shared_queue::QueueItem;
-    use crate::agent::{
-        AgentHandles, ModelSlot, QueuedMessage, TransitionDeps, reserve_background_transition,
-    };
+    use crate::agent::{AgentHandles, QueuedMessage, reserve_background_transition};
     use crate::app::SubmitOutcome;
     use crate::app::background_delivery::DeliveryFailure;
     use crate::app::tasks::TaskActivity;
@@ -1378,6 +1373,7 @@ mod background_runtime {
         Dirty,
         expect::{OWED, QUIET},
     };
+    use crate::test_host::Tab;
 
     const PARENT: &str = "Implement the change and launch the independent audit.";
     const CHILD: &str = "Audit the implementation independently.";
@@ -1507,7 +1503,7 @@ mod background_runtime {
     }
 
     /// An app on a live agent runtime whose provider is the test, answering
-    /// each request it receives.
+    /// each request it receives, and the tab that opened it.
     fn live_app(
         show_reminders: bool,
     ) -> (
@@ -1515,6 +1511,7 @@ mod background_runtime {
         AgentHandles,
         SubagentHistoryStore,
         flume::Receiver<Request>,
+        Tab,
     ) {
         crate::components::register_native_tools();
         let mut app = Box::new(test_app());
@@ -1531,42 +1528,12 @@ mod background_runtime {
             .save_sync(Arc::clone(&app.state.session))
             .unwrap();
         let (requests, received) = flume::unbounded();
-        let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
-            model: app.state.model.clone(),
-            provider: Arc::new(ControlledProvider(requests)),
-            home: None,
-        }));
-        let history = SubagentHistoryStore::default();
-        let handles = AgentHandles::spawn(
-            &slot,
-            Vec::new(),
-            0,
-            Vec::new(),
-            None,
-            live_config(),
-            app.ui_config.tool_output_lines,
-            &app.permissions,
-            Some(SessionRef::from(app.state.session.id)),
-            None,
-            Timeouts::default(),
-            EventHandle::disconnected_for_test(),
-            None,
-            McpConfigErrors::new(Default::default()),
-            Arc::new(ModelPolicy::default()),
-            app.state.goal.clone(),
-            history.clone(),
-            None,
-            Arc::new(PromptProfileCatalog::default()),
-            Some(app.storage.clone()),
-            Arc::clone(&app.change_recorder),
-            None,
-            None,
-            None,
-            None,
-            true,
-        );
+        let mut tab = Tab::new(&app.storage, &app, Arc::new(ControlledProvider(requests)));
+        tab.without_background = false;
+        let handles = tab.open_app(&app, live_config());
         handles.apply_to_app(&mut app);
-        (app, handles, history, received)
+        let history = app.subagent_history.clone().unwrap();
+        (app, handles, history, received, tab)
     }
 
     struct Fixture {
@@ -1575,6 +1542,7 @@ mod background_runtime {
         history: SubagentHistoryStore,
         requests: flume::Receiver<Request>,
         child: Request,
+        _tab: Tab,
     }
 
     impl Fixture {
@@ -1587,9 +1555,9 @@ mod background_runtime {
         }
 
         async fn after_final_with_options(show_reminders: bool, rearm: bool) -> Self {
-            let (mut app, handles, history, received) = live_app(show_reminders);
+            let (mut app, handles, history, received, tab) = live_app(show_reminders);
             if rearm {
-                let background = handles.background.as_ref().unwrap();
+                let background = handles.background().unwrap();
                 background.stop().await.unwrap();
                 background.rearm();
             }
@@ -1649,13 +1617,11 @@ mod background_runtime {
                 history,
                 requests: received,
                 child: child.expect("child request"),
+                _tab: tab,
             };
             fixture.drain_parent().await;
             assert_eq!(fixture.app.status, Status::Idle);
-            assert_eq!(
-                fixture.handles.background.as_ref().unwrap().active_count(),
-                1
-            );
+            assert_eq!(fixture.handles.background().unwrap().active_count(), 1);
             fixture
         }
 
@@ -1668,7 +1634,7 @@ mod background_runtime {
         }
 
         async fn fail_child(&mut self) -> TaskCard {
-            let background = self.handles.background.as_ref().unwrap().clone();
+            let background = self.handles.background().unwrap();
             let task = background
                 .list()
                 .into_iter()
@@ -1723,8 +1689,7 @@ mod background_runtime {
         fn envelope(&self, event: AgentEvent) -> Envelope {
             let task = self
                 .handles
-                .background
-                .as_ref()
+                .background()
                 .unwrap()
                 .list()
                 .into_iter()
@@ -1747,13 +1712,7 @@ mod background_runtime {
         }
 
         async fn close(self) {
-            self.handles
-                .background
-                .as_ref()
-                .unwrap()
-                .shutdown()
-                .await
-                .unwrap();
+            self.handles.background().unwrap().shutdown().await.unwrap();
             self.handles.cancel();
         }
     }
@@ -1805,7 +1764,7 @@ mod background_runtime {
     #[test]
     fn a_settled_toggle_is_adopted_without_a_request() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests) = live_app(true);
+            let (mut app, handles, _history, requests, _tab) = live_app(true);
             in_force_build(&mut app, &handles);
             app.toggle_mode();
             let selection = app.unapplied_selection().expect("the toggle is pending");
@@ -1837,7 +1796,7 @@ mod background_runtime {
     #[test]
     fn a_message_queued_behind_an_adoption_runs_in_its_own_mode() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests) = live_app(true);
+            let (mut app, handles, _history, requests, _tab) = live_app(true);
             in_force_build(&mut app, &handles);
             app.toggle_mode();
             handles
@@ -1884,8 +1843,8 @@ mod background_runtime {
     #[test]
     fn a_deferred_question_docks_and_its_answer_wakes_the_idle_agent() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests) = live_app(true);
-            let background = handles.background.as_ref().unwrap().clone();
+            let (mut app, handles, _history, requests, _tab) = live_app(true);
+            let background = handles.background().unwrap();
             let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
                 text: PARENT.into(),
                 images: Vec::new(),
@@ -1983,7 +1942,7 @@ mod background_runtime {
             let mut fixture = Fixture::after_final_with_options(true, rearmed).await;
             let task = fixture.fail_child().await;
             if archived {
-                let background = fixture.handles.background.as_ref().unwrap().clone();
+                let background = fixture.handles.background().unwrap();
                 let messages = background.claim_messages().unwrap();
                 assert!(!messages.is_empty());
                 fixture.app.shared_history = None;
@@ -2059,8 +2018,7 @@ mod background_runtime {
             assert_eq!(fixture.app.chats[0].message_count(), parent_messages);
             let resumed = fixture
                 .handles
-                .background
-                .as_ref()
+                .background()
                 .unwrap()
                 .resident_status(&task.task_id)
                 .unwrap();
@@ -2130,7 +2088,7 @@ mod background_runtime {
     fn open_main_chat_leaves_a_subagent_chat() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let task_id = fixture.handles.background.as_ref().unwrap().list()[0]
+            let task_id = fixture.handles.background().unwrap().list()[0]
                 .task_id
                 .clone();
             fixture.app.focus_task(&task_id).unwrap();
@@ -2147,7 +2105,7 @@ mod background_runtime {
     fn failed_task_keeps_draft_across_focus_and_rejected_submission(with_image: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let task_id = fixture.handles.background.as_ref().unwrap().list()[0]
+            let task_id = fixture.handles.background().unwrap().list()[0]
                 .task_id
                 .clone();
             fixture.app.focus_task(&task_id).unwrap();
@@ -2176,14 +2134,7 @@ mod background_runtime {
             fixture.app.sync_subagent_input_target();
             assert_eq!(fixture.app.subagent_input_box.draft(), draft);
             if !with_image {
-                fixture
-                    .handles
-                    .background
-                    .as_ref()
-                    .unwrap()
-                    .stop()
-                    .await
-                    .unwrap();
+                fixture.handles.background().unwrap().stop().await.unwrap();
             }
             fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
             fixture.app.flush_task_continuation().await;
@@ -2207,7 +2158,7 @@ mod background_runtime {
     fn settling_background_task_preserves_submission_without_launching() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let task = fixture.handles.background.as_ref().unwrap().list()[0].clone();
+            let task = fixture.handles.background().unwrap().list()[0].clone();
             fixture.app.focus_task(&task.task_id).unwrap();
             fixture.app.sync_subagent_input_target();
             fixture.app.preserve_unconsumed_steers(&task.task_id);
@@ -2234,7 +2185,7 @@ mod background_runtime {
     fn nonfailed_background_task_does_not_keep_a_continuation_composer(cancelled: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let task = background.list()[0].clone();
             fixture.app.focus_task(&task.task_id).unwrap();
             fixture.app.sync_subagent_input_target();
@@ -2266,7 +2217,7 @@ mod background_runtime {
         const LOST_CALL: &str = "lost-shell";
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let task = background.list()[0].clone();
             fixture.app.focus_task(&task.task_id).unwrap();
             fixture.app.update(Msg::Agent(Box::new(Envelope {
@@ -2323,7 +2274,7 @@ mod background_runtime {
         const RELAYED_CALL: &str = "relayed-task";
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let _ = fixture.app.reconcile_tasks();
             assert_eq!(fixture.app.reconcile_tasks(), Dirty::NO, "{QUIET}");
             let snapshot = background.snapshot();
@@ -2371,7 +2322,7 @@ mod background_runtime {
     ) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final_with_reminders(show_reminders).await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let workflow = fixture.handles.workflow_handle().unwrap();
             let workflow_child = if with_workflow {
                 let WorkflowResponse::Started(run) = workflow
@@ -2574,7 +2525,7 @@ mod background_runtime {
     fn prepared_task_tools_match_session_capability(supported: bool) {
         smol::block_on(bounded(async {
             let fixture = Fixture::after_final().await;
-            assert_eq!(fixture.handles.background.is_some(), supported);
+            assert_eq!(fixture.handles.background().is_some(), supported);
             let prepared = fixture.handles.btw_prompt.load();
             let mut configured = prepared.tools.clone();
             configure_background(&mut configured, supported);
@@ -2606,7 +2557,7 @@ mod background_runtime {
         const GUIDE: &str = "Include the audit finding in the current change.";
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             assert!(fixture.app.waiting_for_background());
             let prompt = |text: &str| QueuedMessage {
                 text: text.into(),
@@ -2680,7 +2631,7 @@ mod background_runtime {
             fixture.drain_response().await;
             let _ = fixture.app.reconcile_tasks();
             assert!(!fixture.app.has_session_work());
-            fixture.handles.queue.allow_next_turn(true);
+            fixture.handles.allow_next_turn(true);
             let request = fixture.requests.recv_async().await.unwrap();
             assert_eq!(fixture.handles.execution_mode.load().is_planning(), plan);
             assert!(request.messages.iter().any(|message| {
@@ -2701,21 +2652,13 @@ mod background_runtime {
     fn a_background_completion_during_a_transition_is_delivered_once() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let events = fixture.handles.events.subscribe();
-            let (config, lua_handle) = (live_config(), EventHandle::disconnected_for_test());
-            let permissions = Arc::clone(&fixture.app.permissions);
             let history = fixture.handles.history.load().messages.to_vec();
             let rewrite_generation = fixture.app.state.session.meta.rewrite_generation;
-            let deps = TransitionDeps {
-                config: &config,
-                tool_output_lines: fixture.app.ui_config.tool_output_lines,
-                permissions: &permissions,
-                lua_handle: &lua_handle,
-            };
             let receipt = fixture
                 .handles
-                .restore(history, rewrite_generation, None, &deps, &mut fixture.app)
+                .restore(history, rewrite_generation, None, &mut fixture.app)
                 .unwrap();
 
             fixture.child.reply.send(final_response()).unwrap();
@@ -2756,7 +2699,7 @@ mod background_runtime {
     fn real_report_after_final_resumes_only_an_armed_parent(stopped: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture
                 .child
                 .reply
@@ -2840,7 +2783,7 @@ mod background_runtime {
     fn workspace_rollback_releases_pending_reports_without_rearming() {
         smol::block_on(bounded(async {
             let fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             assert!(background.has_pending());
@@ -2863,7 +2806,7 @@ mod background_runtime {
     fn final_idle_save_reconciles_background_claims_outside_projection(saved: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             let messages = background.claim_messages().unwrap();
@@ -2899,7 +2842,7 @@ mod background_runtime {
     fn parked_admission_does_not_block_checkpoints_or_input(latest: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let admission = background.workflow_admission().await.unwrap();
             fixture.app.background_delivery.invalidate();
             let started = fixture.app.background_delivery.jobs_started();
@@ -2940,7 +2883,7 @@ mod background_runtime {
     fn failed_background_save_retries_without_closing_admission(final_save: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             let generation = background.generation();
@@ -3013,7 +2956,7 @@ mod background_runtime {
     fn a_held_writer_does_not_block_background_delivery(final_save: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             fixture.app.background_delivery.invalidate();
@@ -3064,7 +3007,7 @@ mod background_runtime {
     fn stale_final_worker_cannot_release_a_newer_turns_claim() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             let old_claim = background.claim_messages().unwrap();
@@ -3092,7 +3035,7 @@ mod background_runtime {
     fn stop_during_parked_reconciliation_is_responsive_and_rearm_waits_for_drain() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let admission = background.workflow_admission().await.unwrap();
             fixture.app.background_delivery.invalidate();
             fixture.app.persist_background_delivery(true).unwrap();
@@ -3121,7 +3064,7 @@ mod background_runtime {
     fn workflow_runtime_is_bound_to_the_session_supervisor_before_tools() {
         smol::block_on(bounded(async {
             let fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let workflow = fixture.handles.workflow_handle().unwrap();
             assert!(workflow.bind_background(background).await.is_err());
             fixture.close().await;
@@ -3133,7 +3076,7 @@ mod background_runtime {
     fn interaction_response_rechecks_invocation_liveness(stopped: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let receiver = pending_answer(&mut fixture.app);
             let envelope = fixture.envelope(AgentEvent::AuthRequired {
                 request_id: receiver.request_id().to_owned(),
@@ -3157,7 +3100,7 @@ mod background_runtime {
     fn task_picker_mutations_are_async_and_fenced(generation_changed: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let mut task = background.list().remove(0);
             let id = task.task_id.clone();
             let before = background.status(&id).unwrap().state;
@@ -3189,7 +3132,7 @@ mod background_runtime {
     fn activity_counts_runtime_admission_and_settlement_without_stale_chats(child_view: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let runtime = fixture.handles.background.as_ref().unwrap().clone();
+            let runtime = fixture.handles.background().unwrap();
             let task = runtime.list().remove(0);
             let mut chats = fixture.app.chats.split_off(1);
             assert_eq!(
@@ -3237,7 +3180,7 @@ mod background_runtime {
     fn activity_shell_click_opens_shell_modal_without_switching_chat(child: bool, stale: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let runtime = fixture.handles.background.as_ref().unwrap().clone();
+            let runtime = fixture.handles.background().unwrap();
             let owner = runtime.list().remove(0);
             let scope = if child {
                 fixture.app.focus_task(&owner.task_id).unwrap();
@@ -3344,7 +3287,7 @@ mod background_runtime {
     fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let runtime = fixture.handles.background.as_ref().unwrap().clone();
+            let runtime = fixture.handles.background().unwrap();
             let owner = runtime.list().remove(0);
             let scope = if child {
                 runtime.child_scope(&owner.invocation_id)
@@ -3502,7 +3445,7 @@ mod background_runtime {
     fn mode_selection_preserves_owned_children_and_result_delivery() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             assert!(reserve_background_transition(&background).is_err());
             let task_id = background.list()[0].task_id.clone();
             let generation = background.generation();
@@ -19534,7 +19477,7 @@ fn retry_preserves_partial_output_only_after_injected_settlement(
 fn clicking_the_retry_countdown_nudges_the_chat_on_screen() {
     let mut app = app_with_retrying_subagent();
     let (control, cmd_rx) = RunController::channel();
-    app.run_control = Some(control);
+    app.run_control = Some(Arc::new(control));
     let control = caudra_agent::ConversationControl::default();
     app.subagent_controls
         .insert(TASK_ID.into(), control.clone());
@@ -32709,7 +32652,7 @@ mod autopilot {
     fn a_retry_drops_the_streamed_text_and_waits_in_the_retry_chip() {
         let mut app = running_app();
         let (control, cmd_rx) = RunController::channel();
-        app.run_control = Some(control);
+        app.run_control = Some(Arc::new(control));
         app.update(agent_msg(AgentEvent::TextDelta {
             text: PARTIAL_TEXT.into(),
         }));

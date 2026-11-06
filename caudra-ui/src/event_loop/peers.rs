@@ -1732,10 +1732,7 @@ impl SessionRuntime {
     /// over, letting go of the session's lease off the loop, since the agent
     /// may have ended and let go of its share already.
     fn retire(self) {
-        let SessionRuntime {
-            mut handles, lease, ..
-        } = self;
-        handles.shutdown_workflow();
+        let SessionRuntime { handles, lease, .. } = self;
         handles.cancel();
         let_go_off_loop(lease);
     }
@@ -2543,6 +2540,8 @@ mod tests {
         const BLOCKED_ON_DEPARTING: &str =
             "starting a fresh session held up the loop until the departing lease was let go of";
         const DEPARTING_KEPT: &str = "the departing session's lease was never let go of";
+        const REOPEN_RACED_RELEASE: &str =
+            "reopening a replaced session found its lease not yet let go of";
         const BLOCKED_ON_RETIRING: &str =
             "closing a tab taken over held up the loop until its lease was let go of";
         const RETIRING_KEPT: &str = "the lease of a tab taken over was never let go of";
@@ -3198,6 +3197,30 @@ mod tests {
 
             assert!(started_within < LET_GO_PROMPTLY, "{BLOCKED_ON_DEPARTING}");
             assert!(freed(&storage, departing), "{DEPARTING_KEPT}");
+            runtime.handles.cancel();
+        }
+
+        /// Reopening a session a fresh one replaced waits until the tab and the
+        /// runtime it ran on have let go of its lease off the loop, rather than
+        /// finding it still open in this process.
+        #[test]
+        fn reopening_a_replaced_session_waits_for_its_release() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let storage = runtime.app.storage.clone();
+            let replaced = runtime.id();
+            let Some(Action::NewSession(fresh)) = runtime.app.reset_session().pop() else {
+                panic!("{NOT_RESET}");
+            };
+            let catalog = hold_catalog(&storage);
+            runtime.start_new_session(fresh, &ctx);
+            let _ = catalog.send(());
+
+            ctx.releases.settle(replaced);
+
+            assert!(
+                SessionLease::acquire(&storage, replaced).is_ok(),
+                "{REOPEN_RACED_RELEASE}"
+            );
             runtime.handles.cancel();
         }
 

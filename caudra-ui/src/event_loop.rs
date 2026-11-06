@@ -39,9 +39,18 @@ use worktree_removal::{
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use caudra_acp::{
+    AcpRuntime, AcpRuntimeResolver, NativeAttachment, Open, SharedMcp, SharedMcpStart,
+    TabAutomations, TabMcp, TabParams, TabWorkspace,
+};
+use caudra_agent::agent::change_recording::RecorderSlot;
+use caudra_agent::automation::catalog::Frontend;
+use caudra_agent::headless::{Duty, RemoteEnvironment, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::SessionWriter;
+use caudra_agent::session::work::PlanEntry;
+use caudra_agent::tools::PathLocks;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
@@ -78,7 +87,7 @@ use caudra_agent::worktree::{
 };
 use caudra_agent::{
     AgentConfig, AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, McpCommand, McpHandle,
-    SettingsChange,
+    McpSnapshotReader, SettingsChange,
 };
 use caudra_automation::request::ProfileArming;
 use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
@@ -107,7 +116,7 @@ use caudra_storage::accounts::AccountName;
 use caudra_storage::changelog;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::{CaudraId, CaudraIdParseError, SessionRef};
+use caudra_storage::id::{CaudraId, CaudraIdParseError};
 use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
@@ -119,12 +128,13 @@ use caudra_storage::workflow::WorkflowRunStatus;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::worktrees;
 use caudra_workbench::WorkbenchAction;
-use caudra_workcell::{ShellEnvironmentTarget, WebsearchControl};
+use caudra_workcell::{ShellEnvironmentTarget, WebsearchControl, automation_http_client};
 use caudra_workspace::WorkspaceControlCommand;
 use crossterm::event::KeyEventKind;
 use crossterm::event::{
     Event, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
+use futures_lite::future::{self, Boxed};
 use jiff::Timestamp;
 use ratatui::CompletedFrame;
 use serde_json::json;
@@ -133,7 +143,6 @@ use tracing::{info, warn};
 use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
 use crate::app::background_delivery::{DeliveryFailure, DeliveryReply};
 use crate::app::decisions::feature_saved;
-use crate::app::file_revert::RecorderSlot;
 use crate::app::permission_editor::{ConversationPermissions, attach_session_permissions};
 use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
@@ -158,7 +167,7 @@ use crate::config_problems::ConfigProblems;
 use crate::inline_image;
 use crate::input::InputReader;
 use crate::loading_screen::{LoadPhase, LoadProgress, LoadingScreen};
-use crate::off_loop::let_go_off_loop;
+use crate::off_loop::{Releases, let_go_off_loop};
 use crate::repaint::{Dirty, FrameLimiter, IDLE_POLL};
 use crate::theme;
 use crate::update::{self, UpdateFlow, UpdateNotice};
@@ -358,8 +367,13 @@ pub(crate) struct ShutdownReport {
 /// Hears the models each discovery listing finds.
 pub type ModelsListed = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
+/// Opens a tab's session on the process's embedded host.
+pub type TabOpener =
+    Arc<dyn Fn(Open, TabParams) -> Boxed<Result<NativeAttachment, String>> + Send + Sync>;
+
 pub struct EventLoopParams {
     pub linked: Option<LinkedTabs>,
+    pub opener: TabOpener,
     /// The process's embedded host, which lists what this loop's discovery
     /// finds rather than running its own.
     pub models_listed: ModelsListed,
@@ -427,6 +441,8 @@ pub struct EventLoopParams {
     /// says.
     pub host_workspaces: Option<Arc<dyn Workspaces>>,
     pub workspace_session: Option<caudra_workspace::WorkspaceSession>,
+    /// The platform inside the remote Workcell a workspace session runs on.
+    pub remote_platform: Option<String>,
     /// The local Workcell's web search, which `[websearch]` edits apply to. `None` when the
     /// web tools run on a remote Workcell, which keeps its own environment.
     pub websearch: Option<WebsearchControl>,
@@ -776,16 +792,18 @@ impl SessionRuntime {
     /// retiring agent may have let go of its share already.
     fn start_new_session(&mut self, lease: Arc<SessionLease>, ctx: &SpawnCtx) {
         let departing = mem::replace(&mut self.lease, lease);
-        self.open_session(Vec::new(), ctx);
-        let_go_off_loop(departing);
+        if let Err(error) = self.open_session(ctx) {
+            self.app.flash(error);
+        }
+        ctx.releases.let_go(departing);
     }
 
     /// Puts another session in this tab, in the order a session retires:
     /// `prepare` does everything that could refuse the next one, so a
-    /// refusal leaves this session running, then its work stops, then
-    /// `commit` saves it through the shared writer and installs the next,
-    /// whose fresh runtime the result starts. A session that stays after
-    /// all reopens on a fresh runtime.
+    /// refusal leaves this session running, then its automations and
+    /// workflows stop, then `commit` saves it through the shared writer and
+    /// installs the next, whose own runtime the result opens. A session that
+    /// stays after all starts them again at a boundary of its own.
     fn replace_session<Prepared, T>(
         &mut self,
         ctx: &SpawnCtx,
@@ -794,10 +812,14 @@ impl SessionRuntime {
     ) -> Result<T, String> {
         let prepared = prepare(&self.app)?;
         self.close_peer();
-        self.handles.shutdown_workflow();
+        self.handles.quiesce();
         commit(&mut self.app, prepared).inspect_err(|_| {
             let history = self.handles.history.load().messages.to_vec();
-            self.open_session(history, ctx);
+            let rewrite_generation = self.app.state.session.meta.rewrite_generation;
+            if let Err(error) = self.restore(history, rewrite_generation, None, ctx) {
+                warn!(%error, "the session that stays did not restart its work");
+            }
+            self.install_peer(ctx);
         })
     }
 
@@ -859,8 +881,7 @@ impl SessionRuntime {
             && self.handles.active_background_tasks() == 0
             && self
                 .handles
-                .background
-                .as_ref()
+                .background()
                 .is_none_or(|background| !background.has_pending())
             && self.app.background_claims.is_empty()
             && !self.app.background_delivery.pending()
@@ -993,8 +1014,7 @@ impl SessionRuntime {
                 self.app.shell.active_ids().len(),
             ) || self
                 .handles
-                .background
-                .as_ref()
+                .background()
                 .is_some_and(|background| background.has_pending())
                 || !self.app.background_claims.is_empty()
                 || self.app.background_delivery.pending()
@@ -1396,6 +1416,7 @@ fn prepare_session_for_runtime(
 
 /// Everything needed to bring up a new session runtime after startup.
 struct SpawnCtx {
+    opener: TabOpener,
     peer_host: Option<Arc<PeerHost>>,
     /// Lists every session with what it does, messaging or not.
     status_host: Option<Arc<PeerHost>>,
@@ -1434,7 +1455,7 @@ struct SpawnCtx {
     /// The MCP servers of the process's directory, which a new tab there and
     /// every workspace tab run.
     mcp: Arc<RootMcp>,
-    root_mcps: RootMcps,
+    root_mcps: Arc<RootMcps>,
     /// Starts the servers of a directory a tab opens in, where none run yet.
     start_mcp: fn(&Path) -> RootMcp,
     /// The model a new tab starts on.
@@ -1458,7 +1479,9 @@ struct SpawnCtx {
     /// there `{cwd}` names a path inside the VM, and the host checkout is a
     /// second, separate source of instruction files.
     host_cwd: Option<PathBuf>,
+    remote_platform: Option<String>,
     local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
+    releases: Releases,
 }
 
 impl SpawnCtx {
@@ -1593,6 +1616,128 @@ impl SpawnCtx {
         }
     }
 
+    /// Opens `app`'s session on the host as the tab holds it, under `lease`, on the profile the
+    /// tab resolved for it. A workspace session opens in the directory Caudra runs in.
+    fn attach_open(&self, app: &App, lease: &Arc<SessionLease>) -> Open {
+        let mut session = AppSession::clone(&app.state.session);
+        session.meta.system_prompt_profile = Some(app.state.system_prompt_profile_name.clone());
+        let cwd = self
+            .host_cwd
+            .clone()
+            .filter(|_| app.workspace_session.is_some())
+            .unwrap_or_else(|| PathBuf::from(&session.cwd));
+        Open::Attach {
+            session: Box::new(session),
+            lease: Arc::clone(lease),
+            cwd,
+            plan: app.state.plan.target(),
+        }
+    }
+
+    /// What the tab showing `app` asks of the session it opens on the host: the tab keeps its
+    /// permissions, model, file locks, change recorder and MCP servers, and still numbers,
+    /// saves, schedules and registers the session as a peer itself.
+    fn tab_params(
+        &self,
+        app: &App,
+        mcp: &Arc<RootMcp>,
+        model: &Arc<ArcSwap<ModelSlot>>,
+        path_locks: Arc<PathLocks>,
+        armings: Vec<ProfileArming>,
+    ) -> TabParams {
+        TabParams {
+            runtime: TabRuntime {
+                permissions: Some(Arc::clone(&app.permissions)),
+                model: Some(Arc::clone(model)),
+                path_locks: Some(path_locks),
+                tool_output_lines: self.ui_config.tool_output_lines,
+                changes: Some(Arc::clone(&app.change_recorder)),
+                announce_drain: true,
+                render_html: true,
+                open_on_restore_error: true,
+                task_host: true,
+                peer_checkpoint: true,
+                runs: Duty::Client,
+                persistence: Duty::Client,
+                scheduler: Duty::Client,
+                peer: Duty::Client,
+                without_background: !self.background_enabled,
+                plan_entry: PlanEntry::Keep,
+                ..TabRuntime::default()
+            },
+            prompt_slots: Some(Arc::new(self.lua_event_handle.clone())),
+            mcp: Some(TabMcp {
+                // The tab holds the servers it opens the session on, and lets them go as it moves.
+                opened: SharedMcp {
+                    handle: mcp.handle.clone(),
+                    hold: Arc::new(()),
+                },
+                start: self.mcp_start(),
+            }),
+            automation_launch: TabAutomations {
+                frontend: Frontend::Tui,
+                armings,
+                user_config_dir: None,
+            },
+            workspace: self.tab_workspace(app),
+            resolver: Some(self.resolver(app.state.system_prompt_profile.as_ref())),
+            ..TabParams::default()
+        }
+    }
+
+    /// Hands over the servers of the root a local cd moves the tab's session to.
+    fn mcp_start(&self) -> SharedMcpStart {
+        let root_mcps = Arc::clone(&self.root_mcps);
+        let start = self.start_mcp;
+        Arc::new(move |cwd: PathBuf| {
+            let servers = root_mcps.acquire(&cwd, start);
+            Box::pin(future::ready(SharedMcp {
+                handle: servers.handle.clone(),
+                hold: servers,
+            }))
+        })
+    }
+
+    /// The sandbox workspace `app`'s session works in, which the host never resolves itself.
+    fn tab_workspace(&self, app: &App) -> Option<TabWorkspace> {
+        Some(TabWorkspace {
+            session: app.workspace_session.clone()?,
+            project_context: Arc::clone(app.remote_project_context.as_ref()?),
+            binding: app.state.session.workspace_binding()?.clone(),
+            environment: RemoteEnvironment {
+                cwd: app.state.session.cwd.clone(),
+                platform: self.remote_platform.clone()?,
+            },
+            host_cwd: self.host_cwd.clone()?,
+        })
+    }
+
+    /// Resolves what a tab's session runs with from this process's config, keeping `profile`
+    /// in its catalog.
+    fn resolver(&self, profile: Option<&Arc<SystemPromptProfile>>) -> AcpRuntimeResolver {
+        let config = self.config.clone();
+        let snapshots = self.snapshots;
+        let change_stores = self.change_stores.clone();
+        let prompt_profiles = Arc::clone(&self.prompt_profiles).keeping(profile);
+        let local_documents = self.local_documents.clone();
+        let automations = self.automations.clone();
+        let autopilot = self.autopilot.clone();
+        Arc::new(move |_, _| {
+            Ok(AcpRuntime {
+                config: config.clone(),
+                snapshots,
+                change_stores: change_stores.clone(),
+                prompt_profiles: Arc::clone(&prompt_profiles),
+                registry: Arc::clone(ToolRegistry::global_arc()),
+                local_documents: local_documents.clone(),
+                automations: automations.clone(),
+                autopilot: autopilot.clone(),
+                automation_http: automation_http_client(),
+                ..AcpRuntime::default()
+            })
+        })
+    }
+
     /// `automations` are `--automation` entries, which only the session focused at launch takes.
     fn spawn_runtime(
         &self,
@@ -1688,19 +1833,10 @@ impl SpawnCtx {
             RecorderSlot::new(ArcSwapOption::from(changes.recorder.clone().map(Arc::new)));
         let prepare_ms = lap();
         progress.phase(LoadPhase::History);
-        let initial_history = match crate::active_session_history(&session) {
-            Ok(history) => history,
-            Err(error) => {
-                tracing::error!(%error, session_id = %session.id, "failed to restore active history");
-                Vec::new()
-            }
-        };
-        let active_history_ms = lap();
-        let archived_history = crate::archived_session_history(&session);
-        let todos = crate::session_todos(&session, &archived_history, &initial_history);
-        let archived_history_ms = lap();
-        let restore_session = !initial_history.is_empty()
+        let restore_session = crate::active_session_history(&session)
+            .is_ok_and(|history| !history.is_empty())
             || session_has_content(&session, self.ui_config.default_mode);
+        let history_ms = lap();
         let (system_prompt_profile_name, system_prompt_profile) =
             self.resolve_prompt_profile(&session)?;
         progress.phase(LoadPhase::Permissions);
@@ -1719,43 +1855,9 @@ impl SpawnCtx {
             ConversationPermissions::Pending
         };
         permissions.set_session_mode(session.meta.permission_mode.clone());
-        let goal = caudra_agent::GoalHandle::from_meta(&session.meta);
         let permissions_ms = lap();
-        progress.phase(LoadPhase::Subagents);
-        let subagent_history = crate::agent::stored_subagent_history(&session);
-        let subagent_history_ms = lap();
-        progress.phase(LoadPhase::Agent);
         let mcp = self.mcp_for(Path::new(&session.cwd));
         let model_slot = Arc::new(ArcSwap::new(model));
-        let mut handles = AgentHandles::spawn(
-            &model_slot,
-            initial_history,
-            session.meta.rewrite_generation,
-            archived_history,
-            todos,
-            self.config.clone(),
-            self.ui_config.tool_output_lines,
-            &permissions,
-            Some(SessionRef::from(session.id)),
-            Some(Arc::clone(&lease)),
-            self.timeouts,
-            self.lua_event_handle.clone(),
-            mcp.handle.clone(),
-            mcp.errors(),
-            Arc::clone(&self.model_policy),
-            goal,
-            subagent_history,
-            system_prompt_profile.clone(),
-            Arc::clone(&self.prompt_profiles),
-            Some(self.storage.clone()),
-            Arc::clone(&change_recorder),
-            workspace_session.clone(),
-            remote_project_context.clone(),
-            self.host_cwd.clone(),
-            self.local_documents.clone(),
-            self.background_enabled,
-        );
-        let agent_spawn_ms = lap();
         let commands = if self.no_commands {
             Arc::from([])
         } else if let Some(context) = &remote_project_context {
@@ -1776,8 +1878,10 @@ impl SpawnCtx {
             session,
             self.storage.clone(),
             Arc::clone(&self.available_models),
-            handles.mcp_reader(),
-            handles.mcp_config_errors.clone(),
+            mcp.handle
+                .as_ref()
+                .map_or_else(McpSnapshotReader::empty, McpHandle::reader),
+            mcp.errors(),
             self.lua_command_reader.clone(),
             self.keymap_reader.clone(),
             self.hint_reader.clone(),
@@ -1835,8 +1939,16 @@ impl SpawnCtx {
         app.state.system_prompt_profile_name = system_prompt_profile_name;
         app.state.system_prompt_profile = system_prompt_profile;
         app.state.system_prompt_profile_override = self.prompt_profile_override.is_some();
-        handles.apply_to_app(&mut app);
         app.restore_autopilot(self.autopilot.clone());
+        progress.phase(LoadPhase::Agent);
+        let handles = AgentHandles::attach(
+            &self.opener,
+            self.attach_open(&app, &lease),
+            self.tab_params(&app, &mcp, &model_slot, Arc::default(), automations),
+            mcp.errors(),
+        )?;
+        handles.apply_to_app(&mut app);
+        let attach_ms = lap();
         progress.phase(LoadPhase::Transcript);
         if restore_session {
             app.restore_resumed_session();
@@ -1845,16 +1957,13 @@ impl SpawnCtx {
         // once the restore that draws it has run.
         app.refresh_workflow_cards();
         app.set_pattern_suggestion_loader(self.pattern_suggestion_loader.clone());
-        handles.start_automations(&mut app, &self.automations, automations);
         info!(
             session_id = %session_id,
             prepare_ms,
-            active_history_ms,
-            archived_history_ms,
+            history_ms,
             permissions_ms,
-            subagent_history_ms,
-            agent_spawn_ms,
             app_new_ms,
+            attach_ms,
             restore_ms = lap(),
             total_ms = started.elapsed().as_millis() as u64,
             "session runtime spawned"
@@ -1882,6 +1991,7 @@ impl SpawnCtx {
     }
 }
 
+/// The servers `servers` holds, shared with a tab's session while it holds them.
 /// Installs the startup theme, following the terminal background when the
 /// theme in use has a light half. Only the in-memory name is set, so the pick
 /// the user saved interactively survives.
@@ -2027,7 +2137,7 @@ impl SessionTransition {
 
     fn reserve(handles: &AgentHandles) -> Result<Self, String> {
         let background = handles
-            .background
+            .background()
             .as_ref()
             .map(crate::agent::reserve_background_transition)
             .transpose()?;
@@ -2246,6 +2356,7 @@ impl<'t> EventLoop<'t> {
     ) -> Result<Self> {
         let EventLoopParams {
             linked,
+            opener,
             models_listed,
             peer_host,
             mut model,
@@ -2297,6 +2408,7 @@ impl<'t> EventLoop<'t> {
             worktrees,
             host_workspaces,
             workspace_session,
+            remote_platform,
             websearch,
             remote_project_context: _,
             local_documents,
@@ -2362,6 +2474,7 @@ impl<'t> EventLoop<'t> {
 
         let pane_signals = PaneSignals::new(ui_config.notifications, host_reporter);
         let mut ctx = SpawnCtx {
+            opener,
             status_host: peer_host.clone(),
             peer_host: peer_host.filter(|host| {
                 host.messaging()
@@ -2400,7 +2513,7 @@ impl<'t> EventLoop<'t> {
             hint_reader,
             lua_event_handle,
             mcp: process_mcp,
-            root_mcps,
+            root_mcps: Arc::new(root_mcps),
             start_mcp: RootMcp::start,
             model_slot,
             available_models: bg.available,
@@ -2416,8 +2529,10 @@ impl<'t> EventLoop<'t> {
             config_problems: Arc::default(),
             host_cwd: workspace_session.as_ref().map(|_| cwd.clone()),
             workspace_session,
+            remote_platform,
             websearch,
             local_documents,
+            releases: Releases::default(),
         };
 
         let provider_ms = lap();
@@ -2732,6 +2847,9 @@ impl<'t> EventLoop<'t> {
             if held {
                 timeout = limiter.hold(Instant::now(), timeout);
             }
+            for runtime in &mut self.sessions {
+                runtime.handles.follow_background();
+            }
             match self.next_wake(timeout) {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
@@ -2792,8 +2910,8 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(&rt.app.background_delivery.replies, move |res| {
                 res.ok().map(|reply| Wake::Delivery(i, Box::new(reply)))
             });
-            if rt.handles.background.is_some() {
-                sel = sel.recv(&rt.handles.background_wake_rx, |_| Some(Wake::Background));
+            if let Some(wake) = rt.handles.background_wake() {
+                sel = sel.recv(wake, |_| Some(Wake::Background));
             }
             let run_finished = rt.handles.queue.run_finished();
             if !run_finished.is_disconnected() {
@@ -3390,7 +3508,7 @@ impl<'t> EventLoop<'t> {
                 && !runtime.app.automatic_wakes_suppressed
                 && !runtime.app.holds_recovery_text()
                 && runtime.app.shell.active_ids().is_empty();
-            runtime.handles.queue.allow_next_turn(ready);
+            runtime.handles.allow_next_turn(ready);
         }
         for runtime in &mut self.sessions {
             dirty |= runtime.sync_adopted_selection();
@@ -3736,7 +3854,7 @@ impl<'t> EventLoop<'t> {
                     }
                 }
                 let claimed_before_background = preamble.len();
-                if let Some(background) = &runtime.handles.background {
+                if let Some(background) = &runtime.handles.background() {
                     match background.claim_messages() {
                         Ok(messages) => {
                             runtime.app.background_claims = messages.clone();
@@ -3806,7 +3924,7 @@ impl<'t> EventLoop<'t> {
         let configured = self.ctx.config.resume_interrupted;
         let max_age_hours = self.ctx.config.resume_max_age_hours;
         for runtime in &mut self.sessions {
-            if let Some((work, dangling)) = runtime.handles.interrupted.take() {
+            if let Some((work, dangling)) = runtime.handles.restored.take() {
                 runtime
                     .app
                     .restore_interruption(work, dangling, configured, max_age_hours);
@@ -3998,6 +4116,7 @@ impl<'t> EventLoop<'t> {
     /// another process could reopen the session halfway through it.
     fn release_for_delete(&mut self, id: CaudraId) -> Result<Arc<SessionLease>, String> {
         let Some(i) = self.position(id) else {
+            self.ctx.releases.settle(id);
             return SessionLease::acquire(&self.ctx.storage, id)
                 .map(Arc::new)
                 .map_err(|error| error.to_string());
@@ -4008,10 +4127,7 @@ impl<'t> EventLoop<'t> {
         if !self.sessions[i].quiescent() {
             return Err(DELETE_BUSY_ERR.into());
         }
-        let SessionRuntime {
-            mut handles, lease, ..
-        } = self.remove_runtime(i);
-        handles.shutdown_workflow();
+        let SessionRuntime { handles, lease, .. } = self.remove_runtime(i);
         handles.cancel();
         Ok(lease)
     }
@@ -4052,6 +4168,7 @@ impl<'t> EventLoop<'t> {
                 .map_err(|error| error.to_string());
         }
         let title = normalize_title(title);
+        self.ctx.releases.settle(id);
         let _lease =
             SessionLease::acquire(&self.ctx.storage, id).map_err(|error| error.to_string())?;
         let mut session = load_app_session(id, &self.ctx.storage).map_err(|e| e.to_string())?;
@@ -4069,6 +4186,7 @@ impl<'t> EventLoop<'t> {
         if let Some(i) = self.position(id) {
             return opening_prompt(self.sessions[i].app.state.session.messages());
         }
+        self.ctx.releases.settle(id);
         let _lease =
             SessionLease::acquire(&self.ctx.storage, id).map_err(|error| error.to_string())?;
         let session = load_app_session(id, &self.ctx.storage).map_err(|e| e.to_string())?;
@@ -4260,6 +4378,7 @@ impl<'t> EventLoop<'t> {
         // The title is unknown until the session is read.
         let loading = self.show_loading("");
         let progress = loading.progress();
+        self.ctx.releases.settle(id);
         let lease = Arc::new(
             SessionLease::acquire(&self.ctx.storage, id)
                 .map_err(|error| format!("Failed to open session: {error}"))?,
@@ -4299,7 +4418,7 @@ impl<'t> EventLoop<'t> {
             self.loading = loading;
             log_session_opened(id, reuses_tab, lease_ms, read_ms, lap(), started);
             self.dispatch(self.focused, vec![Action::LoadSession(Box::new(loaded))]);
-            let_go_off_loop(old_lease);
+            self.ctx.releases.let_go(old_lease);
             return Ok(());
         }
         let runtime = self.ctx.spawn_runtime(
@@ -4699,6 +4818,7 @@ impl<'t> EventLoop<'t> {
         selected.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         for id in selected {
             if self.position(id).is_none() {
+                self.ctx.releases.settle(id);
                 leases.push(Arc::new(
                     SessionLease::acquire(&self.ctx.storage, id)
                         .map_err(|error| error.to_string())?,
@@ -5855,7 +5975,7 @@ impl<'t> EventLoop<'t> {
         for rt in &mut self.sessions {
             rt.close_peer();
             rt.app.prepare_shutdown();
-            rt.handles.shutdown();
+            rt.handles.begin_close();
         }
         let kill_mcp_ms = lap();
         let deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
@@ -6083,6 +6203,7 @@ mod tests {
     use crate::components::docs_modal::fixture as docs_fixture;
     use crate::components::{key, test_model};
     use crate::sandbox::transfer::{TransferCommand, TransferLink, TransferScope};
+    use crate::test_host;
     use caudra_agent::McpConfigErrors;
     use caudra_agent::background::BackgroundTasks;
     use caudra_agent::tools::native::plan::PlanTarget;
@@ -6296,11 +6417,12 @@ mod tests {
     }
 
     fn plan_spawn_context(source: &mut App) -> SpawnCtx {
-        let root_mcps = RootMcps::default();
+        let root_mcps = Arc::new(RootMcps::default());
         let path = Path::new(&source.state.session.cwd).join(source.state.plan.path().unwrap());
         source.state.plan = PlanState::Ready(path);
         source.state.session_mut().cwd = source.permissions.project_cwd().to_string_lossy().into();
         SpawnCtx {
+            opener: test_host::opener(source.storage.clone(), test_model()),
             peer_host: None,
             status_host: None,
             storage: source.storage.clone(),
@@ -6362,7 +6484,9 @@ mod tests {
             workspace_session: None,
             websearch: None,
             host_cwd: None,
+            remote_platform: None,
             local_documents: None,
+            releases: Releases::default(),
         }
     }
 

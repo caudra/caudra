@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use caudra_acp::{
     AcpHost, Activity, ActivityChange, ActivitySink, ConnectionPolicy, IdleClose as HostClose,
-    PolicySource, RemotePolicy,
+    NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
 };
 use caudra_agent::peers::{self, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
@@ -24,6 +24,7 @@ use caudra_storage::sessions::OpenSession;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance, paths};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
+use futures_lite::future::Boxed;
 use smol::{Timer, future};
 
 use super::HeldToExit;
@@ -42,6 +43,7 @@ const OTHER_VERSION: &str = "Pass --replace to serve this one instead.";
 /// outlast it too. The sessions asked to leave answer whether they agree
 /// before it begins, so the rest of the close fits in it.
 const ASKING_WITHIN: Duration = Duration::from_secs(2);
+const HOST_STOPPED: &str = "Caudra's session host has stopped";
 const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Once another device has used a link below, sign in the next one with: caudra serve pair";
 
 /// The server's one ACP host, which every browser socket connects to until
@@ -100,6 +102,25 @@ impl SharedHost {
 
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Opens a tab's session on the host, refused once the stop began.
+    pub(super) fn open_native(
+        &self,
+        open: Open,
+        tab: TabParams,
+    ) -> Boxed<Result<NativeAttachment, String>> {
+        let opening = if self.stopping() {
+            None
+        } else {
+            self.host().as_ref().map(|host| host.open_native(open, tab))
+        };
+        Box::pin(async move {
+            opening
+                .ok_or_else(|| HOST_STOPPED.to_owned())?
+                .await
+                .map_err(|error| error.to_string())
+        })
     }
 }
 

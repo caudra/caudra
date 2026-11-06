@@ -1936,9 +1936,14 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             &link_state,
             &mut warnings,
         );
+        let opener: caudra_ui::TabOpener = {
+            let host = Arc::clone(&host);
+            Arc::new(move |open, tab| host.open_native(open, tab))
+        };
         let outcome = caudra_ui::run(
             caudra_ui::EventLoopParams {
                 linked: linked_tabs,
+                opener,
                 models_listed,
                 model,
                 needs_login: stack.needs_login,
@@ -2010,6 +2015,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 worktrees: worktrees.clone(),
                 host_workspaces,
                 workspace_session: workcell_runtime.workspace_session().cloned(),
+                remote_platform: workcell_runtime
+                    .is_remote()
+                    .then(|| workcell_runtime.display().platform.clone()),
                 websearch: workcell_runtime.local_host().map(|host| host.websearch()),
                 remote_project_context: workcell_runtime.remote_project_context().cloned(),
                 local_documents: workcell_runtime.local_documents().cloned(),

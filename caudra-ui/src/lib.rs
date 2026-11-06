@@ -40,6 +40,8 @@ mod agent;
 mod event_loop;
 mod input;
 mod terminal;
+#[cfg(test)]
+mod test_host;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -261,7 +263,7 @@ pub(crate) use agent::AgentCommand;
 pub use components::link_modal::{HubPhase, LinkCondition, LinkStatus, LinkedHub};
 pub use event_loop::{
     EventLoopParams, LinkCommand, LinkControl, LinkedTabs, ModelsListed, SettingsReloader,
-    TabHandoff,
+    TabHandoff, TabOpener,
 };
 
 pub struct SessionTab {

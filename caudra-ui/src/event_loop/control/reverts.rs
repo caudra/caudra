@@ -174,7 +174,7 @@ impl Recorded {
             displayed: false,
             controller: None,
         });
-        runtime.handles.queue.allow_next_turn(true);
+        runtime.handles.allow_next_turn(true);
         runtime
             .handles
             .queue

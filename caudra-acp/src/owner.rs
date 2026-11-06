@@ -42,7 +42,7 @@ use smol::Task;
 
 use crate::claims::ClaimedRoots;
 use crate::errors::{control_error, invalid_request};
-use crate::lifecycle::close_unrun;
+use crate::lifecycle::close_attached;
 use crate::locked;
 use crate::outbound::Outbound;
 use crate::server::Incoming;
@@ -273,7 +273,7 @@ pub struct AttachedSession(Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
 
 impl AttachedSession {
     fn new(state: SessionState) -> Self {
-        Self(Some(Box::pin(close_unrun(state))))
+        Self(Some(Box::pin(close_attached(state))))
     }
 
     /// Stops the session, and waits until it has.

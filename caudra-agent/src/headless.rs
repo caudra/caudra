@@ -8,6 +8,8 @@ use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Poll;
@@ -151,7 +153,7 @@ use crate::session::scheduler::{
     suppression_after_done,
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
-use crate::session::sidecars::task_host;
+use crate::session::sidecars::{slot_resolver, task_host};
 use crate::session::transition::{BoundarySwap, LiveSession, Swap, WorkspaceReservation};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
@@ -5549,7 +5551,12 @@ pub async fn prepare_interactive(
             InteractiveStartError(format!("Session changed before startup: {error}"))
         })?;
     store.set_system_prompt_profile(params.system_prompt_profile_name.as_deref());
-    let changes = SessionChanges::open(
+    let open = if reconciles {
+        SessionChanges::open
+    } else {
+        SessionChanges::attach
+    };
+    let changes = open(
         &mut store.session,
         params.workspace_session.as_ref(),
         &params.change_stores,
@@ -6094,9 +6101,15 @@ async fn spawn_prepared_session(
         Arc::clone(&provider),
         Arc::new(model.clone()),
     )));
+    // A client that hands over its model slot switches models there, so work follows the
+    // slot it names instead.
+    let tab_routes = params.tab.model.is_some();
     let live_resolver = {
         let live_model = Arc::clone(&live_model);
-        move || -> ModelResolver {
+        move |slot: &Arc<ArcSwap<ModelSlot>>| -> ModelResolver {
+            if tab_routes {
+                return slot_resolver(slot);
+            }
             let live_model = Arc::clone(&live_model);
             Arc::new(move || {
                 let live = live_model.load();
@@ -6230,6 +6243,10 @@ async fn spawn_prepared_session(
             if !features.enabled(Feature::Workflows) {
                 return None;
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if refused(Refusable::Workflows) {
+                return None;
+            }
             let (mode, events) = (workflow_mode.clone()?, events.upgrade()?);
             let mode = routed_mode(&mode_route, mode);
             let subagent_cancels = Arc::new(CancelMap::new());
@@ -6240,7 +6257,7 @@ async fn spawn_prepared_session(
                     loaded_instructions: assembler.loaded_instructions().clone(),
                     answers: Some(Arc::clone(&answers)),
                 },
-                live_resolver(),
+                live_resolver(assembler.effective_model_slot()),
                 Arc::clone(&mode),
                 Arc::clone(&subagent_cancels),
             );
@@ -6356,7 +6373,7 @@ async fn spawn_prepared_session(
                         loaded_instructions: assembler.loaded_instructions().clone(),
                         answers: Some(Arc::clone(&answer_rx)),
                     },
-                    live_resolver(),
+                    live_resolver(assembler.effective_model_slot()),
                     routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
                     Arc::clone(&assembler.base().subagent_cancels),
                 ),
@@ -6381,7 +6398,7 @@ async fn spawn_prepared_session(
                 loaded_instructions: assembler.loaded_instructions().clone(),
                 answers: None,
             },
-            live_resolver(),
+            live_resolver(assembler.effective_model_slot()),
             routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
             Arc::new(CancelMap::new()),
         )),
@@ -6402,8 +6419,8 @@ async fn spawn_prepared_session(
     let mut sidecars = SessionSidecars::new(
         SidecarDeps {
             events: agent_tx.clone().into(),
-            chat: live_resolver(),
-            tasks: live_resolver(),
+            chat: live_resolver(assembler.model_slot()),
+            tasks: live_resolver(assembler.effective_model_slot()),
             prefix,
             context: context.clone(),
         },
@@ -6419,11 +6436,15 @@ async fn spawn_prepared_session(
     let tools_preview = sidecars.tools_preview();
     let btw_prompt = sidecars.prompt();
     let task_host = if params.tab.task_host {
-        task_host(&assembler, Some(Arc::clone(&answer_rx)), live_resolver())
-            .await
-            .map(Arc::new)
-            .inspect_err(|error| warn!(%error, "task continuation host unavailable"))
-            .ok()
+        task_host(
+            &assembler,
+            Some(Arc::clone(&answer_rx)),
+            live_resolver(assembler.effective_model_slot()),
+        )
+        .await
+        .map(Arc::new)
+        .inspect_err(|error| warn!(%error, "task continuation host unavailable"))
+        .ok()
     } else {
         None
     };
@@ -6601,7 +6622,11 @@ async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
-            let (runs, scheduler) = (params.tab.runs, params.tab.scheduler);
+            let (runs, scheduler, persistence) = (
+                params.tab.runs,
+                params.tab.scheduler,
+                params.tab.persistence,
+            );
             let run_gate = params.tab.run_gate.clone();
             let run_refusal = || run_gate.as_deref().and_then(RunGate::admission_error);
             let mut run_id: u64 = 0;
@@ -6639,7 +6664,9 @@ async fn spawn_prepared_session(
                 {
                     owed_drain = None;
                 }
-                cancels.retire_below(run_id);
+                if runs == Duty::Runtime {
+                    cancels.retire_below(run_id);
+                }
                 if mode_route.adoption().is_some() {
                     let _admission = mode_route.admission.lock().await;
                     let _turn = mode_route.turn.lock().await;
@@ -6996,6 +7023,8 @@ async fn spawn_prepared_session(
                     && let Some(queued) = next.queued_run()
                 {
                     run_id = queued;
+                    // A client runs what it queued under one id again, and each such run drains.
+                    drain_mark = drain_mark.min(queued);
                 }
                 // Armed before anything awaits: a cancel naming the run that
                 // just ended stays stale, and one for the current run reaches
@@ -7225,7 +7254,14 @@ async fn spawn_prepared_session(
                             ..Default::default()
                         };
                         let plan = mode.plan_target().or(stored_plan);
-                        let route = match assembler.route(&mode, false).await {
+                        // A client that hands over its model slot holds its pick there until a
+                        // run of its own takes it up, so a compaction stays on the route in force.
+                        let route = if params.tab.model.is_some() {
+                            Ok(Selection::settled(&assembler).route)
+                        } else {
+                            assembler.route(&mode, false).await
+                        };
+                        let route = match route {
                             Ok(route) => route,
                             Err(error) => {
                                 let _ = event_tx.send(AgentEvent::Error {
@@ -7262,7 +7298,8 @@ async fn spawn_prepared_session(
                         )
                         .await;
                         stop.cancel().await;
-                        compaction.finish();
+                        let cancelled = compaction.token().is_cancelled();
+                        end_run(compaction, runs, cancelled);
                         let (usage, compacted) = match compacted {
                             Ok(usage) => (usage, Ok(())),
                             Err(error) => (TokenUsage::default(), Err(error)),
@@ -7275,7 +7312,9 @@ async fn spawn_prepared_session(
                             });
                         }
                         if let Err(error) = compacted {
-                            if matches!(error, AgentError::Cancelled) {
+                            // A client that numbers its runs ends a cancelled compaction on
+                            // the error, as it ends every other failed one.
+                            if matches!(error, AgentError::Cancelled) && runs == Duty::Runtime {
                                 let _ = event_tx.send(AgentEvent::Done {
                                     usage,
                                     num_turns: 1,
@@ -7403,6 +7442,8 @@ async fn spawn_prepared_session(
                                 let relocated = match &handed.swap {
                                     Swap::Local { cwd, .. } => {
                                         params.initial_wd.clone_from(cwd);
+                                        // What the boundary starts works where the session moves.
+                                        assembler.rebind_local(cwd, None);
                                         true
                                     }
                                     _ => false,
@@ -7826,7 +7867,8 @@ async fn spawn_prepared_session(
                                 .send(AgentEvent::Error { message });
                             stop_session_work(background.as_ref(), Some(workflow)).await;
                             if let Some(run) = armed {
-                                run.finish();
+                                let cancelled = run.token().is_cancelled();
+                                end_run(run, runs, cancelled);
                             }
                             run_id += 1;
                             continue;
@@ -7847,7 +7889,8 @@ async fn spawn_prepared_session(
                                 warn!(%error, "background stop failed");
                             }
                             if let Some(run) = armed {
-                                run.finish();
+                                let cancelled = run.token().is_cancelled();
+                                end_run(run, runs, cancelled);
                             }
                             run_id += 1;
                             continue;
@@ -8018,7 +8061,8 @@ async fn spawn_prepared_session(
                         });
                         queued_run.iter_mut().for_each(QueuedRun::fail);
                         stop.cancel().await;
-                        run.finish();
+                        let cancelled = run.token().is_cancelled();
+                        end_run(run, runs, cancelled);
                         cancel_rx.drain();
                         stop_session_work(background.as_ref(), workflow.as_ref()).await;
                         run_id += 1;
@@ -8053,12 +8097,16 @@ async fn spawn_prepared_session(
                 let result = run_inputs(&mut agent, batched, run_kind).await;
                 let route = agent.conversation_route();
                 drop(agent);
-                adopt_conversation_route(&assembler, &live_model, route);
+                // A client that hands over its model slot picks there, also while a run streams,
+                // so the route the run ended on never overwrites its pick.
+                if params.tab.model.is_none() {
+                    adopt_conversation_route(&assembler, &live_model, route);
+                }
                 assembler.finish_turn();
                 // A stop that lands as the run ends is still a stop.
                 let stopped = stop.cancel().await.unwrap_or_default();
                 let cancelled = stopped || cancel.is_cancelled();
-                run.finish();
+                end_run(run, runs, cancelled);
                 sidecars.after_turn(&assembler);
 
                 if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
@@ -8124,6 +8172,8 @@ async fn spawn_prepared_session(
                     let _ = raw_tx.send_async(done).await;
                 }
                 match saved {
+                    // The client accepts what a run delivered once its own save holds it.
+                    _ if persistence == Duty::Client => {}
                     Some(true) => {
                         let mut claimed =
                             owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
@@ -8358,11 +8408,54 @@ fn cancel_on_stop(
     })
 }
 
+/// Ends `run`. A client that numbers its runs queues what follows a run under that run's id
+/// until a cancel moves it on, so only a cancel retires one of its runs.
+fn end_run(run: ArmedRun, runs: Duty, cancelled: bool) {
+    if runs == Duty::Runtime || cancelled {
+        run.finish();
+    }
+}
+
+/// A runtime a session starts that a test can refuse it.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy)]
+pub enum Refusable {
+    Background,
+    Workflows,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static REFUSED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Refuses its runtime to the next session that starts one, until dropped.
+#[cfg(any(test, feature = "test-support"))]
+pub struct Refuse(Refusable);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Refuse {
+    pub fn next(runtime: Refusable) -> Self {
+        REFUSED[runtime as usize].store(true, Ordering::SeqCst);
+        Self(runtime)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for Refuse {
+    fn drop(&mut self) {
+        REFUSED[self.0 as usize].store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn refused(runtime: Refusable) -> bool {
+    REFUSED[runtime as usize].swap(false, Ordering::SeqCst)
+}
+
 /// The session's background tasks, or none when they cannot start: the session then runs
 /// without them until a boundary starts them.
 async fn start_background(state_dir: StateDir, session_id: CaudraId) -> Option<BackgroundTasks> {
-    #[cfg(test)]
-    if tests::BACKGROUND_REFUSED.take() {
+    #[cfg(any(test, feature = "test-support"))]
+    if refused(Refusable::Background) {
         return None;
     }
     BackgroundTasks::spawn(state_dir, session_id)
@@ -8666,14 +8759,13 @@ fn bounded(text: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     #[cfg(unix)]
     use std::fs::Permissions;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
     use std::sync::Barrier as ThreadBarrier;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
 
     use async_lock::MutexGuard as AsyncMutexGuard;
@@ -8779,11 +8871,6 @@ mod tests {
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_providers::ImageMediaType;
     use caudra_providers::model::ThinkingSupport;
-
-    thread_local! {
-        /// Refuses the next background tasks this thread's session opens with.
-        pub(super) static BACKGROUND_REFUSED: Cell<bool> = const { Cell::new(false) };
-    }
 
     const SESSION_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
     const CWD: &str = "/project";
@@ -18918,6 +19005,8 @@ return { report: first.output };
         "a run takes the id its client queued it under only when the client numbers the runs";
     const RECORD_KEPT: &str = "a session writes its record only when its client does not";
     const WAKES_LEFT: &str = "a session starts a woken run only when its client does not";
+    const QUEUED_UNDER_FINISHED: &str =
+        "what a client queues under the id of a finished run must still run";
 
     #[test_case(Duty::Runtime ; "the_runtime_numbers_the_runs")]
     #[test_case(Duty::Client ; "the_client_numbers_them")]
@@ -18938,6 +19027,44 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert_eq!(run == CLIENT_RUN, runs == Duty::Client, "{NUMBERED}: {run}");
+        });
+    }
+
+    /// The TUI queues a `/compact` and a prompt typed while a run streams under the id of the
+    /// run they follow, and waits for each to drain.
+    #[test]
+    fn what_a_client_queues_under_a_finished_run_still_runs() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                runs: Duty::Client,
+                announce_drain: true,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let queue = handle.queue.sender();
+            let queued = |message| {
+                QueueItem::prepared(prompt(message), CLIENT_RUN, PromptAdmission::Queue, None)
+            };
+            queue.push(queued(PROMPT));
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            queue.push(QueueItem::compact(CLIENT_RUN));
+            let compacted = within(QUEUED_UNDER_FINISHED, run_ended(&handle.event_rx)).await;
+            let drained = within(QUEUED_UNDER_FINISHED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if matches!(envelope.event, AgentEvent::QueueDrained) {
+                        return envelope.run_id;
+                    }
+                }
+            })
+            .await;
+            queue.push(queued(SECOND_PROMPT));
+            let run = within(QUEUED_UNDER_FINISHED, turn_run_id(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(compacted, DoneReason::EndTurn, "{QUEUED_UNDER_FINISHED}");
+            assert_eq!(drained, CLIENT_RUN, "{QUEUED_UNDER_FINISHED}");
+            assert_eq!(run, CLIENT_RUN, "{QUEUED_UNDER_FINISHED}");
         });
     }
 
@@ -19188,6 +19315,104 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert_eq!(session.provider.models(), [expected], "{ROUTE_KEPT}");
+        });
+    }
+
+    const FOLLOWS_THE_SWITCH: &str =
+        "work outside a tab's turns runs on the model the tab switched its slot to";
+    const PICK_KEPT: &str = "a model a tab picks while a run streams outlasts the run";
+    const COMPACTS_ON_PICK: &str =
+        "a compaction between runs summarizes on the model the tab picked";
+
+    /// A tab session over `session`'s provider that hands over its model slot, and the slot.
+    fn slotted(mut session: WorkflowSession) -> (WorkflowSession, Arc<ArcSwap<ModelSlot>>) {
+        let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
+            model: session.model.clone(),
+            provider: Arc::clone(&session.provider) as Arc<dyn Provider>,
+            home: None,
+        }));
+        session.tab.model = Some(Arc::clone(&slot));
+        (session, slot)
+    }
+
+    fn picked(slot: &ArcSwap<ModelSlot>) -> Arc<ModelSlot> {
+        let current = slot.load_full();
+        let mut model = current.model.clone();
+        model.id = SELECTED_MODEL_ID.into();
+        Arc::new(ModelSlot {
+            model,
+            provider: Arc::clone(&current.provider),
+            home: None,
+        })
+    }
+
+    #[test]
+    fn a_tabs_task_host_follows_the_model_it_switched_to() {
+        smol::block_on(async {
+            let (session, slot) = slotted(tab_session(TabRuntime {
+                task_host: true,
+                ..TabRuntime::default()
+            }));
+            let handle = session.spawn(false).await;
+            let shares = handle.shares();
+            shares.effective_model_slot.store(picked(&slot));
+            let task_host = shares.task_host.clone().unwrap();
+            let followed = (task_host.model)().1.id.clone();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(followed, SELECTED_MODEL_ID, "{FOLLOWS_THE_SWITCH}");
+        });
+    }
+
+    #[test]
+    fn a_model_a_tab_picks_while_a_run_streams_outlasts_the_run() {
+        smol::block_on(async {
+            let (session, slot) = slotted(tab_session(TabRuntime::default()));
+            let (respond, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, session.started.recv_async())
+                .await
+                .unwrap();
+            slot.store(picked(&slot));
+            respond
+                .send(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: ANSWER.into(),
+                        }],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                })
+                .unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(slot.load().model.id, SELECTED_MODEL_ID, "{PICK_KEPT}");
+        });
+    }
+
+    #[test]
+    fn a_compaction_summarizes_on_the_model_a_tab_picked() {
+        smol::block_on(async {
+            let (session, slot) = slotted(tab_session(TabRuntime::default()));
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            slot.store(picked(&slot));
+            handle.queue.compact(None, None).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                session.provider.models().last().map(String::as_str),
+                Some(SELECTED_MODEL_ID),
+                "{COMPACTS_ON_PICK}"
+            );
         });
     }
 
@@ -19578,8 +19803,9 @@ return { report: first.output };
                 runs: Duty::Client,
                 ..TabRuntime::default()
             });
-            BACKGROUND_REFUSED.set(true);
+            let refused = Refuse::next(Refusable::Background);
             let handle = session.spawn_session(false, None, true).await;
+            drop(refused);
             let readers = handle.resources.clone();
             let opened_without = handle.background.is_none() && readers.load().background.is_none();
 

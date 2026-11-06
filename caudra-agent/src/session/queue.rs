@@ -808,6 +808,12 @@ impl QueueReceiver {
         if self.paused.load(Ordering::Acquire) != 0 || !self.dispatch_allowed() {
             return Vec::new();
         }
+        if self.is_empty() {
+            // A wake with nothing queued never shows as processing, so a prompt
+            // submitted meanwhile starts instead of queueing behind no one.
+            self.processing.store(false, Ordering::Release);
+            return Vec::new();
+        }
         self.processing.store(true, Ordering::Release);
         let next_ready = self.next_ready.load(Ordering::Acquire);
         let mut execution_mode = lock(&self.execution_mode);

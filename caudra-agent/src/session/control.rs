@@ -532,6 +532,7 @@ impl AsideRequest {
     }
 }
 
+#[derive(Clone)]
 pub struct RemoteDirectoryChange {
     pub workspace: WorkspaceSession,
     pub binding: StoredWorkspaceBinding,

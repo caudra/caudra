@@ -576,7 +576,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use caudra_acp::{AcpAccounts, AcpHost, AcpParams, NewSession};
+    use caudra_acp::{AcpHost, AcpParams, NewSession};
     use caudra_agent::session::control::{SessionCommand, Transition};
     use caudra_config::PermissionsConfig;
     use caudra_providers::{Message, Model};
@@ -596,6 +596,7 @@ mod tests {
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
     use crate::loading_screen::LoadProgress;
+    use crate::test_host::ModelAccounts;
     use crate::{AppSession, SessionTab};
 
     const FORK_PROMPT: &str = "Fork this conversation";
@@ -618,22 +619,6 @@ mod tests {
         }
     }
 
-    struct Accounts(Model);
-
-    impl AcpAccounts for Accounts {
-        fn check(&self, _: &Model) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn default_model(&self) -> Result<Model, String> {
-            Ok(self.0.clone())
-        }
-
-        fn model_specs(&self) -> Vec<String> {
-            vec![self.0.spec()]
-        }
-    }
-
     fn host(runtime: &SessionRuntime, ctx: &SpawnCtx) -> (AcpHost, LinkedTabs) {
         let host = AcpHost::without_discovery(
             AcpParams {
@@ -644,7 +629,7 @@ mod tests {
                 permission_mode: None,
                 model_policy: Arc::clone(&ctx.model_policy),
                 runtime_resolver: Arc::new(|_, _| Err(STOPPED.to_owned())),
-                accounts: Arc::new(Accounts(runtime.app.state.model.clone())),
+                accounts: Arc::new(ModelAccounts(runtime.app.state.model.clone())),
                 stored_tools: Arc::default(),
             },
             runtime.app.storage.clone(),

@@ -138,6 +138,14 @@ impl AutomationLink {
         }
     }
 
+    /// Whether the link serves `current`, the automations the session runs now.
+    pub(crate) fn serves(&self, current: Option<&Arc<SessionAutomations>>) -> bool {
+        match (&self.automations, current) {
+            (Some(served), Some(current)) => Arc::ptr_eq(served, current),
+            (served, current) => served.is_none() && current.is_none(),
+        }
+    }
+
     /// Whether `automation`'s failure may flash at `now`: once a minute at most, each.
     fn failure_flash_due(&mut self, automation: &str, now: Instant) -> bool {
         if self

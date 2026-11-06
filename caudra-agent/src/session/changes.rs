@@ -759,6 +759,19 @@ impl SessionChanges {
         stores: &ChangeStores,
         config: &SnapshotsConfig,
     ) -> Self {
+        let mut changes = Self::attach(session, workspace, stores, config);
+        changes.first = holder_of(session.id).is_some_and(|holder| stores.claim(&holder));
+        changes
+    }
+
+    /// [`Self::open`] for a session its front end opened already, which claimed its records
+    /// then.
+    pub fn attach(
+        session: &mut StoredSession,
+        workspace: Option<&WorkspaceSession>,
+        stores: &ChangeStores,
+        config: &SnapshotsConfig,
+    ) -> Self {
         let holder = holder_of(session.id);
         let cwd = PathBuf::from(&session.cwd);
         let local = holder
@@ -788,7 +801,7 @@ impl SessionChanges {
         Self {
             recorder,
             local,
-            first: holder.as_ref().is_some_and(|holder| stores.claim(holder)),
+            first: false,
             preview: None,
         }
     }

@@ -51,6 +51,7 @@ mod workbench;
 pub(crate) mod workflow;
 
 use caudra_agent::AnswerBroker;
+use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::session::changes::{ChangeStores, RecordIndex, SessionChanges};
 use caudra_agent::session::choice;
 #[cfg(test)]
@@ -194,7 +195,7 @@ use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::session::control::{RunControl, RunController};
+use caudra_agent::session::control::RunControl;
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
 use caudra_agent::types::{
@@ -753,7 +754,7 @@ pub struct App {
     recoverable_queue: Vec<crate::agent::shared_queue::PendingPrompt>,
     recoverable_queue_together: bool,
     pub answers: Option<Arc<AnswerBroker>>,
-    pub(crate) run_control: Option<RunController>,
+    pub(crate) run_control: Option<Arc<dyn RunControl>>,
     pub(super) pending_input: PendingInput,
     pub(crate) run_id: u64,
     pub(crate) cancelling_run: Option<u64>,
@@ -805,7 +806,7 @@ pub struct App {
     /// previewed.
     pub(crate) changes: SessionChanges,
     /// Shared with this session's agents, which read it when a run starts.
-    pub(crate) change_recorder: file_revert::RecorderSlot,
+    pub(crate) change_recorder: RecorderSlot,
     /// The session's records as last read, or why there are none to revert.
     pub(crate) record_index: Option<Result<RecordIndex, String>>,
     pub(crate) record_index_refresh: Option<Task<Result<RecordIndex, String>>>,
@@ -1160,7 +1161,7 @@ impl App {
             local_documents: None,
             change_stores: ChangeStores::default(),
             changes: SessionChanges::default(),
-            change_recorder: file_revert::RecorderSlot::default(),
+            change_recorder: RecorderSlot::default(),
             record_index: None,
             record_index_refresh: None,
             snapshots_config: SnapshotsConfig::default(),

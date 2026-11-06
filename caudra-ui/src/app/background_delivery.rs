@@ -1,3 +1,4 @@
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -7,7 +8,7 @@ use caudra_agent::Nudge;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session::persist::SaveAcknowledgment;
-use caudra_agent::session::scheduler::{DeliveryRetry, ScheduledRetry};
+use caudra_agent::session::scheduler::{DeliveryRetry, RunGate, RunPass, ScheduledRetry};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::{Message, WorkflowEventOrigin};
 use caudra_storage::id::CaudraId;
@@ -84,6 +85,16 @@ impl DeliveryFence {
 
     pub(super) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+}
+
+impl RunGate for DeliveryFence {
+    fn enter(&self) -> Pin<Box<dyn Future<Output = RunPass<'_>> + Send + '_>> {
+        Box::pin(async { Box::new(DeliveryFence::enter(self).await) as RunPass<'_> })
+    }
+
+    fn admission_error(&self) -> Option<&'static str> {
+        DeliveryFence::admission_error(self)
     }
 }
 
