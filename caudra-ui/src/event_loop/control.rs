@@ -487,9 +487,10 @@ impl SessionRuntime {
                 );
             }
             SessionCommand::Queue(request) => self.apply_queue_request(request),
-            SessionCommand::RunLearner { reply } => {
-                reply.send(self.app.run_learner().map_err(ControlError::Failed));
-            }
+            SessionCommand::RunLearner { reply } => match self.app.prepare_learner_run() {
+                Ok(()) => self.handles.forward(SessionCommand::RunLearner { reply }),
+                Err(error) => reply.send(Err(ControlError::Failed(error))),
+            },
             SessionCommand::Conversation {
                 task_id,
                 command,
@@ -561,21 +562,13 @@ impl SessionRuntime {
                 self.app.state.session_mut().set_title(title);
                 reply.send(Ok(()));
             }
-            SessionCommand::Answer {
-                request_id,
-                payload,
-                by,
-                reply,
-            } => {
-                reply.send(Ok(self.handles.answers.answer_as(&request_id, payload, by)));
-            }
             SessionCommand::ReloadSettings { settings, reply } => {
-                self.handles.publish_settings(*settings);
-                reply.send(Ok(()));
+                self.handles.adopt_mcp(settings.mcp.as_ref());
+                self.handles
+                    .forward(SessionCommand::ReloadSettings { settings, reply });
             }
-            SessionCommand::Mcp { command, reply } => {
-                self.handles.send_mcp(command);
-                reply.send(Ok(()));
+            command @ (SessionCommand::Answer { .. } | SessionCommand::Mcp { .. }) => {
+                self.handles.forward(command);
             }
             SessionCommand::Vacate {
                 root,
@@ -1184,6 +1177,7 @@ mod reverts;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::env;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1191,10 +1185,11 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use arc_swap::ArcSwapOption;
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
     use caudra_agent::headless::{GuideError, RewindError, TitleError};
     use caudra_agent::learning::LearnerHandle;
+    use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
+    use caudra_agent::mcp::start_with_config;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
@@ -1207,11 +1202,12 @@ mod tests {
     };
     use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{
-        AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
-        McpPromptRef, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, SubagentInfo,
-        steering_queue,
+        AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope, McpCommand,
+        McpConfigErrors, McpPromptRef, McpServerStatus, PromptAdmission, QueueDelivery,
+        QueueItemId, SettingsChange, SubagentInfo, steering_queue,
     };
     use caudra_automation::request::{AutomationError, AutomationRequest};
+    use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{FeatureFlags, ModelPolicy, PermissionsConfig};
     use caudra_providers::{
         ContentBlock, DocumentSource, HistoryItem, Message, Model, Role, ThinkingConfig,
@@ -1241,6 +1237,7 @@ mod tests {
     use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
     use crate::app::{App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG};
     use crate::components::{Action, DisplayRole, Status, key};
+    use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
     use crate::loading_screen::LoadProgress;
@@ -1261,6 +1258,8 @@ mod tests {
     const OTHER_TASK: &str = "other-task";
     const NO_RETRY_WAKE: &str = "task retry did not wake the pending wait";
     const LEARNER_PROJECT: &str = "controlled-project";
+    const NO_LEARNER_SLOT: &str = "the tab reads no learner slot of its session";
+    const MCP_SERVER: &str = "controlled-server";
     const REMOTE_PROMPT: &str = "remote queue prompt";
     const LOCAL_PROMPT: &str = "native queue prompt";
     const EDITED_PROMPT: &str = "edited queue prompt";
@@ -2355,6 +2354,65 @@ mod tests {
         assert!(Arc::ptr_eq(&runtime.mcp, &servers));
         assert_eq!(Arc::ptr_eq(&ctx.mcp, &servers), process_moves);
         assert_eq!(previous.upgrade().is_none(), process_moves);
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_controllers_mcp_command_right_after_a_cd_reaches_the_new_roots_servers() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let destination = tempfile::tempdir().unwrap();
+        let destination = destination.path().canonicalize().unwrap();
+        let disabled = RawServerConfig {
+            enabled: false,
+            timeout: DEFAULT_TIMEOUT_MS,
+            transport: RawTransport::Stdio(RawStdioFields {
+                command: Vec::new(),
+                environment: HashMap::new(),
+            }),
+        };
+        let mcp = start_with_config(McpConfig {
+            mcp: HashMap::from([(MCP_SERVER.to_owned(), disabled)]),
+            ..McpConfig::default()
+        })
+        .unwrap();
+        let _servers = ctx.root_mcps.acquire(&destination, |root| {
+            RootMcp::new(Some(mcp.clone()), McpConfigErrors::new(root.to_path_buf()))
+        });
+
+        runtime
+            .control(
+                |reply| SessionCommand::Transition {
+                    transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                        cwd: destination.clone(),
+                        permissions: PermissionsConfig::default(),
+                    })),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        runtime
+            .control(
+                |reply| SessionCommand::Mcp {
+                    command: McpCommand::Toggle {
+                        server: MCP_SERVER.into(),
+                        enabled: true,
+                    },
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        smol::block_on(mcp.shutdown());
+        let status = mcp
+            .reader()
+            .load()
+            .infos
+            .iter()
+            .find(|info| info.name == MCP_SERVER)
+            .map(|info| info.status.clone());
+        assert!(matches!(status, Some(McpServerStatus::Failed(_))));
         runtime.handles.cancel();
     }
 
@@ -5865,7 +5923,12 @@ mod tests {
     fn learner_command_reports_whether_the_runtime_took_the_request(running: bool) {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (handle, probe) = LearnerHandle::detached(LEARNER_PROJECT);
-        runtime.app.learner = running.then(|| Arc::new(ArcSwapOption::from_pointee(handle)));
+        runtime
+            .app
+            .learner
+            .as_ref()
+            .expect(NO_LEARNER_SLOT)
+            .store(running.then(|| Arc::new(handle)));
 
         assert_eq!(
             runtime

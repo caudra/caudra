@@ -31,8 +31,8 @@ use caudra_agent::session::{
 use caudra_agent::tools::ToolContext;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentMode, AnswerBroker, CancelMap, CancelToken, EventSender, History, McpCommand,
-    McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox, SharedHistory,
+    AgentMode, AnswerBroker, CancelMap, CancelToken, EventSender, History, McpConfigErrors,
+    McpHandle, McpSnapshotReader, SessionMailbox, SharedHistory,
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::AutomationEvent;
@@ -338,11 +338,24 @@ impl AgentHandles {
     }
 
     /// Settings the session's next turn starts with.
+    #[cfg(test)]
     pub(crate) fn publish_settings(&mut self, settings: Settings) {
-        if self.mcp_handle.is_none() {
-            self.mcp_handle.clone_from(&settings.mcp);
-        }
+        self.adopt_mcp(settings.mcp.as_ref());
         self.shares.publish_settings(settings);
+    }
+
+    /// Takes up the MCP servers `mcp` names while the tab has none.
+    pub(crate) fn adopt_mcp(&mut self, mcp: Option<&McpHandle>) {
+        if self.mcp_handle.is_none() {
+            self.mcp_handle = mcp.cloned();
+        }
+    }
+
+    /// Hands `command` to the session's runtime, which answers its caller.
+    pub(crate) fn forward(&self, command: SessionCommand) {
+        if let Err(error) = self.control.request(command.into()) {
+            warn!(%error, session = %self.session_id, "the session's runtime took no command");
+        }
     }
 
     /// Stops the session's automations and workflow runtime ahead of the save that retires it,
@@ -476,12 +489,6 @@ impl AgentHandles {
     /// Cancels every run, and lets the session stop off the caller's thread.
     pub(crate) fn cancel(self) {
         let _ = self.run_command(AgentCommand::CancelAll);
-    }
-
-    pub(crate) fn send_mcp(&self, cmd: McpCommand) {
-        if let Some(ref h) = self.mcp_handle {
-            h.send(cmd);
-        }
     }
 
     pub(crate) fn claim_mailbox_wake(&self) -> Vec<Message> {

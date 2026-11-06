@@ -3522,6 +3522,14 @@ impl<T: Clone> Live<T> {
     fn replace(&self, value: Option<T>) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = value;
     }
+
+    /// Takes `value` up while nothing serves the session.
+    fn fill(&self, value: Option<&T>) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.is_none() {
+            *current = value.cloned();
+        }
+    }
 }
 
 impl<T> Clone for Live<T> {
@@ -3857,12 +3865,20 @@ enum TransitionRequest {
 /// the session each swap, which the session's loop takes up as the client's
 /// own loop did.
 #[derive(Clone)]
-pub struct SessionSwaps(flume::Sender<TransitionRequest>);
+pub struct SessionSwaps {
+    requests: flume::Sender<TransitionRequest>,
+    /// Where the session's MCP commands go.
+    mcp: Live<McpHandle>,
+}
 
 impl SessionSwaps {
-    /// Never waits for the loop: it takes `swap` up before it starts another run.
+    /// Never waits for the loop: it takes `swap` up before it starts another run. The servers
+    /// a local swap names take the session's MCP commands at once, as the client's own did.
     pub fn send(&self, swap: BoundarySwap) -> Result<(), ControlError> {
-        self.0
+        if let Swap::Local { mcp: Some(mcp), .. } = &swap.swap {
+            self.mcp.replace(mcp.clone());
+        }
+        self.requests
             .send(TransitionRequest::Swap(Box::new(swap)))
             .map_err(|_| ControlError::Closed)
     }
@@ -4173,6 +4189,7 @@ impl InteractiveHandle {
                 reply.send(self.queue.prompt(*input).map(drop));
             }
             SessionCommand::ReloadSettings { settings, reply } => {
+                self.mcp.fill(settings.mcp.as_ref());
                 self.shares.publish_settings(*settings);
                 reply.send(Ok(()));
             }
@@ -4543,6 +4560,7 @@ impl InteractiveHandle {
             SaveResponder::Subscribers,
         );
         let transition_tx = flume::unbounded().0;
+        let mcp = Live::default();
         let model_slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
             model: Model::from_spec(TEST_SUPPORT_MODEL).expect("the test model resolves"),
             provider: Arc::new(Unbound),
@@ -4558,7 +4576,10 @@ impl InteractiveHandle {
             mailbox: None,
             learner: Arc::default(),
             task_host: None,
-            swaps: SessionSwaps(transition_tx.clone()),
+            swaps: SessionSwaps {
+                requests: transition_tx.clone(),
+                mcp: mcp.clone(),
+            },
             settings: LiveSettings::default(),
             cache_warmer: WarmerRef::default(),
         };
@@ -4622,7 +4643,7 @@ impl InteractiveHandle {
             goal: GoalHandle::default(),
             automations: Live::default(),
             automation_feed: HeldAutomationEvents::default(),
-            mcp: Live::default(),
+            mcp,
             #[cfg(test)]
             automation_events: NativeSubscription::closed(),
             autopilot: None,
@@ -6471,7 +6492,10 @@ async fn spawn_prepared_session(
         mailbox: assembler.base().mailbox.clone(),
         learner,
         task_host,
-        swaps: SessionSwaps(transition_tx.clone()),
+        swaps: SessionSwaps {
+            requests: transition_tx.clone(),
+            mcp: live_mcp.clone(),
+        },
         settings,
         cache_warmer: sidecars.warmer_ref(),
     };
@@ -9517,6 +9541,65 @@ mod tests {
             mcp.reader().load().generation,
             before + COMMANDS_AND_SHUTDOWN
         );
+    }
+
+    /// A session opened without servers takes up the ones its reloaded settings name, as a
+    /// TUI tab does, and keeps them through later reloads.
+    #[test]
+    fn mcp_commands_reach_the_servers_reloaded_settings_first_named() {
+        let (_temp, handle, _cancel) = control_handle();
+        let settings = |mcp: &McpHandle| SessionSettings {
+            config: AgentConfig::default(),
+            prompt_profiles: Arc::default(),
+            mcp: Some(mcp.clone()),
+        };
+        let first = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+        let later = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+        hand_settings(&handle, SettingsPath::Request, settings(&first));
+        hand_settings(&handle, SettingsPath::Request, settings(&later));
+
+        assert!(mcp_command(&handle, enable(MCP_SERVER)).is_ok());
+
+        assert!(matches!(
+            smol::block_on(status_after_shutdown(&first, MCP_SERVER)),
+            Some(McpServerStatus::Failed(_))
+        ));
+        assert!(!matches!(
+            smol::block_on(status_after_shutdown(&later, MCP_SERVER)),
+            Some(McpServerStatus::Failed(_))
+        ));
+    }
+
+    /// A tab that moves its session to another root hands over that root's servers, and
+    /// every controller's MCP command reaches them from then on.
+    #[test]
+    fn mcp_commands_follow_the_servers_a_handed_local_swap_names() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                runs: Duty::Client,
+                shares_mcp: true,
+                ..TabRuntime::default()
+            });
+            let other = session.project.with_file_name(SWAPPED_ROOT);
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(true).await;
+            let mcp = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+
+            hand_over(
+                &handle,
+                Swap::Local {
+                    cwd: other,
+                    mcp: Some(Some(mcp.clone())),
+                },
+            )
+            .await;
+            let sent = mcp_command(&handle, enable(MCP_SERVER));
+            let status = status_after_shutdown(&mcp, MCP_SERVER).await;
+            shutdown_interactive(handle).await;
+
+            assert!(sent.is_ok());
+            assert!(matches!(status, Some(McpServerStatus::Failed(_))));
+        });
     }
 
     #[test_case(UnsupportedControl::Revert; "revert")]

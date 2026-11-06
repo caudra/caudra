@@ -259,11 +259,17 @@ impl App {
     }
 
     pub(crate) fn run_learner(&mut self) -> Result<bool, String> {
-        let Some(handle) = self.learner_handle() else {
-            return Ok(false);
-        };
-        self.publish_conversation_permissions()?;
-        Ok(handle.run_now())
+        self.prepare_learner_run()?;
+        Ok(self.learner_handle().is_some_and(|handle| handle.run_now()))
+    }
+
+    /// Publishes the conversation's permissions, which a learner run reads, while the session
+    /// has a learner.
+    pub(crate) fn prepare_learner_run(&mut self) -> Result<(), String> {
+        if self.learner_handle().is_some() {
+            self.publish_conversation_permissions()?;
+        }
+        Ok(())
     }
 
     pub(super) fn handle_learn_action(&mut self, action: LearnAction) -> Vec<Action> {
