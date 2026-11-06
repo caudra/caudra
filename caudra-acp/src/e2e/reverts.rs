@@ -15,7 +15,7 @@ use caudra_providers::{ContentBlock, Message, Role, resolve_history_head};
 use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::projects::workspace_key;
-use caudra_storage::sessions::{RecordCoverage, SessionDatabase, SessionLease};
+use caudra_storage::sessions::{RecordCoverage, SessionLease};
 use caudra_workcell::WorkcellHost;
 use caudra_workspace::{
     RecordLimits, RecordRequest, RecordScope, WorkspaceChangeService, WorkspacePath,
@@ -79,16 +79,6 @@ fn recording(stores: Stores, models: &Models) -> AcpParams {
         })
     });
     params
-}
-
-/// A host whose sessions record in `stores`, on a state database created
-/// before it starts: a host creates a missing one as it starts, holding it
-/// locked throughout, and the test's own saves would wait on that.
-fn recording_host(stores: &Stores) -> Host {
-    SessionDatabase::open(&StateDir::resolve().unwrap()).unwrap();
-    Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-        recording(stores.clone(), models)
-    })
 }
 
 /// A stored session whose one prompt changed [`CHANGED`] from [`BEFORE`] to
@@ -198,7 +188,9 @@ fn status(client: &mut Client, method: &str, params: Value) -> Value {
 fn a_spawned_session_reverts_and_unreverts_files_and_conversation() {
     isolated(|| {
         let stores = Stores::default();
-        let host = recording_host(&stores);
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            recording(stores.clone(), models)
+        });
         let changed = Changed::new(&host, &stores);
         let mut client = host.connect();
         client.load(&changed.sid, &changed.cwd);
@@ -235,7 +227,9 @@ fn a_spawned_session_reverts_and_unreverts_files_and_conversation() {
 fn a_run_between_preview_and_confirm_refuses_the_confirm() {
     isolated(|| {
         let stores = Stores::default();
-        let host = recording_host(&stores);
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            recording(stores.clone(), models)
+        });
         let changed = Changed::new(&host, &stores);
         let mut client = host.connect();
         client.load(&changed.sid, &changed.cwd);
@@ -263,7 +257,9 @@ fn a_run_between_preview_and_confirm_refuses_the_confirm() {
 fn a_revert_cut_off_before_the_conversation_is_reconciled_on_reopen() {
     isolated(|| {
         let stores = Stores::default();
-        let host = recording_host(&stores);
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            recording(stores.clone(), models)
+        });
         let changed = Changed::new(&host, &stores);
         changed.revert_in_the_store();
         let mut client = host.connect();
@@ -292,7 +288,9 @@ fn a_revert_cut_off_before_the_conversation_is_reconciled_on_reopen() {
 fn only_a_loaded_session_adopts_a_revert_cut_off_before_the_conversation(attached: bool) {
     isolated(|| {
         let stores = Stores::default();
-        let host = recording_host(&stores);
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            recording(stores.clone(), models)
+        });
         let changed = Changed::new(&host, &stores);
         changed.revert_in_the_store();
         let cwd = changed.cwd.clone();

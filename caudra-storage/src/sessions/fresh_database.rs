@@ -16,7 +16,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
-use tempfile::Builder;
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use tempfile::{Builder, TempPath};
 use tracing::warn;
 
 #[cfg(unix)]
@@ -49,7 +51,7 @@ pub(super) fn create_database(path: &Path) -> Result<(), SessionError> {
 }
 
 /// Removes the builds a creator left when it stopped midway. A build still
-/// running loses its file and opens the database that exists by then.
+/// running loses its file, and its creator falls back to the in-place path.
 pub(super) fn remove_abandoned_builds(directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -100,11 +102,36 @@ fn publish(path: &Path) -> Result<(), SessionError> {
         .open(&build)
         .and_then(|file| file.sync_all())
         .map_err(StorageError::from)?;
-    build
-        .persist_noclobber(path)
-        .map_err(|error| StorageError::from(error.error))?;
+    rename_new(build, path).map_err(StorageError::from)?;
     sync_parent_dir_durable(path)?;
     Ok(())
+}
+
+/// Gives the build its real name unless something holds that name already.
+/// Where the file system takes no rename flags, `persist_noclobber` links the
+/// build there and unlinks it after, and in between the database has two
+/// names, which `caudra permissions --database` refuses. This fails there
+/// instead, and the database is built in place.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_new(build: TempPath, path: &Path) -> io::Result<()> {
+    renameat_with(CWD, &*build, CWD, path, RenameFlags::NOREPLACE)?;
+    build.keep()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rename_new(build: TempPath, path: &Path) -> io::Result<()> {
+    Ok(build.persist_noclobber(path)?)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
+fn rename_new(_build: TempPath, _path: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// No other connection opens a build, so it skips the journal and the syncs a
@@ -131,7 +158,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::super::{
-        RuntimeRetry, SESSIONS_DB_FILE, SessionDatabase, WAL_SUFFIX, database_sidecar, initialize,
+        RuntimeRetry, SCHEMA_VERSION, SESSIONS_DB_FILE, SessionDatabase, WAL_SUFFIX,
+        database_sidecar, initialize,
     };
     use super::*;
     use crate::{StateDir, lock_session_artifacts};
@@ -251,6 +279,22 @@ mod tests {
         SessionDatabase::open_state(&state).unwrap();
 
         assert!(!ran.get());
+    }
+
+    /// A build that cannot take its name, whatever the error, leaves creation
+    /// to the in-place path.
+    #[test]
+    fn a_build_that_cannot_be_published_is_built_in_place() {
+        let (_temp, state) = state_dir();
+        let ran = while_built({
+            let state = state.clone();
+            move || remove_abandoned_builds(state.path()).unwrap()
+        });
+
+        let database = SessionDatabase::open_state(&state).unwrap();
+
+        assert!(ran.get(), "{BUILD_NEVER_FINISHED}");
+        assert_eq!(database.stats().unwrap().schema_version, SCHEMA_VERSION);
     }
 
     #[test]
