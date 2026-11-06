@@ -18,6 +18,7 @@ mod routing;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem;
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -198,6 +199,9 @@ pub(crate) struct LinkHub {
     changed: Notify,
     auth: Arc<Auth>,
     stop: CancellationToken,
+    /// The remote nodes whose links the stop ended, with when, saved by
+    /// [`Self::note_seen_at_stop`] once the server's runtime stopped.
+    seen_at_stop: Mutex<Vec<(String, u64)>>,
 }
 
 impl LinkHub {
@@ -227,6 +231,7 @@ impl LinkHub {
             changed: Notify::new(),
             auth,
             stop,
+            seen_at_stop: Mutex::default(),
         })
     }
 
@@ -314,12 +319,42 @@ impl LinkHub {
         if let Some(instance) = instance {
             self.detach(&id, &instance, epoch);
         }
-        if kind == NodeKind::Remote
-            && let Err(error) = self.pairing.registry.seen(&id, now_ms())
-        {
-            tracing::warn!(node = %id, %error, "could not note when a node was last seen");
+        if kind == NodeKind::Remote {
+            self.note_seen(&id, now_ms());
         }
         tracing::info!(node = %id, ?code, "a node's link ended");
+    }
+
+    /// Saves that node `id` was linked until `at`. A link the stop ended is
+    /// saved after the runtime stopped, so a slow disk never holds the stop.
+    fn note_seen(&self, id: &str, at: u64) {
+        if self.stop.is_cancelled() {
+            self.seen_at_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((id.to_owned(), at));
+        } else {
+            self.save_seen(id, at);
+        }
+    }
+
+    /// Saves when each link the stop ended was last linked.
+    pub(crate) fn note_seen_at_stop(&self) {
+        let seen = mem::take(
+            &mut *self
+                .seen_at_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (id, at) in seen {
+            self.save_seen(&id, at);
+        }
+    }
+
+    fn save_seen(&self, id: &str, at: u64) {
+        if let Err(error) = self.pairing.registry.seen(id, at) {
+            tracing::warn!(node = %id, %error, "could not note when a node was last seen");
+        }
     }
 
     /// The node by `id`, while one of its processes has a link open.

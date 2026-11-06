@@ -450,6 +450,7 @@ impl Server {
                 tracing::warn!(reason = %unavailable, "the server starts without linking");
                 print_warning(format_args!("{WARNING}{unavailable}"));
             });
+        let links_at_stop = links.as_ref().ok().cloned();
         let listens_beyond_loopback = !bound.ip().is_loopback();
         let reachable = reachable_addresses(bound.ip(), dual_stack);
         let pair_addresses: Vec<SocketAddr> = reachable
@@ -548,6 +549,9 @@ impl Server {
                 };
                 let stopped =
                     sessions_stopped(sessions, stop_deadline, writer).and(runtime_stopped);
+                if let Some(links) = links_at_stop {
+                    links.note_seen_at_stop();
+                }
                 if sessions_may_run(&stopped) {
                     tracing::error!(
                         ?stopped,

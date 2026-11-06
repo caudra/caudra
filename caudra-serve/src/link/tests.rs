@@ -83,6 +83,8 @@ const PROJECT_DIRECTORY: &str = "project";
 const ID_PLACEHOLDER: &str = "{id}";
 const WEBSOCKET_SCHEME: &str = "ws://";
 const FIRST_EPOCH: u64 = 1;
+const PAIRED_AT: u64 = 1_000;
+const SEEN_AT: u64 = 2_000;
 const ORIGINAL: &str = "hello from the node\n";
 const CHANGED: &str = "edited through the hub\n";
 const TYPED: &str = "typed through the hub";
@@ -1269,6 +1271,11 @@ fn a_key_the_hub_never_paired_is_dropped_without_a_word() {
 /// A hub's link side alone, with its key and paired nodes in `state`, on
 /// the runtime of the test that opens it.
 fn link_hub(state: &Path) -> LinkHub {
+    link_hub_until(state, CancellationToken::new())
+}
+
+/// [`link_hub`], stopped by `stop`.
+fn link_hub_until(state: &Path, stop: CancellationToken) -> LinkHub {
     let devices = Devices::load(
         &state.join(SERVE_DIRECTORY),
         CancellationToken::new(),
@@ -1276,7 +1283,31 @@ fn link_hub(state: &Path) -> LinkHub {
     )
     .unwrap();
     let auth = Arc::new(Auth::new(Secret::generate().unwrap(), devices));
-    LinkHub::open(state, auth, CancellationToken::new()).unwrap()
+    LinkHub::open(state, auth, stop).unwrap()
+}
+
+/// A link the server's stop ends is saved as seen only once the stopped
+/// runtime is gone, so a slow disk never holds the runtime's stop.
+#[test_case(false; "while_serving")]
+#[test_case(true; "at_stop")]
+fn when_a_node_was_last_linked_is_saved(stopping: bool) {
+    let state = private_dir();
+    let stop = CancellationToken::new();
+    let hub = link_hub_until(&state.path().canonicalize().unwrap(), stop.clone());
+    let node = NodeIdentity::generate().unwrap().public().clone();
+    let id = hub.pairing.registry.trust(&node, PAIRED_AT).unwrap().id;
+    let last_seen = || hub.pairing.registry.list().unwrap()[0].last_seen;
+    if stopping {
+        stop.cancel();
+    }
+
+    hub.note_seen(&id, SEEN_AT);
+    let before_the_runtime_stopped = last_seen();
+    hub.note_seen_at_stop();
+
+    let expected = if stopping { PAIRED_AT } else { SEEN_AT };
+    assert_eq!(before_the_runtime_stopped, expected);
+    assert_eq!(last_seen(), SEEN_AT);
 }
 
 /// Only a process that shares the server's state saves its sessions in the
