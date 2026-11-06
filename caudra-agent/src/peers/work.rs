@@ -5,6 +5,7 @@
 //! repeats its effects unless a person retries it.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -77,6 +78,9 @@ pub(super) struct Assignments {
     reports: VecDeque<WorkReported>,
     acquiring: bool,
     polled: Option<Instant>,
+    /// Disconnects once the history answers the pause a cancellation asked
+    /// for, which the cancelled turn settles after.
+    pausing: Option<flume::Receiver<Infallible>>,
 }
 
 /// What became of this session's work, for its person rather than its model.
@@ -690,42 +694,52 @@ impl PeerSession {
 
     /// Records, before a cancellation reaches the turn working on this
     /// session's work, that the item pauses rather than returning to the
-    /// queue. Offered work no turn took in returns to the queue instead.
-    pub async fn request_pause(&self) -> Result<(), String> {
-        let (name, token) = {
+    /// queue. Offered work no turn took in returns to the queue instead. The
+    /// pause is queued before this returns, and the turn settles only once
+    /// it is answered, so the caller may cancel the turn without awaiting it.
+    pub fn request_pause(&self) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (answered, unanswered) = flume::bounded::<Infallible>(0);
+        let queued = {
             let mut state = lock(&self.0.state);
             state.release_offered();
-            let Some(work) = state
+            let taken = state
                 .work
                 .owned
                 .as_mut()
                 .filter(|work| matches!(work.stage, Stage::Claimed(_) | Stage::Started))
-            else {
+                .map(|work| {
+                    work.stage = Stage::Pausing(PAUSED_BY_CANCEL);
+                    (work.item.name.clone(), work.token.clone())
+                });
+            taken.map(|(name, token)| {
+                state.work.pausing = Some(unanswered);
+                let pause = {
+                    let (name, token) = (name.clone(), token.clone());
+                    self.0.host.history.decided(move |log| {
+                        log.pause_work(&name, &token, false, PAUSED_BY_CANCEL, wall_ms())
+                    })
+                };
+                (name, token, pause)
+            })
+        };
+        let session = Arc::clone(&self.0);
+        async move {
+            let Some((name, token, pause)) = queued else {
                 return Ok(());
             };
-            work.stage = Stage::Pausing(PAUSED_BY_CANCEL);
-            (work.item.name.clone(), work.token.clone())
-        };
-        let pause = {
-            let (name, token) = (name.clone(), token.clone());
-            self.0
-                .host
-                .history
-                .decide(move |log| {
-                    log.pause_work(&name, &token, false, PAUSED_BY_CANCEL, wall_ms())
-                })
-                .await
-        };
-        match pause {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(refusal)) => {
-                let mut state = lock(&self.0.state);
-                if state.work.owns(&token) {
-                    state.work.owned = None;
+            let outcome = match pause.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(refusal)) => {
+                    let mut state = lock(&session.state);
+                    if state.work.owns(&token) {
+                        state.work.owned = None;
+                    }
+                    Err(refusal.to_string())
                 }
-                Err(refusal.to_string())
-            }
-            Err(error) => Err(format!("{PAUSE_UNCONFIRMED} {name}: {error}")),
+                Err(error) => Err(format!("{PAUSE_UNCONFIRMED} {name}: {error}")),
+            };
+            drop(answered);
+            outcome
         }
     }
 
@@ -733,6 +747,10 @@ impl PeerSession {
     /// so it waits for a person instead of another member. `ending` is
     /// `None` when the turn failed.
     pub async fn settle_work(&self, ending: Option<DoneReason>) {
+        let pausing = lock(&self.0.state).work.pausing.take();
+        if let Some(pausing) = pausing {
+            let _ = pausing.recv_async().await;
+        }
         let taken = lock(&self.0.state)
             .work
             .owned
@@ -1169,6 +1187,21 @@ pub(crate) mod unix_tests {
                 (WorkState::Paused, Some(PAUSED_BY_CANCEL))
             );
             assert!(!other.acquire_work().await.unwrap());
+        });
+    }
+
+    /// A cancel goes out as soon as the pause is asked for, so the history has
+    /// to hear the pause before anything the cancelled turn says next.
+    #[test]
+    fn a_pause_is_queued_before_it_is_awaited() {
+        smol::block_on(async {
+            let held = held_work().await;
+            let pause = held.worker.request_pause();
+            assert_eq!(
+                item(&held.worker, &held.work).await.state,
+                WorkState::Pausing
+            );
+            pause.await.unwrap();
         });
     }
 

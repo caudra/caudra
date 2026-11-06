@@ -2141,6 +2141,8 @@ pub(crate) struct EventLoop<'t> {
     warn_tx: flume::Sender<String>,
     title_rx: flume::Receiver<GeneratedTitle>,
     title_tx: flume::Sender<GeneratedTitle>,
+    retitled_rx: flume::Receiver<Retitled>,
+    retitled_tx: flume::Sender<Retitled>,
     caveat_rx: flume::Receiver<AutopilotCaveats>,
     caveat_tx: flume::Sender<AutopilotCaveats>,
     ui_action_rx: flume::Receiver<UiAction>,
@@ -2241,6 +2243,7 @@ enum Wake {
     Shell(usize, ShellEvent),
     Warn(String),
     Title(GeneratedTitle),
+    Retitled(Retitled),
     Caveats(AutopilotCaveats),
     Config(ConfigChange),
     Release(ReleaseRequest),
@@ -2258,6 +2261,19 @@ struct AutopilotCaveats {
 struct GeneratedTitle {
     id: CaudraId,
     result: Result<String, String>,
+}
+
+/// Who hears how a retitle went: a Lua caller, or the tab that asked, the
+/// focused one when none did, and only when it failed.
+enum TitleAsker {
+    Reply(flume::Sender<UiReply>),
+    Tab(Option<CaudraId>),
+}
+
+/// How a stored session's retitle, written off the loop, went.
+struct Retitled {
+    asker: TitleAsker,
+    outcome: Result<(), String>,
 }
 
 struct BackgroundModels {
@@ -2502,6 +2518,7 @@ impl<'t> EventLoop<'t> {
         );
         let storage_writer = session_writer(&storage, bg.warn_tx.clone());
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
+        let (retitled_tx, retitled_rx) = flume::unbounded::<Retitled>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
 
         match ui_config.math {
@@ -2675,6 +2692,8 @@ impl<'t> EventLoop<'t> {
             warn_tx: bg.warn_tx,
             title_rx,
             title_tx,
+            retitled_rx,
+            retitled_tx,
             caveat_rx,
             caveat_tx,
             ui_action_rx,
@@ -2938,6 +2957,7 @@ impl<'t> EventLoop<'t> {
         }
         sel = sel.recv(&self.warn_rx, |res| res.ok().map(Wake::Warn));
         sel = sel.recv(&self.title_rx, |res| res.ok().map(Wake::Title));
+        sel = sel.recv(&self.retitled_rx, |res| res.ok().map(Wake::Retitled));
         if let Some(releases) = &self.release_rx {
             sel = sel.recv(releases, |res| res.ok().map(Wake::Release));
         }
@@ -3015,6 +3035,7 @@ impl<'t> EventLoop<'t> {
                 self.focused_app().flash(warning);
             }
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
+            Wake::Retitled(Retitled { asker, outcome }) => self.answer_retitle(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
                 if let Some(index) = self.position(id) {
                     for event in events {
@@ -4152,12 +4173,12 @@ impl<'t> EventLoop<'t> {
                     .map(|()| json!(true));
                 let _ = reply_tx.send(reply);
             }
-            SessionRequest::SetTitle { id, title } => {
-                let reply = parse_session_id(&id)
-                    .and_then(|id| self.set_session_title(id, &title))
-                    .map(|()| json!(true));
-                let _ = reply_tx.send(reply);
-            }
+            SessionRequest::SetTitle { id, title } => match parse_session_id(&id) {
+                Ok(id) => self.set_session_title(id, &title, TitleAsker::Reply(reply_tx)),
+                Err(error) => {
+                    let _ = reply_tx.send(Err(error));
+                }
+            },
         }
     }
 
@@ -4207,31 +4228,45 @@ impl<'t> EventLoop<'t> {
     }
 
     /// A live session is retitled in memory and saved on its own schedule; a
-    /// stored one is loaded, retitled, and written back under a lease.
-    fn set_session_title(&mut self, id: CaudraId, title: &str) -> Result<(), String> {
+    /// stored one is loaded, retitled, and written back under a lease, off the
+    /// loop, and `asker` hears how it went once it lands.
+    fn set_session_title(&mut self, id: CaudraId, title: &str, asker: TitleAsker) {
         if let Some(i) = self.position(id) {
-            return self
+            let outcome = self
                 .session_control(i, |reply| ControlRequest::SetTitle {
                     title: title.to_owned(),
                     reply,
                 })
                 .map_err(|error| error.to_string());
+            self.answer_retitle(asker, outcome);
+            return;
         }
         let title = normalize_title(title);
-        self.ctx.releases.settle(id);
-        let _lease =
-            SessionLease::acquire(&self.ctx.storage, id).map_err(|error| error.to_string())?;
-        let mut session = load_app_session(id, &self.ctx.storage).map_err(|e| e.to_string())?;
-        session.set_title(title);
-        self.ctx
-            .storage_writer
-            .save_sync(Arc::new(session))
-            .map_err(|error| error.to_string())
+        let storage = self.ctx.storage.clone();
+        let writer = Arc::clone(&self.ctx.storage_writer);
+        let retitled = self.retitled_tx.clone();
+        self.ctx.releases.lease_off_loop(id, move || {
+            let outcome = retitle_stored(&storage, &writer, id, title);
+            let _ = retitled.send(Retitled { asker, outcome });
+        });
+    }
+
+    fn answer_retitle(&mut self, asker: TitleAsker, outcome: Result<(), String>) {
+        match (asker, outcome) {
+            (TitleAsker::Reply(reply), outcome) => {
+                let _ = reply.send(outcome.map(|()| json!(true)));
+            }
+            (TitleAsker::Tab(_), Ok(())) => {}
+            (TitleAsker::Tab(tab), Err(error)) => {
+                let index = tab.and_then(|id| self.position(id)).unwrap_or(self.focused);
+                self.sessions[index].app.flash(error);
+            }
+        }
     }
 
     /// The prompt that opened the session, which is what a title is about. A
     /// live session answers from memory; a stored one is read under a lease,
-    /// the same way [`Self::set_session_title`] writes one back.
+    /// the same way [`retitle_stored`] writes one back.
     fn session_opening_prompt(&self, id: CaudraId) -> Result<String, String> {
         if let Some(i) = self.position(id) {
             return opening_prompt(self.sessions[i].app.state.session.messages());
@@ -4301,9 +4336,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn apply_generated_title(&mut self, id: CaudraId, result: Result<String, String>) {
-        let outcome = result.and_then(|title| self.set_session_title(id, &title));
-        if let Err(error) = outcome {
-            self.focused_app().flash(error);
+        match result {
+            Ok(title) => self.set_session_title(id, &title, TitleAsker::Tab(None)),
+            Err(error) => self.focused_app().flash(error),
         }
     }
 
@@ -5291,9 +5326,8 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::SetSessionTitle { id, title } => {
-                if let Err(error) = self.set_session_title(id, &title) {
-                    self.sessions[idx].app.flash(error);
-                }
+                let tab = self.sessions[idx].id();
+                self.set_session_title(id, &title, TitleAsker::Tab(Some(tab)));
             }
             Action::GenerateSessionTitle(id) => match self.session_opening_prompt(id) {
                 Ok(prompt) => {
@@ -6222,6 +6256,22 @@ fn scroll_step(modifiers: KeyModifiers, lines: u32) -> u32 {
 
 /// Only the two transitions worth interrupting for: a background session that
 /// wants an answer, and one that just finished. Everything else is noise.
+/// Loads the stored session `id`, retitles it, and writes it back under its
+/// lease.
+fn retitle_stored(
+    storage: &StateDir,
+    writer: &SessionWriter,
+    id: CaudraId,
+    title: String,
+) -> Result<(), String> {
+    let _lease = SessionLease::acquire(storage, id).map_err(|error| error.to_string())?;
+    let mut session = load_app_session(id, storage).map_err(|error| error.to_string())?;
+    session.set_title(title);
+    writer
+        .save_sync(Arc::new(session))
+        .map_err(|error| error.to_string())
+}
+
 fn background_flash(title: &str, previous: SessionStatus, status: SessionStatus) -> Option<String> {
     let mark = match (previous, status) {
         (_, SessionStatus::NeedsInput) => NEEDS_INPUT_MARK,
@@ -7836,6 +7886,7 @@ mod tests {
     ) -> EventLoop<'_> {
         let (warn_tx, warn_rx) = flume::unbounded();
         let (title_tx, title_rx) = flume::unbounded();
+        let (retitled_tx, retitled_rx) = flume::unbounded();
         let (caveat_tx, caveat_rx) = flume::unbounded();
         EventLoop {
             linked: None,
@@ -7855,6 +7906,8 @@ mod tests {
             warn_tx,
             title_rx,
             title_tx,
+            retitled_rx,
+            retitled_tx,
             caveat_rx,
             caveat_tx,
             ui_action_rx: flume::unbounded().1,
@@ -8288,5 +8341,46 @@ mod tests {
         assert!(tab.handles.agent_rx.len() >= published, "{TAB_CUT}");
         assert!(tab.app.lagging_events);
         tab.handles.cancel();
+    }
+
+    #[test]
+    fn renaming_a_stored_session_never_waits_on_the_writer() {
+        const RENAME_STALLED: &str = "renaming a stored session must not wait on the writer";
+        const RENAME_DEADLINE: Duration = Duration::from_secs(5);
+        const STORED_TITLE: &str = "renamed off the loop";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        let stored = AppSession::new(RELOCATION_MODEL, &cwd);
+        let id = stored.id;
+        ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
+        let writer = Arc::clone(&ctx.storage_writer);
+        let storage = ctx.storage.clone();
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let paused = writer.pause();
+        let (renamed, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(RENAME_DEADLINE).is_err();
+            drop(paused);
+            stalled
+        });
+
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        event_loop.handle_session_request(
+            SessionRequest::SetTitle {
+                id: id.to_string(),
+                title: STORED_TITLE.into(),
+            },
+            reply_tx,
+        );
+        let _ = renamed.send(());
+
+        assert!(!watchdog.join().unwrap(), "{RENAME_STALLED}");
+        let Retitled { asker, outcome } = event_loop.retitled_rx.recv().unwrap();
+        event_loop.answer_retitle(asker, outcome);
+        assert_eq!(reply_rx.recv().unwrap().unwrap(), json!(true));
+        assert_eq!(load_app_session(id, &storage).unwrap().title, STORED_TITLE);
+        event_loop.sessions.remove(0).handles.cancel();
     }
 }

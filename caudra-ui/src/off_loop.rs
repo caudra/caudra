@@ -29,6 +29,26 @@ impl Releases {
         let_go_off_loop(lease);
     }
 
+    /// Runs `job`, which leases `id`, on a thread of its own once an earlier
+    /// release of `id` has ended. A lease of `id` taken meanwhile waits for
+    /// `job` as it would for a release.
+    pub(crate) fn lease_off_loop(&self, id: CaudraId, job: impl FnOnce() + Send + 'static) {
+        let (holding, held) = flume::bounded::<Infallible>(0);
+        let earlier = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, held);
+        smol::unblock(move || {
+            if let Some(earlier) = earlier {
+                let _ = earlier.recv();
+            }
+            job();
+            drop(holding);
+        })
+        .detach();
+    }
+
     /// Waits until a release of `id`'s lease this process started has ended,
     /// which waits on the same lock acquiring the lease would.
     pub(crate) fn settle(&self, id: CaudraId) {

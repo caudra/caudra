@@ -3,6 +3,8 @@
 //! reaches it in the order it was made.
 
 #[cfg(any(test, feature = "test-support"))]
+use std::convert::Infallible;
+#[cfg(any(test, feature = "test-support"))]
 use std::path::Path;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -100,16 +102,29 @@ impl MessageHistory {
         &self,
         job: impl FnOnce(&mut MessageLog) -> Result<T, MessageLogError> + Send + 'static,
     ) -> Result<T, String> {
+        self.queued(job).await
+    }
+
+    /// [`Self::query`], queued at once rather than when first awaited, so it
+    /// keeps its place ahead of whatever the caller queues next.
+    fn queued<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut MessageLog) -> Result<T, MessageLogError> + Send + 'static,
+    ) -> impl Future<Output = Result<T, String>> + Send + 'static {
         let (reply, result) = flume::bounded(1);
-        self.jobs
+        let sent = self
+            .jobs
             .send(Box::new(move |log| {
                 let _ = reply.send(job(log).map_err(|error| match error {
                     MessageLogError::Refused(refusal) => refusal.to_string(),
                     error => format!("{UNAVAILABLE}: {error}"),
                 }));
             }))
-            .map_err(|_| STOPPED.to_owned())?;
-        result.recv_async().await.map_err(|_| STOPPED.to_owned())?
+            .map_err(|_| STOPPED.to_owned());
+        async move {
+            sent?;
+            result.recv_async().await.map_err(|_| STOPPED.to_owned())?
+        }
     }
 
     /// [`Self::query`], keeping a refused change apart from a history that
@@ -118,12 +133,34 @@ impl MessageHistory {
         &self,
         job: impl FnOnce(&mut MessageLog) -> Result<T, MessageLogError> + Send + 'static,
     ) -> Result<Result<T, WorkRefusal>, String> {
-        self.query(move |log| match job(log) {
+        self.decided(job).await
+    }
+
+    /// [`Self::decide`], queued at once as [`Self::queued`] is.
+    pub(super) fn decided<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut MessageLog) -> Result<T, MessageLogError> + Send + 'static,
+    ) -> impl Future<Output = Result<Result<T, WorkRefusal>, String>> + Send + 'static {
+        self.queued(move |log| match job(log) {
             Ok(value) => Ok(Ok(value)),
             Err(MessageLogError::Refused(refusal)) => Ok(Err(refusal)),
             Err(error) => Err(error),
         })
-        .await
+    }
+
+    /// Holds the writer at the job queued now until the returned sender
+    /// drops, so what is queued meanwhile waits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn hold(&self) -> Sender<Infallible> {
+        let (entered, on_entered) = flume::bounded(1);
+        let (release, held) = flume::bounded(0);
+        self.report(move |_| {
+            let _ = entered.send(());
+            let _ = held.recv();
+            Ok(())
+        });
+        let _ = on_entered.recv();
+        release
     }
 
     /// Queues `job` without waiting for it. Reports describe what already

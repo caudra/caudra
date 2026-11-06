@@ -2,6 +2,8 @@
 //! that a peer is an authentic Caudra process or has equivalent permissions.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(any(test, feature = "test-support"))]
+use std::convert::Infallible;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
@@ -1924,6 +1926,13 @@ impl PeerSession {
 
     pub fn session_id(&self) -> CaudraId {
         self.0.route.session
+    }
+
+    /// Holds the message history writer this session shares with its host
+    /// until the returned sender drops.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_history(&self) -> flume::Sender<Infallible> {
+        self.0.host.history.hold()
     }
 
     pub fn descriptor(&self) -> PeerDescriptor {

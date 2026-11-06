@@ -117,6 +117,9 @@ pub(super) struct PeerRegistration {
     online: OnlineSessions,
     catch_up: Option<Task<()>>,
     group_command: Option<Load<(), String>>,
+    /// What the history said to the pauses a cancellation asked for, when it
+    /// refused one or could not confirm it.
+    pause_refusals: (flume::Sender<String>, Receiver<String>),
 }
 
 /// One answer a worker owes the open manager, keyed by the opening and the
@@ -191,6 +194,7 @@ impl PeerRegistration {
             online: OnlineSessions::default(),
             catch_up: None,
             group_command: None,
+            pause_refusals: flume::unbounded(),
         };
         registration.catch_up();
         registration
@@ -668,9 +672,28 @@ impl SessionRuntime {
         let Some(peer) = &self.peer else {
             return;
         };
-        if let Err(error) = smol::block_on(peer.session.request_pause()) {
+        let pause = peer.session.request_pause();
+        let refused = peer.pause_refusals.0.clone();
+        smol::spawn(async move {
+            if let Err(error) = pause.await {
+                let _ = refused.send(error);
+            }
+        })
+        .detach();
+    }
+
+    /// Tells the user about each pause [`Self::pause_peer_work`] asked for
+    /// that the history refused or could not confirm.
+    fn note_pause_refusals(&mut self) -> Dirty {
+        let Some(peer) = &self.peer else {
+            return Dirty::NO;
+        };
+        let refusals: Vec<String> = peer.pause_refusals.1.try_iter().collect();
+        let dirty = Dirty::from(!refusals.is_empty());
+        for error in refusals {
             self.peer_notice(error);
         }
+        dirty
     }
 
     /// Offers the slash palette what this session's registration holds for
@@ -767,7 +790,9 @@ impl EventLoop<'_> {
                 .any(|runtime| !runtime.restore_transitions.is_empty());
         let mut dirty = Dirty::NO;
         for runtime in &mut self.sessions {
-            dirty |= runtime.sync_peer(transition) | runtime.offer_peer_completions();
+            dirty |= runtime.note_pause_refusals()
+                | runtime.sync_peer(transition)
+                | runtime.offer_peer_completions();
         }
         dirty
     }
@@ -3582,6 +3607,112 @@ mod tests {
                     .all(|event| !matches!(event, SessionEvent::Boundary(_)))
             );
             stop(sessions);
+        }
+    }
+
+    mod pause {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Duration;
+
+        use caudra_agent::AgentMode;
+        use caudra_agent::peers::{PeerDescriptor, PeerHost, PeerSession, history_retention};
+        use caudra_config::{InboundPolicy, MessagingConfig};
+        use caudra_providers::PeerAudience;
+        use caudra_storage::StateDir;
+        use caudra_storage::id::CaudraId;
+        use caudra_storage::messages::{GroupPolicy, MessageLog};
+        use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
+        use jiff::Timestamp;
+        use tempfile::{Builder, TempDir};
+
+        use super::super::super::tests::idle_runtime;
+        use super::super::PeerRegistration;
+
+        const GROUP: &str = "ci-triage";
+        const TOPIC: &str = "ci.failures";
+        const PATTERN: &str = "ci.*";
+        const TEXT: &str = "The nightly build failed";
+        const REQUEST_ID: &str = "nightly-failure";
+        const PEER_HISTORY: &str = "history";
+        const PAUSING: &str = "pausing";
+        const PRIVATE: u32 = 0o700;
+        const PAUSE_DEADLINE: Duration = Duration::from_secs(5);
+        const PAUSE_STALLED: &str =
+            "cancelling a turn held up the loop until the history recorded its pause";
+
+        /// A member of [`GROUP`] that took the one item published on [`TOPIC`]
+        /// into a turn, on a host whose history lives in a directory of its own.
+        fn taken_work() -> (TempDir, PeerHost, PeerSession, PeerSession) {
+            let directory = Builder::new()
+                .permissions(Permissions::from_mode(PRIVATE))
+                .tempdir()
+                .unwrap();
+            let cwd = directory.path().canonicalize().unwrap();
+            let host = PeerHost::start_in(cwd.clone(), Arc::new(AtomicUsize::new(0))).unwrap();
+            let messaging = MessagingConfig::default();
+            let now = Timestamp::now().as_millisecond().unsigned_abs();
+            MessageLog::open(
+                &StateDir::from_path(cwd.join(PEER_HISTORY)),
+                &history_retention(&messaging),
+                now,
+            )
+            .unwrap()
+            .create_group(GROUP, &[PATTERN.to_owned()], &GroupPolicy::default(), now)
+            .unwrap();
+            let register = |controls| {
+                let descriptor = PeerDescriptor {
+                    session_id: CaudraId::generate(),
+                    name: GROUP.into(),
+                    cwd: cwd.clone(),
+                    mode: AgentMode::Build,
+                    permission_mode: PermissionMode::Ask,
+                    inbound: InboundPolicy::Accept,
+                    blocked: false,
+                    busy: false,
+                };
+                host.register_with_controls(descriptor, &messaging, Some(controls))
+                    .unwrap()
+            };
+            let worker = register(StoredPeerControls {
+                groups: vec![GROUP.into()],
+                ..StoredPeerControls::default()
+            });
+            let publisher = register(StoredPeerControls::default());
+            smol::block_on(async {
+                let audience = PeerAudience::Topic {
+                    topic: TOPIC.into(),
+                };
+                publisher.publish(audience, TEXT, REQUEST_ID).await.unwrap();
+                assert!(worker.acquire_work().await.unwrap());
+            });
+            worker.claim_wake().unwrap().commit();
+            (directory, host, publisher, worker)
+        }
+
+        #[test]
+        fn cancelling_a_turn_never_waits_for_its_work_to_pause() {
+            let (_directory, _host, _publisher, worker) = taken_work();
+            let mut runtime = idle_runtime();
+            runtime.peer = Some(PeerRegistration::new(worker.clone()));
+            let held = worker.hold_history();
+            let (paused, done) = flume::bounded(1);
+            let watchdog = thread::spawn(move || {
+                let stalled = done.recv_timeout(PAUSE_DEADLINE).is_err();
+                drop(held);
+                stalled
+            });
+
+            runtime.pause_peer_work();
+            let _ = paused.send(());
+
+            assert!(!watchdog.join().unwrap(), "{PAUSE_STALLED}");
+            let owned = smol::block_on(worker.owned_work()).unwrap();
+            assert_eq!(owned[0].state, PAUSING);
+            runtime.handles.cancel();
         }
     }
 }
