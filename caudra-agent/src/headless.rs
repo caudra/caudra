@@ -66,7 +66,7 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
     SessionLease, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget, StoredSubagent,
-    StoredSubagentOutcome,
+    StoredSubagentOutcome, normalize_title,
 };
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -5029,8 +5029,8 @@ impl InteractiveHandle {
         }
     }
 
-    /// Names the session `title` as its user does, so a title the model
-    /// proposes later never replaces it, and saves it at once.
+    /// Names the session `title`, its whitespace collapsed, as its user does, so a title the
+    /// model proposes later never replaces it, and saves it at once.
     pub fn set_title(
         &self,
         title: String,
@@ -5038,6 +5038,7 @@ impl InteractiveHandle {
         let store = self.store.clone();
         let events = self.host_events.clone();
         async move {
+            let title = normalize_title(&title);
             if title.len() > MAX_TITLE_BYTES {
                 return Err(TitleError::TooLong);
             }
@@ -15411,6 +15412,35 @@ return { report: first.output };
                 "{STATE_FOLLOWED}"
             );
             assert_eq!(attached.cwd, Some(session.project), "{STATE_FOLLOWED}");
+        });
+    }
+
+    #[test]
+    fn a_title_is_named_and_stored_with_its_whitespace_collapsed() {
+        const TITLE: &str = "named by a controller";
+        const TITLE_COLLAPSED: &str =
+            "a title must be named and stored with its whitespace collapsed, as the TUI names it";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let controller = handle.events.subscribe();
+            let padded = format!(
+                "{}{}",
+                TITLE.replace(' ', "\n\t "),
+                " ".repeat(MAX_TITLE_BYTES)
+            );
+
+            command(&handle, |reply| SessionCommand::SetTitle {
+                title: padded,
+                reply,
+            })
+            .await
+            .unwrap();
+            state_changes(&controller, TITLE).await;
+            shutdown_interactive(handle).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(stored.title, TITLE, "{TITLE_COLLAPSED}");
         });
     }
 

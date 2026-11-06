@@ -3,7 +3,6 @@ use std::path::Path;
 use std::slice;
 use std::sync::Arc;
 
-use caudra_agent::headless::TitleError;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, GoalAdmission,
@@ -18,7 +17,7 @@ use caudra_agent::session::transition::Swap;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
-use caudra_storage::sessions::{MAX_TITLE_BYTES, normalize_title};
+use caudra_storage::sessions::normalize_title;
 use caudra_storage::thinking::StoredThinking;
 use flume::{Receiver, TryRecvError};
 
@@ -555,12 +554,16 @@ impl SessionRuntime {
             }
             SessionCommand::SetTitle { title, reply } => {
                 let title = normalize_title(&title);
-                if title.len() > MAX_TITLE_BYTES {
-                    reply.send(Err(ControlError::Title(TitleError::TooLong)));
-                    return;
+                let (forwarded, answer) = ControlReply::channel();
+                self.handles.forward(SessionCommand::SetTitle {
+                    title: title.clone(),
+                    reply: forwarded,
+                });
+                let named = answer.recv().unwrap_or(Err(ControlError::Closed));
+                if named.is_ok() {
+                    self.app.state.session_mut().set_title(title);
                 }
-                self.app.state.session_mut().set_title(title);
-                reply.send(Ok(()));
+                reply.send(named);
             }
             SessionCommand::ReloadSettings { settings, reply } => {
                 self.handles.adopt_mcp(settings.mcp.as_ref());
@@ -1200,6 +1203,7 @@ mod tests {
         SessionCommand, SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState,
         TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
     };
+    use caudra_agent::session::{SessionEvent, SessionStateChange};
     use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope, McpCommand,
@@ -1265,6 +1269,7 @@ mod tests {
     const EDITED_PROMPT: &str = "edited queue prompt";
     const EXPECTED_QUEUED: &str = "prompt did not enter the visible queue";
     const NO_TASK_REPLY: &str = "task control did not reply";
+    const NO_TITLE_ANNOUNCED: &str = "the session's runtime never announced the title";
     const GOAL_CONDITION: &str = "verify the migration";
     const PREVIOUS_GOAL: &str = "finish the current work";
     const EXPECTED_GOAL_KICKOFF: &str = "the admitted goal did not enqueue its kickoff";
@@ -1733,6 +1738,41 @@ mod tests {
             Err(ControlError::Title(TitleError::TooLong))
         ));
         assert_eq!(runtime.app.state.session.title, before);
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn title_control_names_the_session_through_its_runtime() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let watcher = runtime.handles.events.subscribe();
+        runtime
+            .control(
+                |reply| SessionCommand::SetTitle {
+                    title: format!(" {}\n", LOCAL_TITLE.replace(' ', "  ")),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
+
+        let announced = smol::block_on(future::race(
+            async {
+                loop {
+                    if let SessionEvent::Envelope(event) = watcher.recv_event_async().await.unwrap()
+                        && let AgentEvent::SessionState(change) = &event.envelope.event
+                        && let SessionStateChange::Title { title } = &**change
+                    {
+                        return title.clone();
+                    }
+                }
+            },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{NO_TITLE_ANNOUNCED}");
+            },
+        ));
+        assert_eq!(announced, LOCAL_TITLE);
         runtime.handles.cancel();
     }
 
