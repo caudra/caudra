@@ -21,6 +21,8 @@ use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionAnswer, PermissionManager,
     PermissionRequest as CaudraPermissionRequest,
 };
+use caudra_agent::session::RunCancels;
+use caudra_agent::session::control::CancelTarget;
 use caudra_agent::tools::native::secret::{self, SecretRequest};
 use caudra_agent::tools::{
     LocalToolFn, LocalTools, QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolContext, ToolEffect,
@@ -823,9 +825,16 @@ pub(crate) fn accepts_response(pending: &PendingState, id: i64, raw: &Value) -> 
 
 /// Takes back every question `session` still has before its client: the
 /// client is told each is withdrawn, and whatever waits on one hears a deny
-/// or a cancel.
-pub(crate) fn withdraw_asks(session: &SessionState) {
+/// or a cancel. The running run is cancelled before any of them lands, so the
+/// call that asked never hands its deny to the model as the run goes on.
+pub(crate) fn withdraw_asks(session: &SessionState, cancels: &RunCancels) {
     let asks = mem::take(&mut locked(&session.pending).asks);
+    if asks
+        .values()
+        .any(|kind| !matches!(kind, AskKind::ResolvedPermission))
+    {
+        cancels.cancel(CancelTarget::Current);
+    }
     for (id, kind) in asks {
         match kind {
             AskKind::ResolvedPermission => continue,

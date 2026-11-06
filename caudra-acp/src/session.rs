@@ -426,7 +426,7 @@ impl SessionState {
             Owner::Spawned { handle, .. } => handle,
             Owner::Adopted { .. } => return,
         };
-        withdraw_asks(self);
+        withdraw_asks(self, &handle.cancels);
         if drops_queue {
             let mut pending = locked(&self.pending);
             if pending.turns.cancel(&self.outbound) {

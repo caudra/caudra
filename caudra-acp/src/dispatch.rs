@@ -1875,6 +1875,16 @@ mod tests {
         request_id: &str,
         scope: &str,
     ) -> (smol::Task<bool>, Receiver<Envelope>) {
+        pending_permission_in(manager, request_id, scope, CancelToken::none())
+    }
+
+    /// [`pending_permission`], asked by the run `cancel` stops.
+    fn pending_permission_in(
+        manager: Arc<PermissionManager>,
+        request_id: &str,
+        scope: &str,
+        cancel: CancelToken,
+    ) -> (smol::Task<bool>, Receiver<Envelope>) {
         let (event_tx, event_rx) = flume::unbounded();
         let event_tx = EventSender::new(event_tx, 0);
         let request_id = request_id.to_owned();
@@ -1889,7 +1899,7 @@ mod tests {
                     &event_tx,
                     Some(&legacy_rx),
                     &request_id,
-                    &CancelToken::none(),
+                    &cancel,
                     None,
                 )
                 .await
@@ -2266,6 +2276,42 @@ mod tests {
             test.answers.try_recv().is_err(),
             "the cancelled turn owns that answer"
         );
+    }
+
+    /// The stop reaches the run before the deny would reach its call, so the
+    /// call ends cancelled and never hands the model a deny to go on from.
+    #[test]
+    fn a_cancel_stops_the_run_before_denying_the_permission_it_waits_on() {
+        smol::block_on(async {
+            let manager = permission_manager();
+            let mut test = TestServer::with_asks(
+                Arc::clone(&manager),
+                HashMap::from([(ANSWERED_ID, permission_ask(CAUDRA_REQUEST_ID))]),
+            );
+            let stops = agent_stops(&mut test);
+            let cancels = Arc::clone(&test.session().headless().cancels);
+            cancels.retire_below(TURN_RUN);
+            let running = cancels.arm(TURN_RUN);
+            let (asked, events) = pending_permission_in(
+                manager,
+                CAUDRA_REQUEST_ID,
+                "cargo test",
+                running.token().clone(),
+            );
+            events.recv_async().await.unwrap();
+
+            test.server.handle_message(cancel(&test.sid));
+
+            assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
+            assert!(!settled("the cancelled permission", asked).await);
+            let answered = events.drain().find(|envelope| {
+                matches!(
+                    envelope.event,
+                    AgentEvent::PermissionRequestResolved { by: Some(_), .. }
+                )
+            });
+            assert!(answered.is_none(), "{answered:?}");
+        });
     }
 
     /// The session's stop, sent to whatever runs when it lands, is left to a
