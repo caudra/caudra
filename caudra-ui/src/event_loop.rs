@@ -144,6 +144,7 @@ use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
 use crate::app::background_delivery::{DeliveryFailure, DeliveryReply};
 use crate::app::decisions::feature_saved;
 use crate::app::permission_editor::{ConversationPermissions, attach_session_permissions};
+use crate::app::prefs;
 use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
@@ -6132,6 +6133,12 @@ impl<'t> EventLoop<'t> {
             root.shutdown();
         }
         let mcp_shutdown_ms = lap();
+        if prefs::flushed()
+            .recv_timeout(AGENT_SHUTDOWN_TIMEOUT)
+            .is_err()
+        {
+            warn!(timeout = ?AGENT_SHUTDOWN_TIMEOUT, "preferences were not saved before exit");
+        }
         // The writer is the process's for this state dir and outlives the
         // screen while headless sessions hold it, so a plain exit waits for
         // it to settle rather than to stop.

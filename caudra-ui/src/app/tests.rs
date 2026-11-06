@@ -4608,6 +4608,7 @@ fn a_toggled_favorite_is_saved_and_reaches_the_picker() {
 
     let actions =
         app.handle_model_picker_action(ModelPickerAction::ToggleFavorite(FIRST_FAVORITE.into()));
+    prefs::flushed().recv().unwrap();
 
     assert!(actions.is_empty());
     assert_eq!(app.model_picker.favorites(), [FIRST_FAVORITE]);
@@ -4622,6 +4623,7 @@ fn a_toggled_favorite_is_saved_and_reaches_the_picker() {
     );
 
     app.handle_model_picker_action(ModelPickerAction::ToggleFavorite(FIRST_FAVORITE.into()));
+    prefs::flushed().recv().unwrap();
     assert!(app.model_picker.favorites().is_empty());
     assert!(caudra_storage::model::read_favorites(&dir).is_empty());
     assert!(
@@ -4638,6 +4640,7 @@ fn a_favorite_the_policy_excludes_is_saved_but_never_offered() {
     for spec in [FIRST_FAVORITE, SECOND_FAVORITE] {
         app.handle_model_picker_action(ModelPickerAction::ToggleFavorite(spec.into()));
     }
+    prefs::flushed().recv().unwrap();
 
     assert_eq!(
         caudra_storage::model::read_favorites(&dir),
@@ -26755,7 +26758,7 @@ fn restore_plan_binding(previous: Option<Binding>, storage: &StateDir) {
 #[test]
 fn toggling_modes_asks_for_the_model_that_mode_remembers() {
     let mut app = test_app();
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Build, OTHER_MODEL_SPEC);
+    app.prefs.select_model(StoredMode::Build, OTHER_MODEL_SPEC);
 
     let actions = tab(&mut app);
 
@@ -26782,8 +26785,8 @@ fn a_mode_with_no_remembered_model_asks_for_nothing() {
 fn toggling_back_before_sending_asks_for_the_first_model_again() {
     let mut app = test_app();
     let plan_model = app.state.model.clone();
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Plan, &plan_model.spec());
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Build, OTHER_MODEL_SPEC);
+    app.prefs.select_model(StoredMode::Plan, &plan_model.spec());
+    app.prefs.select_model(StoredMode::Build, OTHER_MODEL_SPEC);
 
     tab(&mut app);
     app.select_model(&other_model());
@@ -26806,8 +26809,8 @@ fn a_bound_plan_job_leaves_the_selection_alone(from: Mode) {
     let mut app = test_app();
     app.state.mode = from;
     app.state.applied_mode = from;
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Build, OTHER_MODEL_SPEC);
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Plan, PLAN_CONTEXT_SPEC);
+    app.prefs.select_model(StoredMode::Build, OTHER_MODEL_SPEC);
+    app.prefs.select_model(StoredMode::Plan, PLAN_CONTEXT_SPEC);
     let previous = model_registry::binding(ModelPurpose::Plan);
     model_registry::set_binding_and_persist(
         ModelPurpose::Plan,
@@ -26827,7 +26830,7 @@ fn a_bound_plan_job_leaves_the_selection_alone(from: Mode) {
 #[test]
 fn a_disallowed_remembered_model_is_not_asked_for() {
     let mut app = test_app();
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Build, OTHER_MODEL_SPEC);
+    app.prefs.select_model(StoredMode::Build, OTHER_MODEL_SPEC);
     let raw: caudra_config::RawConfig = serde_json::from_value(serde_json::json!({
         "provider": {"allowed_models": [app.state.model.spec()]}
     }))
@@ -26887,6 +26890,7 @@ fn a_pick_is_remembered_against_the_mode_on_screen() {
     tab(&mut app);
 
     app.select_model(&other_model());
+    prefs::flushed().recv().unwrap();
 
     assert_eq!(
         caudra_storage::model::read_model(&app.storage, StoredMode::Build).as_deref(),
@@ -26903,6 +26907,7 @@ fn reconciling_to_the_shared_slot_records_nothing() {
     let mut app = test_app();
 
     app.update_model(&other_model());
+    prefs::flushed().recv().unwrap();
 
     assert_eq!(
         caudra_storage::model::read_model(&app.storage, StoredMode::Plan),
@@ -26951,6 +26956,7 @@ fn a_chosen_reasoning_effort_reaches_the_next_session() {
     );
 
     app.set_thinking("high").unwrap();
+    prefs::flushed().recv().unwrap();
     assert_eq!(
         caudra_storage::thinking::read(&dir, &spec),
         Some(StoredThinking::Effort {
@@ -26960,6 +26966,7 @@ fn a_chosen_reasoning_effort_reaches_the_next_session() {
     );
 
     app.update(Msg::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)));
+    prefs::flushed().recv().unwrap();
     assert_eq!(
         caudra_storage::thinking::read(&dir, &spec),
         Some(app.state.thinking.clone().into()),
@@ -26972,13 +26979,14 @@ fn a_chosen_reasoning_effort_reaches_the_next_session() {
 /// depth onto another.
 #[test]
 fn switching_models_restores_the_level_chosen_for_that_model() {
-    let (_tmp, dir, _writer, mut app) = tempdir_app();
+    let (_tmp, _dir, _writer, mut app) = tempdir_app();
     let first = app.state.model.clone();
     let second = Model {
         id: "other-model".into(),
         ..first.clone()
     };
-    caudra_storage::thinking::persist(&dir, &second.spec(), &StoredThinking::Off);
+    app.prefs
+        .remember_thinking(&second.spec(), StoredThinking::Off);
 
     app.set_thinking("high").unwrap();
     app.update_model(&second);
@@ -27005,10 +27013,9 @@ fn openai_setup_selects_model_and_restores_thinking(
     let (_tmp, dir, _writer, mut app) = tempdir_app();
     let model = Model::from_spec(OPENAI_SETUP_MODEL).unwrap();
     if let Some(remembered) = remembered {
-        caudra_storage::thinking::persist(
-            &dir,
+        app.prefs.remember_thinking(
             OPENAI_SETUP_MODEL,
-            &StoredThinking::parse_setting(remembered).unwrap(),
+            StoredThinking::parse_setting(remembered).unwrap(),
         );
     }
     if let Some(explicit) = explicit {
@@ -27045,6 +27052,7 @@ fn openai_setup_selects_model_and_restores_thinking(
         Mode::Plan,
     );
     assert_eq!(restored.thinking, expected);
+    prefs::flushed().recv().unwrap();
     assert_eq!(
         caudra_storage::thinking::read(&dir, OPENAI_SETUP_MODEL),
         Some(StoredThinking::parse_setting(remembered.unwrap_or(SETUP_MEDIUM_EFFORT)).unwrap()),
@@ -27082,6 +27090,7 @@ fn unfinished_openai_setup_does_not_seed_thinking(oauth: bool) {
     };
 
     let actions = app.handle_login_picker_action(action);
+    prefs::flushed().recv().unwrap();
 
     assert!(
         !actions

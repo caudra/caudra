@@ -29,6 +29,7 @@ pub(crate) mod mode;
 mod model_list;
 mod mouse;
 pub(crate) mod permission_editor;
+pub(crate) mod prefs;
 pub(crate) mod questions;
 pub(crate) mod queue;
 pub(crate) mod restart;
@@ -77,6 +78,7 @@ use crate::agent::SharedMode;
 use crate::agent::ToolsPreviewSource;
 use crate::app::decisions::decision_choices;
 use crate::app::env::ShellEnvLink;
+use crate::app::prefs::Prefs;
 use crate::app::settings::SettingsLink;
 use crate::app::tasks::TaskOutcome;
 use crate::app::workbench::{MountScope, StoredDocument};
@@ -227,7 +229,7 @@ use caudra_providers::calibration;
 use caudra_providers::images::choices as image_choices;
 use caudra_providers::model_data::RefreshOutcome;
 use caudra_providers::model_registry::{self, Binding};
-use caudra_providers::provider::{adjust_model_for_inspection, seed_setup_thinking};
+use caudra_providers::provider::{adjust_model_for_inspection, setup_thinking};
 use caudra_providers::{
     Billing, CacheKey, ContentBlock, Message, Model, ModelPurpose, RequestOptions,
     ResolvedThinking, ThinkingConfig, TokenUsage, add_cost, project_messages,
@@ -239,7 +241,6 @@ use caudra_storage::cache_warming::{CacheWarmLedger, WarmingSummary};
 use caudra_storage::id::SessionRef;
 use caudra_storage::input_history::InputHistory;
 use caudra_storage::media::MediaStore;
-use caudra_storage::model::persist_model;
 use caudra_storage::tool_ledger::{ToolLedger, ToolStats};
 use caudra_storage::usage_ledger::{LedgerPurpose, LifetimeUsage, UsageLedger};
 use caudra_storage::view::ViewMode;
@@ -301,7 +302,6 @@ const WORKFLOW_REQUESTER_PREFIX: &str = "workflow";
 const COPY_FAILED: &str = "Copy failed: ";
 const HISTORY_UNREADABLE: &str = "Failed to read session history: ";
 const UNRECORDED_MSG: &str = "A call ran without file revert";
-const FAVORITE_SAVE_ERR: &str = "Could not save favorite models";
 const MODEL_SWITCH_PREFIX: &str = "Model: ";
 const FAST_ON_MSG: &str = "Fast mode: on";
 const FAST_OFF_MSG: &str = "Fast mode: off";
@@ -804,6 +804,7 @@ pub struct App {
     pub(super) last_exit: Option<Instant>,
 
     pub(crate) storage: StateDir,
+    pub(crate) prefs: Arc<Prefs>,
     pub(crate) workspace_session: Option<caudra_workspace::WorkspaceSession>,
     pub(crate) remote_project_context:
         Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
@@ -1172,6 +1173,7 @@ impl App {
             clipboard: ClipboardState::new(),
             last_esc: None,
             last_exit: None,
+            prefs: Prefs::shared(&storage),
             storage,
             workspace_session: workspace_session.clone(),
             remote_project_context: None,
@@ -1231,9 +1233,9 @@ impl App {
             pending_delegations: HashSet::new(),
             view,
         });
-        let recents = app.allowed_models(caudra_storage::model::read_recents(&app.storage));
+        let recents = app.allowed_models(app.prefs.recents());
         app.model_picker.set_recents(recents);
-        let favorites = app.allowed_models(caudra_storage::model::read_favorites(&app.storage));
+        let favorites = app.allowed_models(app.prefs.favorites());
         app.model_picker.set_favorites(favorites);
         app.chats[0].context_window = app.state.model.context_window;
         app.sync_composer_cwd();
@@ -1763,7 +1765,7 @@ impl App {
         // previous model was on; a level is only meaningful against the ladder
         // that declared it. Without a choice of its own the current level
         // carries over and is snapped per request, as before.
-        if let Some(stored) = caudra_storage::thinking::read(&self.storage, &model.spec()) {
+        if let Some(stored) = self.prefs.thinking(&model.spec()) {
             self.state.thinking = stored.into();
         }
         self.state.update_model(model);
@@ -1775,11 +1777,8 @@ impl App {
     /// pending the mode on screen is the one the pick is meant for.
     pub(crate) fn select_model(&mut self, model: &Model) {
         self.update_model(model);
-        persist_model(
-            &self.storage,
-            self.state.mode.into(),
-            &self.state.session.model,
-        );
+        self.prefs
+            .select_model(self.state.mode.into(), &self.state.session.model);
         // A pick made with nothing pending is the model the next turn runs on,
         // so it becomes the baseline the status bar measures a later toggle
         // against. Leaving it stale would draw the transition from a model that
@@ -1796,7 +1795,12 @@ impl App {
             .state
             .thinking_explicit
             .then(|| self.state.thinking.clone());
-        seed_setup_thinking(&self.storage, &model.spec());
+        let spec = model.spec();
+        if let Some(seed) = setup_thinking(&spec)
+            && self.prefs.thinking(&spec).is_none()
+        {
+            self.prefs.remember_thinking(&spec, seed);
+        }
         self.select_model(model);
         if let Some(thinking) = thinking.filter(|_| model.supports_thinking()) {
             self.state.thinking = thinking;
@@ -1814,11 +1818,8 @@ impl App {
         }
         self.state.thinking = thinking;
         self.state.thinking_explicit = true;
-        caudra_storage::thinking::persist(
-            &self.storage,
-            &self.state.model.spec(),
-            &self.state.thinking.clone().into(),
-        );
+        self.prefs
+            .remember_thinking(&self.state.model.spec(), self.state.thinking.clone().into());
     }
 
     /// Takes the spelling both `/thinking` and `caudra.model.set` accept; a
@@ -1905,7 +1906,7 @@ impl App {
     }
 
     pub(crate) fn record_recent_model(&mut self, spec: &str) {
-        let recents = self.allowed_models(caudra_storage::model::push_recent(&self.storage, spec));
+        let recents = self.allowed_models(self.prefs.push_recent(spec));
         self.model_picker.set_recents(recents);
     }
 
@@ -1916,14 +1917,18 @@ impl App {
             .collect()
     }
 
-    fn toggle_favorite_model(&mut self, spec: &str) {
-        match model_registry::toggle_favorite_and_persist(spec, &self.storage) {
-            Ok(favorites) => {
-                let favorites = self.allowed_models(favorites);
-                self.model_picker.set_favorites(favorites);
-            }
-            Err(error) => self.flash(format!("{FAVORITE_SAVE_ERR}: {error}")),
-        }
+    pub(crate) fn toggle_favorite_model(&mut self, spec: &str) {
+        let favorites = self.allowed_models(self.prefs.toggle_favorite(spec));
+        self.model_picker.set_favorites(favorites);
+    }
+
+    /// A preference write that did not stick, told once it failed.
+    fn poll_prefs(&mut self) -> Dirty {
+        let Some(failure) = self.prefs.take_failure() else {
+            return Dirty::NO;
+        };
+        self.flash(failure);
+        Dirty::YES
     }
 
     /// The favorite after the running model, wrapping, or the first when the
@@ -7802,6 +7807,7 @@ impl App {
             | self.poll_shells()
             | self.tick_workbench()
             | self.poll_commit_index()
+            | self.poll_prefs()
             | self.thinking_picker.tick()
             | self.poll_accounts_refresh()
             | self.poll_model_list_refresh()

@@ -219,6 +219,12 @@ pub fn toggle_favorite_and_persist(
     write().toggle_favorite_and_persist(spec, dir)
 }
 
+/// Takes `favorites` as this process's list without storing it, for a caller
+/// that stores the change itself, off the thread that made it.
+pub fn adopt_favorites(favorites: Vec<String>) {
+    write().favorites = favorites;
+}
+
 pub fn set_binding_and_persist(
     purpose: ModelPurpose,
     binding: Binding,

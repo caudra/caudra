@@ -6,6 +6,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+#[cfg(any(test, feature = "test-support"))]
+use rusqlite::Connection;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -271,18 +273,38 @@ pub(crate) fn remove_relocated_workspace_tabs(
     Ok(())
 }
 
+/// A connection holding the state database alone until dropped, as one
+/// creating it does: every state read and write waits it out or times out.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hold_alone(dir: &StateDir) -> Result<Connection, StorageError> {
+    #[cfg(unix)]
+    use std::fs::{self, Permissions};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::sessions::SESSIONS_DB_FILE;
+
+    #[cfg(unix)]
+    const OWNER_FILE_MODE: u32 = 0o600;
+
+    let path = dir.path().join(SESSIONS_DB_FILE);
+    let holder = Connection::open(&path).map_err(SessionError::from)?;
+    #[cfg(unix)]
+    fs::set_permissions(&path, Permissions::from_mode(OWNER_FILE_MODE))?;
+    holder
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .map_err(SessionError::from)?;
+    Ok(holder)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
-    use rusqlite::Connection;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::sessions::SESSIONS_DB_FILE;
 
     const KEY: StateKey = StateKey {
         name: "test.value",
@@ -294,8 +316,6 @@ mod tests {
     };
     const EPHEMERAL_SPLIT: &str = "volatile values must not reach the persistent root";
     const WAITED_OUT: &str = "a read must wait out a connection holding the database alone";
-    #[cfg(unix)]
-    const OWNER_FILE_MODE: u32 = 0o600;
 
     fn state_dir() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
@@ -303,24 +323,12 @@ mod tests {
         (temp, dir)
     }
 
-    /// A connection holding the database alone, as one creating it does.
-    fn hold_alone(dir: &StateDir) -> Connection {
-        let path = dir.path().join(SESSIONS_DB_FILE);
-        let holder = Connection::open(&path).unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(&path, fs::Permissions::from_mode(OWNER_FILE_MODE)).unwrap();
-        holder
-            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
-            .unwrap();
-        holder
-    }
-
     /// The holder outlasts the first attempt's whole busy timeout, and lets
     /// go only once that attempt has failed.
     #[test]
     fn a_read_waits_out_a_connection_holding_the_database_alone() {
         let (_temp, dir) = state_dir();
-        let holder = RefCell::new(Some(hold_alone(&dir)));
+        let holder = RefCell::new(Some(hold_alone(&dir).unwrap()));
         let checks = Cell::new(0);
         let release_after_the_first_attempt = || {
             checks.set(checks.get() + 1);

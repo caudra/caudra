@@ -1252,8 +1252,9 @@ mod tests {
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::sessions::{MAX_TITLE_BYTES, SessionLease, StoredMode};
-    use caudra_storage::thinking::StoredThinking;
+    use caudra_storage::thinking::{self, StoredThinking};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
+    use caudra_storage::{StateDir, model, state};
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
         CwdHandle, WorkspaceCapabilities, WorkspaceCursor, WorkspaceHandle, WorkspaceServices,
@@ -1272,8 +1273,13 @@ mod tests {
     };
     use crate::agent::{ModelSlot, shared_queue};
     use crate::app::mode::{Mode, PlanState};
-    use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
-    use crate::app::{App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG};
+    use crate::app::prefs::Prefs;
+    use crate::app::tests::{
+        EmptyRemoteAssets, btw_ready_app, private_tempdir, remote_workspace_session,
+    };
+    use crate::app::{
+        App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
+    };
     use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, Status, key};
     use crate::event_loop::root_mcp::RootMcp;
@@ -1619,6 +1625,7 @@ mod tests {
             CONTROLLED_MODEL
         );
         assert_ne!(ctx.model_slot.load().model.spec(), CONTROLLED_MODEL);
+        prefs::flushed().recv().unwrap();
         assert_eq!(
             caudra_storage::model::read_model(&ctx.storage, StoredMode::Plan).as_deref(),
             Some(CONTROLLED_MODEL)
@@ -1750,6 +1757,7 @@ mod tests {
             let expected = ThinkingConfig::Effort(SELECTED_THINKING.into());
             assert_eq!(thinking.unwrap(), expected);
             assert_eq!(runtime.app.state.thinking, expected);
+            prefs::flushed().recv().unwrap();
             assert_eq!(
                 caudra_storage::thinking::read(&runtime.app.storage, REASONING_MODEL),
                 Some(expected.into())
@@ -1757,6 +1765,97 @@ mod tests {
             assert!(matches!(fast, Ok(())));
             assert!(runtime.app.state.fast);
         }
+        runtime.handles.cancel();
+    }
+
+    /// The holder outlasts every busy timeout a pick would wait out on the
+    /// screen's thread, and lets go only once the pick returned or the
+    /// deadline passed. The preferences live in a state dir of their own,
+    /// which the session's writer never holds open.
+    #[test]
+    fn a_pick_never_waits_on_the_state_database() {
+        const PICK_STALLED: &str = "a pick must not wait on the state database";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let tmp = private_tempdir();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        runtime.app.prefs = Prefs::shared(&storage);
+        let holder = state::hold_alone(&storage).unwrap();
+        let (picked, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
+            drop(holder);
+            stalled
+        });
+
+        runtime
+            .change_model_with(REASONING_MODEL, App::select_model, &ctx)
+            .unwrap();
+        runtime.app.set_thinking(SELECTED_THINKING).unwrap();
+        runtime.app.toggle_favorite_model(REASONING_MODEL);
+        let _ = picked.send(());
+
+        assert!(!watchdog.join().unwrap(), "{PICK_STALLED}");
+        prefs::flushed().recv().unwrap();
+        assert_eq!(
+            model::read_model(&storage, runtime.app.state.mode.into()).as_deref(),
+            Some(REASONING_MODEL)
+        );
+        assert_eq!(model::read_recents(&storage), [REASONING_MODEL]);
+        assert_eq!(
+            thinking::read(&storage, REASONING_MODEL),
+            Some(StoredThinking::Effort {
+                level: SELECTED_THINKING.into()
+            })
+        );
+        assert_eq!(model::read_favorites(&storage), [REASONING_MODEL]);
+        runtime.handles.cancel();
+    }
+
+    /// [`a_pick_never_waits_on_the_state_database`] for a pick another client
+    /// makes: its reply must not wait for the pick to reach disk either.
+    #[test]
+    fn a_controller_reply_never_waits_on_the_state_database() {
+        const REPLY_STALLED: &str = "a controller's reply must not wait on the state database";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let tmp = private_tempdir();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        runtime.app.prefs = Prefs::shared(&storage);
+        let holder = state::hold_alone(&storage).unwrap();
+        let (replied, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
+            drop(holder);
+            stalled
+        });
+
+        let selected = runtime.control(
+            |reply| SessionCommand::SetModel {
+                spec: REASONING_MODEL.into(),
+                reply,
+            },
+            &ctx,
+        );
+        let level = runtime.control(
+            |reply| SessionCommand::SetThinking {
+                thinking: SELECTED_THINKING.into(),
+                reply,
+            },
+            &ctx,
+        );
+        let _ = replied.send(());
+
+        assert!(!watchdog.join().unwrap(), "{REPLY_STALLED}");
+        assert_eq!(selected.unwrap().model.spec(), REASONING_MODEL);
+        let expected = StoredThinking::Effort {
+            level: SELECTED_THINKING.into(),
+        };
+        assert_eq!(StoredThinking::from(level.unwrap()), expected);
+        prefs::flushed().recv().unwrap();
+        assert_eq!(
+            model::read_model(&storage, runtime.app.state.mode.into()).as_deref(),
+            Some(REASONING_MODEL)
+        );
+        assert_eq!(thinking::read(&storage, REASONING_MODEL), Some(expected));
         runtime.handles.cancel();
     }
 

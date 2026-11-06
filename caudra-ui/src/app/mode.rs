@@ -398,7 +398,8 @@ impl App {
         if model_registry::binding(ModelPurpose::Plan).is_some() {
             return None;
         }
-        caudra_storage::model::read_model(&self.storage, self.state.mode.into())
+        self.prefs
+            .remembered_model(self.state.mode.into())
             .filter(|spec| *spec != self.state.model.spec() && self.model_policy.allows(spec))
     }
 

@@ -586,15 +586,18 @@ pub trait Provider: Send + Sync {
 }
 
 pub fn seed_setup_thinking(storage: &StateDir, model_spec: &str) {
-    if model_spec == SETUP_MODEL_SPEC && thinking::read(storage, model_spec).is_none() {
-        thinking::persist(
-            storage,
-            model_spec,
-            &StoredThinking::Effort {
-                level: SETUP_THINKING_EFFORT.into(),
-            },
-        );
+    if let Some(seed) = setup_thinking(model_spec)
+        && thinking::read(storage, model_spec).is_none()
+    {
+        thinking::persist(storage, model_spec, &seed);
     }
+}
+
+/// The level [`seed_setup_thinking`] gives `model_spec` when nothing was chosen for it yet.
+pub fn setup_thinking(model_spec: &str) -> Option<StoredThinking> {
+    (model_spec == SETUP_MODEL_SPEC).then(|| StoredThinking::Effort {
+        level: SETUP_THINKING_EFFORT.into(),
+    })
 }
 
 pub fn provider_for_slug(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {

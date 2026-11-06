@@ -26,9 +26,9 @@ use caudra_storage::auth::{
     NameError, ProviderAuthKind, ProviderCredentials, load_decision_credentials, validate_name,
 };
 use caudra_storage::decisions::read_active_decision_endpoint;
-use caudra_storage::model::persist_model_for_every_mode;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 
+use crate::app::prefs::Prefs;
 use crate::components::docs_link::DocsTopic;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::modal::Modal;
@@ -1594,7 +1594,7 @@ fn save_provider_key(
         providers::resolve_default_model(&slug, config.get(&slug))
     };
     if let Some(model) = &default_model {
-        persist_model_for_every_mode(storage, model);
+        Prefs::shared(storage).select_model_for_every_mode(model);
     }
 
     let verb = if has_key {

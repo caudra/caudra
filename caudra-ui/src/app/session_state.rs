@@ -13,6 +13,7 @@ use caudra_storage::sessions::{StoredMode, StoredPlanTarget};
 use crate::AppSession;
 
 use super::mode::{Mode, PlanState};
+use super::prefs::Prefs;
 
 pub(crate) struct SessionState {
     /// Shared with the writer thread, so a checkpoint is just a refcount bump.
@@ -143,7 +144,7 @@ impl SessionState {
                 .meta
                 .thinking
                 .clone()
-                .or_else(|| caudra_storage::thinking::read(storage, &model.spec()))
+                .or_else(|| Prefs::shared(storage).thinking(&model.spec()))
                 .map(Into::into)
                 .filter(|_| model.supports_thinking())
                 .unwrap_or_default(),
