@@ -79,7 +79,7 @@ use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
     AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
-    Controller, RunController, SessionCommand, SessionController, SessionRequest,
+    Controller, RunController, SessionCommand, SessionController, SessionRequest, TaskSwitched,
 };
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
@@ -7415,6 +7415,48 @@ fn a_pick_for_a_stopped_task_waits_for_its_continuation() {
         "{STOPPED_TASK_NOT_RETARGETED}"
     );
     assert_eq!(app.chats[1].model_id.as_deref(), Some(OTHER_MODEL_SPEC));
+}
+
+/// The task's own lease may already have ended when the runtime live-switched it, so only
+/// the runtime's answer tells the two apart.
+#[test_case(false ; "a_live_switch_on_a_task_its_store_holds_stopped")]
+#[test_case(true ; "a_retarget")]
+fn a_remote_task_switch_shows_what_the_runtime_did(retargeted: bool) {
+    let mut app = app_with_subagent();
+    let stopped = caudra_storage::sessions::StoredSubagentTaskSpec::default();
+    app.subagent_history = Some(SubagentHistoryStore::seeded_with_specs(
+        HashMap::from([(TASK_ID.into(), Arc::new(Vec::new()))]),
+        HashMap::from([(TASK_ID.into(), stopped)]),
+    ));
+    let change = SettingsChange::thinking(ThinkingConfig::Off);
+    let spec = caudra_storage::sessions::StoredSubagentTaskSpec {
+        thinking: Some(ThinkingConfig::Off.into()),
+        ..Default::default()
+    };
+    let switched = if retargeted {
+        TaskSwitched::Retargeted(spec.clone())
+    } else {
+        TaskSwitched::Live
+    };
+
+    app.task_switched(TASK_ID, change, &switched);
+
+    let applies = if retargeted {
+        live_switch::NEXT_CONTINUATION
+    } else {
+        live_switch::NEXT_REQUEST
+    };
+    assert!(
+        app.status_bar
+            .flash_text()
+            .is_some_and(|flash| flash.ends_with(applies)),
+        "{:?}",
+        app.status_bar.flash_text()
+    );
+    assert_eq!(
+        app.state.session.subagent_task_specs().get(TASK_ID),
+        retargeted.then_some(&spec)
+    );
 }
 
 #[test]

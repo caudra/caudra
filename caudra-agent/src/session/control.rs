@@ -14,7 +14,7 @@ use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
     SessionLease, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission,
-    StoredQueuedDraft, StoredQueuedPrompt,
+    StoredQueuedDraft, StoredQueuedPrompt, StoredSubagentTaskSpec,
 };
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
@@ -670,6 +670,15 @@ pub struct ForkDraft {
     pub images: Vec<ImageSource>,
 }
 
+/// What a live switch did to the task it named.
+#[derive(Debug, PartialEq)]
+pub enum TaskSwitched {
+    /// The running task takes the change at its next request.
+    Live,
+    /// The stopped task carries this spec now, for its next continuation.
+    Retargeted(StoredSubagentTaskSpec),
+}
+
 pub enum SessionCommand {
     SetModel {
         spec: String,
@@ -734,6 +743,12 @@ pub enum SessionCommand {
         model: Option<String>,
         thinking: Option<String>,
         reply: ControlReply<()>,
+    },
+    /// [`Self::Conversation`]'s switch on a task, answering what it did.
+    SwitchTask {
+        task_id: String,
+        change: Box<SettingsChange>,
+        reply: ControlReply<TaskSwitched>,
     },
     SendInput {
         input: Box<AgentInput>,
@@ -920,7 +935,8 @@ impl SessionCommand {
                 command: LiveCommand::Switch(_),
                 ..
             }
-            | Self::SwitchConversation { .. } => UnsupportedControl::LiveSwitch,
+            | Self::SwitchConversation { .. }
+            | Self::SwitchTask { .. } => UnsupportedControl::LiveSwitch,
             Self::Conversation {
                 command: LiveCommand::RetryNow,
                 ..
@@ -955,6 +971,7 @@ impl SessionCommand {
             Self::Autopilot { reply, .. } => reply.send(Err(error)),
             Self::Queue(request) => request.reject(error),
             Self::GuideTask { reply, .. } => reply.send(Err(error)),
+            Self::SwitchTask { reply, .. } => reply.send(Err(error)),
             Self::Conversation { reply, .. }
             | Self::SwitchConversation { reply, .. }
             | Self::SendInput { reply, .. }

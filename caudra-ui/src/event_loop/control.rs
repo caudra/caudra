@@ -9,8 +9,8 @@ use caudra_agent::session::control::{
     GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
     QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
     RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TaskOperation, TaskTarget, Transition, TransitionReceipt,
-    UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
+    SessionModel, SessionRequest, TaskOperation, TaskSwitched, TaskTarget, Transition,
+    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
 use caudra_agent::session::transition::Swap;
@@ -494,6 +494,11 @@ impl SessionRuntime {
                 task_id: Some(task_id),
                 command: LiveCommand::Switch(change),
                 reply,
+            } => reply.send(self.switch_task(task_id, *change).map(drop)),
+            SessionCommand::SwitchTask {
+                task_id,
+                change,
+                reply,
             } => reply.send(self.switch_task(task_id, *change)),
             SessionCommand::Conversation {
                 task_id,
@@ -534,7 +539,7 @@ impl SessionRuntime {
                 })()
                 .map_err(ControlError::Failed);
                 reply.send(change.and_then(|change| match task_id {
-                    Some(task_id) => self.switch_task(task_id, change),
+                    Some(task_id) => self.switch_task(task_id, change).map(drop),
                     None => {
                         self.app.forward_main(change);
                         Ok(())
@@ -591,18 +596,20 @@ impl SessionRuntime {
     }
 
     /// The session's runtime moves the task, running or stopped; the App shows what it did.
-    fn switch_task(&mut self, task_id: String, change: SettingsChange) -> Result<(), ControlError> {
+    fn switch_task(
+        &mut self,
+        task_id: String,
+        change: SettingsChange,
+    ) -> Result<TaskSwitched, ControlError> {
         let (forwarded, answer) = ControlReply::channel();
-        self.handles.forward(SessionCommand::Conversation {
-            task_id: Some(task_id.clone()),
-            command: LiveCommand::Switch(Box::new(change.clone())),
+        self.handles.forward(SessionCommand::SwitchTask {
+            task_id: task_id.clone(),
+            change: Box::new(change.clone()),
             reply: forwarded,
         });
-        let switched = answer.recv().unwrap_or(Err(ControlError::Closed));
-        if switched.is_ok() {
-            self.app.task_switched(&task_id, change);
-        }
-        switched
+        let switched = answer.recv().unwrap_or(Err(ControlError::Closed))?;
+        self.app.task_switched(&task_id, change, &switched);
+        Ok(switched)
     }
 
     fn send_prepared_input(
@@ -1222,6 +1229,7 @@ mod tests {
         SessionCommand, SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState,
         TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
     };
+    use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::session::{SessionEvent, SessionStateChange};
     use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{
@@ -2249,6 +2257,28 @@ mod tests {
                 persisted.workspace_binding().unwrap().cursor()
             );
         }
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_remote_rebind_never_waits_on_the_shared_writer() {
+        const REBIND_STALLED: &str =
+            "the tab's runtime must move the workspace without waiting on the shared writer";
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let target = remote_rebind_target(&mut runtime, &mut ctx);
+        let paused = SessionWriter::shared(&runtime.app.storage).pause();
+        let (rebound, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
+            drop(paused);
+            stalled
+        });
+
+        let receipt = runtime.handles.rebind(target, &runtime.app);
+        let _ = rebound.send(());
+
+        assert!(!watchdog.join().unwrap(), "{REBIND_STALLED}");
+        receipt.unwrap();
         runtime.handles.cancel();
     }
 

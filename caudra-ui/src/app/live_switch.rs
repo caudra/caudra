@@ -4,7 +4,7 @@
 //! once. A stopped task keeps the change for its next continuation.
 
 use caudra_agent::SettingsChange;
-use caudra_agent::session::control::{LiveCommand, LiveControl};
+use caudra_agent::session::control::{LiveCommand, LiveControl, TaskSwitched};
 use caudra_providers::{Model, ThinkingConfig};
 use caudra_storage::sessions::StoredSubagentTaskSpec;
 use caudra_storage::thinking::StoredThinking;
@@ -15,8 +15,8 @@ use crate::chat::Chat;
 use crate::components::{Action, Status};
 
 const TASK_GONE: &str = "That task is no longer in this session";
-const NEXT_REQUEST: &str = "from its next request";
-const NEXT_CONTINUATION: &str = "when it continues";
+pub(super) const NEXT_REQUEST: &str = "from its next request";
+pub(super) const NEXT_CONTINUATION: &str = "when it continues";
 const NOW_ON: &str = "now on";
 
 impl App {
@@ -106,24 +106,24 @@ impl App {
         }
     }
 
-    /// Shows a switch the session's runtime took for the task `task_id`, and keeps the spec
-    /// it moved a stopped task to in the record this client writes.
-    pub(crate) fn task_switched(&mut self, task_id: &str, change: SettingsChange) {
-        let retargeted = self
-            .subagent_history
-            .as_ref()
-            .filter(|store| !store.is_active(task_id))
-            .and_then(|store| store.snapshot().records().get(task_id)?.spec().cloned());
+    /// Shows what the session's runtime did with a switch of the task `task_id`, and keeps
+    /// the spec it moved a stopped task to in the record this client writes.
+    pub(crate) fn task_switched(
+        &mut self,
+        task_id: &str,
+        change: SettingsChange,
+        switched: &TaskSwitched,
+    ) {
         let summary = self
             .chat_index
             .get(task_id)
             .map(|&idx| self.describe(&self.chats[idx], &change));
-        let applies = match retargeted {
-            Some(spec) => {
-                self.adopt_retarget(task_id, spec, change);
+        let applies = match switched {
+            TaskSwitched::Live => NEXT_REQUEST,
+            TaskSwitched::Retargeted(spec) => {
+                self.adopt_retarget(task_id, spec.clone(), change);
                 NEXT_CONTINUATION
             }
-            None => NEXT_REQUEST,
         };
         if let Some(summary) = summary {
             self.flash(format!("{summary} {applies}"));

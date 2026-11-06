@@ -1,6 +1,7 @@
 use crate::AnswerBroker;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::convert::identity;
 use std::fmt::Display;
 use std::future::Future;
 use std::io;
@@ -135,8 +136,8 @@ use crate::session::control::{
     Departed, ForkInto, ForkedSession, GoalRequest, LearnerControl, Leave, LiveCommand,
     LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand,
     SessionControl, SessionModel, SessionRequest, SessionSettings, TaskControl, TaskFuture,
-    TaskGuideReceipt, TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl,
-    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    TaskGuideReceipt, TaskOperation, TaskSwitched, TaskTarget, Transition, TransitionReceipt,
+    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
@@ -573,6 +574,16 @@ impl SessionStore {
             mem::take(&mut self.unacked),
             self.failed.take().or(submitted),
         )
+    }
+
+    /// Resolves once the record holds what the runtime just changed in it. A client that
+    /// writes the record saves the change itself, so nothing is awaited then: a barrier would
+    /// only wait out every save the process's shared writer queued, none of them this one's.
+    async fn record_kept(&mut self) -> Result<(), SessionError> {
+        match self.persistence {
+            Duty::Client => Ok(()),
+            Duty::Runtime => self.barrier().acked().await,
+        }
     }
 
     /// A barrier for a caller that cannot wait without blocking: opening a
@@ -3004,30 +3015,32 @@ struct TaskSwitch {
 
 impl TaskSwitch {
     /// Moves the running task `task_id` to `change` from its next request, or a stopped one
-    /// for its next continuation. Returns the spec a stopped task carries now, while the
-    /// runtime writes the record that keeps it.
-    fn apply(
-        &self,
-        task_id: &str,
-        change: SettingsChange,
-    ) -> Result<Option<SubagentTaskSpec>, ControlError> {
+    /// for its next continuation.
+    fn apply(&self, task_id: &str, change: SettingsChange) -> Result<TaskSwitched, ControlError> {
         if let Some(control) = self.conversations.get(task_id) {
             control.live.request(change);
-            return Ok(None);
+            return Ok(TaskSwitched::Live);
         }
-        let spec = self
-            .history
+        self.history
             .retarget(
                 task_id,
                 change.model_spec(),
                 change.thinking.map(StoredThinking::from),
             )
-            .map_err(|error| ControlError::Failed(error.to_string()))?;
-        Ok((self.persistence == Duty::Runtime).then_some(spec))
+            .map(TaskSwitched::Retargeted)
+            .map_err(|error| ControlError::Failed(error.to_string()))
+    }
+
+    /// The spec of a retarget the runtime still has to save, while it writes the record.
+    fn unsaved<'a>(&self, switched: &'a TaskSwitched) -> Option<&'a SubagentTaskSpec> {
+        match switched {
+            TaskSwitched::Retargeted(spec) if self.persistence == Duty::Runtime => Some(spec),
+            _ => None,
+        }
     }
 
     /// Stores `spec` as the stopped task `task_id`'s, and resolves once it is saved.
-    async fn save(self, task_id: String, spec: SubagentTaskSpec) -> Result<(), ControlError> {
+    async fn save(&self, task_id: String, spec: SubagentTaskSpec) -> Result<(), ControlError> {
         let store = self.store.upgrade().ok_or(ControlError::Closed)?;
         let mut store = store.lock().await;
         let store = store
@@ -3049,12 +3062,17 @@ impl TaskSwitch {
             .map_err(|error| ControlError::Failed(format!("{PERSIST_FAILED}: {error}")))
     }
 
-    /// [`Self::apply`], then [`Self::save`] when it returned a spec.
-    async fn switch(self, task_id: String, change: SettingsChange) -> Result<(), ControlError> {
-        match self.apply(&task_id, change)? {
-            Some(spec) => self.save(task_id, spec).await,
-            None => Ok(()),
+    /// [`Self::apply`], then [`Self::save`] what it left unsaved.
+    async fn switch(
+        self,
+        task_id: String,
+        change: SettingsChange,
+    ) -> Result<TaskSwitched, ControlError> {
+        let switched = self.apply(&task_id, change)?;
+        if let Some(spec) = self.unsaved(&switched) {
+            self.save(task_id, spec.clone()).await?;
         }
+        Ok(switched)
     }
 }
 
@@ -4287,16 +4305,12 @@ impl InteractiveHandle {
                 task_id: Some(task_id),
                 command: LiveCommand::Switch(change),
                 reply,
-            } => {
-                let switch = self.task_switch();
-                match switch.apply(&task_id, *change) {
-                    Ok(Some(spec)) => {
-                        smol::spawn(async move { reply.send(switch.save(task_id, spec).await) })
-                            .detach();
-                    }
-                    switched => reply.send(switched.map(drop)),
-                }
-            }
+            } => self.switch_task(task_id, *change, reply, drop),
+            SessionCommand::SwitchTask {
+                task_id,
+                change,
+                reply,
+            } => self.switch_task(task_id, *change, reply, identity),
             SessionCommand::Conversation {
                 task_id,
                 command,
@@ -4321,7 +4335,7 @@ impl InteractiveHandle {
                             .await
                             .map_err(ControlError::Failed)?;
                         match task_id {
-                            Some(task_id) => switch.switch(task_id, change).await,
+                            Some(task_id) => switch.switch(task_id, change).await.map(drop),
                             None => {
                                 main.live.request(change);
                                 Ok(())
@@ -5015,6 +5029,29 @@ impl InteractiveHandle {
             let _ = self.stop_work();
         }
         outcome
+    }
+
+    /// Answers at once, unless the runtime still has to save the retarget.
+    fn switch_task<T: Send + 'static>(
+        &self,
+        task_id: String,
+        change: SettingsChange,
+        reply: ControlReply<T>,
+        answer: fn(TaskSwitched) -> T,
+    ) {
+        let switch = self.task_switch();
+        let switched = match switch.apply(&task_id, change) {
+            Ok(switched) => switched,
+            Err(error) => return reply.send(Err(error)),
+        };
+        match switch.unsaved(&switched).cloned() {
+            Some(spec) => smol::spawn(async move {
+                let saved = switch.save(task_id, spec).await;
+                reply.send(saved.map(|()| answer(switched)));
+            })
+            .detach(),
+            None => reply.send(Ok(answer(switched))),
+        }
     }
 
     fn task_switch(&self) -> TaskSwitch {
@@ -7815,7 +7852,7 @@ async fn spawn_prepared_session(
                                                         &params.change_stores,
                                                         &params.snapshots,
                                                     );
-                                                    match store.barrier().acked().await {
+                                                    match store.record_kept().await {
                                                         Ok(()) => Ok(moved),
                                                         Err(error) => {
                                                             store.session = previous;
@@ -7921,7 +7958,7 @@ async fn spawn_prepared_session(
                                     {
                                         Ok(()) => {
                                             store.session.set_cwd(cwd.clone());
-                                            store.barrier().acked().await
+                                            store.record_kept().await
                                         }
                                         Err(error) => Err(error),
                                     };
@@ -19377,6 +19414,84 @@ return { report: first.output };
                     "{RETARGETED}"
                 );
             }
+        });
+    }
+
+    /// A running task whose lease already ended still holds a stopped record, so the answer
+    /// is the runtime's own choice, not what the store reads afterwards.
+    #[test_case(true ; "a_running_task_is_switched_live")]
+    #[test_case(false ; "a_stopped_task_is_retargeted")]
+    fn a_task_switch_answers_what_it_did(running: bool) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence: Duty::Client,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let history = handle.shares.subagent_history.clone();
+            history.reserve(CHILD_TASK).unwrap().complete(Vec::new());
+            let control = ConversationControl::default();
+            if running {
+                handle.task_conversations.observe(&Envelope {
+                    event: AgentEvent::TextDelta {
+                        text: ANSWER.into(),
+                    },
+                    subagent: Some(SubagentInfo {
+                        control: Some(control.clone()),
+                        ..child()
+                    }),
+                    run_id: CONTROL_RUN_ID,
+                    task: None,
+                    workflow: None,
+                });
+            }
+
+            let switched = command(&handle, |reply| SessionCommand::SwitchTask {
+                task_id: CHILD_TASK.into(),
+                change: Box::new(SettingsChange::thinking(ThinkingConfig::Off)),
+                reply,
+            })
+            .await
+            .unwrap();
+            shutdown_interactive(handle).await;
+
+            let held = history.snapshot().records()[CHILD_TASK].spec().cloned();
+            let expected = if running {
+                TaskSwitched::Live
+            } else {
+                TaskSwitched::Retargeted(held.unwrap())
+            };
+            assert_eq!(switched, expected);
+            assert_eq!(control.live.is_pending(), running);
+        });
+    }
+
+    #[test]
+    fn a_session_its_client_stores_moves_while_its_writer_stalls() {
+        const MOVED_AT_ONCE: &str =
+            "a client that stores the record must never wait on a save for its session to move";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence: Duty::Client,
+                ..TabRuntime::default()
+            });
+            let other = session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(false).await;
+            let paused = handle.writer.upgrade().unwrap().pause();
+
+            let moved = transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other,
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await;
+            drop(paused);
+            shutdown_interactive(handle).await;
+
+            assert!(moved.is_ok(), "{MOVED_AT_ONCE}: {moved:?}");
         });
     }
 
