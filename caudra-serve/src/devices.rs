@@ -29,7 +29,7 @@ use jiff::{SignedDuration, Timestamp};
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
-use tokio::time;
+use tokio::{task, time};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Fingerprint, Principal, SHA256_BYTES};
@@ -66,6 +66,8 @@ pub(crate) const SIGN_OUT_NOT_SAVED: &str = "Signed out, but the server could no
 /// What a sign-out that holds only until the server restarts answers, and
 /// what the server prints then.
 pub(crate) const SIGN_OUT_UNTIL_RESTART: &str = "Signed out until the server restarts: Caudra couldn't save this. Check that the state directory is writable, then sign out again.\n";
+const SIGN_OUT_UNFINISHED: &str =
+    "The sign-out did not finish. The server's log says why. Sign out again.\n";
 #[cfg(test)]
 pub(crate) const INJECTED_FAILURE: &str = "an injected write failure";
 /// Earlier entries win: Edge and Opera also name Chrome, and Chrome names
@@ -230,6 +232,8 @@ pub(crate) struct WriteProbe {
     pub writes: AtomicUsize,
     pub failing: AtomicBool,
     pub removal_failing: AtomicBool,
+    /// Each write waits while a test holds it, as on a disk slow to sync.
+    pub disk: Mutex<()>,
 }
 
 /// A sign-out that took effect though the file does not hold it. A retry,
@@ -585,6 +589,7 @@ impl Devices {
         #[cfg(test)]
         {
             self.probe.writes.fetch_add(1, Ordering::Relaxed);
+            drop(self.probe.disk.lock());
             if self.probe.failing.load(Ordering::Relaxed) {
                 return Err(io::Error::other(INJECTED_FAILURE).into());
             }
@@ -697,25 +702,34 @@ pub(crate) async fn sign_out(
     let Ok(id) = DeviceId::try_from(id) else {
         return Ok(StatusCode::NOT_FOUND);
     };
-    match state.auth.devices().sign_out(&id) {
-        Ok(true) => {
-            tracing::info!("signed out a device");
-            Ok(StatusCode::NO_CONTENT)
-        }
-        Ok(false) => Ok(StatusCode::NOT_FOUND),
-        Err(unsaved) => Err(unsaved_reply(unsaved)),
+    if !off_workers(move || state.auth.devices().sign_out(&id)).await? {
+        return Ok(StatusCode::NOT_FOUND);
     }
+    tracing::info!("signed out a device");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn sign_out_all(
     State(state): State<Arc<AppState>>,
 ) -> Result<StatusCode, (StatusCode, &'static str)> {
-    match state.auth.sign_out_all() {
-        Ok(()) => {
-            tracing::info!("signed out every device");
-            Ok(StatusCode::NO_CONTENT)
+    off_workers(move || state.auth.sign_out_all()).await?;
+    tracing::info!("signed out every device");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Runs `sign_out` on a blocking thread. It wakes the sockets it closes
+/// before it writes the file. A task that a worker wakes runs next on that
+/// worker, and no other worker takes it, so on a worker the sockets would
+/// wait out the file's fsync.
+async fn off_workers<T: Send + 'static>(
+    sign_out: impl FnOnce() -> Result<T, UnsavedSignOut> + Send + 'static,
+) -> Result<T, (StatusCode, &'static str)> {
+    match task::spawn_blocking(sign_out).await {
+        Ok(signed_out) => signed_out.map_err(unsaved_reply),
+        Err(error) => {
+            tracing::error!(%error, "a sign-out did not finish");
+            Err((StatusCode::INTERNAL_SERVER_ERROR, SIGN_OUT_UNFINISHED))
         }
-        Err(unsaved) => Err(unsaved_reply(unsaved)),
     }
 }
 

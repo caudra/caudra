@@ -879,6 +879,16 @@ mod tests {
             client
         }
 
+        /// Signs `device` out on a thread of its own while `meanwhile` runs,
+        /// so what `meanwhile` sees does not wait for the reply, which waits
+        /// for the device list's write.
+        fn while_signing_out<T>(&self, device: &str, meanwhile: impl FnOnce() -> T) -> T {
+            thread::scope(|scope| {
+                scope.spawn(|| self.server.sign_out(device));
+                meanwhile()
+            })
+        }
+
         fn round_trip(&self, client: &mut Client) {
             self.runtime.block_on(async {
                 client.send(Message::text(FRAME)).await.unwrap();
@@ -1450,11 +1460,36 @@ mod tests {
         });
 
         let signed_out = Instant::now();
-        rig.server.sign_out(&device);
+        let (code, closed_after) = rig.while_signing_out(&device, || {
+            (close_code(&rig.runtime, &mut client), signed_out.elapsed())
+        });
 
-        assert_eq!(close_code(&rig.runtime, &mut client), Some(CloseCode::Away));
+        assert_eq!(code, Some(CloseCode::Away));
         assert!(
-            signed_out.elapsed() < SIGNED_OUT_WITHIN,
+            closed_after < SIGNED_OUT_WITHIN,
+            "{SOCKET_OUTLIVED_SIGN_OUT}"
+        );
+    }
+
+    /// The device list's write stalls, as on a slow disk, so the sign-out
+    /// has not answered when the socket closes.
+    #[test]
+    fn signed_out_device_socket_closes_while_its_sign_out_is_saved() {
+        let (rig, _) = echo_rig(SERVE_LIMITS);
+        let (mut client, device) = rig.open_as_device();
+        let disk = rig.server.server.auth.devices().probe.disk.lock().unwrap();
+
+        let signed_out = Instant::now();
+        let (code, closed_after) = rig.while_signing_out(&device, || {
+            let code = close_code(&rig.runtime, &mut client);
+            let closed_after = signed_out.elapsed();
+            drop(disk);
+            (code, closed_after)
+        });
+
+        assert_eq!(code, Some(CloseCode::Away));
+        assert!(
+            closed_after < SIGNED_OUT_WITHIN,
             "{SOCKET_OUTLIVED_SIGN_OUT}"
         );
     }
