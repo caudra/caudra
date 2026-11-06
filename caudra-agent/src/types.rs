@@ -3240,6 +3240,14 @@ impl CompactOutcome {
     }
 }
 
+/// Who steered a task: a user reads as the task's user, the agent that
+/// started it as its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuidanceOrigin {
+    User,
+    Agent,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -3485,15 +3493,18 @@ pub enum AgentEvent {
         message_id: CaudraId,
         outcome: CompactOutcome,
     },
-    /// The agent queued guidance on a running task's steering queue, which a
-    /// task chat shows as waiting until the task consumes it. With
-    /// `interrupt` it is the task's replacement and drops `superseded`.
+    /// Guidance was queued on a running task's steering queue, which a task
+    /// chat shows as waiting until the task consumes it. With `interrupt` it
+    /// is the task's replacement and drops `superseded`.
     TaskGuidanceQueued {
         task_id: String,
         id: crate::QueueItemId,
         text: String,
         interrupt: bool,
         superseded: Option<crate::QueueItemId>,
+        /// Kept off the structured wire, whose clients parse the event strictly.
+        #[serde(skip_serializing)]
+        origin: GuidanceOrigin,
     },
     QueueDrained,
     Done {

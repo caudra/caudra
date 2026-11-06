@@ -196,7 +196,7 @@ use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::session::control::RunControl;
+use caudra_agent::session::control::{RunControl, SessionControl};
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
 use caudra_agent::types::{
@@ -204,9 +204,10 @@ use caudra_agent::types::{
     QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
-    AgentEvent, AgentInput, AgentMode, CommitRef, Envelope, GoalVerdict, ImageSource,
-    McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId, SharedHistory,
-    SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput, project_for_inspection,
+    AgentEvent, AgentInput, AgentMode, CommitRef, Envelope, GoalVerdict, GuidanceOrigin,
+    ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId,
+    SharedHistory, SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput,
+    project_for_inspection,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::models::ModelsConfig;
@@ -728,6 +729,8 @@ pub struct App {
     pub(crate) exit_on_done: bool,
     pub(crate) background: Option<BackgroundTasks>,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
+    /// The tab's session runtime, which continues a stopped task for it.
+    pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
     task_continuation: Option<tasks::TaskContinuation>,
     /// Work Caudra stopping cut off, until it is resumed or a new turn
     /// supersedes it.
@@ -1122,6 +1125,7 @@ impl App {
             exit_on_done: false,
             background: None,
             task_host: None,
+            session_runtime: None,
             task_continuation: None,
             interrupted: None,
             resume_due: false,
@@ -4601,8 +4605,9 @@ impl App {
         Ok(())
     }
 
-    /// Lists guidance the agent queued on a running task beside the user's
-    /// own, unless the task already read it.
+    /// Lists guidance queued on a running task, the agent's or a user's from
+    /// another client, beside what this tab sent, unless the task already
+    /// read it.
     fn task_guidance_queued(
         &mut self,
         task_id: &str,
@@ -4610,6 +4615,7 @@ impl App {
         text: String,
         interrupt: bool,
         superseded: Option<QueueItemId>,
+        origin: GuidanceOrigin,
     ) {
         if self
             .subagent_steers
@@ -4629,7 +4635,7 @@ impl App {
                 id,
                 text,
                 draft,
-                from_agent: true,
+                from_agent: origin == GuidanceOrigin::Agent,
             });
         if interrupt {
             self.adopt_task_replacement(task_id, id, superseded);
@@ -5715,6 +5721,7 @@ impl App {
                     | AgentEvent::TokenCalibration(_)
                     | AgentEvent::Learned(_)
                     | AgentEvent::LearnerActivity(_)
+                    | AgentEvent::TaskGuidanceQueued { .. }
             )
         {
             if envelope.task.is_none()
@@ -6220,8 +6227,9 @@ impl App {
                 text,
                 interrupt,
                 superseded,
+                origin,
             } => {
-                self.task_guidance_queued(&task_id, id, text, interrupt, superseded);
+                self.task_guidance_queued(&task_id, id, text, interrupt, superseded, origin);
                 return vec![];
             }
             event => event,

@@ -12,8 +12,8 @@ use caudra_agent::decisions::{
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::{
-    AgentEvent, AgentInput, AgentMode, BatchProgressEvent, History, ImageMediaType, ImageSource,
-    StoredSession, ToolOutput,
+    AgentEvent, AgentInput, AgentMode, BatchProgressEvent, GuidanceOrigin, History, ImageMediaType,
+    ImageSource, QueueItemId, StoredSession, ToolOutput,
 };
 use caudra_config::UiConfig;
 use caudra_config::decisions::FeatureMode;
@@ -719,4 +719,36 @@ fn prompt_media_stays_inline_only_for_plain_clients(replay: bool) {
             MediaHash::of(b"hello").as_str()
         );
     });
+}
+
+const GUIDED_TASK: &str = "guided-task";
+const GUIDANCE_TEXT: &str = "use the staging database";
+
+/// The strict web parser takes the guidance frame's keys as they are, so
+/// whoever sent the guidance stays in process.
+#[test_case(GuidanceOrigin::User; "user")]
+#[test_case(GuidanceOrigin::Agent; "agent")]
+fn a_guidance_frame_carries_no_origin(origin: GuidanceOrigin) {
+    let id = QueueItemId::new();
+    let frame = super::event(&AgentEvent::TaskGuidanceQueued {
+        task_id: GUIDED_TASK.into(),
+        id,
+        text: GUIDANCE_TEXT.into(),
+        interrupt: false,
+        superseded: None,
+        origin,
+    })
+    .unwrap();
+
+    assert_eq!(
+        frame,
+        json!({
+            "type": "task_guidance_queued",
+            "task_id": GUIDED_TASK,
+            "id": id,
+            "text": GUIDANCE_TEXT,
+            "interrupt": false,
+            "superseded": null,
+        })
+    );
 }

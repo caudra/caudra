@@ -40,6 +40,8 @@ pub(crate) const CURSOR_AND_END: &str = "name a cursor or read from the end, not
 /// once when the invocation does.
 pub(crate) const TRANSCRIPT_SAVED_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_SUBAGENT_STATE: &str = "running";
+/// A stopped task the guidance continues waits to run again on it.
+const CONTINUING_STATE: &str = "queued";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,6 +243,7 @@ impl Server {
                     state: match receipt.state {
                         TaskGuideState::Managed(state) => state,
                         TaskGuideState::LiveSubagent => LIVE_SUBAGENT_STATE.into(),
+                        TaskGuideState::Continuing { .. } => CONTINUING_STATE.into(),
                     },
                     guidance: match guide.interrupt {
                         true => Guidance::Replacing,
@@ -357,7 +360,7 @@ mod tests {
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::session::control::{
-        ControlError, SessionCommand, SessionRequest, TaskGuideReceipt,
+        ContinuationOutcome, ControlError, SessionCommand, SessionRequest, TaskGuideReceipt,
     };
     use caudra_providers::{ContentBlock, Role};
     use caudra_storage::background::{JobKind, JobOwner};
@@ -383,6 +386,7 @@ mod tests {
     const PHASE: &str = "Review";
     const RUNNING: &str = "running";
     const QUEUED: &str = "queued";
+    const CONTINUED_CALL: &str = "continued-call";
     const MODE: &str = "build";
     const MAX_GUIDANCE_BYTES: usize = 128 * 1024;
     const EXPECTED_GUIDANCE: &str = "expected task guidance";
@@ -446,6 +450,37 @@ mod tests {
                 "state": if live_subagent { RUNNING } else { QUEUED },
                 "guidance": QUEUED,
             })
+        );
+    }
+
+    /// Guidance that continues a stopped task answers as guidance queued on
+    /// a managed task does, whatever the owner hands back beside it.
+    #[test]
+    fn adopted_continuation_answers_as_queued_guidance() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.server.handle_message(request(
+            TASK_GUIDE,
+            json!({"sessionId": test.sid, "taskId": TASK, "message": GUIDANCE}),
+        ));
+        let SessionRequest::Command(SessionCommand::GuideTask { reply, .. }) =
+            control_request(&requests)
+        else {
+            panic!("{EXPECTED_GUIDANCE}");
+        };
+        let (_admission, outcome) = ContinuationOutcome::channel();
+        reply.send(Ok(TaskGuideReceipt {
+            task_id: TASK.into(),
+            state: TaskGuideState::Continuing {
+                call_id: CONTINUED_CALL.into(),
+                outcome,
+            },
+        }));
+
+        let response = test.awaited_message();
+        assert_eq!(
+            response["result"],
+            json!({"taskId": TASK, "state": QUEUED, "guidance": QUEUED})
         );
     }
 

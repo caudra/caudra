@@ -8,7 +8,7 @@ use std::io;
 use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,12 +132,13 @@ use crate::session::changes::{ChangeStores, RestoreStep, SessionChanges};
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    CancelOutcome, CancelTarget, ClientState, ControlCapabilities, ControlError, ControlReply,
-    Departed, ForkInto, ForkedSession, GoalRequest, LearnerControl, Leave, LiveCommand,
-    LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand,
-    SessionControl, SessionModel, SessionRequest, SessionSettings, TaskControl, TaskFuture,
-    TaskGuideReceipt, TaskOperation, TaskSwitched, TaskTarget, Transition, TransitionReceipt,
-    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
+    ControlError, ControlReply, Departed, ForkInto, ForkedSession, GoalRequest, LearnerControl,
+    Leave, LiveCommand, LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
+    RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest, SessionSettings,
+    TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched,
+    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
 };
 use crate::session::control::{
     GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
@@ -155,7 +156,7 @@ use crate::session::scheduler::{
     suppression_after_done,
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
-use crate::session::sidecars::{slot_resolver, task_host};
+use crate::session::sidecars::{slot_resolver, task_context, task_host};
 use crate::session::transition::{BoundarySwap, LiveSession, Swap, WorkspaceReservation};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
@@ -184,11 +185,11 @@ use crate::types::{
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, ConversationControl,
-    DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, HistorySnapshot, ImageSource,
-    InterruptSource, McpHandle, McpSession, PermissionsConfig, PromptAdmission, QueueConsumedItem,
-    QueueItemId, SessionMailbox, SettingsChange, SharedHistory, StoredSession,
-    SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, TaskCard, ThinkingConfig,
-    ToolOutput, ToolOutputLines, open_stored_session_with_cursor,
+    DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, GuidanceOrigin, HistorySnapshot,
+    ImageSource, InterruptSource, McpHandle, McpSession, PermissionsConfig, PromptAdmission,
+    QueueConsumedItem, QueueItemId, Replacement, SessionMailbox, SettingsChange, SharedHistory,
+    SteeringQueue, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec,
+    TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session_with_cursor,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -2435,6 +2436,9 @@ pub struct InteractiveHandle {
     /// The session's runs, each armed under its id before it is announced.
     pub cancels: Arc<RunCancels>,
     task_conversations: Arc<TaskConversations>,
+    /// The plan the last run a user prompted carried, which a task it
+    /// continues outside a turn reads.
+    prompted_plan: Arc<ArcSwapOption<PlanTarget>>,
     choices: SessionChoices,
     /// Tells the session's loop to stop its deferred work, as every cancel
     /// that was not stale does.
@@ -2997,33 +3001,56 @@ fn lock_selected(selected: &StdMutex<Selected>) -> MutexGuard<'_, Selected> {
     selected.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The controls of the task conversations running now, as their events
-/// announce them, so a retry-now or a live switch can reach one.
+/// A user's guidance answered from what the session holds in memory, or
+/// one that looks its task up in storage first.
+enum Guided {
+    Answered(Result<TaskGuideReceipt, GuideError>),
+    Stored(Pin<Box<dyn Future<Output = Result<TaskGuideReceipt, GuideError>> + Send>>),
+}
+
+/// The controls and steering queues of the task conversations running now,
+/// as their events announce them, so a retry-now, a live switch or a user's
+/// guidance can reach one.
 #[derive(Default)]
-struct TaskConversations(StdMutex<HashMap<String, ConversationControl>>);
+struct TaskConversations(StdMutex<HashMap<String, LiveTask>>);
+
+#[derive(Default)]
+struct LiveTask {
+    control: Option<ConversationControl>,
+    steer: Option<SteeringQueue>,
+}
 
 impl TaskConversations {
     fn observe(&self, envelope: &Envelope) {
         let Some(task) = &envelope.subagent else {
             return;
         };
-        let mut controls = self.lock();
-        match (&envelope.event, &task.control) {
-            (AgentEvent::Done { .. }, _) => {
-                controls.remove(&task.task_id);
-            }
-            (_, Some(control)) if !controls.contains_key(&task.task_id) => {
-                controls.insert(task.task_id.clone(), control.clone());
-            }
-            _ => {}
+        let mut tasks = self.lock();
+        if matches!(envelope.event, AgentEvent::Done { .. }) {
+            tasks.remove(&task.task_id);
+            return;
+        }
+        if task.control.is_none() && task.steer_tx.is_none() {
+            return;
+        }
+        let live = tasks.entry(task.task_id.clone()).or_default();
+        if live.control.is_none() {
+            live.control.clone_from(&task.control);
+        }
+        if live.steer.is_none() {
+            live.steer.clone_from(&task.steer_tx);
         }
     }
 
     fn get(&self, task_id: &str) -> Option<ConversationControl> {
-        self.lock().get(task_id).cloned()
+        self.lock().get(task_id)?.control.clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, ConversationControl>> {
+    fn steer(&self, task_id: &str) -> Option<SteeringQueue> {
+        self.lock().get(task_id)?.steer.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, LiveTask>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -4288,18 +4315,13 @@ impl InteractiveHandle {
                 message,
                 interrupt,
                 reply,
-            } => {
-                let future = self.guide_task(task_id, message, interrupt);
-                smol::spawn(async move {
-                    reply.send(
-                        future
-                            .await
-                            .map(TaskGuideReceipt::from)
-                            .map_err(ControlError::Guide),
-                    );
+            } => match self.start_guide(task_id, message, interrupt) {
+                Guided::Answered(result) => reply.send(result.map_err(ControlError::Guide)),
+                Guided::Stored(lookup) => smol::spawn(async move {
+                    reply.send(lookup.await.map_err(ControlError::Guide));
                 })
-                .detach();
-            }
+                .detach(),
+            },
             SessionCommand::AutomationSignal { signal, reply } => {
                 self.automation_signal(signal);
                 reply.send(Ok(()));
@@ -4744,6 +4766,7 @@ impl InteractiveHandle {
             answers,
             cancels: Arc::default(),
             task_conversations: Arc::default(),
+            prompted_plan: Arc::default(),
             choices: SessionChoices {
                 models: ModelChoice::default(),
                 selected: Arc::new(StdMutex::new(Selected {
@@ -5335,46 +5358,206 @@ impl InteractiveHandle {
         }
     }
 
-    /// Sends `message` to the running agent task `task_id`, as the
-    /// `task_control` tool's guide does: the task reads it at its next step,
-    /// or with `interrupt` its current turn stops and the next runs on it.
-    /// The session's observers see it waiting, as they see the model's.
+    /// Sends a user's `message` to the task `task_id`, which reads it as its
+    /// user's: a running task at its next step, or with `interrupt` its
+    /// current turn stops and the next runs on it. A failed task the main
+    /// chat started in the background continues on it instead. The
+    /// session's observers see it waiting, as they see the model's.
     pub fn guide_task(
         &self,
         task_id: String,
         message: QueuedMessage,
         interrupt: bool,
-    ) -> impl Future<Output = Result<TaskCard, GuideError>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Result<TaskGuideReceipt, GuideError>> + Send + 'static + use<> {
+        let guided = self.start_guide(task_id, message, interrupt);
+        async move {
+            match guided {
+                Guided::Answered(result) => result,
+                Guided::Stored(lookup) => lookup.await,
+            }
+        }
+    }
+
+    /// Answers at once from what the session holds in memory, without a
+    /// lock held across an await or a read of storage; only a task the
+    /// session no longer holds is looked up in storage.
+    fn start_guide(&self, task_id: String, message: QueuedMessage, interrupt: bool) -> Guided {
+        if let Err(error) = message.check_guidance() {
+            return Guided::Answered(Err(error));
+        }
+        let QueuedMessage {
+            text,
+            images,
+            mentions,
+            commits,
+            ..
+        } = message;
+        let attachments = GuidanceAttachments {
+            images,
+            mentions,
+            commits,
+        };
+        let hand_back = self.persistence == Duty::Runtime;
+        if let Some(tasks) = &self.background
+            && let Some(steered) =
+                tasks.steer(&task_id, &text, attachments.clone(), interrupt, hand_back)
+        {
+            return Guided::Answered(
+                steered
+                    .map(|(card, queued)| {
+                        self.announce_guidance(&card.task_id, queued, &text, interrupt);
+                        TaskGuideReceipt::from(card)
+                    })
+                    .map_err(GuideError::Refused),
+            );
+        }
+        let settled = self.background.as_ref().and_then(|tasks| {
+            tasks
+                .continuable(&task_id)
+                .or_else(|| tasks.resident_status(&task_id))
+        });
+        if let Some(card) = &settled {
+            if !interrupt
+                && attachments.is_empty()
+                && let Some(tasks) = &self.background
+                && let Some(host) = &self.shares.task_host
+                && tasks.can_resume_failed(card)
+            {
+                return Guided::Answered(Ok(self.continue_task(tasks, host, card.clone(), text)));
+            }
+        } else if let Some(steer) = self.task_conversations.steer(&task_id) {
+            let input = self.live_guidance(text.clone(), attachments);
+            let queued = match interrupt {
+                true => steer.replace(input),
+                false => Replacement {
+                    id: steer.push(input),
+                    superseded: None,
+                },
+            };
+            self.announce_guidance(&task_id, queued, &text, interrupt);
+            return Guided::Answered(Ok(TaskGuideReceipt {
+                task_id,
+                state: TaskGuideState::LiveSubagent,
+            }));
+        }
+        // A client that writes the record holds no more of its tasks than the session does.
+        if self.persistence == Duty::Client {
+            return Guided::Answered(Err(match settled {
+                Some(_) => GuideError::Refused(TASK_NOT_RUNNING.into()),
+                None => GuideError::UnknownTask(task_id),
+            }));
+        }
         let background = self.background.clone();
         let events = self.host_events.clone();
-        async move {
-            message.check_guidance()?;
-            let QueuedMessage {
-                text,
-                images,
-                mentions,
-                commits,
-                ..
-            } = message;
+        Guided::Stored(Box::pin(async move {
             let tasks = background.ok_or_else(|| GuideError::UnknownTask(task_id.clone()))?;
             tasks
                 .status_async(&task_id)
                 .await
                 .map_err(|_| GuideError::UnknownTask(task_id.clone()))?;
-            let attachments = GuidanceAttachments {
-                images,
-                mentions,
-                commits,
-            };
             let (card, queued) = tasks
-                .guide(&task_id, &text, attachments, interrupt)
+                .guide(
+                    &task_id,
+                    &text,
+                    attachments,
+                    interrupt,
+                    GuidanceOrigin::User,
+                )
                 .await
                 .map_err(GuideError::Refused)?;
             announce_host(
                 &events,
-                guidance_queued(card.task_id.clone(), queued, &text, interrupt),
+                guidance_queued(
+                    card.task_id.clone(),
+                    queued,
+                    &text,
+                    interrupt,
+                    GuidanceOrigin::User,
+                ),
             );
-            Ok(card)
+            Ok(TaskGuideReceipt::from(card))
+        }))
+    }
+
+    fn announce_guidance(&self, task_id: &str, queued: Replacement, text: &str, interrupt: bool) {
+        announce_host(
+            &self.host_events,
+            guidance_queued(
+                task_id.to_owned(),
+                queued,
+                text,
+                interrupt,
+                GuidanceOrigin::User,
+            ),
+        );
+    }
+
+    /// What a live subagent the session holds no task record of reads for a
+    /// user's guidance: the turn the session's own selection would run.
+    fn live_guidance(&self, message: String, attachments: GuidanceAttachments) -> AgentInput {
+        let selected = lock_selected(&self.choices.selected);
+        AgentInput {
+            message,
+            mode: AgentMode::Build,
+            plan: self.prompted_plan.load_full().map(|plan| (*plan).clone()),
+            images: attachments.images,
+            documents: Vec::new(),
+            mentions: attachments.mentions,
+            commits: attachments.commits,
+            preamble: Vec::new(),
+            thinking: selected.reasoning.thinking.clone(),
+            fast: selected.reasoning.fast,
+            prompt: None,
+            resume: false,
+            message_id: None,
+        }
+    }
+
+    /// Admits `prompt` as the failed task's next turn off the caller's
+    /// thread, answering at once with the call the continued run starts
+    /// under and the outcome of its admission.
+    fn continue_task(
+        &self,
+        tasks: &BackgroundTasks,
+        host: &Arc<WorkflowHostContext>,
+        expected: TaskCard,
+        prompt: String,
+    ) -> TaskGuideReceipt {
+        let call_id = CaudraId::generate().to_string();
+        let (sender, outcome) = ContinuationOutcome::channel();
+        let options = {
+            let selected = lock_selected(&self.choices.selected);
+            RequestOptions {
+                thinking: selected.reasoning.thinking.clone(),
+                fast: selected.reasoning.fast,
+                ..RequestOptions::default()
+            }
+        };
+        let plan = self.prompted_plan.load_full().map(|plan| (*plan).clone());
+        let (tasks, host, workflow) = (tasks.clone(), Arc::clone(host), self.workflow());
+        let events = self.host_events.upgrade();
+        let task_id = expected.task_id.clone();
+        let request_id = call_id.clone();
+        smol::spawn(async move {
+            let continued = async {
+                let events = events.ok_or(TASK_UNAVAILABLE)?;
+                let (_trigger, cancel) = CancelToken::new();
+                let events = EventSender::new(events, BACKGROUND_EVENT_RUN_ID);
+                let mut ctx =
+                    task_context(&host, workflow.as_ref(), cancel, events, &request_id).await?;
+                ctx.plan = plan;
+                ctx.opts = options;
+                ctx.jobs = Some(tasks.main_scope());
+                tasks
+                    .resume_failed(&ctx, &expected, request_id, prompt)
+                    .await
+            };
+            let _ = sender.send(continued.await);
+        })
+        .detach();
+        TaskGuideReceipt {
+            task_id,
+            state: TaskGuideState::Continuing { call_id, outcome },
         }
     }
 
@@ -6230,6 +6413,7 @@ async fn spawn_prepared_session(
     let (cancel_tx, cancel_rx) = flume::bounded::<()>(1);
     let cancels = Arc::new(RunCancels::default());
     let task_conversations = Arc::new(TaskConversations::default());
+    let prompted_plan = Arc::new(ArcSwapOption::empty());
     let choices = SessionChoices::new(&params, &model);
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (transition_tx, transition_rx) = flume::unbounded::<TransitionRequest>();
@@ -6346,6 +6530,10 @@ async fn spawn_prepared_session(
         ..SessionSnapshot::default()
     });
     events.list_queue(session_queue.clone());
+    events.observe_with({
+        let task_conversations = Arc::clone(&task_conversations);
+        Arc::new(move |envelope| task_conversations.observe(envelope))
+    });
     #[cfg(test)]
     let automation_events = events.subscribe_envelopes();
     // Workflow agents and memory summaries resolve the provider when they
@@ -6771,13 +6959,13 @@ async fn spawn_prepared_session(
         let session_queue = session_queue.clone();
         let mailbox = assembler.base().mailbox.clone();
         let selected = Arc::clone(&choices.selected);
+        let prompted_plan = Arc::clone(&prompted_plan);
         let selection_news = SelectionNews {
             events: host_events.clone(),
             choices: choices.clone(),
             route: Arc::clone(&mode_route),
         };
         let cancels = Arc::clone(&cancels);
-        let task_conversations = Arc::clone(&task_conversations);
         let subagent_cancels = Arc::clone(&subagent_cancels);
         let events = events.clone();
         let permissions = Arc::clone(&permissions);
@@ -6809,7 +6997,6 @@ async fn spawn_prepared_session(
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
-                let task_conversations = Arc::clone(&task_conversations);
                 async move {
                     while let Ok(mut envelope) = agent_rx.recv_async().await {
                         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
@@ -6829,7 +7016,6 @@ async fn spawn_prepared_session(
                         if let Some(plan) = plan_handoff.observe(&envelope) {
                             announce_host(&host_events, SessionStateChange::Plan { plan });
                         }
-                        task_conversations.observe(&envelope);
                         // Before the deferral wakes the settle watch, so it sees the run's end.
                         if let Some(automations) = work.automations() {
                             automations.forwarded(&envelope, &goal);
@@ -8113,6 +8299,7 @@ async fn spawn_prepared_session(
                 }
                 if !automatic {
                     continuation = Some((input.mode.clone(), input.thinking.clone(), input.fast));
+                    prompted_plan.store(input.plan.clone().map(Arc::new));
                 }
                 for queued in &mut batched {
                     queued.mode.clone_from(&input.mode);
@@ -8553,6 +8740,7 @@ async fn spawn_prepared_session(
         answers,
         cancels,
         task_conversations,
+        prompted_plan,
         choices,
         cancel_tx,
         subagent_cancels,
@@ -9131,7 +9319,7 @@ mod tests {
     use crate::worktree::git::fixture::{Repository, git};
     use crate::{
         GoalResult, GoalVerdict, McpCommand, McpServerStatus, QueueDelivery, SettingsChange,
-        TurnCompleteEvent, open_stored_session,
+        TurnCompleteEvent, open_stored_session, steering_queue,
     };
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_providers::ImageMediaType;
@@ -9183,6 +9371,8 @@ mod tests {
     const CONTROL_GOAL_LIMIT: u32 = 3;
     const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
     const NO_CONTROL_REPLY: &str = "session control did not reply";
+    const GUIDE_NOT_ANSWERED_AT_ONCE: &str = "a guide must answer before the caller's next step";
+    const NO_GUIDANCE_ANNOUNCED: &str = "the session never announced the queued guidance";
     const MCP_SERVER: &str = "control-server";
     /// What the server loop publishes for two toggles and its own stop.
     const COMMANDS_AND_SHUTDOWN: u64 = 3;
@@ -12449,6 +12639,118 @@ return { report: first.output };
                 }
             );
             tasks.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// Asks the session to guide `task_id` with [`CHANGE_PROMPT`].
+    fn request_guide(
+        handle: &InteractiveHandle,
+        task_id: &str,
+        interrupt: bool,
+    ) -> Receiver<Result<TaskGuideReceipt, ControlError>> {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::GuideTask {
+                    task_id: task_id.into(),
+                    message: QueuedMessage {
+                        text: CHANGE_PROMPT.into(),
+                        images: Vec::new(),
+                        mentions: Vec::new(),
+                        commits: Vec::new(),
+                        paste_ranges: Vec::new(),
+                    },
+                    interrupt,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        response
+    }
+
+    #[test_case(false; "guide")]
+    #[test_case(true; "interrupt")]
+    fn a_users_guidance_reaches_a_running_task_as_written_while_the_main_run_holds_the_turn(
+        interrupt: bool,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (unanswered, scripted) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(scripted);
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            let receipt = request_guide(&handle, &task_id, interrupt)
+                .try_recv()
+                .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
+                .unwrap();
+            assert_eq!(receipt.task_id, task_id);
+            let queued = within(NO_GUIDANCE_ANNOUNCED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::TaskGuidanceQueued { text, .. } = envelope.event {
+                        return text;
+                    }
+                }
+            })
+            .await;
+            assert_eq!(queued, CHANGE_PROMPT);
+            unanswered
+                .send(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: ANSWER.into(),
+                        }],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                })
+                .unwrap();
+            tasks.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test_case(false, PromptAdmission::Steer; "guide")]
+    #[test_case(true, PromptAdmission::Interrupt; "interrupt")]
+    fn a_users_guidance_reaches_a_live_subagent_as_written(
+        interrupt: bool,
+        admission: PromptAdmission,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let (queue, _receiver) = steering_queue();
+            handle
+                .events
+                .publish(Envelope {
+                    event: AgentEvent::TextDelta {
+                        text: ANSWER.into(),
+                    },
+                    subagent: Some(SubagentInfo {
+                        steer_tx: Some(queue.clone()),
+                        ..child()
+                    }),
+                    run_id: 0,
+                    task: None,
+                    workflow: None,
+                })
+                .unwrap();
+            let receipt = request_guide(&handle, CHILD_TASK, interrupt)
+                .try_recv()
+                .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
+                .unwrap();
+            assert_eq!(receipt.state, TaskGuideState::LiveSubagent);
+            let entries = queue.entries();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].text, CHANGE_PROMPT);
+            assert_eq!(entries[0].admission, admission);
             shutdown_interactive(handle).await;
         });
     }

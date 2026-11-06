@@ -14,7 +14,9 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::sender::EnvelopeSender;
-use super::turn::{BoundPrefix, ModelSlot, PrefixHook, PreparedTurn, ToolSurface, TurnAssembler};
+use super::turn::{
+    BoundPrefix, ModelSlot, PrefixHook, PreparedTurn, RemoteRefresh, ToolSurface, TurnAssembler,
+};
 use crate::agent;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
 use crate::agent::task_runner::{HostExtras, ModelResolver, WorkflowHostContext};
@@ -29,9 +31,10 @@ use crate::memory::compactor::{Ledger, Pump};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile, TaskProfileBindings};
 use crate::template::{self, Vars};
-use crate::tools::{ToolAudience, ToolDefinitions, ToolFilter, ToolRegistry};
+use crate::tools::{ToolAudience, ToolContext, ToolDefinitions, ToolFilter, ToolRegistry};
 use crate::types::{LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID};
-use crate::{AgentMode, AnswerBroker, EventSender, History};
+use crate::workflow::WorkflowHandle;
+use crate::{AgentMode, AnswerBroker, CancelToken, EventSender, History};
 
 const CWD_VAR: &str = "{cwd}";
 const TASK_CONTEXT_UNAVAILABLE: &str = "Remote project context unavailable for task continuation";
@@ -458,6 +461,38 @@ pub async fn task_host(
         }),
         Arc::clone(&base.subagent_cancels),
     ))
+}
+
+/// The context a task `host` starts outside a turn runs in, with a remote
+/// workspace's project context read afresh.
+pub async fn task_context(
+    host: &WorkflowHostContext,
+    workflow: Option<&WorkflowHandle>,
+    cancel: CancelToken,
+    events: EventSender,
+    call_id: &str,
+) -> Result<ToolContext, String> {
+    let mut host = host.clone();
+    if let Some(workspace) = &host.workspace_session {
+        let (context, cwd) = RemoteRefresh {
+            workspace,
+            previous: host.remote_project_context.as_deref(),
+            cwd: None,
+            permissions: &host.permissions,
+            background: None,
+            workflow,
+            subagents: &host.subagent_cancels,
+            features: host.config.features,
+        }
+        .load()
+        .await
+        .map_err(|error| error.user_message())?;
+        host.loaded_instructions =
+            agent::load_remote_instructions(&context, host.host_cwd.as_deref()).loaded;
+        host.remote_project_context = Some(context);
+        host.task_environment = host.task_environment.set(CWD_VAR, cwd);
+    }
+    host.tool_context(cancel, events, call_id).await
 }
 
 /// What the tools inspector previews for the next message a user types,

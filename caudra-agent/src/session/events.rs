@@ -63,6 +63,9 @@ impl Backlog {
     }
 }
 
+/// Sees every envelope the session publishes, before any subscriber does.
+pub(crate) type EnvelopeObserver = Arc<dyn Fn(&Envelope) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Envelope(SequencedEnvelope),
@@ -298,6 +301,7 @@ struct State {
     snapshot: SessionSnapshot,
     queue: Option<TrackedQueue>,
     subscribers: Vec<Subscriber>,
+    observer: Option<EnvelopeObserver>,
     closed: bool,
 }
 
@@ -344,8 +348,13 @@ impl SessionEvents {
             snapshot,
             queue: None,
             subscribers: Vec::new(),
+            observer: None,
             closed: false,
         })))
+    }
+
+    pub(crate) fn observe_with(&self, observer: EnvelopeObserver) {
+        lock(&self.0).observer = Some(observer);
     }
 
     pub fn channel(snapshot: SessionSnapshot) -> (EnvelopeSender, Self, NativeSubscription) {
@@ -513,6 +522,9 @@ impl SessionEvents {
         let mut state = lock(&self.0);
         if state.closed {
             return Err(Box::new(SendError(envelope)));
+        }
+        if let Some(observer) = &state.observer {
+            observer(&envelope);
         }
         let snapshot = &mut state.snapshot;
         let main = envelope.run_id >= snapshot.first_run_id

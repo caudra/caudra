@@ -7,10 +7,9 @@
 //! types below, so the two can never spell a status differently.
 
 use caudra_agent::background::{BackgroundTasks, SessionWork, ShellSnapshot, TaskSnapshot};
-use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{
-    ControlError, QueuedMessage, TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskTarget,
+    ContinuationOutcome, ControlError, ControlReply, QueuedMessage, SessionCommand,
+    TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideState, TaskOperation, TaskTarget,
 };
 #[cfg(test)]
 pub(crate) use caudra_agent::session::scheduler::WAKES_SUPPRESSED_RUN_CANCELLED;
@@ -19,13 +18,11 @@ pub(crate) use caudra_agent::session::scheduler::{
     restored_wake_suppression,
 };
 use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
-use caudra_agent::{
-    AgentEvent, CancelToken, Envelope, PromptAdmission, SubagentInfo, TaskCard, TaskProvenance,
-};
+use caudra_agent::{AgentEvent, Envelope, SubagentInfo, TaskCard, TaskProvenance};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use caudra_providers::{RequestOptions, project_messages};
+use caudra_providers::project_messages;
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::PaneSubagent;
@@ -57,10 +54,8 @@ pub(super) const CONTINUATION_PENDING: &str =
 pub(super) const CONTINUATION_TEXT_ONLY: &str = "Task continuation accepts text only; remove images, file mentions, and commit references to retry";
 pub(super) const CONTINUATION_SETTLING: &str =
     "Task is still settling; your draft is kept. Submit again after it finishes";
-const CONTINUATION_UNAVAILABLE: &str =
+pub(super) const CONTINUATION_UNAVAILABLE: &str =
     "This task cannot be continued right now; your draft is kept";
-const CONTINUATION_STALE: &str =
-    "Task continuation was interrupted by a session change or stop; your draft is kept";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TaskCommand<'a> {
@@ -95,8 +90,7 @@ pub(super) struct TaskContinuation {
     request_id: String,
     prompt: String,
     draft: InputDraft,
-    _job: smol::Task<()>,
-    reply: flume::Receiver<Result<TaskCard, String>>,
+    outcome: ContinuationOutcome,
 }
 
 impl TaskContinuation {
@@ -277,48 +271,6 @@ impl App {
         })
     }
 
-    pub(crate) fn guide_task_prompt(
-        &mut self,
-        task_id: &str,
-        message: QueuedMessage,
-        interrupt: bool,
-    ) -> Result<TaskGuideReceipt, GuideError> {
-        message.check_guidance()?;
-        let state = match self
-            .task_history_cards()
-            .into_iter()
-            .find(|task| task.task_id == task_id)
-        {
-            Some(task) => TaskGuideState::Managed(task.state),
-            None if self.subagent_steers.contains_key(task_id) => TaskGuideState::LiveSubagent,
-            None => return Err(GuideError::UnknownTask(task_id.into())),
-        };
-        let submission = Submission {
-            draft: InputDraft {
-                text: message.text.clone(),
-                paste_ranges: message.paste_ranges,
-            },
-            text: message.text,
-            images: message.images,
-            mentions: message.mentions,
-            commits: message.commits,
-        };
-        self.admit_task_prompt(
-            task_id,
-            submission,
-            if interrupt {
-                PromptAdmission::Interrupt
-            } else {
-                PromptAdmission::Steer
-            },
-        )
-        .map_err(GuideError::Refused)?;
-        Ok(TaskGuideReceipt {
-            task_id: task_id.into(),
-            state,
-        })
-    }
-
     pub(super) fn task_continuation_target(&self, task_id: &str) -> Option<TaskCard> {
         let runtime = self.background.as_ref()?;
         if runtime.session_id() != self.state.session.id {
@@ -356,59 +308,46 @@ impl App {
             self.flash(CONTINUATION_SETTLING.into());
             return Err(CONTINUATION_SETTLING);
         }
-        let (Some(runtime), Some(host), Some(events)) = (
-            self.background.clone(),
-            self.task_host.clone(),
-            self.restore_event_tx.clone(),
-        ) else {
+        let Some(runtime) = self.session_runtime.clone() else {
             self.flash(TASK_UNAVAILABLE.into());
             return Err(TASK_UNAVAILABLE);
         };
-        let session = self.state.session.id;
-        let epoch = self.background_delivery.fence.epoch();
-        let fence = Arc::clone(&self.background_delivery.fence);
-        let request_id = CaudraId::generate().to_string();
-        let call_id = request_id.clone();
-        let expected = task.clone();
-        let prompt = sub.text.clone();
-        let plan = self.state.plan.target();
-        let workflow = self.workflow.runtime_handle();
-        let opts = RequestOptions {
-            thinking: self.state.thinking.clone(),
-            fast: self.state.fast,
-            ..RequestOptions::default()
-        };
-        let (sender, reply) = flume::bounded(1);
-        let continuation = async move {
-            if fence.epoch() != epoch {
-                return Err(CONTINUATION_STALE.into());
+        let (reply, answer) = ControlReply::channel();
+        let sent = runtime.request(
+            SessionCommand::GuideTask {
+                task_id: task_id.into(),
+                message: QueuedMessage {
+                    text: sub.text.clone(),
+                    images: Vec::new(),
+                    mentions: Vec::new(),
+                    commits: Vec::new(),
+                    paste_ranges: sub.draft.paste_ranges.clone(),
+                },
+                interrupt: false,
+                reply,
             }
-            let (_trigger, cancel) = CancelToken::new();
-            let mut ctx =
-                crate::agent::task_context(&host, workflow.as_ref(), cancel, events, &call_id)
-                    .await?;
-            ctx.plan = plan;
-            ctx.opts = opts;
-            ctx.jobs = Some(runtime.main_scope());
-            if fence.epoch() != epoch {
-                return Err(CONTINUATION_STALE.into());
-            }
-            runtime
-                .resume_failed(&ctx, &expected, call_id, prompt)
-                .await
+            .into(),
+        );
+        let answered = match (sent, answer.try_recv()) {
+            (Ok(()), Ok(answered)) => answered,
+            _ => Err(ControlError::Failed(CONTINUATION_UNAVAILABLE.into())),
         };
-        let job = smol::spawn(async move {
-            let _ = sender.send(continuation.await);
-        });
+        let (call_id, outcome) = match answered.map(|receipt| receipt.state) {
+            Ok(TaskGuideState::Continuing { call_id, outcome }) => (call_id, outcome),
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                self.flash(error.to_string());
+                return Err(CONTINUATION_UNAVAILABLE);
+            }
+        };
         self.task_continuation = Some(TaskContinuation {
-            session,
-            epoch,
+            session: self.state.session.id,
+            epoch: self.background_delivery.fence.epoch(),
             task,
-            request_id,
+            request_id: call_id,
             prompt: sub.text,
             draft: sub.draft,
-            _job: job,
-            reply,
+            outcome,
         });
         Ok(())
     }
@@ -429,7 +368,7 @@ impl App {
         let Some(result) =
             self.task_continuation
                 .as_ref()
-                .and_then(|pending| match pending.reply.try_recv() {
+                .and_then(|pending| match pending.outcome.try_recv() {
                     Ok(result) => Some(result),
                     Err(flume::TryRecvError::Empty) => None,
                     Err(flume::TryRecvError::Disconnected) => {
@@ -439,6 +378,13 @@ impl App {
         else {
             return Dirty::NO;
         };
+        self.settle_task_continuation(result)
+    }
+
+    /// Takes the pending continuation's admission `result` up: a continued
+    /// run gets its chat and drops the draft that started it, a refusal
+    /// flashes. Either way another continuation may start.
+    fn settle_task_continuation(&mut self, result: Result<TaskCard, String>) -> Dirty {
         let Some(pending) = self.task_continuation.take() else {
             return Dirty::NO;
         };
@@ -507,10 +453,15 @@ impl App {
 
     #[cfg(test)]
     pub(super) async fn flush_task_continuation(&mut self) {
-        if let Some(pending) = &mut self.task_continuation {
-            (&mut pending._job).await;
-        }
-        let _ = self.poll_task_continuation();
+        let Some(pending) = &self.task_continuation else {
+            return;
+        };
+        let result = pending
+            .outcome
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err(CONTINUATION_UNAVAILABLE.into()));
+        let _ = self.settle_task_continuation(result);
     }
 
     #[cfg(test)]

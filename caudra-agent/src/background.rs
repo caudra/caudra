@@ -42,7 +42,7 @@ use tracing::{info, warn};
 
 use crate::{
     AgentEvent, AgentInput, CancelToken, CancelTrigger, CommitRef, Envelope, EventSender,
-    ImageSource, Mention, QueueItemId, Replacement, SharedHistory, SteeringQueue,
+    GuidanceOrigin, ImageSource, Mention, QueueItemId, Replacement, SharedHistory, SteeringQueue,
     SubagentHistorySnapshot, SubagentTaskSpec, TaskCard, TaskProvenance, Tracked,
     agent::{
         steering::SharedSteering,
@@ -444,11 +444,27 @@ struct TerminalOutput {
 }
 
 /// What guidance a host sends a task carries beside its text.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GuidanceAttachments {
     pub images: Vec<ImageSource>,
     pub mentions: Vec<Mention>,
     pub commits: Vec<CommitRef>,
+}
+
+impl GuidanceAttachments {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.mentions.is_empty() && self.commits.is_empty()
+    }
+}
+
+impl GuidanceOrigin {
+    /// What a task reads for `message` from this origin.
+    pub(crate) fn text(self, message: &str) -> String {
+        match self {
+            Self::Agent => guidance_text(message),
+            Self::User => message.to_owned(),
+        }
+    }
 }
 
 /// A running agent task's steering queue, and what this session's agent put
@@ -2345,6 +2361,7 @@ impl BackgroundTasks {
         message: &str,
         attachments: GuidanceAttachments,
         interrupt: bool,
+        origin: GuidanceOrigin,
     ) -> Result<(TaskStatus, Replacement), String> {
         let generation = self.generation();
         let status = self.status_async(task_id).await?;
@@ -2361,6 +2378,56 @@ impl BackgroundTasks {
         if !record.active() {
             return Err(GUIDANCE_SETTLED.into());
         }
+        let queued =
+            self.queue_guidance(&record, origin.text(message), attachments, interrupt, true)?;
+        Ok((TaskStatus::from(&record), queued))
+    }
+
+    /// Queues a user's `message` for the running agent task `task_id` as the
+    /// session holds it in memory, never reading storage: `None` when no such
+    /// task runs here. With `hand_back`, guidance it never reads goes back to
+    /// the agent with its outcome; otherwise whoever sent it keeps it.
+    pub(crate) fn steer(
+        &self,
+        task_id: &str,
+        message: &str,
+        attachments: GuidanceAttachments,
+        interrupt: bool,
+        hand_back: bool,
+    ) -> Option<Result<(TaskStatus, Replacement), String>> {
+        let record = {
+            let state = self.lock();
+            state
+                .records
+                .values()
+                .filter(|record| record.task_id == task_id && record.generation == state.generation)
+                .max_by_key(|record| record.sequence)
+                .filter(|record| record.active() && record.kind() == JobKind::Agent)
+                .cloned()?
+        };
+        if record.state == "cancelling" {
+            return Some(Err(GUIDANCE_CANCELLING.into()));
+        }
+        Some(
+            self.queue_guidance(
+                &record,
+                message.to_owned(),
+                attachments,
+                interrupt,
+                hand_back,
+            )
+            .map(|queued| (TaskStatus::from(&record), queued)),
+        )
+    }
+
+    fn queue_guidance(
+        &self,
+        record: &TaskRecord,
+        message: String,
+        attachments: GuidanceAttachments,
+        interrupt: bool,
+        hand_back: bool,
+    ) -> Result<Replacement, String> {
         let mut state = self.lock();
         if state.transition.is_some() {
             return Err(TRANSITION.into());
@@ -2376,7 +2443,7 @@ impl BackgroundTasks {
             images: attachments.images,
             mentions: attachments.mentions,
             commits: attachments.commits,
-            ..guidance.settings.input(guidance_text(message))
+            ..guidance.settings.input(message)
         };
         let queued = match interrupt {
             true => guidance.queue.replace(input),
@@ -2386,9 +2453,30 @@ impl BackgroundTasks {
             },
         };
         guidance.sent.retain(|id| Some(*id) != queued.superseded);
-        guidance.sent.push(queued.id);
-        drop(state);
-        Ok((TaskStatus::from(&record), queued))
+        if hand_back {
+            guidance.sent.push(queued.id);
+        }
+        Ok(queued)
+    }
+
+    /// The failed agent task `task_id` the main chat started in the
+    /// background, as the session holds it in memory, which a user's next
+    /// message continues.
+    pub fn continuable(&self, task_id: &str) -> Option<TaskCard> {
+        let state = self.lock();
+        state
+            .records
+            .values()
+            .chain(&state.recent)
+            .filter(|record| record.task_id == task_id)
+            .max_by_key(|record| record.sequence)
+            .filter(|record| {
+                record.kind() == JobKind::Agent
+                    && record.owner == JobOwner::Main
+                    && record.background
+                    && record.state == "failed"
+            })
+            .map(TaskStatus::from)
     }
 
     pub fn claim_messages(&self) -> Result<Vec<Message>, String> {
@@ -3486,20 +3574,22 @@ pub(crate) fn guidance_text(message: &str) -> String {
     format!("{GUIDANCE_PREFIX}\n\n{message}")
 }
 
-/// What the session's observers hear once [`BackgroundTasks::guide`] queued
-/// `message` for `task_id`, so its task chat shows it waiting.
+/// What the session's observers hear once `origin` queued `message` for
+/// `task_id`, so its task chat shows it waiting as the task reads it.
 pub(crate) fn guidance_queued(
     task_id: String,
     queued: Replacement,
     message: &str,
     interrupt: bool,
+    origin: GuidanceOrigin,
 ) -> AgentEvent {
     AgentEvent::TaskGuidanceQueued {
         task_id,
         id: queued.id,
-        text: guidance_text(message),
+        text: origin.text(message),
         interrupt,
         superseded: queued.superseded,
+        origin,
     }
 }
 
@@ -3897,8 +3987,8 @@ mod tests {
     };
     use crate::{
         AgentEvent, AgentMode, BackgroundReminderContext, CancelToken, CommitRef, Envelope,
-        EventSender, History, StoredSession, SubagentHistoryError, SubagentHistoryStore,
-        SubagentTaskMode, SubagentTaskSpec, TaskProvenance, ToolOutput,
+        EventSender, GuidanceOrigin, History, StoredSession, SubagentHistoryError,
+        SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpec, TaskProvenance, ToolOutput,
         agent::{
             compact_with_session,
             subagent::{BUILD_FROM_READ_ONLY, TaskIdentity},
@@ -7839,6 +7929,7 @@ mod tests {
                     GUIDANCE,
                     GuidanceAttachments::default(),
                     interrupt,
+                    GuidanceOrigin::Agent,
                 )
                 .await
                 .unwrap();
@@ -7875,7 +7966,13 @@ mod tests {
             let task_id = fixture.task_id();
             fixture
                 .tasks
-                .guide(&task_id, GUIDANCE, GuidanceAttachments::default(), false)
+                .guide(
+                    &task_id,
+                    GUIDANCE,
+                    GuidanceAttachments::default(),
+                    false,
+                    GuidanceOrigin::Agent,
+                )
                 .await
                 .unwrap();
             fixture.tasks.cancel(&task_id).await.unwrap();
@@ -7899,7 +7996,13 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .guide(&task_id, GUIDANCE, GuidanceAttachments::default(), false)
+                    .guide(
+                        &task_id,
+                        GUIDANCE,
+                        GuidanceAttachments::default(),
+                        false,
+                        GuidanceOrigin::Agent
+                    )
                     .await,
                 Err(GUIDANCE_SETTLED.into())
             );
@@ -7935,6 +8038,7 @@ mod tests {
                         commits: vec![commit.clone()],
                     },
                     false,
+                    GuidanceOrigin::Agent,
                 )
                 .await
                 .unwrap();
@@ -7969,7 +8073,13 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .guide(TASK, GUIDANCE, GuidanceAttachments::default(), false)
+                    .guide(
+                        TASK,
+                        GUIDANCE,
+                        GuidanceAttachments::default(),
+                        false,
+                        GuidanceOrigin::Agent
+                    )
                     .await
                     .unwrap_err(),
                 expected

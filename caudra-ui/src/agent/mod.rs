@@ -22,17 +22,16 @@ use caudra_agent::session::control::{
     TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::session_queue::SessionQueue;
+pub(crate) use caudra_agent::session::sidecars::task_context;
 use caudra_agent::session::transition::{BoundarySwap, Swap};
-use caudra_agent::session::turn::RemoteRefresh;
 use caudra_agent::session::{
     BacklogLimits, EnvelopeSender, NativeSubscription, RunCancels, SessionAutomations,
     SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSnapshot, TAB_BACKLOG,
 };
-use caudra_agent::tools::ToolContext;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentMode, AnswerBroker, CancelMap, CancelToken, EventSender, History, McpConfigErrors,
-    McpHandle, McpSnapshotReader, SessionMailbox, SharedHistory,
+    AgentMode, AnswerBroker, CancelMap, EventSender, History, McpConfigErrors, McpHandle,
+    McpSnapshotReader, SessionMailbox, SharedHistory,
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::AutomationEvent;
@@ -77,37 +76,6 @@ pub(crate) fn reserve_background_transition(
         Err(BACKGROUND_TRANSITION_BUSY.into())
     }))?;
     Ok(transition)
-}
-
-pub(crate) async fn task_context(
-    host: &WorkflowHostContext,
-    workflow: Option<&WorkflowHandle>,
-    cancel: CancelToken,
-    events: EventSender,
-    call_id: &str,
-) -> Result<ToolContext, String> {
-    let mut host = host.clone();
-    if let Some(workspace) = &host.workspace_session {
-        let (context, cwd) = RemoteRefresh {
-            workspace,
-            previous: host.remote_project_context.as_deref(),
-            cwd: None,
-            permissions: &host.permissions,
-            background: None,
-            workflow,
-            subagents: &host.subagent_cancels,
-            features: host.config.features,
-        }
-        .load()
-        .await
-        .map_err(|error| error.user_message())?;
-        host.loaded_instructions =
-            caudra_agent::agent::load_remote_instructions(&context, host.host_cwd.as_deref())
-                .loaded;
-        host.remote_project_context = Some(context);
-        host.task_environment = host.task_environment.set("{cwd}", cwd);
-    }
-    host.tool_context(cancel, events, call_id).await
 }
 
 /// A tab's view of the session runtime it attached: the runtime runs the session, and the tab
@@ -506,14 +474,14 @@ impl AgentHandles {
         app.workflow.set_handle(self.workflow_handle());
         app.background = self.background();
         app.task_host = self.task_host.clone();
+        app.session_runtime = Some(Arc::clone(&self.control));
         app.background_delivery.invalidate();
         app.background_delivery.fence = Arc::clone(&self.delivery_fence);
         let current = self.automations();
         if !app.automation.serves(current.as_ref()) {
             app.automation = current.map_or_else(AutomationLink::default, AutomationLink::new);
         }
-        let restore_tx =
-            caudra_agent::EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
+        let restore_tx = EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
         app.restore_event_tx = Some(restore_tx.clone());
         for chat in &mut app.chats {
             chat.set_restore_channel(Some(restore_tx.clone()));

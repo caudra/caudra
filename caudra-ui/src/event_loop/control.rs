@@ -480,18 +480,7 @@ impl SessionRuntime {
                     goal,
                 }));
             }
-            SessionCommand::GuideTask {
-                task_id,
-                message,
-                interrupt,
-                reply,
-            } => {
-                reply.send(
-                    self.app
-                        .guide_task_prompt(&task_id, message, interrupt)
-                        .map_err(ControlError::Guide),
-                );
-            }
+            command @ SessionCommand::GuideTask { .. } => self.handles.forward(command),
             SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::RunLearner { reply } => match self.app.prepare_learner_run() {
                 Ok(()) => self.handles.forward(SessionCommand::RunLearner { reply }),
@@ -2881,7 +2870,7 @@ mod tests {
         let (queue, receiver) = steering_queue();
         let (trigger, turn) = CancelToken::new();
         receiver.arm(trigger);
-        runtime.app.update(Msg::Agent(Box::new(Envelope {
+        let published = runtime.handles.events.publish(Envelope {
             event: AgentEvent::TextDelta {
                 text: INPUT_TEXT.into(),
             },
@@ -2899,7 +2888,8 @@ mod tests {
             task: None,
             workflow: None,
             run_id: runtime.app.run_id,
-        })));
+        });
+        assert!(published.is_ok());
 
         let receipt = runtime
             .control(
@@ -2932,6 +2922,16 @@ mod tests {
             }
         );
         assert_eq!(turn.is_cancelled(), interrupt);
+        smol::block_on(async {
+            loop {
+                let envelope = runtime.handles.agent_rx.recv_async().await.unwrap();
+                let guided = matches!(envelope.event, AgentEvent::TaskGuidanceQueued { .. });
+                drop(runtime.handle_agent(Box::new(envelope)));
+                if guided {
+                    break;
+                }
+            }
+        });
         runtime.app.focus_task(LIVE_TASK).unwrap();
         assert!(crate::app::tests::rendered(&mut runtime.app).contains(REMOTE_PROMPT));
         runtime.handles.cancel();

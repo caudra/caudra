@@ -99,7 +99,7 @@ use caudra_agent::types::{
 use caudra_agent::{
     BatchProgressEvent, BatchToolEntry, BatchToolStatus, CallStage, CancelMap, CancelToken,
     ConversationControl, DoneReason, EventSender, GoalResult, GoalStatus, GoalVerdict,
-    HistorySnapshot, ImageMediaType, McpConfigErrors, McpPromptInfo, McpServerInfo,
+    GuidanceOrigin, HistorySnapshot, ImageMediaType, McpConfigErrors, McpPromptInfo, McpServerInfo,
     McpServerStatus, McpSnapshot, McpSnapshotReader, SettingsChange, SharedBuf, SubagentActivity,
     SubagentProgress, TaskProvenance, TextOutput, ToolAccounting, ToolDoneEvent, ToolOutput,
     ToolStartEvent, TurnCompleteEvent,
@@ -1323,13 +1323,18 @@ mod background_runtime {
     use super::{AUTH_REQUEST, pending_answer};
     use std::io;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use caudra_agent::background::ShellJobMetadata;
     use caudra_agent::headless::Duty;
-    use caudra_agent::session::control::QueueControl;
+    use caudra_agent::session::control::{
+        AgentCommand, AutomationControl, AutomationFuture, ContinuationOutcome,
+        ControlCapabilities, ControlError, QueueControl, RunControl, SessionCommand,
+        SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
+        TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
+    };
     use caudra_agent::session::{BacklogLimits, SessionEvent};
     use caudra_agent::tools::native::task::configure_background;
     use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
@@ -1339,6 +1344,7 @@ mod background_runtime {
     };
     use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
     use caudra_automation::event::StartedBy;
+    use caudra_automation::request::{AutomationRequest, SessionSignal};
     use caudra_config::{AutopilotConfig, Feature, FeatureFlags};
     use caudra_lua::EventHandle;
     use caudra_providers::provider::{BoxFuture, Provider};
@@ -1408,6 +1414,9 @@ mod background_runtime {
     const FAILED: &str = "failed";
     const RETRY_TASK: &str = "Retry the audit using its existing context.";
     const NEXT_TASK_DRAFT: &str = "Keep this newer guidance.";
+    const ADMISSION_FAILED: &str = "The continued task could not start.";
+    const HELD_CALL: &str = "held-continuation";
+    const ONE_CONTINUATION: &str = "the test admits one continuation";
 
     struct Request {
         messages: Vec<Message>,
@@ -2257,6 +2266,96 @@ mod background_runtime {
             fixture.app.sync_subagent_input_target();
             assert_eq!(fixture.app.subagent_input_box.draft().text, NEXT_TASK_DRAFT);
             drop(request);
+            fixture.close().await;
+        }));
+    }
+
+    /// The tab's runtime, but for a continuation, which it admits at once
+    /// and whose outcome the test hands over.
+    struct HeldContinuation {
+        runtime: Arc<dyn SessionControl>,
+        outcome: Mutex<Option<ContinuationOutcome>>,
+    }
+
+    impl RunControl for HeldContinuation {
+        fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+            self.runtime.run_command(command)
+        }
+    }
+
+    impl TaskControl for HeldContinuation {
+        fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+            self.runtime.task_control(target, operation)
+        }
+    }
+
+    impl WorkflowControl for HeldContinuation {
+        fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+            self.runtime.workflow_control(request)
+        }
+    }
+
+    impl AutomationControl for HeldContinuation {
+        fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+            self.runtime.automation_control(request)
+        }
+
+        fn automation_signal(&self, signal: SessionSignal) {
+            self.runtime.automation_signal(signal);
+        }
+    }
+
+    impl SessionControl for HeldContinuation {
+        fn capabilities(&self) -> ControlCapabilities {
+            self.runtime.capabilities()
+        }
+
+        fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+            let SessionRequest::Command(SessionCommand::GuideTask { task_id, reply, .. }) = request
+            else {
+                return self.runtime.request(request);
+            };
+            let outcome = self.outcome.lock().unwrap().take().expect(ONE_CONTINUATION);
+            reply.send(Ok(TaskGuideReceipt {
+                task_id,
+                state: TaskGuideState::Continuing {
+                    call_id: HELD_CALL.into(),
+                    outcome,
+                },
+            }));
+            Ok(())
+        }
+    }
+
+    #[test_case(Some(ADMISSION_FAILED), ADMISSION_FAILED; "refused_after_admission")]
+    #[test_case(None, crate::app::tasks::CONTINUATION_UNAVAILABLE; "outcome_dropped")]
+    fn a_continuation_that_never_starts_flashes_and_frees_the_composer(
+        refusal: Option<&str>,
+        flashed: &str,
+    ) {
+        smol::block_on(bounded(async {
+            let mut fixture = Fixture::after_final().await;
+            fixture.fail_child().await;
+            let (sender, outcome) = ContinuationOutcome::channel();
+            fixture.app.session_runtime = Some(Arc::new(HeldContinuation {
+                runtime: fixture.app.session_runtime.clone().unwrap(),
+                outcome: Mutex::new(Some(outcome)),
+            }));
+            fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
+            fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
+            let _ = fixture.app.poll_task_continuation();
+            assert!(fixture.app.task_continuation.is_some());
+
+            match refusal {
+                Some(error) => sender.send(Err(error.into())).unwrap(),
+                None => drop(sender),
+            }
+            let _ = fixture.app.poll_task_continuation();
+
+            assert_eq!(fixture.app.status_bar.flash_text(), Some(flashed));
+            assert!(fixture.app.task_continuation.is_none());
+            assert_eq!(fixture.app.subagent_input_box.draft().text, RETRY_TASK);
+            assert!(fixture.requests.is_empty());
             fixture.close().await;
         }));
     }
@@ -14019,6 +14118,7 @@ fn agent_guides(
         text: AGENT_GUIDANCE.into(),
         interrupt,
         superseded: queued.superseded,
+        origin: GuidanceOrigin::Agent,
     }));
     queued.id
 }
@@ -14076,6 +14176,7 @@ fn guidance_the_task_already_read_is_not_listed() {
         text: AGENT_GUIDANCE.into(),
         interrupt: false,
         superseded: None,
+        origin: GuidanceOrigin::Agent,
     }));
     assert!(app.active_queue_entries().is_empty());
 }

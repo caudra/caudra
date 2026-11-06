@@ -1490,7 +1490,10 @@ fn interactive_params(
                 excluded_tools,
                 local_tools,
                 elicitors,
-                TabRuntime::default(),
+                TabRuntime {
+                    task_host: true,
+                    ..TabRuntime::default()
+                },
             )
         }
     };

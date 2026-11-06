@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::future::Future;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -897,6 +898,46 @@ pub struct TaskGuideReceipt {
 pub enum TaskGuideState {
     Managed(String),
     LiveSubagent,
+    /// The guidance continues a stopped task under `call_id`, which the
+    /// continued run's card carries once `outcome` admits it.
+    Continuing {
+        call_id: String,
+        outcome: ContinuationOutcome,
+    },
+}
+
+/// How a continuation's admission ended, read without waiting on it.
+pub struct ContinuationOutcome(flume::Receiver<Result<TaskCard, String>>);
+
+impl ContinuationOutcome {
+    pub fn channel() -> (flume::Sender<Result<TaskCard, String>>, Self) {
+        let (sender, receiver) = flume::bounded(1);
+        (sender, Self(receiver))
+    }
+
+    /// `Disconnected` once the admission ended without an answer.
+    pub fn try_recv(&self) -> Result<Result<TaskCard, String>, TryRecvError> {
+        self.0.try_recv()
+    }
+
+    /// Waits for the admission, which a caller polling a frame never does.
+    pub async fn recv(&self) -> Result<Result<TaskCard, String>, flume::RecvError> {
+        self.0.recv_async().await
+    }
+}
+
+impl PartialEq for ContinuationOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Eq for ContinuationOutcome {}
+
+impl fmt::Debug for ContinuationOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ContinuationOutcome").finish_non_exhaustive()
+    }
 }
 
 impl From<TaskCard> for TaskGuideReceipt {

@@ -558,12 +558,7 @@ impl Owner {
         match self {
             Self::Spawned { handle, .. } => {
                 let guiding = handle.guide_task(task_id, message, interrupt);
-                Box::pin(async move {
-                    guiding
-                        .await
-                        .map(TaskGuideReceipt::from)
-                        .map_err(crate::tasks::refusal)
-                })
+                Box::pin(async move { guiding.await.map_err(crate::tasks::refusal) })
             }
             Self::Adopted { .. } => {
                 let guiding = self.command(move |reply| SessionCommand::GuideTask {

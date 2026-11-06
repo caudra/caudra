@@ -1836,7 +1836,10 @@ pub fn run(params: SdkParams) -> Result<()> {
             .is_none()
             .then(|| headless::messaging_host(config.features, &config.messaging))
             .flatten(),
-        tab: TabRuntime::default(),
+        tab: TabRuntime {
+            task_host: true,
+            ..TabRuntime::default()
+        },
     }))
     .map_err(|error| eyre!(error))?;
     let permission_mode =
