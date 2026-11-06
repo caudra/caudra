@@ -1,6 +1,7 @@
 //! The App's half of the goal log: draining what the goal handle journals into
 //! the session's log, the `/goal` panel, and the rows a resume restores.
 
+use caudra_agent::session::control::ControlReply;
 use caudra_storage::StateDir;
 use caudra_storage::goal_log::{GoalEnd, GoalLogWrite};
 use caudra_storage::id::CaudraId;
@@ -99,7 +100,7 @@ impl App {
             PanelAction::Flash(message) => self.flash(message.into()),
             PanelAction::Jump(seq) => self.jump_to_goal_evaluation(seq),
             PanelAction::Command(PanelCommand::Limit(limit)) => {
-                self.state.goal.set_continuation_limit(limit);
+                self.set_goal_continuation_limit(limit, ControlReply::ignored());
             }
             PanelAction::Command(PanelCommand::Run(cmdline)) => {
                 self.goal_panel.close();

@@ -13,6 +13,7 @@ use caudra_agent::autopilot::{
     running_engagement,
 };
 use caudra_agent::permissions::AutopilotNote;
+use caudra_agent::session::control::{AutopilotRequest, SessionCommand, UnsupportedControl};
 use caudra_agent::session::persist::AutopilotWrite;
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::types::AutopilotEvent;
@@ -283,7 +284,7 @@ impl App {
                 Vec::new()
             }
             AutopilotCommand::Engage => {
-                self.engage_autopilot(false);
+                self.engage_autopilot_alone();
                 Vec::new()
             }
             AutopilotCommand::Goal(condition) => {
@@ -300,12 +301,48 @@ impl App {
         }
     }
 
+    /// Ends the engagement through the session's runtime, which tells every controller.
     pub(crate) fn stop_autopilot_by_command(&mut self) {
-        if !self.end_autopilot(AutopilotEnd::Stopped {
-            by: AutopilotStopper::Command,
-        }) {
+        if !self.state.autopilot.is_engaged() {
             self.flash(NOT_ENGAGED_MSG.into());
+            return;
         }
+        if !self.forward_autopilot(AutopilotRequest::Stop) {
+            self.end_autopilot(AutopilotEnd::Stopped {
+                by: AutopilotStopper::Command,
+            });
+        }
+    }
+
+    /// Engages with a fresh budget and no goal of its own, through the session's runtime, which
+    /// tells every controller and checks what the engagement runs without.
+    pub(crate) fn engage_autopilot_alone(&mut self) {
+        if !self.forward_autopilot(AutopilotRequest::Engage { goal: None }) {
+            self.engage_autopilot(false);
+        }
+    }
+
+    /// Hands `request` to the session's runtime, `false` when none that holds autopilot runs
+    /// the session, which leaves it to the app.
+    fn forward_autopilot(&mut self, request: AutopilotRequest) -> bool {
+        if !self.session_runtime.as_ref().is_some_and(|runtime| {
+            runtime
+                .capabilities()
+                .supports(&UnsupportedControl::Autopilot)
+        }) {
+            return false;
+        }
+        if let Some(Err(error)) =
+            self.ask_runtime(|reply| SessionCommand::Autopilot { request, reply })
+        {
+            self.flash(error.to_string());
+        }
+        true
+    }
+
+    /// A session runtime the tab attached checks the engagement it resumed itself.
+    pub(crate) fn leave_resumed_check_to_runtime(&mut self) {
+        self.autopilot_check_due = false;
     }
 
     fn open_autopilot_model_picker(&mut self) -> Vec<Action> {

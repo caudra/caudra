@@ -96,6 +96,14 @@ pub(crate) struct NetworkGate {
 }
 
 impl NetworkGate {
+    /// [`Self::blocker`] of the gate `gate` guards, which refuses every sandbox once poisoned.
+    pub(crate) fn shared_blocker(gate: &Mutex<Self>, id: CaudraId) -> Option<&'static str> {
+        match gate.lock() {
+            Ok(gate) => gate.blocker(id),
+            Err(_) => Some(NETWORK_RECOVERY),
+        }
+    }
+
     pub(crate) fn blocker(&self, id: CaudraId) -> Option<&'static str> {
         if self.pending > 0 {
             Some(NETWORK_PENDING)

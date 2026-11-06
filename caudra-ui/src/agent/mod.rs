@@ -10,9 +10,10 @@ use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, TabParams
 #[cfg(test)]
 use caudra_agent::SubagentHistoryStore;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
+use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::ContextStore;
-use caudra_agent::headless::{Duty, SessionShares};
+use caudra_agent::headless::{Duty, SessionShares, SubmissionRefusal};
 use caudra_agent::restart::RestoredInterruption;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
@@ -112,6 +113,10 @@ pub(crate) struct AgentHandles {
     pub(crate) mcp_config_errors: McpConfigErrors,
     pub(crate) queue: QueueSender,
     pub(crate) goal: caudra_agent::GoalHandle,
+    autopilot: Option<AutopilotHandle>,
+    /// Why the app refuses what a person submits, as it last handed it over, which the session
+    /// refuses a goal with.
+    submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     subagent_cancels: Arc<CancelMap<String>>,
     /// The automation events the session held for the tab since its runtimes started.
     automation_events: Option<flume::Receiver<AutomationEvent>>,
@@ -197,6 +202,11 @@ impl AgentHandles {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
         let delivery_fence = Arc::new(DeliveryFence::default());
         tab.runtime.run_gate = Some(Arc::clone(&delivery_fence) as _);
+        let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
+        tab.runtime.submission_refusal = Some({
+            let current = Arc::clone(&submission_refusal);
+            Arc::new(move || current.lock().ok()?.as_ref()?())
+        });
         let cut_at_ceiling = tab.runtime.persistence == Duty::Runtime;
         let NativeAttachment {
             control,
@@ -211,6 +221,7 @@ impl AgentHandles {
             subagent_cancels,
             answers,
             goal,
+            autopilot,
             context,
             btw_prompt,
             tools_preview,
@@ -258,6 +269,8 @@ impl AgentHandles {
             mcp_config_errors,
             queue: session_queue.sender().clone(),
             goal,
+            autopilot,
+            submission_refusal,
             subagent_cancels,
             automation_events: automation_events.take(),
             restored,
@@ -428,6 +441,15 @@ impl AgentHandles {
             .unwrap_or_else(McpSnapshotReader::empty)
     }
 
+    /// [`Self::apply_to_app`] for handles just attached. A runtime that holds autopilot checks
+    /// the engagement it resumes, so the app owes that one no check of its own.
+    pub(crate) fn attach_app(&self, app: &mut App) {
+        self.apply_to_app(app);
+        if self.autopilot.is_some() {
+            app.leave_resumed_check_to_runtime();
+        }
+    }
+
     pub(crate) fn apply_to_app(&self, app: &mut App) {
         let sandbox = app
             .state
@@ -471,12 +493,19 @@ impl AgentHandles {
             self.goal.adopt(&app.state.goal);
         }
         app.state.goal = self.goal.clone();
+        if let Some(autopilot) = &self.autopilot {
+            app.state.autopilot = autopilot.clone();
+        }
         app.workflow.set_handle(self.workflow_handle());
         app.background = self.background();
         app.task_host = self.task_host.clone();
         app.session_runtime = Some(Arc::clone(&self.control));
         app.background_delivery.invalidate();
         app.background_delivery.fence = Arc::clone(&self.delivery_fence);
+        *self
+            .submission_refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(app.submission_refusal());
         let current = self.automations();
         if !app.automation.serves(current.as_ref()) {
             app.automation = current.map_or_else(AutomationLink::default, AutomationLink::new);
@@ -638,7 +667,7 @@ impl AgentHandles {
             boundary_run_id,
             receipt.rewrite_generation,
         );
-        self.apply_to_app(app);
+        self.attach_app(app);
         app.mirror_boundary(&receipt);
         app.refresh_workflow_cards();
         app.flush_restored_queue();

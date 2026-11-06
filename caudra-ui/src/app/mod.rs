@@ -196,11 +196,13 @@ use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::session::control::{RunControl, SessionControl};
+use caudra_agent::session::control::{
+    ControlError, ControlReply, GoalRequest, RunControl, SessionCommand, SessionControl,
+};
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
 use caudra_agent::types::{
-    Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, QUESTION_ACCEPTED_REPLY,
+    Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID, QUESTION_ACCEPTED_REPLY,
     QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
@@ -579,6 +581,8 @@ pub struct App {
     pub(super) mode_submission: ModeSubmission,
     pub(super) update_prompt: UpdatePrompt,
     pending_plan_submission: Option<queue::PendingPlanSubmission>,
+    /// Whether [`Self::pending_plan_submission`] waits on a choice, read off the UI thread.
+    plan_choice_pending: Arc<AtomicBool>,
     pub(super) review: ReviewModal,
     pub(super) help_modal: HelpModal,
     pub(super) which_key: WhichKey,
@@ -1011,6 +1015,7 @@ impl App {
             mode_submission: ModeSubmission::new(),
             update_prompt: UpdatePrompt::new(),
             pending_plan_submission: None,
+            plan_choice_pending: Arc::default(),
             review: ReviewModal::new(),
             help_modal: HelpModal::new(),
             which_key: WhichKey::new(ui_config.which_key_delay()),
@@ -5482,7 +5487,8 @@ impl App {
             }
         }
         // Hoisted like the workflow events above: a workflow agent's prompt is
-        // decided under the workflow's run id.
+        // decided under the workflow's run id, and what the session's runtime
+        // does to autopilot outside any run is announced under the host's.
         if let AgentEvent::Autopilot(event) = envelope.event {
             if let AutopilotEvent::Deciding {
                 seq,
@@ -5493,7 +5499,11 @@ impl App {
             {
                 self.note_question_decision(*seq, &origin.task_id);
             }
-            if session_owned || envelope.workflow.is_some() || envelope.run_id == self.run_id {
+            if session_owned
+                || envelope.workflow.is_some()
+                || envelope.run_id == self.run_id
+                || envelope.run_id == HOST_EVENT_RUN_ID
+            {
                 self.on_autopilot_event(event, envelope.run_id);
             }
             return vec![];
@@ -6958,20 +6968,67 @@ impl App {
     }
 
     fn clear_goal(&mut self) -> Vec<Action> {
-        self.clear_goal_state();
+        if let Err(error) = self.clear_goal_state() {
+            self.flash(error.to_string());
+        }
         vec![]
     }
 
-    pub(crate) fn clear_goal_state(&mut self) -> Option<String> {
-        self.state.autopilot.drop_goal_ownership();
-        let cleared = self.state.goal.clear();
+    /// Clears the goal through the session's runtime, which tells every controller, and logs
+    /// what it cleared, as the app writes the session's log.
+    pub(crate) fn clear_goal_state(&mut self) -> Result<Option<String>, ControlError> {
+        let cleared =
+            match self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Clear { reply })) {
+                Some(cleared) => cleared?,
+                None => {
+                    self.state.autopilot.drop_goal_ownership();
+                    self.state
+                        .goal
+                        .clear()
+                        .map(|goal| goal.condition.to_string())
+                }
+            };
         let message = cleared.as_ref().map_or_else(
             || "No goal set".to_string(),
-            |goal| format!("Goal cleared: {}", goal.condition),
+            |condition| format!("Goal cleared: {condition}"),
         );
         self.flush_goal_log();
         self.flash(message);
-        cleared.map(|goal| goal.condition.to_string())
+        Ok(cleared)
+    }
+
+    /// Sets the goal's continuation limit through the session's runtime, which answers `reply`,
+    /// and saves it at once, as the app writes the session.
+    pub(crate) fn set_goal_continuation_limit(&mut self, limit: u32, reply: ControlReply<()>) {
+        match &self.session_runtime {
+            Some(runtime) => {
+                let request =
+                    SessionCommand::Goal(GoalRequest::SetContinuationLimit { limit, reply });
+                if let Err(error) = runtime.request(request.into()) {
+                    self.flash(error.to_string());
+                }
+            }
+            None => {
+                self.state.goal.set_continuation_limit(limit);
+                reply.send(Ok(()));
+            }
+        }
+        self.checkpoint_now();
+    }
+
+    /// What the session's runtime answers `request` with, which it does before this returns.
+    /// `None` while no runtime runs the session, leaving the request to the app.
+    pub(super) fn ask_runtime<T>(
+        &self,
+        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
+    ) -> Option<Result<T, ControlError>> {
+        let runtime = self.session_runtime.as_ref()?;
+        let (reply, answer) = ControlReply::channel();
+        Some(
+            runtime
+                .request(request(reply).into())
+                .and_then(|()| answer.try_recv().unwrap_or(Err(ControlError::Closed))),
+        )
     }
 
     fn execute_mcp_prompt(&mut self, name: &str, args: &str) -> Vec<Action> {
@@ -7629,7 +7686,7 @@ impl App {
 
     pub fn close_all_overlays(&mut self) {
         self.shelve_deferred_question();
-        self.pending_plan_submission = None;
+        self.hold_plan_submission(None);
         self.suspend_permission_editor();
         self.close_extract();
         self.close_btw();

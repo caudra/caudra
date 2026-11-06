@@ -1979,7 +1979,7 @@ impl SpawnCtx {
             self.tab_params(&app, &mcp, &model_slot, Arc::default(), automations),
             mcp.errors(),
         )?;
-        handles.apply_to_app(&mut app);
+        handles.attach_app(&mut app);
         let attach_ms = lap();
         progress.phase(LoadPhase::Transcript);
         if restore_session {
@@ -2598,7 +2598,7 @@ impl<'t> EventLoop<'t> {
         let focused = focused.min(runtimes.len() - 1);
         let app = &mut runtimes[focused].app;
         if launch_autopilot {
-            app.engage_autopilot(false);
+            app.engage_autopilot_alone();
         }
         app.install_initial_seed(initial_seed);
         app.exit_on_done = exit_on_done;

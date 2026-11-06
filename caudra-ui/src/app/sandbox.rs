@@ -9,7 +9,7 @@ use crate::components::{DisplayMessage, DisplayRole, Overlay};
 use crate::repaint::Dirty;
 use crate::sandbox::{LiveRequest, start_live, start_snapshot};
 use crate::sandbox::{
-    NETWORK_PENDING, NETWORK_RECOVERY, NETWORK_SAVE_NOTICE, NETWORK_SAVE_UNKNOWN,
+    NETWORK_PENDING, NETWORK_SAVE_NOTICE, NETWORK_SAVE_UNKNOWN, NetworkGate,
     NetworkReconcileReport, NetworkReconcileRequest, StoreEffect, StoreResult,
     start_network_reconcile,
 };
@@ -386,11 +386,7 @@ impl App {
 
     pub(crate) fn sandbox_network_dispatch_blocker(&self) -> Option<&'static str> {
         let id = self.state.session.workspace_binding()?.sandbox_record()?;
-        let gate = match self.sandbox_live.network_gate.lock() {
-            Ok(gate) => gate,
-            Err(_) => return Some(NETWORK_RECOVERY),
-        };
-        gate.blocker(id)
+        NetworkGate::shared_blocker(&self.sandbox_live.network_gate, id)
     }
 
     fn enqueue_network_reconcile(&mut self, request: NetworkReconcileRequest) {

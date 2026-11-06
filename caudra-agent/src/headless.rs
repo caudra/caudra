@@ -2364,9 +2364,9 @@ pub struct TabRuntime {
     /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-9a
     /// deletes it, once the runtime delivers the tab's wakes and stops its work.
     pub run_gate: Option<Arc<dyn RunGate>>,
-    /// What a person still has to choose before the front end admits what they submit, such as
-    /// how a Plan submission runs. A goal set meanwhile is refused with it.
-    pub pending_choice: Option<PendingChoice>,
+    /// Why the front end refuses what a person submits now, such as a choice it still waits on
+    /// or a network change its sandbox is making. A goal set meanwhile is refused with it.
+    pub submission_refusal: Option<SubmissionRefusal>,
     /// Starts the session without background tasks, as a front end that exits once its work
     /// is done asks.
     pub without_background: bool,
@@ -2378,7 +2378,7 @@ pub struct TabRuntime {
 }
 
 /// Why the front end refuses what a person submits now, `None` while it refuses nothing.
-pub type PendingChoice = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
+pub type SubmissionRefusal = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
 
 /// Who does one of a session's duties: the runtime itself, or the client of a tab that still
 /// does it for the session.
@@ -2502,8 +2502,8 @@ pub struct InteractiveHandle {
     persistence: Duty,
     /// See [`TabRuntime::run_gate`].
     run_gate: Option<Arc<dyn RunGate>>,
-    /// See [`TabRuntime::pending_choice`].
-    pending_choice: Option<PendingChoice>,
+    /// See [`TabRuntime::submission_refusal`].
+    submission_refusal: Option<SubmissionRefusal>,
     mode_route: Arc<InteractiveModeRoute>,
     transition_tx: flume::Sender<TransitionRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
@@ -4287,7 +4287,12 @@ impl InteractiveHandle {
                 }
                 GoalRequest::SetContinuationLimit { limit, reply } => {
                     self.goal.set_continuation_limit(limit);
-                    reply.send(Ok(()));
+                    if self.persistence == Duty::Runtime && self.store.strong_count() > 0 {
+                        let saved = self.save_with(|_| {});
+                        smol::spawn(async move { reply.send(saved.await) }).detach();
+                    } else {
+                        reply.send(Ok(()));
+                    }
                 }
             },
             SessionCommand::Autopilot { request, reply } => {
@@ -4828,7 +4833,7 @@ impl InteractiveHandle {
             writer: Weak::new(),
             persistence: Duty::default(),
             run_gate: None,
-            pending_choice: None,
+            submission_refusal: None,
             mode_route: Arc::default(),
             transition_tx,
             remote_workspace: None,
@@ -5198,8 +5203,8 @@ impl InteractiveHandle {
     /// Busy, the goal is set at once and its kickoff waits, unqueued, for the work in hand to
     /// settle. Admissions take turns under the queue's dispatch lock, so of two at once the
     /// later replaces the earlier and waits behind its run. It is refused, as the TUI refuses
-    /// it, while the front end waits on a person's choice or refuses runs, and while a Plan
-    /// goal would follow work running outside Plan, which the TUI asks a person about.
+    /// it, while the front end refuses submissions or runs, and while a Plan goal would follow
+    /// work running outside Plan, which the TUI asks a person about.
     fn admit_goal(&self, condition: &str) -> GoalAdmission {
         let sender = self.queue.sender();
         let dispatch = sender.lock_dispatch();
@@ -5207,9 +5212,9 @@ impl InteractiveHandle {
             return GoalAdmission::Refused(QueueRefusal::Held);
         }
         if let Some(refusal) = self
-            .pending_choice
+            .submission_refusal
             .as_ref()
-            .and_then(|choice| choice())
+            .and_then(|refusal| refusal())
             .or_else(|| self.run_gate.as_deref().and_then(RunGate::admission_error))
         {
             return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal.into()));
@@ -5358,12 +5363,21 @@ impl InteractiveHandle {
         &self,
         state: ClientState,
     ) -> impl Future<Output = Result<(), ControlError>> + Send + 'static + use<> {
+        self.save_with(move |store| store.client = Some(state))
+    }
+
+    /// Applies `change` to the session's record and resolves once a save holding it, and what
+    /// the runtime keeps in its meta, is stored.
+    fn save_with<Change: FnOnce(&mut SessionStore) + Send + 'static>(
+        &self,
+        change: Change,
+    ) -> impl Future<Output = Result<(), ControlError>> + Send + 'static + use<Change> {
         let store = self.store.clone();
         async move {
             let store = store.upgrade().ok_or(ControlError::Closed)?;
             let mut store = store.lock().await;
             let store = store.as_mut().ok_or(ControlError::Closed)?;
-            store.client = Some(state);
+            change(store);
             store
                 .barrier()
                 .acked()
@@ -6607,7 +6621,7 @@ async fn spawn_prepared_session(
     let host_writer = Arc::downgrade(&store.writer);
     let host_persistence = params.tab.persistence;
     let host_run_gate = params.tab.run_gate.clone();
-    let host_pending_choice = params.tab.pending_choice.clone();
+    let host_submission_refusal = params.tab.submission_refusal.clone();
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
     let context = ContextStore::new();
@@ -8816,7 +8830,7 @@ async fn spawn_prepared_session(
         writer: host_writer,
         persistence: host_persistence,
         run_gate: host_run_gate,
-        pending_choice: host_pending_choice,
+        submission_refusal: host_submission_refusal,
         mode_route,
         transition_tx,
         remote_workspace,
@@ -19604,11 +19618,11 @@ return { report: first.output };
     fn a_tab_refuses_a_goal_as_its_client_does(choosing: bool) {
         smol::block_on(async {
             let (refusal, tab) = if choosing {
-                let choice: PendingChoice = Arc::new(|| Some(CHOICE_PENDING));
+                let choice: SubmissionRefusal = Arc::new(|| Some(CHOICE_PENDING));
                 (
                     CHOICE_PENDING,
                     TabRuntime {
-                        pending_choice: Some(choice),
+                        submission_refusal: Some(choice),
                         ..TabRuntime::default()
                     },
                 )
@@ -19644,6 +19658,37 @@ return { report: first.output };
                 "{REFUSED_AS_THE_TUI_DOES}: {admitted:?}"
             );
             assert_eq!(active.as_deref(), Some(GOAL), "{REFUSED_AS_THE_TUI_DOES}");
+        });
+    }
+
+    /// The TUI saves a continuation limit as it is set, so a session its runtime writes is
+    /// saved before the change is answered, and one its client writes is left to the client.
+    #[test_case(Duty::Runtime, Some(GOAL_LIMIT) ; "by_its_runtime")]
+    #[test_case(Duty::Client, None ; "by_its_client")]
+    fn a_continuation_limit_is_saved_as_it_is_set(persistence: Duty, saved: Option<u32>) {
+        const SAVED_AS_SET: &str =
+            "a continuation limit is stored by whoever writes the session, as it is set";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+
+            let answered = command(&handle, |reply| {
+                SessionCommand::Goal(GoalRequest::SetContinuationLimit {
+                    limit: GOAL_LIMIT,
+                    reply,
+                })
+            })
+            .await;
+            let stored = StoredSession::load(session_id(), &session.state_dir)
+                .ok()
+                .and_then(|stored| stored.meta.goal_continuation_limit);
+            shutdown_interactive(handle).await;
+
+            assert!(answered.is_ok(), "{SAVED_AS_SET}: {answered:?}");
+            assert_eq!(stored, saved, "{SAVED_AS_SET}");
         });
     }
 

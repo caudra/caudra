@@ -51,6 +51,7 @@ use crate::components::{
     buffer_text, key, test_model,
 };
 use crate::repaint::expect::{OWED, QUIET};
+use crate::sandbox::NETWORK_PENDING;
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use crate::test_pattern_discovery_report;
 use arc_swap::ArcSwap;
@@ -1330,14 +1331,17 @@ mod background_runtime {
     use caudra_agent::background::ShellJobMetadata;
     use caudra_agent::headless::Duty;
     use caudra_agent::session::control::{
-        AgentCommand, AutomationControl, AutomationFuture, ContinuationOutcome,
-        ControlCapabilities, ControlError, QueueControl, RunControl, SessionCommand,
-        SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
-        TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
+        AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
+        ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, QueueControl,
+        QueueRefusal, RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl,
+        TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, WorkflowControl,
+        WorkflowFuture,
     };
-    use caudra_agent::session::{BacklogLimits, SessionEvent};
+    use caudra_agent::session::{
+        BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange,
+    };
     use caudra_agent::tools::native::task::configure_background;
-    use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
+    use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID};
     use caudra_agent::{
         AgentConfig, AgentEvent, DoneReason, Envelope, SubagentHistoryStore, SubagentInfo,
         TaskCard, TaskProvenance,
@@ -1372,9 +1376,12 @@ mod background_runtime {
     use crate::agent::shared_queue::QueueItem;
     use crate::agent::{AgentHandles, QueuedMessage, reserve_background_transition};
     use crate::app::SubmitOutcome;
+    use crate::app::autopilot::{ENDED_ROW, ENGAGED_ROW};
     use crate::app::background_delivery::DeliveryFailure;
+    use crate::app::queue::MODE_DECISION_PENDING;
     use crate::app::tasks::TaskActivity;
     use crate::chat::Chat;
+    use crate::components::goal_panel::{PanelAction, PanelCommand};
     use crate::components::mode_submission::{ModeSubmissionAction, ModeSubmissionChoice};
     use crate::components::status_bar::StatusBarHitTarget;
     use crate::components::{Action, DisplayRole, key};
@@ -1561,7 +1568,7 @@ mod background_runtime {
         tab.without_background = false;
         tab.persistence = persistence;
         let handles = tab.open_app(&app, live_config());
-        handles.apply_to_app(&mut app);
+        handles.attach_app(&mut app);
         let history = app.subagent_history.clone().unwrap();
         (app, handles, history, received, tab)
     }
@@ -1859,6 +1866,202 @@ mod background_runtime {
                 (SUBAGENT_USAGE, cost, cost),
                 "{COUNTED_ONCE}"
             );
+        }));
+    }
+
+    const RUNTIME_GOAL: &str = "Keep the migration green.";
+    const GOAL_LIMIT: u32 = 7;
+    const ANNOUNCED_TO_EVERY_CONTROLLER: &str =
+        "what the tab does to the goal or autopilot is its runtime's to announce";
+    const SHOWN_ONCE: &str = "the tab shows what its runtime announces once";
+    const CHECKED_BY_THE_RUNTIME: &str =
+        "the runtime checks an engagement it holds, so the tab owes it no check of its own";
+    const SAVED_AT_ONCE: &str = "a limit the goal panel sets is saved as it is set";
+    const REFUSED_AS_THE_TAB_REFUSES: &str =
+        "the runtime refuses a goal for as long as the tab refuses submissions";
+
+    fn autopilot_tab(engaged: bool) -> (Box<App>, AgentHandles, Tab) {
+        let (app, handles, _history, _requests, tab) = live_app_with(true, Duty::Client, |app| {
+            app.restore_autopilot(AutopilotConfig::default());
+            if engaged {
+                app.engage_autopilot(false);
+            }
+        });
+        (app, handles, tab)
+    }
+
+    /// Hands `app` what its session sends until `reached` holds of it.
+    async fn mirror_until(app: &mut App, handles: &AgentHandles, reached: impl Fn(&App) -> bool) {
+        while !reached(app) {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            app.update(Msg::Agent(Box::new(envelope)));
+        }
+    }
+
+    /// Waits for the session's runtime to announce what `announced` matches to every
+    /// controller, under the host's run id.
+    async fn host_announces(watcher: &NativeSubscription, announced: impl Fn(&AgentEvent) -> bool) {
+        loop {
+            let envelope = watcher.recv_sequenced_async().await.unwrap().envelope;
+            if envelope.run_id == HOST_EVENT_RUN_ID && announced(&envelope.event) {
+                return;
+            }
+        }
+    }
+
+    fn autopilot_rows(app: &App, row: &str) -> usize {
+        let chat = &app.chats[0];
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .filter(|message| {
+                message.role == DisplayRole::Autopilot && message.text.starts_with(row)
+            })
+            .count()
+    }
+
+    /// What the tab's session runtime answers a goal another controller sets straight to it.
+    async fn runtime_goal(app: &App) -> GoalAdmission {
+        let (reply, answer) = ControlReply::channel();
+        app.session_runtime
+            .as_ref()
+            .unwrap()
+            .request(
+                SessionCommand::Goal(GoalRequest::Set {
+                    condition: RUNTIME_GOAL.into(),
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        answer.recv_async().await.unwrap().unwrap()
+    }
+
+    #[test_case(false, "/autopilot", ENGAGED_ROW ; "engage")]
+    #[test_case(true, "/autopilot off", ENDED_ROW ; "stop")]
+    fn the_tab_engages_and_stops_autopilot_through_its_runtime(
+        engaged: bool,
+        command: &str,
+        row: &str,
+    ) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _tab) = autopilot_tab(engaged);
+            let watcher = handles.events.subscribe_envelopes();
+
+            app.run_cmdline(command, 0).unwrap();
+
+            host_announces(&watcher, |event| {
+                matches!(
+                    event,
+                    AgentEvent::Autopilot(
+                        AutopilotEvent::Engaged { .. } | AutopilotEvent::Ended { .. }
+                    )
+                )
+            })
+            .await;
+            mirror_until(&mut app, &handles, |app| autopilot_rows(app, row) > 0).await;
+            assert_eq!(
+                app.state.autopilot.is_engaged(),
+                !engaged,
+                "{ANNOUNCED_TO_EVERY_CONTROLLER}"
+            );
+            assert_eq!(autopilot_rows(&app, row), 1, "{SHOWN_ONCE}");
+            assert!(!app.take_autopilot_check(), "{CHECKED_BY_THE_RUNTIME}");
+        }));
+    }
+
+    #[test]
+    fn the_tab_shows_what_another_controller_does_to_autopilot() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _tab) = autopilot_tab(false);
+            for (request, row) in [
+                (AutopilotRequest::Engage { goal: None }, ENGAGED_ROW),
+                (AutopilotRequest::Stop, ENDED_ROW),
+            ] {
+                let (reply, answer) = ControlReply::channel();
+                app.session_runtime
+                    .as_ref()
+                    .unwrap()
+                    .request(SessionCommand::Autopilot { request, reply }.into())
+                    .unwrap();
+                answer.recv_async().await.unwrap().unwrap();
+
+                mirror_until(&mut app, &handles, |app| autopilot_rows(app, row) > 0).await;
+                assert_eq!(autopilot_rows(&app, row), 1, "{SHOWN_ONCE}");
+            }
+            assert!(!app.state.autopilot.is_engaged());
+        }));
+    }
+
+    #[test]
+    fn a_resumed_engagement_is_checked_by_its_runtime_alone() {
+        let (mut app, _handles, _tab) = autopilot_tab(true);
+
+        assert!(app.state.autopilot.is_engaged());
+        assert!(!app.take_autopilot_check(), "{CHECKED_BY_THE_RUNTIME}");
+    }
+
+    #[test]
+    fn a_goal_the_tab_clears_is_announced_to_every_controller() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) = live_app(true);
+            app.state.goal.set(RUNTIME_GOAL).unwrap();
+            let watcher = handles.events.subscribe_envelopes();
+
+            app.run_cmdline("/goal clear", 0).unwrap();
+
+            assert!(app.state.goal.snapshot().is_none());
+            host_announces(&watcher, |event| {
+                matches!(
+                    event,
+                    AgentEvent::SessionState(change)
+                        if matches!(&**change, SessionStateChange::Goal { goal: None })
+                )
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_limit_the_goal_panel_sets_is_saved_at_once() {
+        let (mut app, _handles, _history, _requests, _tab) = live_app(true);
+        app.state.goal.set(RUNTIME_GOAL).unwrap();
+
+        app.on_goal_panel(PanelAction::Command(PanelCommand::Limit(GOAL_LIMIT)));
+
+        app.storage_writer.flushed().recv().unwrap().unwrap();
+        let stored = AppSession::load(app.state.session.id, &app.storage).unwrap();
+        assert_eq!(
+            stored.meta.goal_continuation_limit,
+            Some(GOAL_LIMIT),
+            "{SAVED_AT_ONCE}"
+        );
+    }
+
+    #[test]
+    fn the_runtime_refuses_a_goal_while_the_tab_waits_on_a_plan_choice() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) = live_app(true);
+            in_force_build(&mut app, &handles);
+            app.status = Status::Streaming;
+            app.enter_plan();
+            let outcome = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            });
+            assert!(matches!(outcome, SubmitOutcome::NeedsModeDecision(_)));
+            app.handle_submit_outcome(outcome);
+
+            assert_eq!(
+                runtime_goal(&app).await,
+                GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(
+                    MODE_DECISION_PENDING.into()
+                )),
+                "{REFUSED_AS_THE_TAB_REFUSES}"
+            );
+            assert!(app.state.goal.snapshot().is_none());
         }));
     }
 
@@ -12252,6 +12455,20 @@ fn attached_at_startup() -> App {
     let mut app = sandboxed_app(true);
     app.sandbox_live.name = Some(SandboxName::parse(SANDBOX_INSTANCE_NAME).unwrap());
     app
+}
+
+/// The refusal the tab hands its session runtime refuses a goal while the saved-network gate
+/// holds the session's sandbox, as the tab refuses a submission then.
+#[test_case(0, None ; "open")]
+#[test_case(1, Some(NETWORK_PENDING) ; "pending")]
+fn a_sandbox_network_gate_refuses_what_the_runtime_admits(pending: usize, refused: Option<&str>) {
+    let app = sandboxed_app(true);
+    let refusal = app.submission_refusal();
+
+    app.sandbox_live.network_gate.lock().unwrap().pending = pending;
+
+    assert_eq!(refusal(), refused);
+    assert_eq!(app.sandbox_network_dispatch_blocker(), refused);
 }
 
 fn footer_sandbox(app: &App) -> Option<&str> {

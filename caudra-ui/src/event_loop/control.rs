@@ -467,7 +467,7 @@ impl SessionRuntime {
                         Some(self.finish_goal_submission(outcome))
                     }
                     AutopilotRequest::Engage { goal: None } => {
-                        self.app.engage_autopilot(false);
+                        self.app.engage_autopilot_alone();
                         None
                     }
                     AutopilotRequest::Stop => {
@@ -861,11 +861,9 @@ impl SessionRuntime {
                 let outcome = self.app.admit_goal(condition.trim());
                 reply.send(Ok(self.finish_goal_submission(outcome)));
             }
-            GoalRequest::Clear { reply } => reply.send(Ok(self.app.clear_goal_state())),
+            GoalRequest::Clear { reply } => reply.send(self.app.clear_goal_state()),
             GoalRequest::SetContinuationLimit { limit, reply } => {
-                self.app.state.goal.set_continuation_limit(limit);
-                self.app.checkpoint_now();
-                reply.send(Ok(()));
+                self.app.set_goal_continuation_limit(limit, reply);
             }
         }
     }

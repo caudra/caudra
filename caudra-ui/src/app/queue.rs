@@ -4,8 +4,10 @@ use std::borrow::Cow;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use caudra_agent::autopilot::ActionName;
+use caudra_agent::headless::SubmissionRefusal;
 use caudra_agent::session::control::{
     BEING_REMOVED, Controller, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
     QueueRemoval,
@@ -28,6 +30,7 @@ use crate::components::queue_actions::QueueLanes;
 use crate::components::queue_panel::{QueueEntry, set_movement_flags};
 use crate::components::{DisplayMessage, DisplayRole};
 use crate::input_document::InputDraft;
+use crate::sandbox::NetworkGate;
 use crate::theme;
 
 pub(crate) use crate::agent::shared_queue::QueuedMessage;
@@ -48,7 +51,7 @@ const PLAN_TARGET_ERR: &str = "Plan target is unavailable; select Plan again bef
 pub(crate) const GOAL_SET: &str = "Goal set";
 pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
-const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
+pub(super) const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
 const REMOTE_PROMPT: &str = "Prompt received";
 
 pub(crate) enum SubmitOutcome {
@@ -1090,14 +1093,14 @@ impl App {
             .and_then(|queue| queue.input_mode(id))
             .is_some_and(|mode| self.plan_mode_conflicts(&mode))
         {
-            self.pending_plan_submission = Some(PendingPlanSubmission {
+            self.hold_plan_submission(Some(PendingPlanSubmission {
                 submission: PlanSubmissionSource::Queued(id),
                 session: self.state.session.id,
                 generation: self
                     .background
                     .as_ref()
                     .map(|background| background.generation()),
-            });
+            }));
             self.mode_submission.open();
             return Vec::new();
         }
@@ -1434,6 +1437,36 @@ impl App {
                 || self.queue.is_processing())
     }
 
+    /// Holds `pending` for a person to choose how it runs, in place of the submission held
+    /// before, which it hands back.
+    pub(super) fn hold_plan_submission(
+        &mut self,
+        pending: Option<PendingPlanSubmission>,
+    ) -> Option<PendingPlanSubmission> {
+        self.plan_choice_pending
+            .store(pending.is_some(), Ordering::Relaxed);
+        mem::replace(&mut self.pending_plan_submission, pending)
+    }
+
+    /// Why the app refuses any submission now, as [`Self::submission_error`] checks it ahead of
+    /// what the submission holds, so the session's runtime refuses a goal alike. The delivery
+    /// fence is left out: the runtime checks it as its run gate.
+    pub(crate) fn submission_refusal(&self) -> SubmissionRefusal {
+        let choosing = Arc::clone(&self.plan_choice_pending);
+        let sandbox = self
+            .state
+            .session
+            .workspace_binding()
+            .and_then(|binding| binding.sandbox_record());
+        let gate = Arc::clone(&self.sandbox_live.network_gate);
+        Arc::new(move || {
+            if choosing.load(Ordering::Relaxed) {
+                return Some(MODE_DECISION_PENDING);
+            }
+            sandbox.and_then(|id| NetworkGate::shared_blocker(&gate, id))
+        })
+    }
+
     fn submission_error(&self, submission: &PromptSubmission) -> Option<&'static str> {
         if self.queue.controller_paused() {
             return Some(HELD_QUEUE_ERR);
@@ -1627,14 +1660,14 @@ impl App {
                     },
                     submission.input.images.clone(),
                 ));
-                self.pending_plan_submission = Some(PendingPlanSubmission {
+                self.hold_plan_submission(Some(PendingPlanSubmission {
                     submission: PlanSubmissionSource::Draft(submission),
                     session: self.state.session.id,
                     generation: self
                         .background
                         .as_ref()
                         .map(|background| background.generation()),
-                });
+                }));
                 self.mode_submission.open();
                 Vec::new()
             }
@@ -1675,7 +1708,7 @@ impl App {
             ModeSubmissionAction::Select(choice) => choice,
         };
         self.mode_submission.close();
-        let Some(pending) = self.pending_plan_submission.take() else {
+        let Some(pending) = self.hold_plan_submission(None) else {
             return Vec::new();
         };
         if matches!(choice, ModeSubmissionChoice::KeepEditing) {
