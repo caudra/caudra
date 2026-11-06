@@ -204,7 +204,10 @@ impl EventLoop<'_> {
             self.sessions[index].app.flash(error.to_string());
             return Vec::new();
         }
-        self.sessions[index].app.update(msg)
+        let runtime = &mut self.sessions[index];
+        let actions = runtime.app.update(msg);
+        runtime.commit_selection();
+        actions
     }
 
     pub(super) fn start_controlled_aside(&mut self, index: usize, prompt: AsidePrompt) {
@@ -296,7 +299,9 @@ impl SessionRuntime {
             self.app.flash(error.to_string());
             return Vec::new();
         }
-        self.app.update(msg)
+        let actions = self.app.update(msg);
+        self.commit_selection();
+        actions
     }
 
     #[cfg(test)]
@@ -340,7 +345,9 @@ impl SessionRuntime {
             return;
         }
         self.handling_control = true;
+        self.commit_selection();
         self.apply_control_inner(request, ctx);
+        self.commit_selection();
         self.handling_control = false;
     }
 
@@ -592,6 +599,9 @@ impl SessionRuntime {
             SessionCommand::SaveClientState { reply, .. } => reply.send(Err(
                 ControlError::Unsupported(UnsupportedControl::ClientState),
             )),
+            SessionCommand::CommitSelection { reply, .. } => reply.send(Err(
+                ControlError::Unsupported(UnsupportedControl::SelectSettings),
+            )),
         }
     }
 
@@ -644,7 +654,6 @@ impl SessionRuntime {
         let thinking = app.state.thinking.clone();
         select(app, &new_model);
         app.record_recent_model(spec);
-        app.usage_slot.store(None);
         app.forward_main_model(
             &replaced,
             SettingsChange {
@@ -657,7 +666,15 @@ impl SessionRuntime {
             provider,
             home: None,
         }));
+        self.commit_selection();
         Ok(())
+    }
+
+    /// Puts what the app selected in force in the session's runtime, which its runs read.
+    pub(super) fn commit_selection(&mut self) {
+        let state = &self.app.state;
+        self.handles
+            .commit_selection(&state.model, &state.thinking, state.fast);
     }
 
     fn apply_queue_request(&mut self, request: QueueRequest) {
@@ -1240,8 +1257,10 @@ mod tests {
     use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{FeatureFlags, ModelPolicy, PermissionsConfig};
+    use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        ContentBlock, DocumentSource, HistoryItem, Message, Model, Role, ThinkingConfig,
+        AgentError, CacheKey, ContentBlock, DocumentSource, HistoryItem, Message, Model, ModelInfo,
+        ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
     };
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
@@ -1264,10 +1283,11 @@ mod tests {
         PROFILE_BUSY, PROFILE_FIXED, SessionControls, WORKSPACE_ACQUIRED_WORK,
         WORKSPACE_CURSOR_CHANGED, prepare_workspace_rebind,
     };
-    use crate::agent::shared_queue;
+    use crate::agent::{ModelSlot, shared_queue};
     use crate::app::mode::{Mode, PlanState};
     use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
     use crate::app::{App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG};
+    use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, Status, key};
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::idle_runtime_with_context;
@@ -1321,6 +1341,9 @@ mod tests {
     const FUTURE_RUN: u64 = 9;
     const NO_REPLACEMENT: &str = "expected a replacement session";
     const VACATED_ROOT: &str = "/projects/removed";
+    const NO_REASONING_SENT: &str = "the prompted run never reached the provider";
+    const NO_SELECTION_ANNOUNCED: &str = "the session's runtime never announced the selection";
+    const EVENT_POLL: Duration = Duration::from_millis(10);
 
     #[test_case(CancelTarget::Run(PREVIOUS_RUN), true, CancelOutcome::Stale { current: Some(CURRENT_RUN) }; "old_run")]
     #[test_case(CancelTarget::Run(FUTURE_RUN), true, CancelOutcome::NotIssued; "future_run")]
@@ -1747,6 +1770,174 @@ mod tests {
             assert!(matches!(fast, Ok(())));
             assert!(runtime.app.state.fast);
         }
+        runtime.handles.cancel();
+    }
+
+    /// Reports the reasoning each request asked for, and answers it at once unless `hold`.
+    struct ReasoningRecorder {
+        requests: flume::Sender<(ThinkingConfig, bool)>,
+        hold: bool,
+    }
+
+    impl Provider for ReasoningRecorder {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a serde_json::Value,
+            _: &'a flume::Sender<ProviderEvent>,
+            opts: RequestOptions,
+            _: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                self.requests
+                    .send((opts.thinking, opts.fast))
+                    .map_err(|_| AgentError::Channel)?;
+                if self.hold {
+                    future::pending::<()>().await;
+                }
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: HISTORY_REPLY.into(),
+                        }],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// A tab on the reasoning model, and the reasoning each request of its session asked for.
+    fn reasoning_runtime(
+        hold: bool,
+    ) -> (
+        SessionRuntime,
+        SpawnCtx,
+        flume::Receiver<(ThinkingConfig, bool)>,
+    ) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (requests, sent) = flume::unbounded();
+        let model = Model::from_spec(REASONING_MODEL).unwrap();
+        let slot = Arc::new(ModelSlot {
+            model: model.clone(),
+            provider: Arc::new(ReasoningRecorder { requests, hold }),
+            home: None,
+        });
+        runtime.handles.model_slot.store(Arc::clone(&slot));
+        runtime.handles.effective_model_slot.store(slot);
+        runtime.app.update_model(&model);
+        (runtime, ctx, sent)
+    }
+
+    /// Sends `text` as the user does from the composer of an idle tab.
+    fn send_from_composer(runtime: &mut SessionRuntime, ctx: &SpawnCtx, text: &str) {
+        runtime.app.status = Status::Idle;
+        runtime.handle_native_input(Msg::Paste(text.into()), ctx);
+        let actions = runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), ctx);
+        let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        runtime
+            .control(|reply| SessionCommand::SendInput { input, reply }, ctx)
+            .unwrap();
+    }
+
+    #[test]
+    fn the_reasoning_a_tab_selects_reaches_the_run_it_prompts() {
+        let (mut runtime, ctx, sent) = reasoning_runtime(false);
+        let thinking = runtime
+            .control(
+                |reply| SessionCommand::SetThinking {
+                    thinking: SELECTED_THINKING.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        runtime
+            .control(|reply| SessionCommand::SetFast { fast: true, reply }, &ctx)
+            .unwrap();
+
+        send_from_composer(&mut runtime, &ctx, LOCAL_PROMPT);
+
+        assert_eq!(
+            sent.recv_timeout(REPLY_DEADLINE).expect(NO_REASONING_SENT),
+            (thinking, true)
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_selection_lands_in_the_runtime_while_its_run_holds_the_turn() {
+        let (mut runtime, ctx, sent) = reasoning_runtime(true);
+        send_from_composer(&mut runtime, &ctx, LOCAL_PROMPT);
+        sent.recv_timeout(REPLY_DEADLINE).expect(NO_REASONING_SENT);
+        let watcher = runtime.handles.events.subscribe();
+
+        runtime
+            .control(
+                |reply| SessionCommand::SetThinking {
+                    thinking: SELECTED_THINKING.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        smol::block_on(future::race(
+            async {
+                loop {
+                    if let SessionEvent::Envelope(event) = watcher.recv_event_async().await.unwrap()
+                        && let AgentEvent::SessionState(change) = &event.envelope.event
+                        && let SessionStateChange::Selection(selection) = &**change
+                        && selection.thinking.as_deref() == Some(SELECTED_THINKING)
+                    {
+                        return;
+                    }
+                }
+            },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{NO_SELECTION_ANNOUNCED}");
+            },
+        ));
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn the_app_follows_the_selection_its_runtime_announces() {
+        let (mut runtime, _ctx, _sent) = reasoning_runtime(false);
+        runtime
+            .app
+            .usage_slot
+            .store(Some(Arc::new(UsageFetchState::Loading { last: None })));
+
+        runtime.commit_selection();
+        smol::block_on(future::race(
+            async {
+                while runtime.app.session_selection.model != REASONING_MODEL {
+                    match runtime.handles.agent_rx.try_recv() {
+                        Ok(envelope) => drop(runtime.handle_agent(Box::new(envelope))),
+                        Err(_) => drop(Timer::after(EVENT_POLL).await),
+                    }
+                }
+            },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{NO_SELECTION_ANNOUNCED}");
+            },
+        ));
+
+        assert!(runtime.app.usage_slot.load().is_none());
         runtime.handles.cancel();
     }
 

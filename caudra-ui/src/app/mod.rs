@@ -59,6 +59,7 @@ pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORT
 pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
 use caudra_agent::session::persist::{SessionWriter, Spend, WarmingWrite, tool_calls};
 use caudra_agent::session::scheduler;
+use caudra_agent::session::{SessionSelection, SessionStateChange};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
@@ -816,6 +817,8 @@ pub struct App {
     pub(crate) models_config: ModelsConfig,
     model_list_refresh: Option<Task<Result<RefreshOutcome, String>>>,
     pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
+    /// What the session's runtime announced its next prompted run starts with.
+    pub(crate) session_selection: SessionSelection,
     pub(crate) storage_slot: Arc<ArcSwapOption<StorageFetchState>>,
     decisions_slot: Arc<ArcSwapOption<DecisionsFetchState>>,
     pub(crate) shared_history: Option<SharedHistory>,
@@ -1173,6 +1176,7 @@ impl App {
             models_config: ModelsConfig::default(),
             model_list_refresh: None,
             usage_slot: Arc::new(ArcSwapOption::empty()),
+            session_selection: SessionSelection::default(),
             storage_slot: Arc::new(ArcSwapOption::empty()),
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
@@ -1880,6 +1884,15 @@ impl App {
             "supports_thinking": model.supports_thinking(),
             "supports_fast": model.supports_fast(),
         })
+    }
+
+    /// Follows what the session's runtime put in force. A quota measured on another model's
+    /// provider no longer answers for the session.
+    pub(crate) fn mirror_selection(&mut self, selection: &SessionSelection) {
+        if selection.model != self.session_selection.model {
+            self.usage_slot.store(None);
+        }
+        self.session_selection.clone_from(selection);
     }
 
     pub(crate) fn record_recent_model(&mut self, spec: &str) {
@@ -5349,6 +5362,11 @@ impl App {
             other => envelope.event = other,
         }
         match &envelope.event {
+            AgentEvent::SessionState(change) => {
+                if let SessionStateChange::Selection(selection) = &**change {
+                    self.mirror_selection(selection);
+                }
+            }
             AgentEvent::QuestionResolved {
                 by: Answerer::Controller { label },
                 ..

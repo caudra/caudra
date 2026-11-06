@@ -779,6 +779,12 @@ pub enum SessionCommand {
         settings: Box<SessionSettings>,
         reply: ControlReply<()>,
     },
+    /// The model, thinking and speed a client that holds the session's model slot picked,
+    /// in force as they stand for the runs it prompts next.
+    CommitSelection {
+        selection: Box<SessionModel>,
+        reply: ControlReply<()>,
+    },
     Mcp {
         command: McpCommand,
         reply: ControlReply<()>,
@@ -874,6 +880,7 @@ pub struct SessionSettings {
     pub mcp: Option<McpHandle>,
 }
 
+#[derive(Clone)]
 pub struct SessionModel {
     pub model: Model,
     pub thinking: ThinkingConfig,
@@ -907,7 +914,8 @@ impl SessionCommand {
             Self::SetModel { .. }
             | Self::SetMode { .. }
             | Self::SetThinking { .. }
-            | Self::SetFast { .. } => UnsupportedControl::SelectSettings,
+            | Self::SetFast { .. }
+            | Self::CommitSelection { .. } => UnsupportedControl::SelectSettings,
             Self::Rewind { .. } => UnsupportedControl::Rewind,
             Self::Revert { .. } => UnsupportedControl::Revert,
             Self::Unrevert { .. } => UnsupportedControl::Unrevert,
@@ -980,6 +988,7 @@ impl SessionCommand {
             | Self::SetTitle { reply, .. }
             | Self::SetFast { reply, .. }
             | Self::ReloadSettings { reply, .. }
+            | Self::CommitSelection { reply, .. }
             | Self::Mcp { reply, .. }
             | Self::AutomationSignal { reply, .. }
             | Self::Vacate { reply, .. }

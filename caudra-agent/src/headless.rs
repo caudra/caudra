@@ -2969,6 +2969,30 @@ impl SelectionNews {
     }
 }
 
+/// Where a model pick reaches the main run that is already under way.
+struct MainSwitch {
+    cancels: Arc<RunCancels>,
+    effective: Arc<ArcSwap<ModelSlot>>,
+    mode_route: Arc<InteractiveModeRoute>,
+}
+
+impl MainSwitch {
+    /// Whether a pick that replaced `replaced` reaches the run under way, as the TUI's does:
+    /// a prompted run on that model takes it, unless a mode change waits for the run to end
+    /// and brings a model of its own then.
+    fn takes(&self, replaced: &str) -> bool {
+        self.cancels
+            .current()
+            .is_some_and(|run| !self.cancels.automatic(run))
+            && self.effective.load().model.spec() == replaced
+            && self.mode_route.adoption().is_none()
+    }
+
+    fn request(&self, change: SettingsChange) {
+        self.cancels.control().live.request(change);
+    }
+}
+
 fn lock_selected(selected: &StdMutex<Selected>) -> MutexGuard<'_, Selected> {
     selected.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -4288,6 +4312,10 @@ impl InteractiveHandle {
                 self.shares.publish_settings(*settings);
                 reply.send(Ok(()));
             }
+            SessionCommand::CommitSelection { selection, reply } => {
+                self.commit_selection(*selection);
+                reply.send(Ok(()));
+            }
             SessionCommand::RunLearner { reply } => {
                 reply.send(Ok(self
                     .shares
@@ -4847,7 +4875,8 @@ impl InteractiveHandle {
             .and_then(|state| state.lock().ok().map(|state| state.session.clone()))
     }
 
-    /// Moves the session onto `model` and fits its reasoning to it.
+    /// Moves the session onto `model` and fits its reasoning to it. The pick joins the recent
+    /// models, and a prompted run on the model it replaces takes it at its next request.
     pub fn set_model(
         &self,
         model: Model,
@@ -4856,6 +4885,8 @@ impl InteractiveHandle {
         let model_tx = self.model_tx.clone();
         let cache_warmer = self.shares.cache_warmer.clone();
         let news = self.selection_news();
+        let state_dir = self.state_dir.clone();
+        let main = self.main_switch();
         async move {
             let model = match &route {
                 Some(route) => route.set(model).await?,
@@ -4865,15 +4896,42 @@ impl InteractiveHandle {
                 .send(model.clone())
                 .map_err(|_| AgentError::Channel)?;
             cache_warmer.stop(WarmStop::PrefixChanged);
+            let spec = model.spec();
+            let recent = spec.clone();
+            smol::spawn(smol::unblock(move || {
+                caudra_storage::model::push_recent(&state_dir, &recent);
+            }))
+            .detach();
             let before = news.selection();
-            let selected = {
+            let (selected, replaced, thinking) = {
                 let mut selected = news.choices.selected();
+                let replaced = selected.model.spec();
+                let thinking = selected.reasoning.thinking.clone();
                 selected.reasoning.fit(&model);
                 selected.model = model;
-                selected.session_model()
+                let refitted = selected.reasoning.thinking != thinking;
+                (
+                    selected.session_model(),
+                    replaced,
+                    refitted.then(|| selected.reasoning.thinking.clone()),
+                )
             };
             news.announce_change(&before);
+            if main.takes(&replaced) {
+                match news.choices.models.change(Some(spec), None).await {
+                    Ok(change) => main.request(SettingsChange { thinking, ..change }),
+                    Err(error) => warn!(%error, "the running prompt keeps its model"),
+                }
+            }
             Ok(selected)
+        }
+    }
+
+    fn main_switch(&self) -> MainSwitch {
+        MainSwitch {
+            cancels: Arc::clone(&self.cancels),
+            effective: Arc::clone(&self.shares.effective_model_slot),
+            mode_route: Arc::clone(&self.mode_route),
         }
     }
 
@@ -4925,6 +4983,25 @@ impl InteractiveHandle {
 
     pub fn session_model(&self) -> SessionModel {
         self.choices.selected().session_model()
+    }
+
+    /// Puts what a client that holds the model slot picked in force as it stands: the client
+    /// already fitted it, and the slot already routes it.
+    pub fn commit_selection(
+        &self,
+        SessionModel {
+            model,
+            thinking,
+            fast,
+        }: SessionModel,
+    ) {
+        let news = self.selection_news();
+        let before = news.selection();
+        *self.choices.selected() = Selected {
+            model,
+            reasoning: Reasoning { thinking, fast },
+        };
+        news.announce_change(&before);
     }
 
     /// The agent mode `mode` runs in, planning in the plan the session has or
@@ -7426,12 +7503,16 @@ async fn spawn_prepared_session(
                             .or_else(|| wait_fallback.as_ref().map(|(mode, _)| mode()))
                             .or(stored_mode)
                             .unwrap_or(AgentMode::Build);
+                        let (thinking, fast) = match &continuation {
+                            Some((_, thinking, fast)) => (thinking.clone(), *fast),
+                            None => {
+                                let selected = lock_selected(&selected);
+                                (selected.reasoning.thinking.clone(), selected.reasoning.fast)
+                            }
+                        };
                         let options = RequestOptions {
-                            thinking: continuation.as_ref().map_or_else(
-                                || params.thinking.clone(),
-                                |(_, thinking, _)| thinking.clone(),
-                            ),
-                            fast: continuation.as_ref().is_some_and(|(_, _, fast)| *fast),
+                            thinking,
+                            fast,
                             ..Default::default()
                         };
                         let plan = mode.plan_target().or(stored_plan);
@@ -8018,7 +8099,9 @@ async fn spawn_prepared_session(
                     input.thinking.clone_from(&selected.reasoning.thinking);
                     input.fast = selected.reasoning.fast;
                 }
+                // A client that writes the record names the plan in every input it sends.
                 if input.plan.is_none()
+                    && persistence == Duty::Runtime
                     && let Some(store) = &*store.lock().await
                 {
                     input.plan = store
@@ -15475,6 +15558,84 @@ return { report: first.output };
                 .map(|(_, thinking)| thinking.clone())
                 .collect();
             assert_eq!(asked, [thinking]);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    const PICKED_SPEC: &str = "anthropic/claude-picked";
+    const RECENT_NEVER_KEPT: &str =
+        "a model picked through the session must join the recent models";
+    const RECENT_POLL: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn a_picked_model_joins_the_recent_models() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+
+            command(&handle, |reply| SessionCommand::SetModel {
+                spec: PICKED_SPEC.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+
+            within(RECENT_NEVER_KEPT, async {
+                while !caudra_storage::model::read_recents(&session.state_dir)
+                    .iter()
+                    .any(|spec| spec == PICKED_SPEC)
+                {
+                    Timer::after(RECENT_POLL).await;
+                }
+            })
+            .await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_prompted_run_takes_a_picked_model_at_its_next_request() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (respond, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+
+            command(&handle, |reply| SessionCommand::SetModel {
+                spec: PICKED_SPEC.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+
+            assert!(handle.cancels.control().live.is_pending());
+            respond.send(text_answer()).unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_compaction_before_any_prompt_leaves_the_selected_reasoning_in_force() {
+        const SELECTED: &str = "high";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            session.history = vec![Message::user(PROMPT.into())];
+            let handle = session.spawn(false).await;
+
+            let thinking = command(&handle, |reply| SessionCommand::SetThinking {
+                thinking: SELECTED.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+            handle.queue.compact(None, None).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+
+            assert_eq!(handle.btw_prompt.load().opts.thinking, thinking);
             shutdown_interactive(handle).await;
         });
     }

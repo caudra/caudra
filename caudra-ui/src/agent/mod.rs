@@ -17,9 +17,9 @@ use caudra_agent::restart::RestoredInterruption;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlCapabilities, ControlError, ControlReply,
-    QueueControl, RunControl, SessionCommand, SessionControl, SessionController, SessionRequest,
-    TaskControl, TaskFuture, TaskOperation, TaskTarget, Transition, TransitionReceipt,
-    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    QueueControl, RunControl, SessionCommand, SessionControl, SessionController, SessionModel,
+    SessionRequest, TaskControl, TaskFuture, TaskOperation, TaskTarget, Transition,
+    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::transition::{BoundarySwap, Swap};
@@ -38,7 +38,7 @@ use caudra_automation::request::{AutomationError, AutomationRequest, SessionSign
 use caudra_automation::snapshot::AutomationEvent;
 #[cfg(test)]
 use caudra_providers::project_messages;
-use caudra_providers::{HistoryItem, Message};
+use caudra_providers::{HistoryItem, Message, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use futures_lite::future;
@@ -156,6 +156,8 @@ pub(crate) struct AgentHandles {
     background_wake: Option<BackgroundWake>,
     /// The close [`Self::begin_close`] started, which exit joins.
     closing: Option<smol::Task<()>>,
+    /// What the tab last put in force for the runs it prompts, once it did.
+    committed_selection: Option<SessionModel>,
 }
 
 impl RunControl for AgentHandles {
@@ -297,6 +299,7 @@ impl AgentHandles {
             session_id,
             background_wake,
             closing: None,
+            committed_selection: None,
         };
         handles.bound(&TAB_BACKLOG);
         Ok(handles)
@@ -356,6 +359,36 @@ impl AgentHandles {
         if let Err(error) = self.control.request(command.into()) {
             warn!(%error, session = %self.session_id, "the session's runtime took no command");
         }
+    }
+
+    /// Puts the model, thinking and speed the tab selected in force for the runs it prompts
+    /// next, once they changed. The runtime takes them as they stand, before the tab can send
+    /// anything after them, and tells every controller.
+    pub(crate) fn commit_selection(
+        &mut self,
+        model: &Model,
+        thinking: &ThinkingConfig,
+        fast: bool,
+    ) {
+        if self.committed_selection.as_ref().is_some_and(|committed| {
+            committed.model.id == model.id
+                && committed.model.provider == model.provider
+                && committed.thinking == *thinking
+                && committed.fast == fast
+        }) {
+            return;
+        }
+        let selection = SessionModel {
+            model: model.clone(),
+            thinking: thinking.clone(),
+            fast,
+        };
+        let (reply, _) = ControlReply::channel();
+        self.forward(SessionCommand::CommitSelection {
+            selection: Box::new(selection.clone()),
+            reply,
+        });
+        self.committed_selection = Some(selection);
     }
 
     /// Stops the session's automations and workflow runtime ahead of the save that retires it,
@@ -441,6 +474,7 @@ impl AgentHandles {
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));
         app.answers = Some(Arc::clone(&self.answers));
+        app.session_selection = self.events.snapshot().state.selection;
         app.run_control = Some(Arc::clone(&self.control) as Arc<dyn RunControl>);
         app.shared_history = Some(Arc::clone(&self.history));
         app.agent_rewrite_generation = self.history.load().rewrite_generation;
@@ -836,6 +870,7 @@ pub(crate) fn stored_subagent_history(session: &crate::AppSession) -> SubagentHi
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
     use std::thread;
     use std::time::Instant;
 
@@ -851,6 +886,8 @@ mod tests {
     };
     use caudra_agent::session::SessionEvent;
     use caudra_agent::session::control::Controller;
+    use caudra_agent::tools::native::plan::PlanTarget;
+    use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
     use caudra_agent::tools::test_support::NamedMock;
     use caudra_agent::tools::{TODOWRITE_TOOL_NAME, ToolAudience, ToolRegistry};
     use caudra_agent::types::CompactOutcome;
@@ -924,6 +961,9 @@ mod tests {
     const PLAN_KEEPS_WORK: &str = "a TUI session entering plan must keep its workflow runs going";
     const ANSWER_TEXT: &str = "answered";
     const NO_REQUEST: &str = "the turn never reached the provider";
+    const PLAN_UNNAMED: &str = "a run in a plan must be offered the plan tool";
+    const PLAN_KEPT_AFTER_HANDOFF: &str =
+        "a run the tab prompted without a plan must not work in the one it handed off";
     /// The run a fresh session's first prompt queues under.
     const FIRST_RUN: u64 = 0;
     const PROFILE_NAME: &str = "review";
@@ -1065,6 +1105,16 @@ mod tests {
 
     /// Queues a prompt under the next of `runs` and returns the request it sent.
     fn ask(handles: &AgentHandles, received: &flume::Receiver<Request>, runs: &mut u64) -> Request {
+        ask_in(handles, received, runs, None)
+    }
+
+    /// [`ask`], with the prompt naming `plan` as the tab names the plan it works in.
+    fn ask_in(
+        handles: &AgentHandles,
+        received: &flume::Receiver<Request>,
+        runs: &mut u64,
+        plan: Option<PlanTarget>,
+    ) -> Request {
         handles.queue.push(QueueItem::Message {
             text: PROBE_TEXT.into(),
             prepared: false,
@@ -1073,7 +1123,7 @@ mod tests {
             input: Box::new(AgentInput {
                 message: PROBE_TEXT.into(),
                 mode: AgentMode::Build,
-                plan: None,
+                plan,
                 images: Vec::new(),
                 documents: Vec::new(),
                 mentions: Vec::new(),
@@ -1091,6 +1141,35 @@ mod tests {
             controller: None,
         });
         received.recv_timeout(LONG_TIMEOUT).expect(NO_REQUEST)
+    }
+
+    /// Once a Clear-and-Implement hands the plan to another session, the tab's next prompt
+    /// names none, and its run must not take the one an earlier run worked in.
+    #[test]
+    fn a_plan_the_tab_handed_off_stays_out_of_its_next_run() {
+        crate::components::register_native_tools();
+        let (requests, received) = flume::unbounded();
+        let (app, tab) = tab_on(Arc::new(PrefixRecorder(requests)));
+        let handles = open_elsewhere(&tab, &app, &[]);
+        let plan = PathBuf::from(&app.state.session.cwd).join(PLAN_PATH);
+        let mut runs = FIRST_RUN;
+        let offers_plan = |request: &Request| {
+            tool_names(&request.tools)
+                .iter()
+                .any(|name| name == PLAN_TOOL_NAME)
+        };
+
+        let planned = ask_in(
+            &handles,
+            &received,
+            &mut runs,
+            Some(PlanTarget::Local(plan)),
+        );
+        let next = ask(&handles, &received, &mut runs);
+
+        assert!(offers_plan(&planned), "{PLAN_UNNAMED}");
+        assert!(!offers_plan(&next), "{PLAN_KEPT_AFTER_HANDOFF}");
+        handles.cancel();
     }
 
     fn tool_names(tools: &str) -> Vec<String> {

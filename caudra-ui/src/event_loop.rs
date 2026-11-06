@@ -3540,6 +3540,7 @@ impl<'t> EventLoop<'t> {
         dirty |= self.start_mailbox_runs();
         for runtime in &mut self.sessions {
             dirty |= Dirty::from(runtime.app.observe_terminal_saves());
+            runtime.commit_selection();
         }
         dirty |= self.start_peer_runs();
         for runtime in &self.sessions {
