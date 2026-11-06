@@ -6,6 +6,7 @@
 use caudra_agent::SettingsChange;
 use caudra_agent::session::control::{LiveCommand, LiveControl};
 use caudra_providers::{Model, ThinkingConfig};
+use caudra_storage::sessions::StoredSubagentTaskSpec;
 use caudra_storage::thinking::StoredThinking;
 
 use super::{App, THINKING_UNSUPPORTED_MSG};
@@ -99,15 +100,38 @@ impl App {
             self.flash(format!("{summary} {NEXT_REQUEST}"));
             return;
         }
-        match self.retarget_stopped_task(idx, task_id, change) {
+        match self.retarget_stopped_task(task_id, change) {
             Ok(()) => self.flash(format!("{summary} {NEXT_CONTINUATION}")),
             Err(error) => self.flash(error),
         }
     }
 
+    /// Shows a switch the session's runtime took for the task `task_id`, and keeps the spec
+    /// it moved a stopped task to in the record this client writes.
+    pub(crate) fn task_switched(&mut self, task_id: &str, change: SettingsChange) {
+        let retargeted = self
+            .subagent_history
+            .as_ref()
+            .filter(|store| !store.is_active(task_id))
+            .and_then(|store| store.snapshot().records().get(task_id)?.spec().cloned());
+        let summary = self
+            .chat_index
+            .get(task_id)
+            .map(|&idx| self.describe(&self.chats[idx], &change));
+        let applies = match retargeted {
+            Some(spec) => {
+                self.adopt_retarget(task_id, spec, change);
+                NEXT_CONTINUATION
+            }
+            None => NEXT_REQUEST,
+        };
+        if let Some(summary) = summary {
+            self.flash(format!("{summary} {applies}"));
+        }
+    }
+
     fn retarget_stopped_task(
         &mut self,
-        idx: usize,
         task_id: &str,
         change: SettingsChange,
     ) -> Result<(), String> {
@@ -119,6 +143,16 @@ impl App {
                 change.thinking.clone().map(StoredThinking::from),
             )
             .map_err(|error| error.to_string())?;
+        self.adopt_retarget(task_id, spec, change);
+        Ok(())
+    }
+
+    fn adopt_retarget(
+        &mut self,
+        task_id: &str,
+        spec: StoredSubagentTaskSpec,
+        change: SettingsChange,
+    ) {
         let messages = self
             .state
             .session
@@ -129,6 +163,9 @@ impl App {
         self.state
             .session_mut()
             .set_subagent_history(task_id.to_owned(), messages, Some(spec));
+        let Some(&idx) = self.chat_index.get(task_id) else {
+            return;
+        };
         let model = match change.route {
             Some((_, model)) => model,
             None => self.task_model(&self.chats[idx]),
@@ -138,7 +175,6 @@ impl App {
         chat.model_id = Some(model.spec());
         chat.thinking = thinking.label_for(&model);
         self.sync_subagents();
-        Ok(())
     }
 
     /// Forwards a model the user picked to the main run, unless the run is

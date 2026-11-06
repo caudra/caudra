@@ -491,15 +491,17 @@ impl SessionRuntime {
                 Err(error) => reply.send(Err(ControlError::Failed(error))),
             },
             SessionCommand::Conversation {
+                task_id: Some(task_id),
+                command: LiveCommand::Switch(change),
+                reply,
+            } => reply.send(self.switch_task(task_id, *change)),
+            SessionCommand::Conversation {
                 task_id,
                 command,
                 reply,
             } => {
                 match command {
-                    LiveCommand::Switch(change) => match task_id {
-                        Some(task_id) => self.app.switch_task(&task_id, *change),
-                        None => self.app.forward_main(*change),
-                    },
+                    LiveCommand::Switch(change) => self.app.forward_main(*change),
                     LiveCommand::RetryNow => self.app.retry_chat(task_id),
                 }
                 reply.send(Ok(()));
@@ -514,7 +516,7 @@ impl SessionRuntime {
                 thinking,
                 reply,
             } => {
-                let result = (|| {
+                let change = (|| {
                     let route = model
                         .map(|spec| {
                             ctx.resolve_model(&spec)
@@ -528,14 +530,16 @@ impl SessionRuntime {
                                 .map_err(|error| error.to_string())
                         })
                         .transpose()?;
-                    let change = SettingsChange { route, thinking };
-                    match task_id {
-                        Some(task_id) => self.app.switch_task(&task_id, change),
-                        None => self.app.forward_main(change),
+                    Ok(SettingsChange { route, thinking })
+                })()
+                .map_err(ControlError::Failed);
+                reply.send(change.and_then(|change| match task_id {
+                    Some(task_id) => self.switch_task(task_id, change),
+                    None => {
+                        self.app.forward_main(change);
+                        Ok(())
                     }
-                    Ok(())
-                })();
-                reply.send(result.map_err(ControlError::Failed));
+                }));
             }
             SessionCommand::SendInput { input, reply } => {
                 self.send_prepared_input(input, None);
@@ -584,6 +588,21 @@ impl SessionRuntime {
                 ControlError::Unsupported(UnsupportedControl::ClientState),
             )),
         }
+    }
+
+    /// The session's runtime moves the task, running or stopped; the App shows what it did.
+    fn switch_task(&mut self, task_id: String, change: SettingsChange) -> Result<(), ControlError> {
+        let (forwarded, answer) = ControlReply::channel();
+        self.handles.forward(SessionCommand::Conversation {
+            task_id: Some(task_id.clone()),
+            command: LiveCommand::Switch(Box::new(change.clone())),
+            reply: forwarded,
+        });
+        let switched = answer.recv().unwrap_or(Err(ControlError::Closed));
+        if switched.is_ok() {
+            self.app.task_switched(&task_id, change);
+        }
+        switched
     }
 
     fn send_prepared_input(
@@ -1219,6 +1238,7 @@ mod tests {
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::sessions::{MAX_TITLE_BYTES, SessionLease, StoredMode};
+    use caudra_storage::thinking::StoredThinking;
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
@@ -6045,6 +6065,40 @@ mod tests {
             panic!("{NO_RETRY_WAKE}");
         }));
         assert_eq!(smol::block_on(future::poll_once(other_wait)), None);
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_stopped_task_switch_reaches_the_runtime_and_the_record() {
+        const KEPT_FOR_CONTINUATION: &str =
+            "a stopped task's switch must reach the runtime's store and the record the tab writes";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let history = runtime.app.subagent_history.clone().unwrap();
+        history.reserve(OTHER_TASK).unwrap().complete(Vec::new());
+
+        runtime
+            .control(
+                |reply| SessionCommand::Conversation {
+                    task_id: Some(OTHER_TASK.into()),
+                    command: LiveCommand::Switch(Box::new(SettingsChange::thinking(
+                        ThinkingConfig::Off,
+                    ))),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        let switched = Some(StoredThinking::from(ThinkingConfig::Off));
+        let held = history.snapshot().records()[OTHER_TASK]
+            .spec()
+            .and_then(|spec| spec.thinking.clone());
+        assert_eq!(held, switched, "{KEPT_FOR_CONTINUATION}");
+        assert_eq!(
+            runtime.app.state.session.subagent_task_specs()[OTHER_TASK].thinking,
+            switched,
+            "{KEPT_FOR_CONTINUATION}"
+        );
         runtime.handles.cancel();
     }
 

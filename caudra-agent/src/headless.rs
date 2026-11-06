@@ -68,6 +68,7 @@ use caudra_storage::sessions::{
     SessionLease, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget, StoredSubagent,
     StoredSubagentOutcome, normalize_title,
 };
+use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -131,11 +132,11 @@ use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ControlCapabilities, ControlError, ControlReply,
-    Departed, ForkInto, ForkedSession, GoalRequest, LearnerControl, Leave, LiveControl,
-    RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, SessionSettings, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
-    WorkflowFuture, WorkspaceRebindTarget,
+    Departed, ForkInto, ForkedSession, GoalRequest, LearnerControl, Leave, LiveCommand,
+    LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand,
+    SessionControl, SessionModel, SessionRequest, SessionSettings, TaskControl, TaskFuture,
+    TaskGuideReceipt, TaskOperation, TaskTarget, Transition, TransitionReceipt, UnsupportedControl,
+    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
@@ -184,9 +185,9 @@ use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, ConversationControl,
     DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, HistorySnapshot, ImageSource,
     InterruptSource, McpHandle, McpSession, PermissionsConfig, PromptAdmission, QueueConsumedItem,
-    QueueItemId, SessionMailbox, SharedHistory, StoredSession, SubagentHistorySnapshot,
-    SubagentHistoryStore, TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines,
-    open_stored_session_with_cursor,
+    QueueItemId, SessionMailbox, SettingsChange, SharedHistory, StoredSession,
+    SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, TaskCard, ThinkingConfig,
+    ToolOutput, ToolOutputLines, open_stored_session_with_cursor,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -2476,6 +2477,8 @@ pub struct InteractiveHandle {
     store: Weak<Mutex<Option<SessionStore>>>,
     /// The writer the session's record queues to; see [`Self::written`].
     writer: Weak<SessionWriter>,
+    /// Who writes the session's record; see [`TabRuntime::persistence`].
+    persistence: Duty,
     mode_route: Arc<InteractiveModeRoute>,
     transition_tx: flume::Sender<TransitionRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
@@ -2990,6 +2993,71 @@ impl TaskConversations {
     }
 }
 
+/// Moves a task's conversation to other settings, as the TUI's model and thinking pickers do.
+#[derive(Clone)]
+struct TaskSwitch {
+    conversations: Arc<TaskConversations>,
+    history: SubagentHistoryStore,
+    store: Weak<Mutex<Option<SessionStore>>>,
+    persistence: Duty,
+}
+
+impl TaskSwitch {
+    /// Moves the running task `task_id` to `change` from its next request, or a stopped one
+    /// for its next continuation. Returns the spec a stopped task carries now, while the
+    /// runtime writes the record that keeps it.
+    fn apply(
+        &self,
+        task_id: &str,
+        change: SettingsChange,
+    ) -> Result<Option<SubagentTaskSpec>, ControlError> {
+        if let Some(control) = self.conversations.get(task_id) {
+            control.live.request(change);
+            return Ok(None);
+        }
+        let spec = self
+            .history
+            .retarget(
+                task_id,
+                change.model_spec(),
+                change.thinking.map(StoredThinking::from),
+            )
+            .map_err(|error| ControlError::Failed(error.to_string()))?;
+        Ok((self.persistence == Duty::Runtime).then_some(spec))
+    }
+
+    /// Stores `spec` as the stopped task `task_id`'s, and resolves once it is saved.
+    async fn save(self, task_id: String, spec: SubagentTaskSpec) -> Result<(), ControlError> {
+        let store = self.store.upgrade().ok_or(ControlError::Closed)?;
+        let mut store = store.lock().await;
+        let store = store
+            .as_mut()
+            .ok_or_else(|| ControlError::Failed(PERSIST_UNAVAILABLE.into()))?;
+        let messages = store
+            .session
+            .subagent_messages()
+            .get(&task_id)
+            .map(|messages| messages.as_ref().clone())
+            .unwrap_or_default();
+        store
+            .session
+            .set_subagent_history(task_id, messages, Some(spec));
+        store
+            .barrier()
+            .acked()
+            .await
+            .map_err(|error| ControlError::Failed(format!("{PERSIST_FAILED}: {error}")))
+    }
+
+    /// [`Self::apply`], then [`Self::save`] when it returned a spec.
+    async fn switch(self, task_id: String, change: SettingsChange) -> Result<(), ControlError> {
+        match self.apply(&task_id, change)? {
+            Some(spec) => self.save(task_id, spec).await,
+            None => Ok(()),
+        }
+    }
+}
+
 impl PlanHandoff {
     /// Records what `envelope` says of the plan, and returns a plan it wrote that differs from
     /// the last one.
@@ -3063,6 +3131,15 @@ fn announce_host(events: &flume::WeakSender<Envelope>, event: impl Into<AgentEve
     if let Some(sender) = events.upgrade() {
         EventSender::new(sender, HOST_EVENT_RUN_ID).try_send(event);
     }
+}
+
+/// `title` as a user names a session, its whitespace collapsed.
+fn user_title(title: &str) -> Result<String, TitleError> {
+    let title = normalize_title(title);
+    if title.len() > MAX_TITLE_BYTES {
+        return Err(TitleError::TooLong);
+    }
+    Ok(title)
 }
 
 /// Tells every controller the goal the session pursues now, once one set or cleared it.
@@ -4207,6 +4284,20 @@ impl InteractiveHandle {
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
             SessionCommand::CancelRun { target, reply } => reply.send(Ok(self.cancel_run(target))),
             SessionCommand::Conversation {
+                task_id: Some(task_id),
+                command: LiveCommand::Switch(change),
+                reply,
+            } => {
+                let switch = self.task_switch();
+                match switch.apply(&task_id, *change) {
+                    Ok(Some(spec)) => {
+                        smol::spawn(async move { reply.send(switch.save(task_id, spec).await) })
+                            .detach();
+                    }
+                    switched => reply.send(switched.map(drop)),
+                }
+            }
+            SessionCommand::Conversation {
                 task_id,
                 command,
                 reply,
@@ -4220,21 +4311,29 @@ impl InteractiveHandle {
                 thinking,
                 reply,
             } => {
-                let conversation = self.conversation(task_id);
+                let main = self.cancels.control().clone();
+                let switch = self.task_switch();
                 let models = self.choices.models.clone();
                 smol::spawn(async move {
                     let switched = async {
-                        let control = conversation?;
                         let change = models
                             .change(model, thinking)
                             .await
                             .map_err(ControlError::Failed)?;
-                        control.live.request(change);
-                        Ok(())
+                        match task_id {
+                            Some(task_id) => switch.switch(task_id, change).await,
+                            None => {
+                                main.live.request(change);
+                                Ok(())
+                            }
+                        }
                     };
                     reply.send(switched.await);
                 })
                 .detach();
+            }
+            SessionCommand::SetTitle { title, reply } if self.persistence == Duty::Client => {
+                reply.send(self.name_for_client(&title).map_err(ControlError::Title));
             }
             SessionCommand::SetTitle { title, reply } => {
                 let future = self.set_title(title);
@@ -4652,6 +4751,7 @@ impl InteractiveHandle {
             autopilot_check: None,
             store: Weak::new(),
             writer: Weak::new(),
+            persistence: Duty::default(),
             mode_route: Arc::default(),
             transition_tx,
             remote_workspace: None,
@@ -4917,6 +5017,15 @@ impl InteractiveHandle {
         outcome
     }
 
+    fn task_switch(&self) -> TaskSwitch {
+        TaskSwitch {
+            conversations: Arc::clone(&self.task_conversations),
+            history: self.shares.subagent_history.clone(),
+            store: self.store.clone(),
+            persistence: self.persistence,
+        }
+    }
+
     /// The main conversation, or the running task `task_id` names.
     fn conversation(&self, task_id: Option<String>) -> Result<ConversationControl, ControlError> {
         match task_id {
@@ -5035,13 +5144,11 @@ impl InteractiveHandle {
         &self,
         title: String,
     ) -> impl Future<Output = Result<(), TitleError>> + Send + 'static + use<> {
+        let titled = user_title(&title);
         let store = self.store.clone();
         let events = self.host_events.clone();
         async move {
-            let title = normalize_title(&title);
-            if title.len() > MAX_TITLE_BYTES {
-                return Err(TitleError::TooLong);
-            }
+            let title = titled?;
             let store = store.upgrade().ok_or(TitleError::Ended)?;
             let mut store = store.lock().await;
             let store = store.as_mut().ok_or(TitleError::Unstored)?;
@@ -5051,6 +5158,17 @@ impl InteractiveHandle {
             announce_host(&events, SessionStateChange::Title { title });
             Ok(())
         }
+    }
+
+    /// [`Self::set_title`] for a session whose client writes its record, and so stores the
+    /// title itself: answers and announces at once, never waiting on the record or a save.
+    fn name_for_client(&self, title: &str) -> Result<(), TitleError> {
+        let title = user_title(title)?;
+        if self.store.strong_count() == 0 {
+            return Err(TitleError::Ended);
+        }
+        announce_host(&self.host_events, SessionStateChange::Title { title });
+        Ok(())
     }
 
     /// Keeps `state` in every save of the session's record from now on, and resolves once a
@@ -6141,6 +6259,7 @@ async fn spawn_prepared_session(
     };
     let store_cwd = store.session.cwd.clone();
     let host_writer = Arc::downgrade(&store.writer);
+    let host_persistence = params.tab.persistence;
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
     let context = ContextStore::new();
@@ -8341,6 +8460,7 @@ async fn spawn_prepared_session(
         autopilot_check,
         store: host_store,
         writer: host_writer,
+        persistence: host_persistence,
         mode_route,
         transition_tx,
         remote_workspace,
@@ -19178,6 +19298,85 @@ return { report: first.output };
             assert_eq!(compacted, DoneReason::EndTurn, "{QUEUED_UNDER_FINISHED}");
             assert_eq!(drained, CLIENT_RUN, "{QUEUED_UNDER_FINISHED}");
             assert_eq!(run, CLIENT_RUN, "{QUEUED_UNDER_FINISHED}");
+        });
+    }
+
+    #[test_case(true ; "while_another_holds_its_record")]
+    #[test_case(false ; "while_its_writer_stalls")]
+    fn a_session_its_client_stores_is_named_at_once(record_held: bool) {
+        const TITLE: &str = "named while storage stalls";
+        const NAMED_AT_ONCE: &str =
+            "a client that stores the record must never wait on it or a save to name the session";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence: Duty::Client,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let controller = handle.events.subscribe();
+            let store = handle.store.upgrade().unwrap();
+            let held = if record_held {
+                Some(store.lock().await)
+            } else {
+                None
+            };
+            let paused = (!record_held).then(|| handle.writer.upgrade().unwrap().pause());
+
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::SetTitle {
+                        title: TITLE.into(),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            assert!(matches!(response.try_recv(), Ok(Ok(()))), "{NAMED_AT_ONCE}");
+            drop((held, paused));
+            state_changes(&controller, TITLE).await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test_case(Duty::Runtime ; "the_runtime_saves_it")]
+    #[test_case(Duty::Client ; "its_client_saves_it")]
+    fn a_stopped_task_takes_a_switch_for_its_next_continuation(persistence: Duty) {
+        const STOPPED_TASK: &str = "stopped-task";
+        const RETARGETED: &str = "a stopped task must keep a switch for its next continuation";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let history = handle.shares.subagent_history.clone();
+            history.reserve(STOPPED_TASK).unwrap().complete(Vec::new());
+
+            command(&handle, |reply| SessionCommand::Conversation {
+                task_id: Some(STOPPED_TASK.into()),
+                command: LiveCommand::Switch(Box::new(SettingsChange::thinking(
+                    ThinkingConfig::Off,
+                ))),
+                reply,
+            })
+            .await
+            .unwrap();
+            shutdown_interactive(handle).await;
+
+            let switched = Some(StoredThinking::from(ThinkingConfig::Off));
+            let held = history.snapshot().records()[STOPPED_TASK]
+                .spec()
+                .and_then(|spec| spec.thinking.clone());
+            assert_eq!(held, switched, "{RETARGETED}");
+            if persistence == Duty::Runtime {
+                let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+                assert_eq!(
+                    stored.subagent_task_specs()[STOPPED_TASK].thinking,
+                    switched,
+                    "{RETARGETED}"
+                );
+            }
         });
     }
 
