@@ -758,7 +758,8 @@ impl SessionRuntime {
         Some(actions)
     }
 
-    fn handle_agent(&mut self, envelope: Box<Envelope>) -> Option<Vec<Action>> {
+    fn handle_agent(&mut self, mut envelope: Box<Envelope>) -> Option<Vec<Action>> {
+        self.app.follow_runs(&mut envelope);
         let current = is_current_top_level(self.app.run_id, &envelope);
         if envelope.run_id >= self.app.agent_first_run_id
             && envelope.subagent.is_none()
@@ -1702,7 +1703,7 @@ impl SpawnCtx {
                 open_on_restore_error: true,
                 task_host: true,
                 peer_checkpoint: true,
-                runs: Duty::Client,
+                queue_tags: Duty::Client,
                 persistence: self.persistence,
                 scheduler: Duty::Client,
                 peer: Duty::Client,
@@ -3177,6 +3178,7 @@ impl<'t> EventLoop<'t> {
                 runtime.app.flash(NETWORK_RECOVERY.into());
                 if runtime.app.status == Status::Streaming {
                     let run_id = runtime.app.begin_main_cancel(true, true);
+                    let run_id = runtime.latest_run(run_id);
                     let _ = runtime.handles.run_command(AgentCommand::Cancel { run_id });
                 }
             }
@@ -7953,6 +7955,40 @@ mod tests {
         let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
         let expected = if retired { 0 } else { COMPACTED };
         assert_eq!(runtime.app.agent_rewrite_generation, expected);
+        runtime.handles.cancel();
+    }
+
+    /// A compaction between runs that ends cancelled, which the tab never called off, notifies
+    /// and reaches the tab's handlers as the failure the tab always saw; a turn the session
+    /// cancelled stays a stop.
+    #[test_case(AgentEvent::Compacting, PaneState::Error; "compaction")]
+    #[test_case(AgentEvent::TextDelta { text: String::new() }, PaneState::Idle; "turn")]
+    fn a_cancelled_compaction_ends_as_a_failure(first: AgentEvent, expected: PaneState) {
+        let mut runtime = idle_runtime();
+        let (tx, rx) = flume::unbounded();
+        let sender = caudra_agent::EventSender::new(tx, runtime.app.run_id);
+        let cancelled = AgentEvent::Done {
+            usage: TokenUsage::default(),
+            num_turns: 0,
+            reason: DoneReason::Cancelled,
+        };
+        for event in [first, cancelled] {
+            sender.send(event).unwrap();
+            let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
+        }
+        runtime.notifications.on_drain();
+
+        assert_eq!(
+            runtime
+                .notifications
+                .pane_status(PaneStatus::new(PaneState::Idle), false)
+                .state,
+            expected
+        );
+        assert_eq!(
+            matches!(runtime.app.status, Status::Error { .. }),
+            expected == PaneState::Error
+        );
         runtime.handles.cancel();
     }
 

@@ -765,6 +765,12 @@ pub struct App {
     pub(crate) run_control: Option<Arc<dyn RunControl>>,
     pub(super) pending_input: PendingInput,
     pub(crate) run_id: u64,
+    /// A cancel or a boundary issued [`Self::run_id`] for the next run and no run took it yet,
+    /// so the next run the app starts takes it as it is.
+    run_id_issued: bool,
+    /// The last run the app heard from at the session's top level, and whether it is a
+    /// compaction between runs.
+    heard_run: Option<(u64, bool)>,
     pub(crate) cancelling_run: Option<u64>,
     /// A removal of the worktree this session works in waits for it to
     /// leave, so no run may start.
@@ -1154,6 +1160,8 @@ impl App {
             run_control: None,
             pending_input: PendingInput::None,
             run_id: 0,
+            run_id_issued: false,
+            heard_run: None,
             cancelling_run: None,
             being_removed: false,
             replacement_item: None,
@@ -5234,6 +5242,7 @@ impl App {
         self.cancel_queue_edit();
         let cancelled_run = self.run_id;
         self.run_id += 1;
+        self.run_id_issued = true;
         self.cancelling_run = await_terminal.then_some(cancelled_run);
         self.close_all_overlays();
         self.pending_input = PendingInput::None;
@@ -5316,6 +5325,7 @@ impl App {
     }
 
     fn handle_agent_event(&mut self, mut envelope: Envelope) -> Vec<Action> {
+        self.follow_runs(&mut envelope);
         self.note_session_ask(&envelope);
         let session_owned = self
             .background

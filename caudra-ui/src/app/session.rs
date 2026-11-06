@@ -23,6 +23,8 @@ use crate::input_document::InputDraft;
 use crate::loading_screen::{LoadPhase, LoadProgress};
 use crate::repaint::{Dirty, Watch};
 use caudra_agent::AgentEvent;
+use caudra_agent::DoneReason;
+use caudra_agent::Envelope;
 use caudra_agent::GoalHandle;
 use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
@@ -41,11 +43,12 @@ use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{
     ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
 };
+use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
 use caudra_config::Feature;
 use caudra_providers::{
-    HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model, TokenUsage,
-    UserOrigin, active_history_items, project_messages,
+    AgentError, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model,
+    TokenUsage, UserOrigin, active_history_items, project_messages,
 };
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{CaudraId, SessionRef};
@@ -254,6 +257,11 @@ fn appended_len(merged: &HistorySnapshot, snapshot: &HistorySnapshot) -> Option<
             .zip(snapshot.messages.iter())
             .all(|(old, new)| old.id == new.id);
     appended.then_some(known)
+}
+
+/// Whether `envelope` comes from the session's own run, not a task, workflow or subagent's.
+fn at_top_level(envelope: &Envelope) -> bool {
+    envelope.subagent.is_none() && envelope.task.is_none() && envelope.workflow.is_none()
 }
 
 /// The one content check: `App::checkpoint` saves a session only when this
@@ -487,13 +495,66 @@ impl App {
     }
 
     /// Mirrors the boundary the session's loop opened in place: the runs
-    /// before it are over, and the next one is numbered after it.
+    /// before it are over, and the next one takes its id.
     pub(crate) fn mirror_boundary(&mut self, receipt: &TransitionReceipt) {
         self.run_id = receipt.boundary_run_id;
+        self.run_id_issued = true;
         self.agent_first_run_id = receipt.boundary_run_id;
         self.agent_rewrite_generation = receipt.rewrite_generation;
         self.forget_merged_history();
         self.background_delivery.invalidate();
+    }
+
+    /// Takes in what `envelope` says about the session's runs before anything reads it. The tab
+    /// calls it before its notifications read the event, and the app again as it reads it,
+    /// which changes nothing the second time.
+    pub(crate) fn follow_runs(&mut self, envelope: &mut Envelope) {
+        self.follow_run_id(envelope);
+        self.settle_cancelled_compaction(envelope);
+    }
+
+    /// Follows the run ids the session's runtime hands out: a top-level event of the run the
+    /// app issued shows a run took that id, and one of a later run, which the session started
+    /// on its own, makes that run the app's current one.
+    fn follow_run_id(&mut self, envelope: &Envelope) {
+        if at_top_level(envelope) && (self.run_id..LEARNING_EVENT_RUN_ID).contains(&envelope.run_id)
+        {
+            self.run_id = envelope.run_id;
+            self.run_id_issued = false;
+        }
+    }
+
+    /// Ends a compaction between runs that something other than the app called off on an error,
+    /// as the tab always saw it end, so its notifications, automations and `TurnError` handlers
+    /// see a failure rather than a stop the user asked for.
+    fn settle_cancelled_compaction(&mut self, envelope: &mut Envelope) {
+        if !at_top_level(envelope) || envelope.run_id != self.run_id {
+            return;
+        }
+        let compacting = match self.heard_run {
+            Some((run_id, compacting)) if run_id == envelope.run_id => compacting,
+            _ => {
+                let compacting = matches!(
+                    envelope.event,
+                    AgentEvent::Compacting | AgentEvent::QueueCompactStarted { .. }
+                );
+                self.heard_run = Some((envelope.run_id, compacting));
+                compacting
+            }
+        };
+        if compacting
+            && matches!(
+                envelope.event,
+                AgentEvent::Done {
+                    reason: DoneReason::Cancelled,
+                    ..
+                }
+            )
+        {
+            envelope.event = AgentEvent::Error {
+                message: AgentError::Cancelled.user_message(),
+            };
+        }
     }
 
     /// Whether either side of the history merge moved since the last one.

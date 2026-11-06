@@ -2221,7 +2221,9 @@ impl App {
         started_by: StartedBy,
         controller: Option<Controller>,
     ) -> Vec<SubmissionEffect> {
-        self.run_id += 1;
+        if !mem::take(&mut self.run_id_issued) {
+            self.run_id += 1;
+        }
         if let Some(nudge) = self.resume_preamble.take() {
             input.preamble.insert(0, nudge);
         }

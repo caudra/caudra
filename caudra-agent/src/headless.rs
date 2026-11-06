@@ -2327,10 +2327,11 @@ pub struct TabRuntime {
     /// Every run waits for its saved history before it commits peer messages, also when the
     /// front end registers the session's peer itself.
     pub peer_checkpoint: bool,
-    /// Who numbers the session's runs. With [`Duty::Client`], each run takes the run id its
-    /// client queued the prompt under. Strangler step: RT5-9a deletes it, once the client
-    /// mirrors the runtime's run ids.
-    pub runs: Duty,
+    /// Who tags what waits in the session's queue. With [`Duty::Client`], the client tags each
+    /// item with the run id it runs under or steers: a run carries the items waiting under an
+    /// earlier run over to its own id as it starts, and its steers reach it under that id.
+    /// Strangler step: QT1 ("TUI submits through SessionQueue generations") deletes it.
+    pub queue_tags: Duty,
     /// Who writes the session's record and ledgers. With [`Duty::Client`], the session
     /// writes neither, and its automations ask the client for a save, which signals `Saved`
     /// once the record is written. Strangler step: RT5-10 deletes it, once the runtime is the
@@ -2365,6 +2366,9 @@ pub struct TabRuntime {
     /// Who registers the session's peer for cross-session messaging. With [`Duty::Client`],
     /// the session registers none, and keeps the peer tools for the peer its client registers.
     pub peer: Duty,
+    /// The hold a test arms to act between the session picking its next run and arming it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub pick_hold: Option<Arc<PickHold>>,
 }
 
 /// Why the front end refuses what a person submits now, `None` while it refuses nothing.
@@ -2799,16 +2803,16 @@ impl Drop for CloseAnswers {
     }
 }
 
-/// Holds the loop between picking an automatic input and arming its run, so a test acts inside
-/// that window.
-#[cfg(test)]
+/// Holds the loop between picking the next run, prompted or not, and arming it, so a test acts
+/// inside that window.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
-struct PickHold(StdMutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>);
+pub struct PickHold(StdMutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl PickHold {
     /// Holds the next pick: the receiver hears it held, and the sender lets it go.
-    fn arm(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
+    pub fn arm(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
         let (held_tx, held_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((held_tx, release_rx));
@@ -6444,9 +6448,8 @@ impl QueuedPrompts {
 struct QueuedRun<'a> {
     queue: &'a QueueReceiver,
     generation: u64,
-    /// The run id its prompts waited under, which the interrupts its client queues behind it
-    /// count from, whoever numbers the session's runs; [`Self::generation`] when no prompt
-    /// started it.
+    /// The tag its prompts waited under, which the interrupts its client queues behind it
+    /// count from; [`Self::generation`] when no prompt started it.
     queued_as: u64,
     /// Whether a failure pauses the queue. Only a client that schedules the session's runs
     /// lifts that pause, by clearing the queue once it saw the error; no other host can.
@@ -6492,13 +6495,15 @@ impl Drop for QueuedRun<'_> {
 
 /// Waits for what the queue lets the session start next, for a controller to lift its pause
 /// or its turn hold, or for every host to let go of the session while nothing it can claim
-/// waits. It claims nothing queued below `floor`.
+/// waits. It claims nothing queued below `floor`, and calls `unclaimed` when a `floor` it got
+/// found nothing.
 async fn next_claim(
     queue: &QueueReceiver,
     session_queue: &SessionQueue,
     closed: &flume::Receiver<()>,
     paused: impl Fn() -> bool,
     floor: impl Fn() -> Option<u64>,
+    unclaimed: impl Fn(),
 ) -> NextInput {
     let held = || paused() || session_queue.turn_held();
     let held_before = held();
@@ -6512,6 +6517,7 @@ async fn next_claim(
                 session_queue.hold_gated_turn(queue);
                 return NextInput::claimed(claimed);
             }
+            unclaimed();
         }
         if closed.is_disconnected() {
             return NextInput::Closed;
@@ -6617,8 +6623,8 @@ async fn spawn_prepared_session(
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
-    #[cfg(test)]
-    let pick_hold = Arc::new(PickHold::default());
+    #[cfg(any(test, feature = "test-support"))]
+    let pick_hold = params.tab.pick_hold.clone().unwrap_or_default();
     #[cfg(test)]
     let host_pick_hold = Arc::clone(&pick_hold);
     let run_end = Arc::new(RunEndHold::default());
@@ -7289,8 +7295,8 @@ async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
-            let (runs, scheduler, persistence) = (
-                params.tab.runs,
+            let (queue_tags, scheduler, persistence) = (
+                params.tab.queue_tags,
                 params.tab.scheduler,
                 params.tab.persistence,
             );
@@ -7339,9 +7345,7 @@ async fn spawn_prepared_session(
                 {
                     owed_drain = None;
                 }
-                if runs == Duty::Runtime {
-                    cancels.retire_below(run_id);
-                }
+                cancels.retire_below(run_id);
                 if mode_route.adoption().is_some() {
                     let _admission = mode_route.admission.lock().await;
                     let _turn = mode_route.turn.lock().await;
@@ -7625,6 +7629,19 @@ async fn spawn_prepared_session(
                         futures_lite::future::or(goal_turn, automation),
                     ),
                 );
+                // The id the run picked next takes, held as it is picked and let go when
+                // nothing is.
+                let reserved = AtomicU64::new(run_id);
+                let reserve = || {
+                    cancels
+                        .reserve_claim(run_id, events.first_run_id())
+                        .inspect(|claimed| reserved.store(*claimed, Ordering::Relaxed))
+                        .is_some()
+                };
+                let release = || {
+                    cancels.release_claim();
+                    reserved.store(run_id, Ordering::Relaxed);
+                };
                 // Picked and armed under the queue's dispatch lock, so a goal admitted
                 // meanwhile finds the picked run current instead of naming the id it takes.
                 let automatic_run = async {
@@ -7633,21 +7650,29 @@ async fn spawn_prepared_session(
                     futures_lite::future::poll_fn(|cx| {
                         let _dispatch = queue_tx.lock_dispatch();
                         let polled = match retry_save.as_mut().poll(cx) {
+                            // The swap behind the boundary opened last is taken up first, and a
+                            // boundary opened before the picked run is armed comes after it.
                             Poll::Pending
-                                if scheduler == Duty::Runtime || !runtime_starts.is_empty() =>
+                                if (scheduler == Duty::Runtime || !runtime_starts.is_empty())
+                                    && reserve() =>
                             {
                                 scheduled.as_mut().poll(cx)
                             }
                             polled => polled,
                         };
-                        polled.map(|next| {
-                            let armed = next.starts_run().then(|| {
-                                #[cfg(test)]
+                        match polled {
+                            Poll::Ready(next) if next.starts_run() => {
+                                #[cfg(any(test, feature = "test-support"))]
                                 pick_hold.hold();
-                                cancels.arm_as(run_id, next.is_automatic())
-                            });
-                            (next, armed)
-                        })
+                                let armed = cancels
+                                    .arm_as(reserved.load(Ordering::Relaxed), next.is_automatic());
+                                Poll::Ready((next, Some(armed)))
+                            }
+                            polled => {
+                                release();
+                                polled.map(|next| (next, None))
+                            }
+                        }
                     })
                     .await
                 };
@@ -7677,14 +7702,11 @@ async fn spawn_prepared_session(
                                     &session_queue,
                                     &closed,
                                     || queue_tx.controller_paused(),
-                                    || match runs {
-                                        Duty::Runtime => Some(generations.current()),
-                                        // Until the swap behind the boundary the client opened
-                                        // last is taken up, no run starts.
-                                        Duty::Client => (cancels.boundary()
-                                            <= events.first_run_id())
-                                        .then(|| cancels.min_run_id()),
-                                    },
+                                    // Until the swap behind the boundary the client opened last
+                                    // is taken up, no run starts, and a boundary opened before
+                                    // the claimed run is armed comes after it.
+                                    || reserve().then(|| generations.current()),
+                                    release,
                                 )
                                 .await;
                                 (claimed, None)
@@ -7703,27 +7725,33 @@ async fn spawn_prepared_session(
                     },
                 )
                 .await;
-                if runs == Duty::Client
-                    && let Some(queued) = next.queued_run()
-                {
-                    run_id = queued;
-                    // A client runs what it queued under one id again, and each such run drains.
-                    drain_mark = drain_mark.min(queued);
+                // The run takes the id held for it as it was picked, which a boundary opened
+                // meanwhile comes after.
+                if next.starts_run() {
+                    run_id = reserved.into_inner();
+                } else {
+                    cancels.release_claim();
                 }
                 // Armed before anything awaits: a cancel naming the run that
                 // just ended stays stale, and one for the current run reaches
                 // this one even before it is announced.
                 let armed = armed.or_else(|| {
-                    next.starts_run()
-                        .then(|| cancels.arm_as(run_id, next.is_automatic()))
+                    next.starts_run().then(|| {
+                        #[cfg(any(test, feature = "test-support"))]
+                        pick_hold.hold();
+                        cancels.arm_as(run_id, next.is_automatic())
+                    })
                 });
                 let mut queued_run = next.starts_run().then(|| {
                     QueuedRun::start(
                         &queue_rx,
                         &next,
-                        match runs {
+                        match queue_tags {
                             Duty::Runtime => generations.run_started(),
-                            Duty::Client => run_id,
+                            Duty::Client => {
+                                queue_rx.carry_over(run_id);
+                                run_id
+                            }
                         },
                         scheduler == Duty::Client,
                     )
@@ -7990,8 +8018,7 @@ async fn spawn_prepared_session(
                         )
                         .await;
                         stop.cancel().await;
-                        let cancelled = compaction.token().is_cancelled();
-                        end_run(compaction, runs, cancelled);
+                        compaction.finish();
                         let (usage, compacted) = match compacted {
                             Ok(usage) => (usage, Ok(())),
                             Err(error) => (TokenUsage::default(), Err(error)),
@@ -8004,9 +8031,7 @@ async fn spawn_prepared_session(
                             });
                         }
                         if let Err(error) = compacted {
-                            // A client that numbers its runs ends a cancelled compaction on
-                            // the error, as it ends every other failed one.
-                            if matches!(error, AgentError::Cancelled) && runs == Duty::Runtime {
+                            if matches!(error, AgentError::Cancelled) {
                                 let _ = event_tx.send(AgentEvent::Done {
                                     usage,
                                     num_turns: 1,
@@ -8244,9 +8269,7 @@ async fn spawn_prepared_session(
                             TransitionRequest::Swap(swap) => {
                                 let boundary = swap.boundary;
                                 Box::pin(live.take_up(*swap)).await;
-                                if runs == Duty::Client {
-                                    queue_rx.carry_over(boundary);
-                                }
+                                queue_rx.carry_over(boundary);
                                 continue;
                             }
                         };
@@ -8564,8 +8587,7 @@ async fn spawn_prepared_session(
                                 .send(AgentEvent::Error { message });
                             stop_latch.stop(background.as_ref(), Some(workflow)).await;
                             if let Some(run) = armed {
-                                let cancelled = run.token().is_cancelled();
-                                end_run(run, runs, cancelled);
+                                run.finish();
                             }
                             run_id += 1;
                             continue;
@@ -8586,8 +8608,7 @@ async fn spawn_prepared_session(
                                 warn!(%error, "background stop failed");
                             }
                             if let Some(run) = armed {
-                                let cancelled = run.token().is_cancelled();
-                                end_run(run, runs, cancelled);
+                                run.finish();
                             }
                             run_id += 1;
                             continue;
@@ -8760,8 +8781,7 @@ async fn spawn_prepared_session(
                         });
                         queued_run.iter_mut().for_each(QueuedRun::fail);
                         stop.cancel().await;
-                        let cancelled = run.token().is_cancelled();
-                        end_run(run, runs, cancelled);
+                        run.finish();
                         cancel_rx.drain();
                         stop_latch
                             .stop(background.as_ref(), workflow.as_ref())
@@ -8807,7 +8827,7 @@ async fn spawn_prepared_session(
                 // A stop that lands as the run ends is still a stop.
                 let stopped = stop.cancel().await.unwrap_or_default();
                 let cancelled = stopped || cancel.is_cancelled();
-                end_run(run, runs, cancelled);
+                run.finish();
                 sidecars.after_turn(&assembler);
 
                 if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
@@ -9117,14 +9137,6 @@ fn cancel_on_stop(
         }
         stopped
     })
-}
-
-/// Ends `run`. A client that numbers its runs queues what follows a run under that run's id
-/// until a cancel moves it on, so only a cancel retires one of its runs.
-fn end_run(run: ArmedRun, runs: Duty, cancelled: bool) {
-    if runs == Duty::Runtime || cancelled {
-        run.finish();
-    }
 }
 
 /// A runtime a session starts that a test can refuse it.
@@ -10328,7 +10340,7 @@ mod tests {
     fn mcp_commands_follow_the_servers_a_handed_local_swap_names() {
         smol::block_on(async {
             let session = tab_session(TabRuntime {
-                runs: Duty::Client,
+                queue_tags: Duty::Client,
                 shares_mcp: true,
                 ..TabRuntime::default()
             });
@@ -20479,20 +20491,16 @@ return { report: first.output };
 
     const CLIENT_RUN: u64 = 7;
     const NUMBERED: &str =
-        "a run takes the id its client queued it under only when the client numbers the runs";
+        "a run takes the id the runtime gives it, not the one it was queued under";
     const RECORD_KEPT: &str = "a session writes its record only when its client does not";
     const WAKES_LEFT: &str = "a session starts a woken run only when its client does not";
     const QUEUED_UNDER_FINISHED: &str =
         "what a client queues under the id of a finished run must still run";
 
-    #[test_case(Duty::Runtime ; "the_runtime_numbers_the_runs")]
-    #[test_case(Duty::Client ; "the_client_numbers_them")]
-    fn a_run_takes_the_id_whoever_numbers_the_runs_gave_it(runs: Duty) {
+    #[test]
+    fn a_run_takes_the_id_the_runtime_gives_it() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                runs,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
             handle.queue.sender().push(QueueItem::prepared(
                 prompt(PROMPT),
@@ -20503,7 +20511,7 @@ return { report: first.output };
             let run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
-            assert_eq!(run == CLIENT_RUN, runs == Duty::Client, "{NUMBERED}: {run}");
+            assert_ne!(run, CLIENT_RUN, "{NUMBERED}");
         });
     }
 
@@ -20513,7 +20521,7 @@ return { report: first.output };
     fn what_a_client_queues_under_a_finished_run_still_runs() {
         smol::block_on(async {
             let session = tab_session(TabRuntime {
-                runs: Duty::Client,
+                queue_tags: Duty::Client,
                 announce_drain: true,
                 ..TabRuntime::default()
             });
@@ -20526,22 +20534,23 @@ return { report: first.output };
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             queue.push(QueueItem::compact(CLIENT_RUN));
             let compacted = within(QUEUED_UNDER_FINISHED, run_ended(&handle.event_rx)).await;
-            let drained = within(QUEUED_UNDER_FINISHED, async {
-                loop {
-                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
-                    if matches!(envelope.event, AgentEvent::QueueDrained) {
-                        return envelope.run_id;
-                    }
-                }
+            within(QUEUED_UNDER_FINISHED, async {
+                while !matches!(
+                    handle
+                        .event_rx
+                        .recv_async()
+                        .await
+                        .expect(EVENTS_CLOSED)
+                        .event,
+                    AgentEvent::QueueDrained
+                ) {}
             })
             .await;
             queue.push(queued(SECOND_PROMPT));
-            let run = within(QUEUED_UNDER_FINISHED, turn_run_id(&handle.event_rx)).await;
+            within(QUEUED_UNDER_FINISHED, turn_run_id(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
             assert_eq!(compacted, DoneReason::EndTurn, "{QUEUED_UNDER_FINISHED}");
-            assert_eq!(drained, CLIENT_RUN, "{QUEUED_UNDER_FINISHED}");
-            assert_eq!(run, CLIENT_RUN, "{QUEUED_UNDER_FINISHED}");
         });
     }
 
@@ -21401,7 +21410,7 @@ return { report: first.output };
     fn a_client_swap_is_taken_up_before_the_runs_behind_its_boundary(swapped: Swapped) {
         smol::block_on(async {
             let session = tab_session(TabRuntime {
-                runs: Duty::Client,
+                queue_tags: Duty::Client,
                 ..TabRuntime::default()
             });
             let other = session.project.with_file_name(SWAPPED_ROOT);
@@ -21668,7 +21677,7 @@ return { report: first.output };
     fn readers_follow_background_tasks_a_boundary_recovered_and_keep_them_afterward() {
         smol::block_on(async {
             let session = tab_session(TabRuntime {
-                runs: Duty::Client,
+                queue_tags: Duty::Client,
                 ..TabRuntime::default()
             });
             let refused = Refuse::next(Refusable::Background);
@@ -21733,7 +21742,7 @@ return { report: first.output };
     fn a_handed_local_swap_restarts_the_workflow_runtime_where_the_session_moved() {
         smol::block_on(async {
             let session = tab_session(TabRuntime {
-                runs: Duty::Client,
+                queue_tags: Duty::Client,
                 ..TabRuntime::default()
             });
             let other = session.project.with_file_name(SWAPPED_ROOT);
@@ -21786,7 +21795,7 @@ return { report: first.output };
                 WorkflowStartAt::Enabled => {
                     session.session.features = FeatureFlags::all().without(Feature::Workflows);
                 }
-                WorkflowStartAt::HandedLocalSwap => session.session.tab.runs = Duty::Client,
+                WorkflowStartAt::HandedLocalSwap => session.session.tab.queue_tags = Duty::Client,
             }
             let other = session.session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();

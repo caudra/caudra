@@ -30,9 +30,12 @@ struct RunState {
     /// latest run started, which whatever starts next takes. With
     /// `min_run_id`, the last id a cancel may name.
     issued: u64,
-    /// The highest id a run was armed or issued under, or a boundary
-    /// opened at: the next boundary comes after it.
+    /// The highest id a run was armed or issued under, or a boundary opened
+    /// at: the next boundary comes after it, and after `reserved`.
     handed_out: u64,
+    /// The id held for a run being picked, until it is armed or nothing is
+    /// picked.
+    reserved: Option<u64>,
     /// The last boundary opened.
     boundary: u64,
 }
@@ -72,6 +75,7 @@ impl RunCancels {
         state.automatic = automatic;
         state.issued = state.issued.max(run_id + 1);
         state.handed_out = state.handed_out.max(run_id);
+        state.reserved = None;
         drop(state);
         ArmedRun {
             cancels: Arc::clone(self),
@@ -103,6 +107,26 @@ impl RunCancels {
         let mut state = self.lock();
         state.issued = state.issued.max(run_id);
         state.handed_out = state.handed_out.max(run_id);
+    }
+
+    /// The id the next run picked takes, `run_id` or the first one that can still start, once
+    /// the last boundary opened is taken up, which `first_run_id` shows; `None` before. The id
+    /// is held in the same step, so a boundary opened before that run is armed comes after it,
+    /// until [`Self::release_claim`]. Nothing is issued, so cancels answer as before.
+    pub fn reserve_claim(&self, run_id: u64, first_run_id: u64) -> Option<u64> {
+        let mut state = self.lock();
+        if state.boundary > first_run_id {
+            return None;
+        }
+        let run_id = run_id.max(state.min_run_id);
+        state.reserved = Some(run_id);
+        Some(run_id)
+    }
+
+    /// Lets go of the id [`Self::reserve_claim`] held when nothing was picked, so the next
+    /// boundary need not come after it.
+    pub fn release_claim(&self) {
+        self.lock().reserved = None;
     }
 
     /// Cancels the run `target` names, or marks an issued one not started
@@ -196,7 +220,8 @@ impl RunCancels {
     /// one of them is stale from now on.
     pub fn open_boundary(&self) -> u64 {
         let mut state = self.lock();
-        let boundary = (state.handed_out + 1).max(state.min_run_id);
+        let boundary =
+            (state.handed_out.max(state.reserved.unwrap_or_default()) + 1).max(state.min_run_id);
         state.handed_out = boundary;
         state.boundary = boundary;
         state.issued = state.issued.max(boundary);
@@ -469,6 +494,32 @@ mod tests {
         drop(running);
         assert!(!cancels.arm(FAR_RUN).token().is_cancelled());
         assert!(cancels.open_boundary() > boundary);
+    }
+
+    #[test]
+    fn a_reserved_claim_keeps_its_id_below_the_next_boundary_and_issues_nothing() {
+        let cancels = cancels();
+
+        assert_eq!(cancels.reserve_claim(RUN, cancels.boundary()), Some(RUN));
+        assert_eq!(
+            cancels.cancel(CancelTarget::Run(RUN)),
+            CancelOutcome::NotIssued
+        );
+        let boundary = cancels.open_boundary();
+
+        assert_eq!(boundary, RUN + 1);
+        assert_eq!(cancels.reserve_claim(RUN, RUN), None);
+        assert_eq!(cancels.reserve_claim(RUN, boundary), Some(boundary));
+    }
+
+    #[test]
+    fn a_released_claim_holds_back_no_boundary() {
+        let released = cancels();
+
+        released.reserve_claim(RUN, released.boundary());
+        released.release_claim();
+
+        assert_eq!(released.open_boundary(), cancels().open_boundary());
     }
 
     #[test]

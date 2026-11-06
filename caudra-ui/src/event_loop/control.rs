@@ -912,9 +912,26 @@ impl SessionRuntime {
     pub(super) fn cancel_run(&mut self, run_id: u64) {
         self.notifications.reset();
         self.pause_peer_work();
+        let run_id = self.latest_run(run_id);
         self.issue_app_runs();
         let _ = self.handles.run_command(AgentCommand::Cancel { run_id });
         self.app.stop_background_work();
+    }
+
+    /// The run a cancel the app issued for `run_id` stops: one the session started since, which
+    /// the app has not heard from yet, goes in its place, so the app waits for its end and
+    /// numbers its runs on after it.
+    pub(super) fn latest_run(&mut self, run_id: u64) -> u64 {
+        let run_id = self
+            .handles
+            .cancels
+            .current()
+            .map_or(run_id, |running| running.max(run_id));
+        self.app.run_id = self.app.run_id.max(run_id + 1);
+        if let Some(cancelling) = &mut self.app.cancelling_run {
+            *cancelling = run_id;
+        }
+        run_id
     }
 
     /// The app hands out run ids, so every id up to its own is issued.
@@ -4366,7 +4383,7 @@ mod tests {
         /// The adopter hears the boundary and keeps the same adoption: a
         /// prompt it sent as the transition opened, which the owner takes
         /// after it on whichever side of the loop taking the boundary up,
-        /// runs once, numbered after it. The host refuses a prompt that
+        /// runs once, numbered as it. The host refuses a prompt that
         /// reaches it after the boundary until the client loads again, so
         /// the owner holds the admitted prompt while the transition opens.
         #[test_case(restore; "restore")]
@@ -4397,7 +4414,7 @@ mod tests {
                 let request = drive(&mut runtime, &ctx, script.requests.recv_async())
                     .await
                     .unwrap();
-                assert!(runtime.app.run_id > receipt.boundary_run_id);
+                assert_eq!(runtime.app.run_id, receipt.boundary_run_id);
                 script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
                 assert_eq!(
                     drive(&mut runtime, &ctx, client.response(PROMPT)).await["result"]["stopReason"],
@@ -4424,6 +4441,78 @@ mod tests {
                 assert!(script.requests.try_recv().is_err());
                 drop(adoption);
                 drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        const CLAIMED_RUN_SPARED: &str =
+            "an Esc stops the run the session claimed before the tab heard from it";
+
+        /// The session claims the prompt queued behind the tab's run as that run ends, and the
+        /// user presses Esc before the tab has read a single event of the claimed run.
+        #[test]
+        fn an_esc_stops_the_run_the_session_claimed_before_the_tab_heard_from_it() {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, ctx, script) = scripted_runtime();
+                let watcher = runtime.handles.events.subscribe_envelopes();
+                runtime
+                    .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+                    .unwrap();
+                let prompted = runtime.app.run_id;
+                drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                runtime
+                    .control(|reply| queue_submit(EDITED_PROMPT, reply), &ctx)
+                    .unwrap();
+                script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
+                future::race(
+                    async {
+                        loop {
+                            let envelope = runtime.handles.agent_rx.recv_async().await.unwrap();
+                            let ended = envelope.run_id == prompted
+                                && envelope.subagent.is_none()
+                                && matches!(envelope.event, AgentEvent::Done { .. });
+                            let _ = runtime.handle_agent(Box::new(envelope));
+                            if ended {
+                                break;
+                            }
+                        }
+                        runtime.handles.allow_next_turn(runtime.next_turn_ready());
+                        script.requests.recv_async().await.unwrap()
+                    },
+                    async {
+                        Timer::after(REPLY_DEADLINE).await;
+                        panic!("{CLAIMED_RUN_SPARED}");
+                    },
+                )
+                .await;
+                let claimed = runtime.handles.cancels.current();
+                let heard = runtime.app.run_id;
+                for action in runtime.app.handle_cancel() {
+                    let Action::CancelAgent { run_id } = action else {
+                        panic!("{CLAIMED_RUN_SPARED}");
+                    };
+                    runtime.cancel_run(run_id);
+                }
+                let ended = drive(&mut runtime, &ctx, async {
+                    loop {
+                        let event = watcher.recv_sequenced_async().await.unwrap();
+                        if Some(event.envelope.run_id) == claimed
+                            && event.envelope.subagent.is_none()
+                            && let AgentEvent::Done { reason, .. } = &event.envelope.event
+                        {
+                            break *reason;
+                        }
+                    }
+                })
+                .await;
+                drain_native(&mut runtime);
+
+                assert!(claimed.is_some_and(|claimed| claimed > prompted));
+                assert_eq!(heard, prompted, "{CLAIMED_RUN_SPARED}");
+                assert_eq!(ended, DoneReason::Cancelled, "{CLAIMED_RUN_SPARED}");
+                assert_eq!(runtime.app.cancelling_run, None, "{CLAIMED_RUN_SPARED}");
                 runtime.handles.cancel();
             }));
         }

@@ -9,10 +9,11 @@ use caudra_acp::{
     AcpAccounts, AcpHost, AcpParams, AcpRuntime, Open, SharedMcp, TabAutomations, TabMcp, TabParams,
 };
 use caudra_agent::automation::catalog::Frontend;
-use caudra_agent::headless::{Duty, TabRuntime};
+use caudra_agent::headless::{Duty, PickHold, TabRuntime};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::PlanEntry;
+use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::{AgentConfig, McpConfigErrors};
@@ -79,6 +80,11 @@ pub(crate) struct Tab {
     pub(crate) automations: TabAutomations,
     /// Who writes the tab's sessions, the tab as a running TUI does unless a test says so.
     pub(crate) persistence: Duty,
+    /// The runs nobody prompted that the tab's sessions start themselves, none as a running TUI
+    /// starts them unless a test says so.
+    pub(crate) runtime_starts: &'static [AutomaticInput],
+    /// The hold a test arms to act between the tab's session picking its next run and arming it.
+    pub(crate) pick_hold: Option<Arc<PickHold>>,
 }
 
 impl Tab {
@@ -101,6 +107,8 @@ impl Tab {
                 user_config_dir: None,
             },
             persistence: Duty::Client,
+            runtime_starts: &[],
+            pick_hold: None,
         }
     }
 
@@ -124,12 +132,14 @@ impl Tab {
                 open_on_restore_error: true,
                 task_host: true,
                 peer_checkpoint: true,
-                runs: Duty::Client,
+                queue_tags: Duty::Client,
                 persistence: self.persistence,
                 scheduler: Duty::Client,
+                runtime_starts: self.runtime_starts,
                 peer: Duty::Client,
                 without_background: self.without_background,
                 plan_entry: PlanEntry::Keep,
+                pick_hold: self.pick_hold.clone(),
                 ..TabRuntime::default()
             },
             mcp: Some(TabMcp {
