@@ -49,6 +49,8 @@ const BACKGROUND_WAITING_LABEL: &str = "waiting for background work";
 /// The spinner's own style already says what it waits on, so a crowded row
 /// keeps the verb alone.
 const BACKGROUND_WAITING_SHORT_LABEL: &str = "waiting";
+const LAGGING_LABEL: &str = "tab is behind its session";
+const LAGGING_SHORT_LABEL: &str = "behind";
 /// Marks where a message was cut. The whole text is in its tooltip.
 const ELLIPSIS: &str = "\u{2026}";
 /// Columns a cut message keeps at least, past which it folds into the
@@ -520,6 +522,8 @@ pub struct StatusBarContext<'a> {
     pub pending_trust: PendingTrust,
     pub restoring: bool,
     pub background_waiting: bool,
+    /// The tab reads the session's events too slowly, and reloads should it fall further behind.
+    pub lagging: bool,
     pub goal: Option<&'a GoalSnapshot>,
     /// `None` unless autopilot is engaged.
     pub autopilot: Option<&'a AutopilotChip>,
@@ -2468,6 +2472,14 @@ fn notices<'a>(ctx: &StatusBarContext<'a>, flash: Option<String>, now: Instant) 
             Give::Short(BACKGROUND_WAITING_SHORT_LABEL),
         ));
     }
+    if ctx.lagging {
+        notices.push(Notice::new(
+            None,
+            LAGGING_LABEL,
+            theme::current().tool_warning,
+            Give::Short(LAGGING_SHORT_LABEL),
+        ));
+    }
     if !ctx.auto_scroll {
         notices.push(Notice::chip(
             StatusBarHitTarget::ResumeAutoScroll,
@@ -3198,6 +3210,7 @@ mod tests {
         active_tasks: usize,
         active_shells: usize,
         background_waiting: bool,
+        lagging: bool,
         retry_info: Option<&'a RetryInfo>,
         workflows: Option<WorkflowChip>,
         automations: AutomationChip,
@@ -3233,6 +3246,7 @@ mod tests {
                 active_tasks: 0,
                 active_shells: 0,
                 background_waiting: false,
+                lagging: false,
                 retry_info: None,
                 workflows: None,
                 automations: AutomationChip::default(),
@@ -3283,6 +3297,7 @@ mod tests {
                 pending_trust: self.pending_trust,
                 restoring: false,
                 background_waiting: self.background_waiting,
+                lagging: self.lagging,
                 goal: self.goal,
                 autopilot: self.autopilot,
                 active_tasks: self.active_tasks,
@@ -3503,6 +3518,7 @@ mod tests {
             pending_trust: PendingTrust::default(),
             restoring: false,
             background_waiting: false,
+            lagging: false,
             goal: None,
             autopilot: None,
             active_tasks: 0,
@@ -4218,6 +4234,28 @@ mod tests {
                 .row(rows - 1)
                 .contains(BACKGROUND_WAITING_LABEL.trim())
         );
+    }
+
+    #[test_case(BAR_WIDTH, LAGGING_LABEL; "roomy")]
+    #[test_case(WAITING_BAR_WIDTH, LAGGING_SHORT_LABEL; "crowded")]
+    fn a_tab_behind_its_session_says_so(width: u16, label: &str) {
+        let behind = render_fixture(
+            Fixture {
+                width,
+                lagging: true,
+                ..Default::default()
+            },
+            THREE_ROWS,
+        );
+        let caught_up = render_fixture(
+            Fixture {
+                width,
+                ..Default::default()
+            },
+            THREE_ROWS,
+        );
+        assert!(behind.row(MESSAGES_ROW).contains(label));
+        assert!(!caught_up.row(MESSAGES_ROW).contains(LAGGING_SHORT_LABEL));
     }
 
     /// The cwd and the model carry no padding of their own, so wherever the

@@ -946,6 +946,7 @@ impl App {
             pending_trust,
             restoring: self.restoring.load(Ordering::Relaxed),
             background_waiting: self.waiting_for_background(),
+            lagging: self.lagging_events,
             goal: goal.as_ref(),
             autopilot: autopilot.as_ref(),
             active_tasks: activity.agents,

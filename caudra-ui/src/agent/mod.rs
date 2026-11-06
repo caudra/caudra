@@ -26,7 +26,7 @@ use caudra_agent::session::transition::{BoundarySwap, Swap};
 use caudra_agent::session::turn::RemoteRefresh;
 use caudra_agent::session::{
     EnvelopeSender, NativeSubscription, RunCancels, SessionAutomations, SessionEvents,
-    SessionResourceSlot, SessionRuntimes,
+    SessionResourceSlot, SessionRuntimes, SessionSnapshot, TAB_BACKLOG,
 };
 use caudra_agent::tools::ToolContext;
 use caudra_agent::workflow::WorkflowHandle;
@@ -246,6 +246,7 @@ impl AgentHandles {
             shares,
             ..
         } = reads;
+        agent_rx.bound(&TAB_BACKLOG);
         let session_id = agent_rx
             .snapshot
             .session_id
@@ -614,6 +615,13 @@ impl AgentHandles {
         app.refresh_workflow_cards();
         app.flush_restored_queue();
         Ok(receipt)
+    }
+
+    /// Subscribes again in place of the subscription the session cut at its ceiling, and
+    /// hands back the snapshot the tab reloads from.
+    pub(crate) fn resubscribe(&mut self) -> &SessionSnapshot {
+        self.agent_rx = self.events.resubscribe(&self.agent_rx);
+        &self.agent_rx.snapshot
     }
 
     /// Whether the session stopped publishing, its runtime gone.

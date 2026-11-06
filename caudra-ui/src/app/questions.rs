@@ -383,6 +383,20 @@ impl App {
         self.dock_next_question();
     }
 
+    /// Whether the tab shows the question or permission prompt `request_id` names.
+    pub(super) fn holds_ask(&self, request_id: &str) -> bool {
+        let names = |form: &QuestionForm| form.request_id() == request_id;
+        self.permission_prompt.holds(request_id)
+            || (self.question_form.is_open() && names(&self.question_form))
+            || self.questions.blocking.as_ref().is_some_and(names)
+            || self.questions.deferring.as_ref().is_some_and(names)
+            || self
+                .questions
+                .waiting
+                .iter()
+                .any(|waiting| names(&waiting.form))
+    }
+
     /// A stop, or a session change, ends every deferred question.
     pub(super) fn drop_questions(&mut self) {
         if self.question_form.deferred_task().is_some() {

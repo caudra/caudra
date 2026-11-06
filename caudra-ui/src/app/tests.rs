@@ -1327,8 +1327,8 @@ mod background_runtime {
     use std::time::{Duration, Instant};
 
     use caudra_agent::background::ShellJobMetadata;
-    use caudra_agent::session::SessionEvent;
     use caudra_agent::session::control::QueueControl;
+    use caudra_agent::session::{BacklogLimits, SessionEvent};
     use caudra_agent::tools::native::task::configure_background;
     use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
     use caudra_agent::{
@@ -1838,6 +1838,73 @@ mod background_runtime {
             }
             app.update(Msg::Agent(Box::new(envelope)));
         }
+    }
+
+    const STALL_LIMITS: BacklogLimits = BacklogLimits {
+        escalation: 2,
+        ceiling: 4,
+    };
+    const HEALTHY_LOST_EVENTS: &str = "a reader beside the stalled tab must get every event";
+    const NOT_CUT: &str = "a tab stalled past its ceiling must be cut to a resync";
+
+    /// The main chat's rows once the tab sent one prompt and its answer came back, read event
+    /// by event or, `stalled`, reloaded after the session cut the tab at its ceiling. A reader
+    /// beside the tab gets every event either way.
+    async fn one_exchange(stalled: bool) -> Vec<String> {
+        let (mut app, mut handles, _history, requests, _tab) = live_app(false);
+        if stalled {
+            handles.agent_rx.bound(&STALL_LIMITS);
+        }
+        let healthy = handles.events.subscribe_envelopes();
+        let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+            text: PARENT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }) else {
+            panic!("parent prompt was not admitted");
+        };
+        enqueue(&app, &handles, actions);
+        let request = requests.recv_async().await.unwrap();
+        let mut sequence = healthy.snapshot.sequence;
+        let mut read_until = async |reached: fn(&AgentEvent) -> bool| loop {
+            let event = healthy.recv_sequenced_async().await.unwrap();
+            sequence += 1;
+            assert_eq!(event.sequence, sequence, "{HEALTHY_LOST_EVENTS}");
+            if event.envelope.run_id == app.run_id && reached(&event.envelope.event) {
+                break;
+            }
+        };
+        request
+            .events
+            .send(ProviderEvent::TextDelta { text: FINAL.into() })
+            .unwrap();
+        read_until(|event| matches!(event, AgentEvent::TextDelta { .. })).await;
+        request.reply.send(final_response()).unwrap();
+        read_until(|event| matches!(event, AgentEvent::QueueDrained)).await;
+        if stalled {
+            assert!(handles.agent_rx.resynced(), "{NOT_CUT}");
+            let snapshot = handles.resubscribe();
+            assert!(snapshot.sequence >= sequence);
+            app.reload_after_cut(snapshot);
+        } else {
+            drain_main(&mut app, &handles).await;
+        }
+        let chat = &app.chats[0];
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .map(|message| message.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_tab_cut_past_its_ceiling_reloads_the_transcript_it_would_have_read() {
+        smol::block_on(bounded(async {
+            let read = one_exchange(false).await;
+            assert!(read.iter().any(|text| text == FINAL));
+            assert_eq!(one_exchange(true).await, read);
+        }));
     }
 
     #[test]

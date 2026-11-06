@@ -22,7 +22,6 @@ use crate::components::{
 use crate::input_document::InputDraft;
 use crate::loading_screen::{LoadPhase, LoadProgress};
 use crate::repaint::{Dirty, Watch};
-use caudra_agent::AgentEvent;
 use caudra_agent::GoalHandle;
 use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
@@ -30,6 +29,7 @@ use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
+use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
 use caudra_agent::session::control::{
     BEING_REMOVED, ClientState, ControlReply, ForkInto, RecoveredQueue, RestoreOutcome,
@@ -38,6 +38,7 @@ use caudra_agent::session::control::{
 use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{ForkTarget, before_prompt, history_output_ids, last_prompt};
 use caudra_agent::worktree::ClosePlan;
+use caudra_agent::{AgentEvent, Envelope};
 use caudra_config::Feature;
 use caudra_providers::{
     HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model, TokenUsage,
@@ -62,7 +63,7 @@ use super::permission_editor::{
 };
 use super::session_state::SessionState;
 use super::tasks::restored_wake_suppression;
-use super::{App, Mode, PendingInput, PlanState, RestoreMode, Status};
+use super::{App, Mode, Msg, PendingInput, PlanState, RestoreMode, Status};
 
 /// The shortest gap between two writes that carry only UI state.
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -846,42 +847,11 @@ impl App {
         // them. The subagent and tool-output reachability below reads the same
         // path on purpose, so a card drawn above the border keeps its output.
         let phase_started = Instant::now();
-        let active_history = match crate::transcript_session_history(&self.state.session) {
-            Ok(history) => history,
-            Err(error) => {
-                self.status_bar
-                    .flash(format!("Failed to read session history: {error}"));
-                Vec::new()
-            }
-        };
+        let active_history = self.read_transcript();
         let transcript_elapsed = phase_started.elapsed();
         let phase_started = Instant::now();
         let decisions = self.stored_engine_decisions();
-        let mut log_rows = self.autopilot_log_rows();
-        log_rows.extend(self.goal_log_rows());
-        log_rows.extend(self.account_switch_rows());
-        log_rows.sort_by_key(|(place, _)| *place);
-        let mut inserts: Vec<_> = log_rows
-            .into_iter()
-            .map(|((history_len, _), row)| (history_len, row))
-            .collect();
-        let restored = decision_inserts(
-            &active_history,
-            decisions.iter().filter(|row| row.agent.is_none()),
-        );
-        inserts.extend(restored.rows);
-        let preparation_elapsed = phase_started.elapsed();
-        let phase_started = Instant::now();
-        let (mut display_msgs, restore_items) = interleaved_history_to_display(
-            &active_history,
-            self.state.session.tool_outputs(),
-            &self.ui_config.tool_output_lines,
-            self.ui_config.show_reminders,
-            inserts,
-            restored.turns,
-            Path::new(&self.state.session.cwd),
-        );
-        attach_card_decisions(&mut display_msgs, restored.cards);
+        let (display_msgs, restore_items) = self.main_display(&active_history, &decisions);
         let main_display_elapsed = phase_started.elapsed();
         let phase_started = Instant::now();
         let mut reachable_subagents = reachable_subagent_ids(
@@ -1079,7 +1049,6 @@ impl App {
             history_items = active_history.len(),
             restored_subagents = self.chats.len().saturating_sub(1),
             transcript_us = transcript_elapsed.as_micros() as u64,
-            preparation_us = preparation_elapsed.as_micros() as u64,
             main_display_us = main_display_elapsed.as_micros() as u64,
             reachability_us = reachability_elapsed.as_micros() as u64,
             installation_us = installation_elapsed.as_micros() as u64,
@@ -1088,6 +1057,70 @@ impl App {
             total_us = restore_started.elapsed().as_micros() as u64,
             "session display restored"
         );
+    }
+
+    /// Reloads the tab once its session cut the events the tab fell too far behind on: the
+    /// transcript from the session's live history, then each question and permission prompt
+    /// `snapshot` holds that the tab never got.
+    pub(crate) fn reload_after_cut(&mut self, snapshot: &SessionSnapshot) -> Vec<Action> {
+        self.update_record();
+        let active_history = self.read_transcript();
+        let decisions = self.stored_engine_decisions();
+        let (display_msgs, restore_items) = self.main_display(&active_history, &decisions);
+        self.main_chat().load_messages(display_msgs);
+        self.sync_todo_panel();
+        self.fire_restore_items(restore_items);
+        let missed: Vec<_> = snapshot
+            .state
+            .pending_asks
+            .iter()
+            .filter(|ask| !self.holds_ask(&ask.request_id))
+            .map(|ask| Envelope::clone(&ask.envelope))
+            .collect();
+        missed
+            .into_iter()
+            .flat_map(|envelope| self.update(Msg::Agent(Box::new(envelope))))
+            .collect()
+    }
+
+    fn read_transcript(&mut self) -> Vec<HistoryItem> {
+        crate::transcript_session_history(&self.state.session).unwrap_or_else(|error| {
+            self.status_bar
+                .flash(format!("Failed to read session history: {error}"));
+            Vec::new()
+        })
+    }
+
+    /// The main chat's rows for `active_history`, with its log and decision rows in place.
+    fn main_display(
+        &self,
+        active_history: &[HistoryItem],
+        decisions: &[StoredEngineDecision],
+    ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
+        let mut log_rows = self.autopilot_log_rows();
+        log_rows.extend(self.goal_log_rows());
+        log_rows.extend(self.account_switch_rows());
+        log_rows.sort_by_key(|(place, _)| *place);
+        let mut inserts: Vec<_> = log_rows
+            .into_iter()
+            .map(|((history_len, _), row)| (history_len, row))
+            .collect();
+        let restored = decision_inserts(
+            active_history,
+            decisions.iter().filter(|row| row.agent.is_none()),
+        );
+        inserts.extend(restored.rows);
+        let (mut display_msgs, restore_items) = interleaved_history_to_display(
+            active_history,
+            self.state.session.tool_outputs(),
+            &self.ui_config.tool_output_lines,
+            self.ui_config.show_reminders,
+            inserts,
+            restored.turns,
+            Path::new(&self.state.session.cwd),
+        );
+        attach_card_decisions(&mut display_msgs, restored.cards);
+        (display_msgs, restore_items)
     }
 
     pub(super) fn fire_restore_items(&self, items: Vec<caudra_lua::RestoreItem>) {

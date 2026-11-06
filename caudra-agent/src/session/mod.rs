@@ -21,8 +21,8 @@ pub mod work;
 pub use cancel::{ArmedRun, RunCancels};
 pub use compaction::{Compaction, Selection, compact_between_runs};
 pub use events::{
-    EventEncoder, NativeSubscription, RemoteEnvelope, RemoteEvent, RemoteSubscription,
-    SequencedEnvelope, SessionEvent, SessionEvents,
+    BacklogLimits, EventEncoder, NativeSubscription, RemoteEnvelope, RemoteEvent,
+    RemoteSubscription, SequencedEnvelope, SessionEvent, SessionEvents, TAB_BACKLOG,
 };
 pub use resources::{SessionReadResources, SessionResourceSlot};
 pub use sender::{EnvelopeSender, WeakEnvelopeSender};

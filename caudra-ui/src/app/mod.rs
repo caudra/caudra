@@ -819,6 +819,8 @@ pub struct App {
     pub(crate) storage_slot: Arc<ArcSwapOption<StorageFetchState>>,
     decisions_slot: Arc<ArcSwapOption<DecisionsFetchState>>,
     pub(crate) shared_history: Option<SharedHistory>,
+    /// The tab reads its session's events slower than the session sends them.
+    pub(crate) lagging_events: bool,
     /// The rewrite generation the agent produces its events in: the one it
     /// was spawned in, until a compaction it reports carries it on. Never
     /// read off the mirror, which can run ahead of the events still queued.
@@ -1171,6 +1173,7 @@ impl App {
             storage_slot: Arc::new(ArcSwapOption::empty()),
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
+            lagging_events: false,
             agent_rewrite_generation: 0,
             agent_first_run_id: 0,
             btw_prompt: None,

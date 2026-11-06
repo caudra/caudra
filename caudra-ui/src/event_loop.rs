@@ -730,6 +730,21 @@ struct SessionRuntime {
 }
 
 impl SessionRuntime {
+    /// Flags the tab while it falls behind its session's events, and reloads it once the
+    /// session cut them at the tab's ceiling.
+    fn follow_events(&mut self) -> Option<Vec<Action>> {
+        self.app.lagging_events = self.handles.agent_rx.lagging();
+        if !self.handles.agent_rx.resynced() {
+            return None;
+        }
+        warn!(
+            session_id = %self.id(),
+            "tab fell behind its session's events past the ceiling, reloading it"
+        );
+        let snapshot = self.handles.resubscribe();
+        Some(self.app.reload_after_cut(snapshot))
+    }
+
     fn handle_agent(&mut self, envelope: Box<Envelope>) -> Option<Vec<Action>> {
         let current = is_current_top_level(self.app.run_id, &envelope);
         if envelope.run_id >= self.app.agent_first_run_id
@@ -3472,6 +3487,14 @@ impl<'t> EventLoop<'t> {
                 }
                 None => break,
             }
+        }
+        for index in 0..self.sessions.len() {
+            let lagging = self.sessions[index].app.lagging_events;
+            if let Some(actions) = self.sessions[index].follow_events() {
+                self.dispatch(index, actions);
+                dirty = Dirty::YES;
+            }
+            dirty |= Dirty::from(lagging != self.sessions[index].app.lagging_events);
         }
 
         if self.models_discovered.try_recv().is_ok() {

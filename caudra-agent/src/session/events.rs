@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,49 @@ use super::session_queue::SessionQueue;
 use super::{EnvelopeSender, SessionSnapshot};
 
 const LOCAL_BACKLOG_ALARM: usize = 8_192;
+/// A TUI tab's backlog: flagged at 65,536 events, cut to a resync at 1,048,576 (about 512 MiB).
+pub const TAB_BACKLOG: BacklogLimits = BacklogLimits {
+    escalation: 65_536,
+    ceiling: 1_048_576,
+};
+
+/// How many events a native subscription may hold unread before its reader is told it fell
+/// behind, and before the hub stops sending to it so the reader reloads instead.
+#[derive(Debug, Clone)]
+pub struct BacklogLimits {
+    pub escalation: usize,
+    pub ceiling: usize,
+}
+
+/// The limits a native subscription's reader set, shared with the hub, and whether the hub cut
+/// the subscription for reaching its ceiling.
+struct Backlog {
+    escalation: AtomicUsize,
+    ceiling: AtomicUsize,
+    resync: AtomicBool,
+}
+
+impl Backlog {
+    fn unbounded() -> Arc<Self> {
+        Arc::new(Self {
+            escalation: AtomicUsize::new(usize::MAX),
+            ceiling: AtomicUsize::new(usize::MAX),
+            resync: AtomicBool::new(false),
+        })
+    }
+
+    fn bound(&self, limits: &BacklogLimits) {
+        self.escalation.store(limits.escalation, Ordering::Relaxed);
+        self.ceiling.store(limits.ceiling, Ordering::Relaxed);
+    }
+
+    fn limits(&self) -> BacklogLimits {
+        BacklogLimits {
+            escalation: self.escalation.load(Ordering::Relaxed),
+            ceiling: self.ceiling.load(Ordering::Relaxed),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -80,6 +124,7 @@ pub struct NativeSubscription {
     pub snapshot: SessionSnapshot,
     receiver: Receiver<SessionEvent>,
     boundaries: bool,
+    backlog: Arc<Backlog>,
 }
 
 impl NativeSubscription {
@@ -150,11 +195,28 @@ impl NativeSubscription {
         self.receiver.is_disconnected()
     }
 
+    /// Holds this subscription to `limits` from the next event on.
+    pub fn bound(&self, limits: &BacklogLimits) {
+        self.backlog.bound(limits);
+    }
+
+    /// Whether the reader fell behind by more than its escalation limit.
+    pub fn lagging(&self) -> bool {
+        self.len() > self.backlog.escalation.load(Ordering::Relaxed)
+    }
+
+    /// Whether the hub cut this subscription at its ceiling. The events it still holds stop
+    /// short of the session's, so the reader must resubscribe and reload from the snapshot.
+    pub fn resynced(&self) -> bool {
+        self.backlog.resync.load(Ordering::Relaxed)
+    }
+
     pub fn closed() -> Self {
         Self {
             snapshot: SessionSnapshot::default(),
             receiver: flume::unbounded().1,
             boundaries: false,
+            backlog: Backlog::unbounded(),
         }
     }
 }
@@ -188,6 +250,8 @@ enum Subscriber {
         sender: Sender<SessionEvent>,
         boundaries: bool,
         alarm: bool,
+        escalated: bool,
+        backlog: Arc<Backlog>,
     },
     Remote {
         sender: Sender<(RemoteEvent, usize)>,
@@ -195,6 +259,18 @@ enum Subscriber {
         budget: usize,
         encoder: Arc<dyn EventEncoder>,
     },
+}
+
+impl Subscriber {
+    fn native(sender: Sender<SessionEvent>, boundaries: bool, backlog: Arc<Backlog>) -> Self {
+        Self::Native {
+            sender,
+            boundaries,
+            alarm: false,
+            escalated: false,
+            backlog,
+        }
+    }
 }
 
 enum TrackedQueue {
@@ -277,21 +353,28 @@ impl SessionEvents {
         self.subscribe_native(false)
     }
 
+    /// Subscribes in place of `cut`, which the hub cut at its ceiling, under the same limits.
+    pub fn resubscribe(&self, cut: &NativeSubscription) -> NativeSubscription {
+        let subscription = self.subscribe_native(cut.boundaries);
+        subscription.bound(&cut.backlog.limits());
+        subscription
+    }
+
     fn subscribe_native(&self, boundaries: bool) -> NativeSubscription {
         let mut state = lock(&self.0);
         state.prune();
         let (sender, receiver) = flume::unbounded();
+        let backlog = Backlog::unbounded();
         if !state.closed {
-            state.subscribers.push(Subscriber::Native {
-                sender,
-                boundaries,
-                alarm: false,
-            });
+            state
+                .subscribers
+                .push(Subscriber::native(sender, boundaries, Arc::clone(&backlog)));
         }
         NativeSubscription {
             snapshot: state.snapshot(),
             receiver,
             boundaries,
+            backlog,
         }
     }
 
@@ -301,17 +384,18 @@ impl SessionEvents {
     pub fn subscribe_beside(&self, first: &mut NativeSubscription) -> NativeSubscription {
         let mut state = lock(&self.0);
         let held: Vec<SessionEvent> = first.receiver.drain().collect();
-        let [kept, beside] = [(); 2].map(|()| {
+        let beside_backlog = Backlog::unbounded();
+        let [kept, beside] = [&first.backlog, &beside_backlog].map(|backlog| {
             let (sender, receiver) = flume::unbounded();
             for event in &held {
                 let _ = sender.send(event.clone());
             }
             if !state.closed {
-                state.subscribers.push(Subscriber::Native {
+                state.subscribers.push(Subscriber::native(
                     sender,
-                    boundaries: first.boundaries,
-                    alarm: false,
-                });
+                    first.boundaries,
+                    Arc::clone(backlog),
+                ));
             }
             receiver
         });
@@ -321,6 +405,7 @@ impl SessionEvents {
             snapshot: first.snapshot.clone(),
             receiver: beside,
             boundaries: first.boundaries,
+            backlog: beside_backlog,
         }
     }
 
@@ -451,9 +536,22 @@ impl State {
                 sender,
                 boundaries,
                 alarm,
+                escalated,
+                backlog: limits,
             } => {
                 if !*boundaries && matches!(event, SessionEvent::Boundary(_)) {
                     return !sender.is_disconnected();
+                }
+                let ceiling = limits.ceiling.load(Ordering::Relaxed);
+                if sender.len() >= ceiling {
+                    limits.resync.store(true, Ordering::Relaxed);
+                    warn!(
+                        backlog = sender.len(),
+                        ceiling,
+                        sequence = event.sequence(),
+                        "native session subscriber reached its backlog ceiling, cut to a resync"
+                    );
+                    return false;
                 }
                 if sender.send(event.clone()).is_err() {
                     return false;
@@ -467,6 +565,16 @@ impl State {
                     );
                 }
                 *alarm = backlog > LOCAL_BACKLOG_ALARM;
+                let escalation = limits.escalation.load(Ordering::Relaxed);
+                if backlog > escalation && !*escalated {
+                    warn!(
+                        backlog,
+                        threshold = escalation,
+                        ceiling,
+                        "native session subscriber backlog exceeds its escalation threshold"
+                    );
+                }
+                *escalated = backlog > escalation;
                 true
             }
             Subscriber::Remote {
@@ -549,8 +657,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        EventEncoder, LOCAL_BACKLOG_ALARM, NativeSubscription, RemoteEvent, SequencedEnvelope,
-        SessionEvent, SessionEvents,
+        BacklogLimits, EventEncoder, LOCAL_BACKLOG_ALARM, NativeSubscription, RemoteEvent,
+        SequencedEnvelope, SessionEvent, SessionEvents,
     };
     use crate::session::{SessionSnapshot, SessionStateChange};
     use crate::types::HOST_EVENT_RUN_ID;
@@ -566,6 +674,12 @@ mod tests {
     const MOVED_TO: &str = "/projects/main";
     const GAP_OR_DUPLICATE: &str = "an attach must see every event after its snapshot, once";
     const MIRROR_DIVERGED: &str = "a snapshot folded with the events after it must match the hub";
+    const STALL_LIMITS: BacklogLimits = BacklogLimits {
+        escalation: 2,
+        ceiling: 4,
+    };
+    const CUT_BELOW_CEILING: &str = "a reader below its ceiling must keep its subscription";
+    const LIMITS_LOST: &str = "a resubscription must keep the limits of the one it replaces";
 
     #[test]
     fn queue_revision_follows_mutations_claims_and_replacement() {
@@ -792,6 +906,56 @@ mod tests {
             assert_eq!(slow.try_recv_sequenced().unwrap().sequence, index as u64);
         }
         assert!(!slow.is_disconnected());
+    }
+
+    #[test]
+    fn a_tab_reader_flags_its_lag_and_keeps_every_event_below_its_ceiling() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let tab = hub.subscribe_envelopes();
+        tab.bound(&STALL_LIMITS);
+        for run in 1..=STALL_LIMITS.escalation as u64 {
+            hub.publish(envelope(run)).unwrap();
+        }
+        assert!(!tab.lagging());
+        hub.publish(envelope(NEXT_RUN)).unwrap();
+        assert!(tab.lagging());
+        let held = STALL_LIMITS.escalation as u64 + 1;
+        for sequence in 1..=held {
+            assert_eq!(tab.try_recv_sequenced().unwrap().sequence, sequence);
+        }
+        assert!(!tab.lagging());
+        assert!(!tab.resynced(), "{CUT_BELOW_CEILING}");
+        assert!(!tab.is_disconnected(), "{CUT_BELOW_CEILING}");
+    }
+
+    #[test]
+    fn a_stalled_tab_reader_is_cut_at_its_ceiling_and_the_others_lose_nothing() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let mut stalled = hub.subscribe_envelopes();
+        stalled.bound(&STALL_LIMITS);
+        let healthy = hub.subscribe_beside(&mut stalled);
+        let watcher = hub.subscribe();
+        let published = STALL_LIMITS.ceiling as u64 * 2;
+        for run in 1..=published {
+            hub.publish(envelope(run)).unwrap();
+            assert_eq!(healthy.try_recv_sequenced().unwrap().sequence, run);
+        }
+
+        assert!(stalled.resynced());
+        assert!(stalled.is_disconnected());
+        assert_eq!(stalled.len(), STALL_LIMITS.ceiling);
+        let watched: Vec<u64> = iter::from_fn(|| watcher.try_recv_sequenced().ok())
+            .map(|event| event.sequence)
+            .collect();
+        assert_eq!(watched, (1..=published).collect::<Vec<_>>());
+
+        let reloaded = hub.resubscribe(&stalled);
+        assert_eq!(reloaded.snapshot.sequence, published);
+        assert!(!reloaded.resynced());
+        for run in published + 1..=published + STALL_LIMITS.ceiling as u64 + 1 {
+            hub.publish(envelope(run)).unwrap();
+        }
+        assert!(reloaded.resynced(), "{LIMITS_LOST}");
     }
 
     #[test_case(0; "no_credit")]
