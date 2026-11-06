@@ -1011,6 +1011,10 @@ mod tests {
     const NOTHING_WRITTEN: &str = "a refused revert must leave the workspace as it was";
     const LEFT_TO_WRITER: &str = "a revert must leave what another writer wrote while it ran";
     const KEPT: &str = "collection must keep what a record, an open record or a revert needs";
+    const CLEAN_SWEEP_SYNCS_NOTHING: &str =
+        "opening a store without temporaries must sync none of its directories";
+    /// Named as a crash leaves a temporary.
+    const STRAY_TEMPORARY: &str = ".left-by-a-crash.tmp";
 
     struct Fixture {
         workspace: TempDir,
@@ -2496,5 +2500,29 @@ mod tests {
 
         assert_eq!(refused, Some(SnapshotError::UnhealthyStorage));
         assert!(later.exists());
+    }
+
+    #[tokio::test]
+    async fn opening_syncs_only_the_directories_whose_temporaries_it_removed() {
+        let mut fixture = Fixture::new().await;
+        fixture.reopen().await;
+        assert!(swept(&fixture).is_empty(), "{CLEAN_SWEEP_SYNCS_NOTHING}");
+
+        let root = fixture.inner().store.root().to_path_buf();
+        let stray = [
+            root.join(RECORDS).join(STRAY_TEMPORARY),
+            root.join(STRAY_TEMPORARY),
+        ];
+        for path in &stray {
+            write_private(path, b"");
+        }
+        fixture.reopen().await;
+
+        assert_eq!(swept(&fixture), [root.join(RECORDS), root]);
+        assert!(stray.iter().all(|path| !path.exists()));
+    }
+
+    fn swept(fixture: &Fixture) -> Vec<PathBuf> {
+        fixture.hooks().swept.lock().unwrap().clone()
     }
 }

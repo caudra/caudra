@@ -95,17 +95,23 @@ enum OpenFailure {
     NoFileTools,
 }
 
+/// Binds on the host runtime, with the disk work on its blocking pool, so the
+/// thread that awaits the bind never waits on the disk.
 async fn open(
     host: Arc<HostInner>,
     cwd: PathBuf,
     state: StateDir,
 ) -> Result<BoundStore, OpenFailure> {
-    let key = workspace_key(&cwd).map_err(|_| OpenFailure::Unkeyed)?;
-    let private_root = private_root(&state);
-    let exclusions = exclusions(&cwd, &state);
     let groups = Arc::clone(&host);
     host.runtime
         .spawn(async move {
+            let directory = cwd.clone();
+            let (key, private_root, exclusions) = tokio::task::spawn_blocking(move || {
+                let key = workspace_key(&directory).map_err(|_| OpenFailure::Unkeyed)?;
+                Ok((key, private_root(&state), exclusions(&directory, &state)))
+            })
+            .await
+            .map_err(|_| OpenFailure::Interrupted)??;
             let files = groups
                 .project_groups(cwd)
                 .await
@@ -1085,8 +1091,8 @@ mod tests {
     use std::fs;
     use std::num::NonZeroU64;
     use std::path::Path;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::time::{Duration, UNIX_EPOCH};
 
     use caudra_storage::StateDir;
@@ -1103,8 +1109,10 @@ mod tests {
     use futures_lite::FutureExt;
     use futures_lite::future::{self, Boxed};
     use serde_json::json;
+    use smol::channel::Sender;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::runtime::Runtime;
     use tokio_util::sync::CancellationToken;
     use workcell::host_contract::SnapshotLimit;
     use workcell::snapshots::SnapshotError;
@@ -1151,6 +1159,8 @@ mod tests {
     const UNRECORDED_HOLDER: &str = "unrecorded-holder";
     const READS_CREATE_NOTHING: &str = "reads before the first record must leave no store on disk";
     const FIRST_RECORD_CREATES_THE_STORE: &str = "the first record creates the store";
+    const CALLER_WAITS_ON_NO_DISK: &str =
+        "binding must leave its disk work to the host runtime, not the caller's thread";
     const LONG_AGO: Duration = Duration::from_secs(1_000_000_000);
     const OPEN_OUTCOME: OperationState<ChangeOperationResult> = OperationState::Indeterminate {
         side_effects_possible: true,
@@ -2077,5 +2087,40 @@ mod tests {
                 absent
             );
         });
+    }
+
+    /// Blocks every worker of `runtime` until the returned sender drops.
+    fn occupy_workers(runtime: &Runtime) -> Sender<()> {
+        let workers = runtime.metrics().num_workers();
+        let started = Arc::new(Barrier::new(workers + 1));
+        let (release, released) = smol::channel::bounded(1);
+        for _ in 0..workers {
+            let (started, released) = (Arc::clone(&started), released.clone());
+            runtime.spawn(async move {
+                started.wait();
+                let _ = released.recv_blocking();
+            });
+        }
+        started.wait();
+        release
+    }
+
+    #[test]
+    fn binding_leaves_the_disk_work_to_the_host_runtime() {
+        let (workspace, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = Arc::clone(&WorkcellHost::new(workspace.path()).unwrap().inner);
+        let private_root = state.path().join(WORKSPACE_CHANGES_DIR);
+        let release = occupy_workers(&host.runtime);
+        let mut binding = open(
+            Arc::clone(&host),
+            workspace.path().to_path_buf(),
+            state_dir(state.path()),
+        )
+        .boxed();
+        assert!(future::block_on(future::poll_once(&mut binding)).is_none());
+        assert!(!private_root.exists(), "{CALLER_WAITS_ON_NO_DISK}");
+        drop(release);
+        assert!(future::block_on(binding).is_ok());
+        assert!(private_root.exists());
     }
 }
