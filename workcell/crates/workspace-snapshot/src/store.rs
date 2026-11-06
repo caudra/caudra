@@ -150,8 +150,7 @@ impl Store {
         binding: &str,
         create: bool,
     ) -> Result<Self, SnapshotError> {
-        let private_root = validate_private_root(requested, workspace)?;
-        validate_store_binding(binding)?;
+        let private_root = validate(requested, workspace, binding)?;
         let root = private_root.join(binding);
         if create {
             create_private_directory(&root)?;
@@ -600,6 +599,17 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
 #[cfg(not(unix))]
 fn same_file(left: &Metadata, right: &Metadata) -> bool {
     left.len() == right.len()
+}
+
+/// The private root `requested` resolves to, once it and `binding` are fit to hold a store.
+pub(crate) fn validate(
+    requested: &Path,
+    workspace: Option<&Path>,
+    binding: &str,
+) -> Result<PathBuf, SnapshotError> {
+    let private_root = validate_private_root(requested, workspace)?;
+    validate_store_binding(binding)?;
+    Ok(private_root)
 }
 
 fn validate_private_root(
