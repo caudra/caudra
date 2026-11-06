@@ -502,10 +502,14 @@ fn build_snapshot(
         .unwrap_or_default();
     let (selection, overridden) = match OVERRIDES.read().unwrap().get(slug) {
         Some(selection) => (selection.clone(), true),
+        // An empty pool has nothing to pin, and offline model listing builds one
+        // per catalog provider, so it skips the database read.
         None => (
-            storage.map_or(AccountSelection::Auto, |dir| {
-                read_account_selection(dir, slug)
-            }),
+            storage
+                .filter(|_| !accounts.is_empty())
+                .map_or(AccountSelection::Auto, |dir| {
+                    read_account_selection(dir, slug)
+                }),
             false,
         ),
     };
