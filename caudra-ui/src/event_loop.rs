@@ -969,6 +969,19 @@ impl SessionRuntime {
         input.admits(&self.scheduler_facts()) == Verdict::Start
     }
 
+    /// Whether the session's next turn may go: the runtime holds its own automatic runs while
+    /// it may not.
+    fn next_turn_ready(&self) -> bool {
+        self.app.status == Status::Idle
+            && !self.app.awaiting_input()
+            && !self.app.has_session_work()
+            && !self.app.automatic_wakes_suppressed
+            && !self.app.holds_recovery_text()
+            && self.app.shell.active_ids().is_empty()
+            && self.app.sandbox_network_dispatch_blocker().is_none()
+            && !crate::sandbox::transfer::active()
+    }
+
     /// What keeps the session from settling, as its automations see it; empty once it has.
     fn settle_blockers(&self) -> Vec<SettleBlocker> {
         let status = SessionStatus::of(&self.app);
@@ -3544,13 +3557,7 @@ impl<'t> EventLoop<'t> {
         }
         dirty |= self.start_peer_runs();
         for runtime in &self.sessions {
-            let ready = runtime.app.status == Status::Idle
-                && !runtime.app.awaiting_input()
-                && !runtime.app.has_session_work()
-                && !runtime.app.automatic_wakes_suppressed
-                && !runtime.app.holds_recovery_text()
-                && runtime.app.shell.active_ids().is_empty();
-            runtime.handles.allow_next_turn(ready);
+            runtime.handles.allow_next_turn(runtime.next_turn_ready());
         }
         for runtime in &mut self.sessions {
             dirty |= runtime.sync_adopted_selection();

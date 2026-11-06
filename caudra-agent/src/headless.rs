@@ -9,9 +9,7 @@ use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-#[cfg(any(test, feature = "test-support"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -151,8 +149,8 @@ use crate::session::persist::{
 };
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::scheduler::{
-    AutomaticInput, DeliveryRetry, RunGate, SESSION_STOP, SessionFacts, Verdict,
-    WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
+    AutomaticInput, DeliveryRetry, RunGate, SESSION_STOP, STOP_FAILED_REFUSAL, SessionFacts,
+    Verdict, WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
     suppression_after_done,
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
@@ -2359,6 +2357,10 @@ pub struct TabRuntime {
     /// clears it. Strangler step: RT5-9a and RT5-9b delete it, once the runtime's scheduler
     /// drives the tab.
     pub scheduler: Duty,
+    /// The runs nobody prompted that the runtime starts itself although [`Self::scheduler`] is
+    /// [`Duty::Client`], as each source moves over. Strangler step: RT5-9a and RT5-9b move
+    /// every source, then delete it with `scheduler`.
+    pub runtime_starts: &'static [AutomaticInput],
     /// Holds back the runs of a session whose client delivers its wakes and stops its work: each
     /// run but a compaction waits for it before it starts and fails as `session_stop` while it
     /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-9a
@@ -2422,6 +2424,8 @@ pub struct InteractiveHandle {
     pub event_rx: NativeSubscription,
     pub events: SessionEvents,
     pub run_rx: Receiver<InteractiveRun>,
+    /// Every run start for each in-process reader, which `run_rx` hands to one consumer only.
+    pub run_starts: RunStarts,
     pub background: Option<BackgroundTasks>,
     /// What the previous process left cut off when this session opened,
     /// open until a run starts.
@@ -2536,6 +2540,7 @@ impl SessionRun {
     }
 }
 
+#[derive(Clone)]
 pub struct InteractiveRun {
     pub run_id: u64,
     pub started: Instant,
@@ -2546,6 +2551,27 @@ pub struct InteractiveRun {
     pub workflow_events: Vec<WorkflowEventOrigin>,
     /// The automation deliveries the run starts with.
     pub automation_events: Vec<AutomationEventOrigin>,
+}
+
+/// A session's run starts, each sent to every reader from when it subscribed.
+#[derive(Clone, Default)]
+pub struct RunStarts(Arc<StdMutex<Vec<flume::Sender<InteractiveRun>>>>);
+
+impl RunStarts {
+    pub fn subscribe(&self) -> Receiver<InteractiveRun> {
+        let (sender, receiver) = flume::unbounded();
+        self.readers().push(sender);
+        receiver
+    }
+
+    fn publish(&self, run: &InteractiveRun) {
+        self.readers()
+            .retain(|reader| reader.send(run.clone()).is_ok());
+    }
+
+    fn readers(&self) -> MutexGuard<'_, Vec<flume::Sender<InteractiveRun>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The last run the session's storage holds. Storing a run takes two steps,
@@ -4771,6 +4797,7 @@ impl InteractiveHandle {
             event_rx: NativeSubscription::closed(),
             events: SessionEvents::new(SessionSnapshot::default()),
             run_rx: flume::unbounded().1,
+            run_starts: RunStarts::default(),
             background: None,
             interrupted: HeldNotice::default(),
             restored: RestoredInterruption::default(),
@@ -6137,7 +6164,7 @@ enum NextInput {
     Closed,
     Transition(TransitionRequest),
     Stop,
-    /// A controller lifted its pause, so what waits on it is weighed again.
+    /// A controller lifted its pause or its turn hold, so what waits on it is weighed again.
     PauseLifted,
     /// A save that failed after a delivery is due another try.
     RetrySave,
@@ -6290,11 +6317,14 @@ impl QueuedPrompts {
     }
 }
 
-/// A run as the queue sees it, from its start under the current generation
-/// until it ends, whatever ends it.
+/// A run as the queue sees it, from its start until it ends, whatever ends it.
 struct QueuedRun<'a> {
     queue: &'a QueueReceiver,
     generation: u64,
+    /// The run id its prompts waited under, which the interrupts its client queues behind it
+    /// count from, whoever numbers the session's runs; [`Self::generation`] when no prompt
+    /// started it.
+    queued_as: u64,
     /// Whether a failure pauses the queue. Only a client that schedules the session's runs
     /// lifts that pause, by clearing the queue once it saw the error; no other host can.
     /// Strangler step: RT5-9b deletes it with [`TabRuntime::scheduler`].
@@ -6303,10 +6333,17 @@ struct QueuedRun<'a> {
 }
 
 impl<'a> QueuedRun<'a> {
-    fn start(queue: &'a QueueReceiver, generation: u64, pauses_on_failure: bool) -> Self {
+    /// `next` started under `generation`.
+    fn start(
+        queue: &'a QueueReceiver,
+        next: &NextInput,
+        generation: u64,
+        pauses_on_failure: bool,
+    ) -> Self {
         Self {
             queue,
             generation,
+            queued_as: next.queued_run().unwrap_or(generation),
             pauses_on_failure,
             failed: false,
         }
@@ -6326,13 +6363,13 @@ impl Drop for QueuedRun<'_> {
     /// Pauses the queue after a failure that `pauses_on_failure` lets pause it, unless
     /// an interrupt queued after the run waits.
     fn drop(&mut self) {
-        self.queue.finish_run(self.generation, self.failed);
+        self.queue.finish_run(self.queued_as, self.failed);
     }
 }
 
-/// Waits for what the queue lets the session start next, for a controller to lift its pause,
-/// or for every host to let go of the session while nothing it can claim waits. It claims
-/// nothing queued below `floor`.
+/// Waits for what the queue lets the session start next, for a controller to lift its pause
+/// or its turn hold, or for every host to let go of the session while nothing it can claim
+/// waits. It claims nothing queued below `floor`.
 async fn next_claim(
     queue: &QueueReceiver,
     session_queue: &SessionQueue,
@@ -6340,7 +6377,8 @@ async fn next_claim(
     paused: impl Fn() -> bool,
     floor: impl Fn() -> Option<u64>,
 ) -> NextInput {
-    let paused_before = paused();
+    let held = || paused() || session_queue.turn_held();
+    let held_before = held();
     loop {
         if let Some(input) = queue.claim_adoption() {
             return NextInput::Adopt(Box::new(input));
@@ -6355,7 +6393,7 @@ async fn next_claim(
         if closed.is_disconnected() {
             return NextInput::Closed;
         }
-        if paused_before && !paused() {
+        if held_before && !held() {
             return NextInput::PauseLifted;
         }
         futures_lite::future::or(
@@ -6463,6 +6501,8 @@ async fn spawn_prepared_session(
     let run_end = Arc::new(RunEndHold::default());
 
     let (run_tx, run_rx) = flume::unbounded();
+    let run_starts = RunStarts::default();
+    let host_run_starts = run_starts.clone();
     let (agent_tx, agent_rx) = flume::unbounded::<Envelope>();
     let host_events = agent_tx.downgrade();
     let (open, closed) = flume::bounded::<()>(0);
@@ -7131,8 +7171,16 @@ async fn spawn_prepared_session(
                 params.tab.scheduler,
                 params.tab.persistence,
             );
+            let runtime_starts = params.tab.runtime_starts;
+            let starts = |input: AutomaticInput| {
+                scheduler == Duty::Runtime || runtime_starts.contains(&input)
+            };
+            let stop_latch = StopLatch::default();
             let run_gate = params.tab.run_gate.clone();
-            let run_refusal = || run_gate.as_deref().and_then(RunGate::admission_error);
+            let run_refusal = || match run_gate.as_deref() {
+                Some(gate) => gate.admission_error(),
+                None => stop_latch.refusal(),
+            };
             let mut run_id: u64 = 0;
             let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
             // The control epoch the last run started under: a stop, an
@@ -7190,6 +7238,7 @@ async fn spawn_prepared_session(
                     let facts = SessionFacts {
                         prompt_waiting: !queue_rx.is_empty(),
                         quiescent: !work.pending(),
+                        admission_blocked: session_queue.turn_held() || run_refusal().is_some(),
                         paused: queue_tx.controller_paused(),
                         suppressed: held_wakes.suppressed(),
                         retry_pending: owed_save.is_some(),
@@ -7198,7 +7247,7 @@ async fn spawn_prepared_session(
                             .is_some_and(|tasks| tasks.active_count() > 0),
                         ..SessionFacts::default()
                     };
-                    input.admits(&facts) == Verdict::Start
+                    starts(input) && input.admits(&facts) == Verdict::Start
                 };
                 // The TUI's check-in rule: the last run deferred its goal
                 // evaluation, a resumed engagement owes one, or the goal's
@@ -7319,7 +7368,10 @@ async fn spawn_prepared_session(
                     }
                 };
                 let workflow_wake = async {
-                    if !background_enabled || workflow_wake_rx.recv_async().await.is_err() {
+                    if !background_enabled
+                        || !starts(AutomaticInput::Wake)
+                        || workflow_wake_rx.recv_async().await.is_err()
+                    {
                         futures_lite::future::pending::<()>().await;
                     }
                     until_due(
@@ -7409,7 +7461,10 @@ async fn spawn_prepared_session(
                     }
                 };
                 let automation = async {
-                    let Some(automations) = &automations else {
+                    let Some(automations) = automations
+                        .as_ref()
+                        .filter(|_| starts(AutomaticInput::Automation))
+                    else {
                         return futures_lite::future::pending().await;
                     };
                     // Runtime news, or blockers the runtime has not heard.
@@ -7455,7 +7510,9 @@ async fn spawn_prepared_session(
                     futures_lite::future::poll_fn(|cx| {
                         let _dispatch = queue_tx.lock_dispatch();
                         let polled = match retry_save.as_mut().poll(cx) {
-                            Poll::Pending if scheduler == Duty::Runtime => {
+                            Poll::Pending
+                                if scheduler == Duty::Runtime || !runtime_starts.is_empty() =>
+                            {
                                 scheduled.as_mut().poll(cx)
                             }
                             polled => polled,
@@ -7540,6 +7597,7 @@ async fn spawn_prepared_session(
                 let mut queued_run = next.starts_run().then(|| {
                     QueuedRun::start(
                         &queue_rx,
+                        &next,
                         match runs {
                             Duty::Runtime => generations.run_started(),
                             Duty::Client => run_id,
@@ -7677,7 +7735,9 @@ async fn spawn_prepared_session(
                                     message: format!("{PERSIST_FAILED}: {error}"),
                                 });
                         }
-                        stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                        stop_latch
+                            .stop(background.as_ref(), workflow.as_ref())
+                            .await;
                         if let Some(peer) = &peer {
                             rest_peer(peer, &session_title(&store).await, true);
                         }
@@ -7711,6 +7771,7 @@ async fn spawn_prepared_session(
                                     &owed_workflow,
                                     &mut retry,
                                     &EventSender::new(raw_tx.clone(), owed_run),
+                                    &stop_latch,
                                 )
                                 .await;
                             }
@@ -7836,7 +7897,9 @@ async fn spawn_prepared_session(
                                 });
                             }
                             cancel_rx.drain();
-                            stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                            stop_latch
+                                .stop(background.as_ref(), workflow.as_ref())
+                                .await;
                             continue;
                         }
                         sidecars.after_compaction(&assembler, &history);
@@ -8376,7 +8439,7 @@ async fn spawn_prepared_session(
                         Err(message) => {
                             let _ = EventSender::new(agent_tx.clone(), run_id)
                                 .send(AgentEvent::Error { message });
-                            stop_session_work(background.as_ref(), Some(workflow)).await;
+                            stop_latch.stop(background.as_ref(), Some(workflow)).await;
                             if let Some(run) = armed {
                                 let cancelled = run.token().is_cancelled();
                                 end_run(run, runs, cancelled);
@@ -8483,32 +8546,34 @@ async fn spawn_prepared_session(
                 {
                     warn!(%error, "open run not recorded");
                 }
+                let started_run = InteractiveRun {
+                    run_id,
+                    started,
+                    automatic,
+                    closes_interruption,
+                    task_event_ids: input
+                        .preamble
+                        .iter()
+                        .filter_map(|message| {
+                            message
+                                .task_event
+                                .as_ref()
+                                .map(|origin| origin.event_id.clone())
+                        })
+                        .collect(),
+                    workflow_events: workflow_delivery
+                        .iter()
+                        .filter_map(|message| message.workflow_event.clone())
+                        .collect(),
+                    automation_events: input
+                        .preamble
+                        .iter()
+                        .filter_map(|message| message.automation_event.clone())
+                        .collect(),
+                };
+                run_starts.publish(&started_run);
                 if background_enabled {
-                    let _ = run_tx.send(InteractiveRun {
-                        run_id,
-                        started,
-                        automatic,
-                        closes_interruption,
-                        task_event_ids: input
-                            .preamble
-                            .iter()
-                            .filter_map(|message| {
-                                message
-                                    .task_event
-                                    .as_ref()
-                                    .map(|origin| origin.event_id.clone())
-                            })
-                            .collect(),
-                        workflow_events: workflow_delivery
-                            .iter()
-                            .filter_map(|message| message.workflow_event.clone())
-                            .collect(),
-                        automation_events: input
-                            .preamble
-                            .iter()
-                            .filter_map(|message| message.automation_event.clone())
-                            .collect(),
-                    });
+                    let _ = run_tx.send(started_run);
                 }
                 if let Some(automations) = &automations {
                     let started_by = match claim {
@@ -8575,7 +8640,9 @@ async fn spawn_prepared_session(
                         let cancelled = run.token().is_cancelled();
                         end_run(run, runs, cancelled);
                         cancel_rx.drain();
-                        stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                        stop_latch
+                            .stop(background.as_ref(), workflow.as_ref())
+                            .await;
                         run_id += 1;
                         continue;
                     }
@@ -8623,7 +8690,9 @@ async fn spawn_prepared_session(
                 if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
                     cancels.bump_epoch();
                     cancel_rx.drain();
-                    stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                    stop_latch
+                        .stop(background.as_ref(), workflow.as_ref())
+                        .await;
                 }
 
                 if let Err(ref e) = result {
@@ -8697,6 +8766,7 @@ async fn spawn_prepared_session(
                             &claimed,
                             &mut retry,
                             &error_tx,
+                            &stop_latch,
                         )
                         .await;
                     }
@@ -8717,14 +8787,16 @@ async fn spawn_prepared_session(
                             let _ = error_tx.send(AgentEvent::Error {
                                 message: SESSION_DATABASE_UNAVAILABLE.to_owned(),
                             });
-                            stop_session_work(background.as_ref(), workflow.as_ref()).await;
+                            stop_latch
+                                .stop(background.as_ref(), workflow.as_ref())
+                                .await;
                         }
                         if let Some(workflow) = &workflow
                             && let Err(message) =
                                 acknowledge_workflow_messages(workflow, &workflow_delivery).await
                         {
                             let _ = error_tx.send(AgentEvent::Error { message });
-                            stop_session_work(background.as_ref(), Some(workflow)).await;
+                            stop_latch.stop(background.as_ref(), Some(workflow)).await;
                         }
                     }
                 }
@@ -8790,6 +8862,7 @@ async fn spawn_prepared_session(
         event_rx,
         events,
         run_rx,
+        run_starts: host_run_starts,
         background,
         interrupted,
         restored: restored_interruption,
@@ -9089,12 +9162,32 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes
     }
 }
 
+/// Stops the session's work, and says whether it stopped.
 pub(crate) async fn stop_session_work(
     background: Option<&BackgroundTasks>,
     workflow: Option<&WorkflowHandle>,
-) {
-    if let Err(error) = drain_work(background, workflow).await {
-        warn!(%error, "session work stop failed");
+) -> bool {
+    drain_work(background, workflow)
+        .await
+        .inspect_err(|error| warn!(%error, "session work stop failed"))
+        .is_ok()
+}
+
+/// Refuses the session's runs once its work failed to stop, until a later stop goes through,
+/// as the TUI's delivery fence does.
+#[derive(Default)]
+struct StopLatch(AtomicBool);
+
+impl StopLatch {
+    async fn stop(&self, background: Option<&BackgroundTasks>, workflow: Option<&WorkflowHandle>) {
+        let stopped = stop_session_work(background, workflow).await;
+        self.0.store(!stopped, Ordering::Release);
+    }
+
+    fn refusal(&self) -> Option<&'static str> {
+        self.0
+            .load(Ordering::Acquire)
+            .then_some(STOP_FAILED_REFUSAL)
     }
 }
 
@@ -9124,7 +9217,8 @@ async fn finalize_background_history(
 /// Settles what runs delivered once a save holding them went through: the background
 /// reports and peer messages `history` carries are accepted, the workflow completions
 /// `claimed` names are acknowledged, and a retrying delivery recovers. Work whose state
-/// cannot be settled stops.
+/// cannot be settled stops through `stop_latch`.
+#[allow(clippy::too_many_arguments)]
 async fn settle_saved_delivery(
     background: Option<&BackgroundTasks>,
     workflow: Option<&WorkflowHandle>,
@@ -9133,6 +9227,7 @@ async fn settle_saved_delivery(
     claimed: &[Message],
     retry: &mut DeliveryRetry,
     events: &EventSender,
+    stop_latch: &StopLatch,
 ) {
     if let Some(recovered) = retry.recover() {
         info!(
@@ -9147,13 +9242,13 @@ async fn settle_saved_delivery(
         && let Err(message) = finalize_background_history(tasks, history.as_slice()).await
     {
         let _ = events.send(AgentEvent::Error { message });
-        stop_session_work(background, workflow).await;
+        stop_latch.stop(background, workflow).await;
     }
     if let Some(runs) = workflow
         && let Err(message) = acknowledge_workflow_messages(runs, claimed).await
     {
         let _ = events.send(AgentEvent::Error { message });
-        stop_session_work(background, workflow).await;
+        stop_latch.stop(background, workflow).await;
     }
 }
 
@@ -20349,6 +20444,173 @@ return { report: first.output };
             };
             assert_eq!(runs, expected, "{WAKES_LEFT}");
         });
+    }
+
+    const TURN_HOLD_IGNORED: &str =
+        "a wake waits while a controller holds the next turn, and runs once it lets go";
+    const MOVED_SOURCE_IGNORED: &str =
+        "under a client scheduler the runtime starts the sources it was handed, and only those";
+    const STOP_LATCH_IGNORED: &str = "after the session's work failed to stop, runs fail as session_stop until a stop goes through";
+    const RUN_STARTS_MISSED: &str =
+        "every subscribed reader sees each run start, beside the one consumer of run_rx";
+    const INTERRUPT_MISCOUNTED: &str =
+        "a failed run counts the interrupts behind it from the run id its client queued it under";
+    const CLIENT_QUEUED_RUN: u64 = 5;
+    /// The generation a runtime that numbers no client's runs starts in.
+    const FIRST_GENERATION: u64 = 0;
+
+    #[test]
+    fn a_held_turn_holds_a_wake_until_its_controller_lets_it_go() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let controller = CaudraId::generate();
+            handle.queue.allow_next_turn(controller, false);
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            // The loop answers a rewind only once nothing it may claim waits.
+            for _ in 0..2 {
+                let _ = handle.rewind(None).await;
+            }
+            let held = handle.run_rx.try_iter().count();
+            handle.queue.allow_next_turn(controller, true);
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let released: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(held, 0, "{TURN_HOLD_IGNORED}");
+            assert_eq!(released, [true], "{TURN_HOLD_IGNORED}");
+        });
+    }
+
+    #[test_case(&[AutomaticInput::Wake], &[true] ; "a_moved_wake_runs")]
+    #[test_case(&[AutomaticInput::Peer], &[] ; "a_wake_left_to_the_client_does_not")]
+    fn a_client_scheduler_leaves_the_runtime_the_sources_it_moved(
+        runtime_starts: &'static [AutomaticInput],
+        expected: &[bool],
+    ) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                scheduler: Duty::Client,
+                runtime_starts,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn_session(false, None, true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            if !expected.is_empty() {
+                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            }
+            // The loop answers a rewind only once nothing it may claim waits.
+            for _ in 0..2 {
+                let _ = handle.rewind(None).await;
+            }
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, expected, "{MOVED_SOURCE_IGNORED}");
+        });
+    }
+
+    #[test]
+    fn a_failed_stop_refuses_the_next_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(true).await;
+            handle.runtimes().retire_workflow().await;
+            handle.cancel_tx.send(()).unwrap();
+            // The loop takes a stop before it answers a transition.
+            let _ = handle.rewind(None).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let errors: Vec<String> = ended_events(handle)
+                .await
+                .into_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::Error { message } => Some(message),
+                    _ => None,
+                })
+                .collect();
+
+            let refused = AgentError::Tool {
+                tool: SESSION_STOP.into(),
+                message: STOP_FAILED_REFUSAL.into(),
+            };
+            assert_eq!(errors, [refused.user_message()], "{STOP_LATCH_IGNORED}");
+            assert!(
+                session.provider.user_prompts().is_empty(),
+                "{STOP_LATCH_IGNORED}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_stop_that_goes_through_lifts_the_refusal() {
+        smol::block_on(async {
+            let fails = Arc::new(AtomicBool::new(true));
+            let answers = Arc::clone(&fails);
+            let workflow = WorkflowHandle::scripted(move |_| {
+                if answers.load(Ordering::Acquire) {
+                    Err(WorkflowError::Unavailable)
+                } else {
+                    Ok(WorkflowResponse::Runs(Vec::new()))
+                }
+            });
+            let latch = StopLatch::default();
+            latch.stop(None, Some(&workflow)).await;
+            let failed = latch.refusal();
+            fails.store(false, Ordering::Release);
+            latch.stop(None, Some(&workflow)).await;
+
+            assert_eq!(
+                (failed, latch.refusal()),
+                (Some(STOP_FAILED_REFUSAL), None),
+                "{STOP_LATCH_IGNORED}"
+            );
+        });
+    }
+
+    #[test_case(true ; "beside_the_run_rx_consumer")]
+    #[test_case(false ; "without_background_delivery")]
+    fn every_reader_of_run_starts_sees_each_run(background: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, background).await;
+            let readers = [handle.run_starts.subscribe(), handle.run_starts.subscribe()];
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let consumed = handle.run_rx.try_iter().count();
+            shutdown_interactive(handle).await;
+
+            let seen = readers.map(|reader| reader.try_iter().count());
+            assert_eq!(seen, [1, 1], "{RUN_STARTS_MISSED}");
+            assert_eq!(consumed, usize::from(background), "{RUN_STARTS_MISSED}");
+        });
+    }
+
+    #[test_case(0, false ; "an_interrupt_queued_under_the_run_waits_for_the_client")]
+    #[test_case(1, true ; "an_interrupt_queued_after_it_runs_next")]
+    fn a_failed_run_counts_interrupts_from_the_id_its_client_queued_it_under(
+        behind: u64,
+        proceeds: bool,
+    ) {
+        let (sender, receiver) = queue();
+        sender.push(QueueItem::prepared(
+            prompt(SECOND_PROMPT),
+            CLIENT_QUEUED_RUN + behind,
+            PromptAdmission::Interrupt,
+            None,
+        ));
+        let next = NextInput::Prompt(QueuedPrompts {
+            queued_run: CLIENT_QUEUED_RUN,
+            ..QueuedPrompts::default()
+        });
+        let mut run = QueuedRun::start(&receiver, &next, FIRST_GENERATION, true);
+        run.fail();
+        drop(run);
+
+        assert_eq!(
+            !receiver.claim_idle(FIRST_GENERATION).is_empty(),
+            proceeds,
+            "{INTERRUPT_MISCOUNTED}"
+        );
     }
 
     const DISPLAYED_UNANNOUNCED: &str =

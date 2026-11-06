@@ -29,6 +29,9 @@ pub const WAKES_SUPPRESSED_STOP_FAILED: &str = "stop_failed";
 pub const WAKES_SUPPRESSED_RUNTIME_FAILED: &str = "runtime_failed";
 /// The tool a run refused by its [`RunGate`] fails as.
 pub const SESSION_STOP: &str = "session_stop";
+/// Why a session refuses its runs after its work failed to stop, until a stop goes through.
+pub const STOP_FAILED_REFUSAL: &str =
+    "Session work did not stop cleanly; retry Stop before submitting more work";
 
 /// What a run holds from the moment its [`RunGate`] lets it start until it ends.
 pub type RunPass<'a> = Box<dyn Send + 'a>;

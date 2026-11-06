@@ -7,7 +7,9 @@ use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::ContextStore;
-use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SessionShares, SharedSession};
+use caudra_agent::headless::{
+    InteractiveHandle, Live, RunStarts, SessionRun, SessionShares, SharedSession,
+};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -299,6 +301,9 @@ pub struct NativeReads {
     pub events: SessionEvents,
     pub queue: SessionQueue,
     pub cancels: Arc<RunCancels>,
+    /// Every run the session starts, whoever started it, for each reader from when it
+    /// subscribed.
+    pub run_starts: RunStarts,
     /// The session's subagents by task id, which outlive the run that started them.
     pub subagent_cancels: Arc<CancelMap<String>>,
     pub answers: Arc<AnswerBroker>,
@@ -334,6 +339,7 @@ impl From<&InteractiveHandle> for NativeReads {
             events: handle.events.clone(),
             queue: handle.queue.clone(),
             cancels: Arc::clone(&handle.cancels),
+            run_starts: handle.run_starts.clone(),
             subagent_cancels: Arc::clone(&handle.subagent_cancels),
             answers: Arc::clone(&handle.answers),
             permissions: Arc::clone(&handle.permissions),

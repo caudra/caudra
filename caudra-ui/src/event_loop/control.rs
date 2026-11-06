@@ -3363,13 +3363,7 @@ mod tests {
                                     }
                                     None => {}
                                 }
-                                let ready = runtime.app.status == Status::Idle
-                                    && !runtime.app.awaiting_input()
-                                    && !runtime.app.has_session_work()
-                                    && !runtime.app.automatic_wakes_suppressed
-                                    && !runtime.app.holds_recovery_text()
-                                    && runtime.app.shell.active_ids().is_empty();
-                                runtime.handles.allow_next_turn(ready);
+                                runtime.handles.allow_next_turn(runtime.next_turn_ready());
                             }
                         },
                         async {

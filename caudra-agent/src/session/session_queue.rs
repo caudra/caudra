@@ -275,6 +275,12 @@ impl SessionQueue {
             .allow_next_turn_locked(gates.values().all(|ready| *ready));
     }
 
+    /// Whether a gating controller holds the next turn, which no run nobody prompted takes
+    /// either.
+    pub fn turn_held(&self) -> bool {
+        lock(&self.turn_gates).values().any(|ready| !ready)
+    }
+
     /// Holds the turn after the one just claimed until every gating controller lets it go.
     pub fn hold_gated_turn(&self, receiver: &QueueReceiver) {
         let mut gates = lock(&self.turn_gates);

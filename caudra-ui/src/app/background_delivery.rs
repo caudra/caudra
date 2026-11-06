@@ -8,7 +8,9 @@ use caudra_agent::Nudge;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session::persist::SaveAcknowledgment;
-use caudra_agent::session::scheduler::{DeliveryRetry, RunGate, RunPass, ScheduledRetry};
+use caudra_agent::session::scheduler::{
+    DeliveryRetry, RunGate, RunPass, STOP_FAILED_REFUSAL, ScheduledRetry,
+};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::{Message, WorkflowEventOrigin};
 use caudra_storage::id::CaudraId;
@@ -23,8 +25,7 @@ use super::tasks::{
 use super::workflow::{WorkflowDelivery, WorkflowDeliveryResult};
 use crate::components::{DisplayMessage, DisplayRole};
 
-pub(crate) const STOP_FAILED_ERR: &str =
-    "Session work did not stop cleanly; retry Stop before submitting more work";
+pub(crate) const STOP_FAILED_ERR: &str = STOP_FAILED_REFUSAL;
 pub(crate) const DELIVERY_RETRY_FLASH: &str = "Background results could not be saved, retrying";
 pub(crate) const DELIVERY_RETRY_NOTICE: &str = "Background results could not be saved; retrying. Automatic continuation resumes when a save succeeds.";
 pub(crate) const DELIVERY_RECOVERED_NOTICE: &str =
