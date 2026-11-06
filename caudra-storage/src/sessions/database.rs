@@ -64,6 +64,8 @@ macro_rules! session_arrangement_downgrade {
     };
 }
 
+#[path = "fresh_database.rs"]
+mod fresh_database;
 #[path = "media_payloads.rs"]
 mod media_payloads;
 #[path = "runtime_pool.rs"]
@@ -2107,6 +2109,9 @@ impl SessionDatabase {
             }
         }
         let state_dir = &self.state_dir;
+        if let Err(error) = fresh_database::remove_abandoned_builds(state_dir.path()) {
+            warn!(%error, "abandoned database build removal deferred");
+        }
         if let Err(error) = crate::tool_outputs::retire_legacy_outputs(state_dir) {
             warn!(%error, "legacy tool output removal deferred");
         }
@@ -5876,7 +5881,7 @@ fn open_writable_connection(
     ensure_real_directory(state_dir.path(), false).map_err(StorageError::from)?;
     let path = state_dir.path().join(SESSIONS_DB_FILE);
     if create {
-        create_owner_only(&path)?;
+        fresh_database::create_database(&path)?;
     } else {
         validate_owner_only_existing(&path)?;
     }
@@ -6765,17 +6770,7 @@ fn initialize(
         locked_version
     };
     if locked_version == 0 {
-        connection.pragma_update(None, "page_size", PAGE_SIZE)?;
-        connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-        // The validation read initialized the empty header, so persist the
-        // auto-vacuum pointer map before creating any tables.
-        connection.execute_batch("VACUUM")?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-        verify_empty_database(&transaction)?;
-        transaction.execute_batch(&full_schema())?;
-        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        transaction.commit()?;
+        create_schema(connection)?;
     }
     connection.pragma_update(None, "locking_mode", "NORMAL")?;
     // The first access in normal mode lets the exclusive lock go. Entering WAL
@@ -6785,6 +6780,21 @@ fn initialize(
     #[cfg(test)]
     CREATOR_LET_GO.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
     configure_current_schema(connection)
+}
+
+fn create_schema(connection: &mut Connection) -> Result<(), SessionError> {
+    connection.pragma_update(None, "page_size", PAGE_SIZE)?;
+    connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    // A read may already have initialized the empty header, so persist the
+    // auto-vacuum pointer map before creating any tables.
+    connection.execute_batch("VACUUM")?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    verify_empty_database(&transaction)?;
+    transaction.execute_batch(&full_schema())?;
+    transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 fn configure_current_schema(connection: &Connection) -> Result<(), SessionError> {
