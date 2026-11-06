@@ -1328,6 +1328,7 @@ mod background_runtime {
     use std::time::{Duration, Instant};
 
     use caudra_agent::background::ShellJobMetadata;
+    use caudra_agent::headless::Duty;
     use caudra_agent::session::control::QueueControl;
     use caudra_agent::session::{BacklogLimits, SessionEvent};
     use caudra_agent::tools::native::task::configure_background;
@@ -1514,6 +1515,20 @@ mod background_runtime {
         flume::Receiver<Request>,
         Tab,
     ) {
+        live_app_saved_by(show_reminders, Duty::Client)
+    }
+
+    /// [`live_app`], its session saved by `persistence`.
+    fn live_app_saved_by(
+        show_reminders: bool,
+        persistence: Duty,
+    ) -> (
+        Box<App>,
+        AgentHandles,
+        SubagentHistoryStore,
+        flume::Receiver<Request>,
+        Tab,
+    ) {
         crate::components::register_native_tools();
         let mut app = Box::new(test_app());
         app.ui_config.show_reminders = show_reminders;
@@ -1531,6 +1546,7 @@ mod background_runtime {
         let (requests, received) = flume::unbounded();
         let mut tab = Tab::new(&app.storage, &app, Arc::new(ControlledProvider(requests)));
         tab.without_background = false;
+        tab.persistence = persistence;
         let handles = tab.open_app(&app, live_config());
         handles.apply_to_app(&mut app);
         let history = app.subagent_history.clone().unwrap();
@@ -1848,13 +1864,14 @@ mod background_runtime {
     const HEALTHY_LOST_EVENTS: &str = "a reader beside the stalled tab must get every event";
     const NOT_CUT: &str = "a tab stalled past its ceiling must be cut to a resync";
 
-    /// The main chat's rows once the tab sent one prompt and its answer came back, read event
-    /// by event or, `stalled`, reloaded after the session cut the tab at its ceiling. A reader
-    /// beside the tab gets every event either way.
+    /// The main chat's rows once a tab on a session its runtime writes sent one prompt and its
+    /// answer came back, read event by event or, `stalled`, reloaded after the session cut the
+    /// tab at its ceiling. A reader beside the tab gets every event either way.
     async fn one_exchange(stalled: bool) -> Vec<String> {
-        let (mut app, mut handles, _history, requests, _tab) = live_app(false);
+        let (mut app, mut handles, _history, requests, _tab) =
+            live_app_saved_by(false, Duty::Runtime);
         if stalled {
-            handles.agent_rx.bound(&STALL_LIMITS);
+            handles.bound(&STALL_LIMITS);
         }
         let healthy = handles.events.subscribe_envelopes();
         let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {

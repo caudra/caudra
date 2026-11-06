@@ -12,7 +12,7 @@ use caudra_agent::SubagentHistoryStore;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::ContextStore;
-use caudra_agent::headless::SessionShares;
+use caudra_agent::headless::{Duty, SessionShares};
 use caudra_agent::restart::RestoredInterruption;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
@@ -25,8 +25,8 @@ use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::transition::{BoundarySwap, Swap};
 use caudra_agent::session::turn::RemoteRefresh;
 use caudra_agent::session::{
-    EnvelopeSender, NativeSubscription, RunCancels, SessionAutomations, SessionEvents,
-    SessionResourceSlot, SessionRuntimes, SessionSnapshot, TAB_BACKLOG,
+    BacklogLimits, EnvelopeSender, NativeSubscription, RunCancels, SessionAutomations,
+    SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSnapshot, TAB_BACKLOG,
 };
 use caudra_agent::tools::ToolContext;
 use caudra_agent::workflow::WorkflowHandle;
@@ -124,6 +124,10 @@ pub(crate) struct AgentHandles {
     pub(crate) session_control: SessionController,
     pub(crate) control_rx: flume::Receiver<SessionRequest>,
     pub(crate) agent_rx: NativeSubscription,
+    /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
+    /// from the session. Only a session its runtime writes may: a tab whose client writes the
+    /// session keeps every event. RT5-10 deletes this along with [`Duty::Client`].
+    cut_at_ceiling: bool,
     pub(crate) agent_tx: EnvelopeSender,
     pub(crate) events: SessionEvents,
     pub(crate) answers: Arc<AnswerBroker>,
@@ -223,6 +227,7 @@ impl AgentHandles {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
         let delivery_fence = Arc::new(DeliveryFence::default());
         tab.runtime.run_gate = Some(Arc::clone(&delivery_fence) as _);
+        let cut_at_ceiling = tab.runtime.persistence == Duty::Runtime;
         let NativeAttachment {
             control,
             events: agent_rx,
@@ -246,7 +251,6 @@ impl AgentHandles {
             shares,
             ..
         } = reads;
-        agent_rx.bound(&TAB_BACKLOG);
         let session_id = agent_rx
             .snapshot
             .session_id
@@ -258,7 +262,7 @@ impl AgentHandles {
                 *capability != UnsupportedControl::ClientState
             }));
         let background_wake = resources.load().background.clone().map(BackgroundWake::new);
-        Ok(Self {
+        let handles = Self {
             control,
             session: Mutex::new(session),
             session_queue: session_queue.clone(),
@@ -268,6 +272,7 @@ impl AgentHandles {
             control_rx,
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
+            cut_at_ceiling,
             events,
             answers,
             history: Arc::clone(&shares.history),
@@ -292,7 +297,21 @@ impl AgentHandles {
             session_id,
             background_wake,
             closing: None,
-        })
+        };
+        handles.bound(&TAB_BACKLOG);
+        Ok(handles)
+    }
+
+    /// Holds the tab's events to `limits`, and to no ceiling unless [`Self::cut_at_ceiling`].
+    pub(crate) fn bound(&self, limits: &BacklogLimits) {
+        self.agent_rx.bound(&BacklogLimits {
+            escalation: limits.escalation,
+            ceiling: if self.cut_at_ceiling {
+                limits.ceiling
+            } else {
+                usize::MAX
+            },
+        });
     }
 
     pub(crate) fn workflow_handle(&self) -> Option<WorkflowHandle> {

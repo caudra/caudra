@@ -77,6 +77,8 @@ pub(crate) struct Tab {
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) without_background: bool,
     pub(crate) automations: TabAutomations,
+    /// Who writes the tab's sessions, the tab as a running TUI does unless a test says so.
+    pub(crate) persistence: Duty,
 }
 
 impl Tab {
@@ -98,6 +100,7 @@ impl Tab {
                 armings: Vec::new(),
                 user_config_dir: None,
             },
+            persistence: Duty::Client,
         }
     }
 
@@ -122,7 +125,7 @@ impl Tab {
                 task_host: true,
                 peer_checkpoint: true,
                 runs: Duty::Client,
-                persistence: Duty::Client,
+                persistence: self.persistence,
                 scheduler: Duty::Client,
                 peer: Duty::Client,
                 without_background: self.without_background,

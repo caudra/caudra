@@ -1510,6 +1510,9 @@ struct SpawnCtx {
     remote_platform: Option<String>,
     local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
     releases: Releases,
+    /// Who writes the sessions this context's tabs open: the tab, until RT5-10 makes the
+    /// session's runtime the writer and deletes this along with [`Duty::Client`].
+    persistence: Duty,
 }
 
 impl SpawnCtx {
@@ -1664,7 +1667,8 @@ impl SpawnCtx {
 
     /// What the tab showing `app` asks of the session it opens on the host: the tab keeps its
     /// permissions, model, file locks, change recorder and MCP servers, and still numbers,
-    /// saves, schedules and registers the session as a peer itself.
+    /// schedules and registers the session as a peer itself. Who saves it is the context's
+    /// [`Self::persistence`].
     fn tab_params(
         &self,
         app: &App,
@@ -1686,7 +1690,7 @@ impl SpawnCtx {
                 task_host: true,
                 peer_checkpoint: true,
                 runs: Duty::Client,
-                persistence: Duty::Client,
+                persistence: self.persistence,
                 scheduler: Duty::Client,
                 peer: Duty::Client,
                 without_background: !self.background_enabled,
@@ -2561,6 +2565,7 @@ impl<'t> EventLoop<'t> {
             websearch,
             local_documents,
             releases: Releases::default(),
+            persistence: Duty::Client,
         };
 
         let provider_ms = lap();
@@ -6526,6 +6531,7 @@ mod tests {
             remote_platform: None,
             local_documents: None,
             releases: Releases::default(),
+            persistence: Duty::Client,
         }
     }
 
@@ -7778,9 +7784,15 @@ mod tests {
     /// executor thread an adopted ACP host shares, so a caller's first reply
     /// deadline would wait on it.
     pub(super) fn idle_runtime_with_context() -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_saved_by(Duty::Client)
+    }
+
+    /// [`idle_runtime_with_context`], its session saved by `persistence`.
+    fn idle_runtime_saved_by(persistence: Duty) -> (SessionRuntime, SpawnCtx) {
         estimate_tokens("");
         let mut source = plan_app();
-        let ctx = plan_spawn_context(&mut source);
+        let mut ctx = plan_spawn_context(&mut source);
+        ctx.persistence = persistence;
         let runtime = ctx
             .spawn_fresh_runtime(&source.state.session, None)
             .unwrap();
@@ -8070,6 +8082,7 @@ mod tests {
     const ESCALATION: &str = "the command writes outside the project";
     const QUEUED_PROMPT: &str = "Run the tests next.";
     const TAB_NOT_CUT: &str = "a tab stalled past its ceiling must be cut to a resync";
+    const TAB_CUT: &str = "a tab that saves its session must keep every event";
 
     /// Whether the tab runs, the asks it holds, and how its permission prompt reads.
     type TabState = (bool, Vec<&'static str>, Option<AutopilotNote>);
@@ -8200,15 +8213,15 @@ mod tests {
         )
     }
 
-    /// The tab's state after the wake loop takes `before`, then after it takes `gap` too. A
-    /// `stalled` tab has a ceiling of one event, so the wake loop cuts it and reloads it.
-    /// Otherwise the tab reads every event.
+    /// The tab's state after the wake loop takes `before`, then after it takes `gap` too, on
+    /// a session its runtime writes. A `stalled` tab has a ceiling of one event, so the wake
+    /// loop cuts it and reloads it. Otherwise the tab reads every event.
     fn tab_around_gap(
         stalled: bool,
         before: fn(&mut SessionRuntime),
         gap: fn(&SessionRuntime),
     ) -> [TabState; 2] {
-        let (runtime, ctx) = idle_runtime_with_context();
+        let (runtime, ctx) = idle_runtime_saved_by(Duty::Runtime);
         let reload =
             config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
@@ -8218,7 +8231,7 @@ mod tests {
         let tab = &event_loop.sessions[0];
         let before_gap = tab_state(tab);
         if stalled {
-            tab.handles.agent_rx.bound(&STALL_LIMITS);
+            tab.handles.bound(&STALL_LIMITS);
         }
         publish(tab, AgentEvent::ThinkingBoundary);
         gap(tab);
@@ -8243,5 +8256,22 @@ mod tests {
         let expected = [before_gap, after_gap];
         assert_eq!(tab_around_gap(false, before, gap), expected);
         assert_eq!(tab_around_gap(true, before, gap), expected);
+    }
+
+    /// Until the session's runtime writes it, a reload would lose what only the tab keeps.
+    #[test]
+    fn a_tab_that_saves_its_session_is_flagged_but_never_cut_past_its_ceiling() {
+        let (mut tab, _ctx) = idle_runtime_saved_by(Duty::Client);
+        tab.handles.bound(&STALL_LIMITS);
+        let published = STALL_LIMITS.ceiling + 2;
+        for _ in 0..published {
+            publish(&tab, AgentEvent::ThinkingBoundary);
+        }
+
+        assert!(tab.follow_events().is_none(), "{TAB_CUT}");
+        assert!(!tab.handles.agent_rx.resynced(), "{TAB_CUT}");
+        assert!(tab.handles.agent_rx.len() >= published, "{TAB_CUT}");
+        assert!(tab.app.lagging_events);
+        tab.handles.cancel();
     }
 }
