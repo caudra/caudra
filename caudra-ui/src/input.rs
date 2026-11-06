@@ -28,6 +28,9 @@ pub(crate) struct InputReader {
     rx: flume::Receiver<Event>,
     ctl_tx: flume::Sender<Ctl>,
     join: Option<JoinHandle<()>>,
+    /// Holds a detached reader's input open, so it never reads as stopped.
+    #[cfg(test)]
+    _input: Option<flume::Sender<Event>>,
 }
 
 impl InputReader {
@@ -42,18 +45,21 @@ impl InputReader {
             rx,
             ctl_tx,
             join: Some(join),
+            #[cfg(test)]
+            _input: None,
         }
     }
 
     /// A reader with no thread, for a test that must not take the tty.
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
-        let (_, rx) = flume::unbounded();
+        let (input, rx) = flume::unbounded();
         let (ctl_tx, _) = flume::unbounded();
         Self {
             rx,
             ctl_tx,
             join: None,
+            _input: Some(input),
         }
     }
 

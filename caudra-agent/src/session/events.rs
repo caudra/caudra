@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use crate::types::LEARNING_EVENT_RUN_ID;
 use crate::{AgentEvent, Envelope, EventSender, QueueRevision};
 
 use super::session_queue::SessionQueue;
-use super::{EnvelopeSender, SessionSnapshot};
+use super::{EnvelopeSender, RunBoundary, SessionSnapshot};
 
 const LOCAL_BACKLOG_ALARM: usize = 8_192;
 /// A TUI tab's backlog: flagged at 65,536 events, cut to a resync at 1,048,576 (about 512 MiB).
@@ -30,20 +30,23 @@ pub struct BacklogLimits {
     pub ceiling: usize,
 }
 
-/// The limits a native subscription's reader set, shared with the hub, and whether the hub cut
-/// the subscription for reaching its ceiling.
+/// The limits a native subscription's reader set, shared with the hub, whether the hub cut the
+/// subscription for reaching its ceiling, and how far the reader read.
 struct Backlog {
     escalation: AtomicUsize,
     ceiling: AtomicUsize,
     resync: AtomicBool,
+    /// The sequence of the last event the reader took.
+    read: AtomicU64,
 }
 
 impl Backlog {
-    fn unbounded() -> Arc<Self> {
+    fn unbounded(read: u64) -> Arc<Self> {
         Arc::new(Self {
             escalation: AtomicUsize::new(usize::MAX),
             ceiling: AtomicUsize::new(usize::MAX),
             resync: AtomicBool::new(false),
+            read: AtomicU64::new(read),
         })
     }
 
@@ -128,20 +131,32 @@ pub struct NativeSubscription {
 }
 
 impl NativeSubscription {
+    fn took<E>(&self, event: Result<SessionEvent, E>) -> Result<SessionEvent, E> {
+        if let Ok(event) = &event {
+            self.backlog.read.store(event.sequence(), Ordering::Relaxed);
+        }
+        event
+    }
+
     pub fn select<'a, T>(
         &'a self,
         selector: Selector<'a, T>,
-        handler: impl FnMut(Result<SessionEvent, RecvError>) -> T + 'a,
+        mut handler: impl FnMut(Result<SessionEvent, RecvError>) -> T + 'a,
     ) -> Selector<'a, T> {
-        selector.recv(&self.receiver, handler)
+        selector.recv(&self.receiver, move |event| handler(self.took(event)))
     }
 
     pub async fn recv_event_async(&self) -> Result<SessionEvent, RecvError> {
-        self.receiver.recv_async().await
+        self.took(self.receiver.recv_async().await)
     }
 
     pub fn try_recv_event(&self) -> Result<SessionEvent, TryRecvError> {
-        self.receiver.try_recv()
+        self.took(self.receiver.try_recv())
+    }
+
+    /// The sequence of the last event the reader took, the snapshot's until it takes one.
+    pub fn read(&self) -> u64 {
+        self.backlog.read.load(Ordering::Relaxed)
     }
 
     pub async fn recv_sequenced_async(&self) -> Result<SequencedEnvelope, RecvError> {
@@ -174,9 +189,10 @@ impl NativeSubscription {
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Envelope, RecvTimeoutError> {
         let started = Instant::now();
         loop {
-            let event = self
-                .receiver
-                .recv_timeout(timeout.saturating_sub(started.elapsed()))?;
+            let event = self.took(
+                self.receiver
+                    .recv_timeout(timeout.saturating_sub(started.elapsed())),
+            )?;
             if let Some(event) = event.into_envelope() {
                 return Ok(event.into_envelope());
             }
@@ -216,7 +232,7 @@ impl NativeSubscription {
             snapshot: SessionSnapshot::default(),
             receiver: flume::unbounded().1,
             boundaries: false,
-            backlog: Backlog::unbounded(),
+            backlog: Backlog::unbounded(0),
         }
     }
 }
@@ -364,14 +380,15 @@ impl SessionEvents {
         let mut state = lock(&self.0);
         state.prune();
         let (sender, receiver) = flume::unbounded();
-        let backlog = Backlog::unbounded();
+        let snapshot = state.snapshot();
+        let backlog = Backlog::unbounded(snapshot.sequence);
         if !state.closed {
             state
                 .subscribers
                 .push(Subscriber::native(sender, boundaries, Arc::clone(&backlog)));
         }
         NativeSubscription {
-            snapshot: state.snapshot(),
+            snapshot,
             receiver,
             boundaries,
             backlog,
@@ -384,7 +401,7 @@ impl SessionEvents {
     pub fn subscribe_beside(&self, first: &mut NativeSubscription) -> NativeSubscription {
         let mut state = lock(&self.0);
         let held: Vec<SessionEvent> = first.receiver.drain().collect();
-        let beside_backlog = Backlog::unbounded();
+        let beside_backlog = Backlog::unbounded(first.read());
         let [kept, beside] = [&first.backlog, &beside_backlog].map(|backlog| {
             let (sender, receiver) = flume::unbounded();
             for event in &held {
@@ -498,12 +515,12 @@ impl SessionEvents {
             return Err(Box::new(SendError(envelope)));
         }
         let snapshot = &mut state.snapshot;
-        if envelope.run_id >= snapshot.first_run_id
+        let main = envelope.run_id >= snapshot.first_run_id
             && envelope.run_id < LEARNING_EVENT_RUN_ID
             && envelope.subagent.is_none()
             && envelope.task.is_none()
-            && envelope.workflow.is_none()
-        {
+            && envelope.workflow.is_none();
+        if main {
             snapshot.run_id = snapshot.run_id.max(envelope.run_id);
             if let AgentEvent::CompactionDone { rewrite_generation } = &envelope.event {
                 snapshot.epoch = *rewrite_generation;
@@ -512,6 +529,12 @@ impl SessionEvents {
         }
         snapshot.sequence += 1;
         let envelope = Arc::new(envelope);
+        if main && RunBoundary::marks(&envelope.event) {
+            snapshot.run_boundary = Some(Box::new(RunBoundary {
+                sequence: snapshot.sequence,
+                envelope: Arc::clone(&envelope),
+            }));
+        }
         snapshot.state.observe(&envelope);
         let event = SessionEvent::Envelope(SequencedEnvelope {
             sequence: snapshot.sequence,
@@ -652,6 +675,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
+    use caudra_providers::TokenUsage;
     use caudra_storage::id::CaudraId;
     use serde::Serialize;
     use test_case::test_case;
@@ -662,7 +686,9 @@ mod tests {
     };
     use crate::session::{SessionSnapshot, SessionStateChange};
     use crate::types::HOST_EVENT_RUN_ID;
-    use crate::{AgentEvent, BufferSnapshot, Envelope, SharedBuf, SnapshotLine, editable_queue};
+    use crate::{
+        AgentEvent, BufferSnapshot, DoneReason, Envelope, SharedBuf, SnapshotLine, editable_queue,
+    };
 
     const EVENT_COUNT: u64 = 256;
     const INITIAL_REVISION: u64 = 7;
@@ -680,6 +706,7 @@ mod tests {
     };
     const CUT_BELOW_CEILING: &str = "a reader below its ceiling must keep its subscription";
     const LIMITS_LOST: &str = "a resubscription must keep the limits of the one it replaces";
+    const BOUNDARY_MISSED: &str = "the snapshot must keep where the main run last ended";
 
     #[test]
     fn queue_revision_follows_mutations_claims_and_replacement() {
@@ -956,6 +983,36 @@ mod tests {
             hub.publish(envelope(run)).unwrap();
         }
         assert!(reloaded.resynced(), "{LIMITS_LOST}");
+    }
+
+    #[test]
+    fn the_snapshot_keeps_the_main_runs_last_boundary_and_a_reader_what_it_took() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let reader = hub.subscribe_envelopes();
+        let done = Envelope {
+            event: AgentEvent::Done {
+                usage: TokenUsage::default(),
+                num_turns: 1,
+                reason: DoneReason::EndTurn,
+            },
+            ..envelope(FIRST_RUN)
+        };
+        hub.publish(done).unwrap();
+        hub.publish(envelope(FIRST_RUN)).unwrap();
+        hub.publish(Envelope {
+            run_id: HOST_EVENT_RUN_ID,
+            ..envelope(FIRST_RUN)
+        })
+        .unwrap();
+
+        let boundary = hub.snapshot().run_boundary.expect(BOUNDARY_MISSED);
+        assert_eq!(boundary.sequence, 1);
+        assert!(matches!(boundary.envelope.event, AgentEvent::Done { .. }));
+        assert_eq!(reader.read(), 0);
+        reader.try_recv_event().unwrap();
+        reader.try_recv_event().unwrap();
+        assert_eq!(reader.read(), 2);
+        assert_eq!(hub.resubscribe(&reader).read(), 3);
     }
 
     #[test_case(0; "no_credit")]

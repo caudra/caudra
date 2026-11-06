@@ -192,7 +192,7 @@ impl LiveReplay {
         subscription: NativeSubscription,
         events: &SessionEvents,
         history: &SharedHistory,
-    ) -> Result<Self, SessionSnapshot> {
+    ) -> Result<Self, Box<SessionSnapshot>> {
         let history = history.load_full();
         let current = events.snapshot();
         if subscription.snapshot.history_revision != history.rewrite_generation
@@ -201,7 +201,7 @@ impl LiveReplay {
             || current.first_run_id != subscription.snapshot.first_run_id
             || current.session_id != subscription.snapshot.session_id
         {
-            return Err(current);
+            return Err(Box::new(current));
         }
         let replayed_groups = history.messages.iter().map(|item| item.group_id).collect();
         Ok(Self {

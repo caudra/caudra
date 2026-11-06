@@ -731,18 +731,31 @@ struct SessionRuntime {
 
 impl SessionRuntime {
     /// Flags the tab while it falls behind its session's events, and reloads it once the
-    /// session cut them at the tab's ceiling.
+    /// session cut them at the tab's ceiling. A run that ended or started in the events the
+    /// tab never read ends or starts here as though the tab had read it.
     fn follow_events(&mut self) -> Option<Vec<Action>> {
         self.app.lagging_events = self.handles.agent_rx.lagging();
         if !self.handles.agent_rx.resynced() {
             return None;
         }
+        let read = self.handles.agent_rx.read();
+        let snapshot = self.handles.resubscribe().clone();
+        let missed_boundary = snapshot
+            .run_boundary
+            .as_ref()
+            .filter(|boundary| boundary.sequence > read);
         warn!(
             session_id = %self.id(),
+            read,
+            sequence = snapshot.sequence,
+            missed_boundary = missed_boundary.is_some(),
             "tab fell behind its session's events past the ceiling, reloading it"
         );
-        let snapshot = self.handles.resubscribe();
-        Some(self.app.reload_after_cut(snapshot))
+        let mut actions = missed_boundary
+            .and_then(|boundary| self.handle_agent(Box::new(Envelope::clone(&boundary.envelope))))
+            .unwrap_or_default();
+        actions.extend(self.app.reload_after_cut(&snapshot));
+        Some(actions)
     }
 
     fn handle_agent(&mut self, envelope: Box<Envelope>) -> Option<Vec<Action>> {
@@ -6229,8 +6242,11 @@ mod tests {
     use crate::test_host;
     use caudra_agent::McpConfigErrors;
     use caudra_agent::background::BackgroundTasks;
+    use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
+    use caudra_agent::session::BacklogLimits;
     use caudra_agent::tools::native::plan::PlanTarget;
-    use caudra_agent::{AgentMode, McpSnapshotReader, SubagentInfo, ToolDoneEvent};
+    use caudra_agent::types::{AskedQuestion, QuestionEvent};
+    use caudra_agent::{AgentMode, McpSnapshotReader, QueueItemId, SubagentInfo, ToolDoneEvent};
     use caudra_automation::event::InputKind;
     use caudra_config::providers::{Protocol, ProviderDef};
     use caudra_config::sandbox::Revision;
@@ -8038,5 +8054,194 @@ mod tests {
         assert!(runtime.app.unapplied_selection().is_none());
         assert_eq!(runtime.sync_adopted_selection(), Dirty::NO);
         runtime.handles.cancel();
+    }
+
+    const STALL_LIMITS: BacklogLimits = BacklogLimits {
+        escalation: 1,
+        ceiling: 1,
+    };
+    const HELD_PERMISSION: &str = "held-permission";
+    const HELD_QUESTION: &str = "held-question";
+    const HELD_QUESTION_TEXT: &str = "Which backend should the cache use?";
+    const HELD_QUESTION_HEADER: &str = "Backend";
+    const GAP_PERMISSION: &str = "gap-permission";
+    const ASKS: [&str; 3] = [HELD_PERMISSION, HELD_QUESTION, GAP_PERMISSION];
+    const PERMISSION_COMMAND: &str = "cargo build";
+    const ESCALATION: &str = "the command writes outside the project";
+    const QUEUED_PROMPT: &str = "Run the tests next.";
+    const TAB_NOT_CUT: &str = "a tab stalled past its ceiling must be cut to a resync";
+
+    /// Whether the tab runs, the asks it holds, and how its permission prompt reads.
+    type TabState = (bool, Vec<&'static str>, Option<AutopilotNote>);
+
+    fn publish(runtime: &SessionRuntime, event: AgentEvent) {
+        runtime
+            .handles
+            .agent_tx
+            .send(Envelope {
+                task: None,
+                event,
+                subagent: None,
+                run_id: runtime.app.run_id,
+                workflow: None,
+            })
+            .unwrap();
+    }
+
+    fn permission(id: &str, note: AutopilotNote) -> Box<PermissionRequest> {
+        let AgentEvent::PermissionRequest(mut request) =
+            crate::app::tests::permission_event(id, PERMISSION_COMMAND)
+        else {
+            unreachable!()
+        };
+        request.presentation.autopilot = Some(note);
+        request
+    }
+
+    fn escalated() -> AutopilotNote {
+        AutopilotNote::Escalated {
+            reason: ESCALATION.into(),
+        }
+    }
+
+    fn ask_held_prompts(runtime: &mut SessionRuntime) {
+        start_a_run(runtime);
+        publish(
+            runtime,
+            AgentEvent::PermissionRequest(permission(HELD_PERMISSION, escalated())),
+        );
+        publish(
+            runtime,
+            AgentEvent::Question(Box::new(QuestionEvent {
+                request_id: HELD_QUESTION.into(),
+                questions: vec![AskedQuestion {
+                    question: HELD_QUESTION_TEXT.into(),
+                    header: HELD_QUESTION_HEADER.into(),
+                    ..AskedQuestion::default()
+                }],
+                ..QuestionEvent::default()
+            })),
+        );
+    }
+
+    fn ask_a_deciding_prompt(runtime: &mut SessionRuntime) {
+        start_a_run(runtime);
+        publish(
+            runtime,
+            AgentEvent::PermissionRequest(permission(HELD_PERMISSION, AutopilotNote::Deciding)),
+        );
+    }
+
+    fn end_the_run(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::Done {
+                usage: TokenUsage::default(),
+                num_turns: 1,
+                reason: DoneReason::EndTurn,
+            },
+        );
+    }
+
+    fn start_a_queued_run(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::QueueItemConsumed {
+                id: QueueItemId::new(),
+                message_id: None,
+                text: QUEUED_PROMPT.into(),
+                images: Vec::new(),
+            },
+        );
+    }
+
+    fn answer_held_prompts(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::PermissionRequestResolved {
+                request_id: HELD_PERMISSION.into(),
+                source_request_id: HELD_PERMISSION.into(),
+                by: None,
+            },
+        );
+        publish(
+            runtime,
+            AgentEvent::QuestionClosed {
+                request_id: HELD_QUESTION.into(),
+            },
+        );
+    }
+
+    fn escalate_the_held_prompt(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::PermissionRequestUpdated(permission(HELD_PERMISSION, escalated())),
+        );
+    }
+
+    fn ask_and_escalate_a_prompt(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::PermissionRequest(permission(GAP_PERMISSION, AutopilotNote::Deciding)),
+        );
+        publish(
+            runtime,
+            AgentEvent::PermissionRequestUpdated(permission(GAP_PERMISSION, escalated())),
+        );
+    }
+
+    fn tab_state(tab: &SessionRuntime) -> TabState {
+        (
+            tab.app.status == Status::Streaming,
+            ASKS.into_iter()
+                .filter(|request_id| tab.app.holds_ask(request_id))
+                .collect(),
+            tab.app.permission_prompt.autopilot_note().cloned(),
+        )
+    }
+
+    /// The tab's state after the wake loop takes `before`, then after it takes `gap` too. A
+    /// `stalled` tab has a ceiling of one event, so the wake loop cuts it and reloads it.
+    /// Otherwise the tab reads every event.
+    fn tab_around_gap(
+        stalled: bool,
+        before: fn(&mut SessionRuntime),
+        gap: fn(&SessionRuntime),
+    ) -> [TabState; 2] {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        before(&mut event_loop.sessions[0]);
+        let _ = event_loop.drain_channels().unwrap();
+        let tab = &event_loop.sessions[0];
+        let before_gap = tab_state(tab);
+        if stalled {
+            tab.handles.agent_rx.bound(&STALL_LIMITS);
+        }
+        publish(tab, AgentEvent::ThinkingBoundary);
+        gap(tab);
+        assert_eq!(tab.handles.agent_rx.resynced(), stalled, "{TAB_NOT_CUT}");
+        let _ = event_loop.drain_channels().unwrap();
+        let after_gap = tab_state(&event_loop.sessions[0]);
+        event_loop.sessions.remove(0).handles.cancel();
+        [before_gap, after_gap]
+    }
+
+    #[test_case(start_a_run, end_the_run, (true, vec![], None), (false, vec![], None); "a_run_ends")]
+    #[test_case(|_| {}, start_a_queued_run, (false, vec![], None), (true, vec![], None); "a_queued_run_starts")]
+    #[test_case(ask_held_prompts, answer_held_prompts, (true, vec![HELD_PERMISSION, HELD_QUESTION], Some(escalated())), (true, vec![], None); "held_prompts_are_answered")]
+    #[test_case(ask_a_deciding_prompt, escalate_the_held_prompt, (true, vec![HELD_PERMISSION], Some(AutopilotNote::Deciding)), (true, vec![HELD_PERMISSION], Some(escalated())); "a_held_prompt_escalates")]
+    #[test_case(start_a_run, ask_and_escalate_a_prompt, (true, vec![], None), (true, vec![GAP_PERMISSION], Some(escalated())); "a_prompt_is_asked_and_escalates")]
+    fn a_tab_cut_in_a_gap_reloads_as_a_tab_that_read_it(
+        before: fn(&mut SessionRuntime),
+        gap: fn(&SessionRuntime),
+        before_gap: TabState,
+        after_gap: TabState,
+    ) {
+        let expected = [before_gap, after_gap];
+        assert_eq!(tab_around_gap(false, before, gap), expected);
+        assert_eq!(tab_around_gap(true, before, gap), expected);
     }
 }

@@ -10,10 +10,12 @@ use std::mem;
 
 use caudra_agent::autopilot::DecisionKind;
 use caudra_agent::permissions::AutopilotNote;
+use caudra_agent::session::PendingAsk;
 use caudra_agent::types::{QUESTION_DEFERRED_REPLY, QuestionDelivery, QuestionEvent};
+use caudra_agent::{AgentEvent, Envelope};
 use caudra_storage::autopilot::AutopilotStopper;
 
-use super::{App, Status};
+use super::{App, Msg, Status};
 use crate::components::Action;
 use crate::components::document_view::COPIED_SELECTION;
 use crate::components::question_form::{QuestionForm, QuestionFormAction};
@@ -383,8 +385,79 @@ impl App {
         self.dock_next_question();
     }
 
+    /// Keeps what answers each question and permission prompt the session raises, until the
+    /// session answers it.
+    pub(super) fn note_session_ask(&mut self, envelope: &Envelope) {
+        let (request_id, answer) = match &envelope.event {
+            AgentEvent::Question(question) => (
+                question.request_id.clone(),
+                AgentEvent::QuestionClosed {
+                    request_id: question.request_id.clone(),
+                },
+            ),
+            AgentEvent::PermissionRequest(request) => (
+                request.id.clone(),
+                AgentEvent::PermissionRequestResolved {
+                    request_id: request.id.clone(),
+                    source_request_id: request.id.clone(),
+                    by: None,
+                },
+            ),
+            AgentEvent::QuestionClosed { request_id }
+            | AgentEvent::QuestionResolved { request_id, .. }
+            | AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                self.session_asks.remove(request_id);
+                return;
+            }
+            _ => return,
+        };
+        let answer = Envelope {
+            event: answer,
+            subagent: envelope.subagent.clone(),
+            run_id: envelope.run_id,
+            workflow: envelope.workflow.clone(),
+            task: envelope.task.clone(),
+        };
+        self.session_asks.insert(request_id, answer);
+    }
+
+    /// Brings the tab's questions and permission prompts in line with `pending`, the ones its
+    /// session still waits on. It closes each the session no longer asks, raises each the tab
+    /// lacks, and updates each it holds to the session's last change.
+    pub(super) fn reconcile_asks(&mut self, pending: &[PendingAsk]) -> Vec<Action> {
+        let answered: Vec<Envelope> = self
+            .session_asks
+            .iter()
+            .filter(|(request_id, _)| !pending.iter().any(|ask| ask.request_id == **request_id))
+            .map(|(_, answer)| answer.clone())
+            .collect();
+        let asked: Vec<Envelope> = pending
+            .iter()
+            .filter_map(|ask| self.unseen_ask(ask))
+            .collect();
+        answered
+            .into_iter()
+            .chain(asked)
+            .flat_map(|envelope| self.update(Msg::Agent(Box::new(envelope))))
+            .collect()
+    }
+
+    /// The event that raises `ask` when the tab lacks it, or that updates the tab's copy to the
+    /// session's last change.
+    fn unseen_ask(&self, ask: &PendingAsk) -> Option<Envelope> {
+        let mut envelope = Envelope::clone(&ask.envelope);
+        let updated = matches!(envelope.event, AgentEvent::PermissionRequestUpdated(_));
+        if self.holds_ask(&ask.request_id) {
+            return updated.then_some(envelope);
+        }
+        if let AgentEvent::PermissionRequestUpdated(request) = envelope.event {
+            envelope.event = AgentEvent::PermissionRequest(request);
+        }
+        Some(envelope)
+    }
+
     /// Whether the tab shows the question or permission prompt `request_id` names.
-    pub(super) fn holds_ask(&self, request_id: &str) -> bool {
+    pub(crate) fn holds_ask(&self, request_id: &str) -> bool {
         let names = |form: &QuestionForm| form.request_id() == request_id;
         self.permission_prompt.holds(request_id)
             || (self.question_form.is_open() && names(&self.question_form))

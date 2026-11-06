@@ -1189,7 +1189,7 @@ impl EventLoop<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1266,7 +1266,7 @@ mod tests {
 
     /// A reload of `process_root` whose own files go unwatched, so only the
     /// tabs' directories report.
-    fn tab_roots_only(process_root: &Path) -> ConfigReload {
+    pub(in crate::event_loop) fn tab_roots_only(process_root: &Path) -> ConfigReload {
         unwatched(process_root, WatchRoots::default())
     }
 

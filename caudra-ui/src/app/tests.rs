@@ -75,6 +75,7 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
+use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
     AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
@@ -22424,6 +22425,52 @@ fn task_btw_source_over(
         }
         TaskSource::Missing => None,
     }
+}
+
+const TASK_REPLY_IN_GAP: &str = "The cache keys on the request prefix.";
+const TASK_REPLY_AFTER_RELOAD: &str = "Checked the eviction path too.";
+const TASK_CHAT_STALE: &str = "a reload must rebuild an open task's chat from its live transcript";
+
+/// A task's chat holds only what the tab read when the session cut the tab, while the
+/// task's live transcript went on. The reload rebuilds the chat from that transcript, and
+/// the task's next events still land in it.
+#[test]
+fn a_reload_rebuilds_an_open_task_chat_that_keeps_taking_its_events() {
+    let mut app = app_with_subagent_id(TASK_ID);
+    let store = ContextStore::new();
+    app.context_store = Some(store.clone());
+    let transcript = [
+        Message::user(TASK_BTW_REQUEST.into()),
+        assistant_message(TASK_REPLY_IN_GAP),
+    ];
+    let _live = store
+        .publisher(ContextKey::task(TASK_ID))
+        .track_history(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+            crate::history_items(&transcript),
+        ))));
+
+    app.reload_after_cut(&SessionSnapshot::default());
+    let chat = &app.chats[1];
+    let texts: Vec<_> = (0..chat.message_count())
+        .filter_map(|index| chat.message_at(index))
+        .map(|message| message.text.clone())
+        .collect();
+    assert_eq!(
+        texts,
+        [TASK_BTW_REQUEST, TASK_REPLY_IN_GAP],
+        "{TASK_CHAT_STALE}"
+    );
+
+    app.update(subagent_msg(
+        AgentEvent::TextDelta {
+            text: TASK_REPLY_AFTER_RELOAD.into(),
+        },
+        TASK_ID,
+        Some(RESEARCH_NAME),
+    ));
+    app.chats[1].flush();
+    assert_eq!(app.chats[1].message_count(), texts.len() + 1);
+    assert_eq!(app.chats[1].last_message_text(), TASK_REPLY_AFTER_RELOAD);
 }
 
 /// A task chat focused over a main session `/btw` could already ask about.

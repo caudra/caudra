@@ -1137,6 +1137,13 @@ impl Chat {
         self.messages_panel.tool_output(tool_id, content);
     }
 
+    /// Replaces the rows with `msgs`, dropping what was streaming into the ones before, which
+    /// `msgs` already holds or the stream will send again.
+    pub(crate) fn reload_messages(&mut self, msgs: Vec<DisplayMessage>) {
+        self.stream_reset();
+        self.load_messages(msgs);
+    }
+
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.live_todos = None;
         self.todos = msgs

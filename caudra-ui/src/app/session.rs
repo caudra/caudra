@@ -22,9 +22,11 @@ use crate::components::{
 use crate::input_document::InputDraft;
 use crate::loading_screen::{LoadPhase, LoadProgress};
 use crate::repaint::{Dirty, Watch};
+use caudra_agent::AgentEvent;
 use caudra_agent::GoalHandle;
 use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
+use caudra_agent::context::ContextKey;
 use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
@@ -38,7 +40,6 @@ use caudra_agent::session::control::{
 use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{ForkTarget, before_prompt, history_output_ids, last_prompt};
 use caudra_agent::worktree::ClosePlan;
-use caudra_agent::{AgentEvent, Envelope};
 use caudra_config::Feature;
 use caudra_providers::{
     HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model, TokenUsage,
@@ -63,7 +64,7 @@ use super::permission_editor::{
 };
 use super::session_state::SessionState;
 use super::tasks::restored_wake_suppression;
-use super::{App, Mode, Msg, PendingInput, PlanState, RestoreMode, Status};
+use super::{App, Mode, PendingInput, PlanState, RestoreMode, Status};
 
 /// The shortest gap between two writes that carry only UI state.
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -1060,27 +1061,45 @@ impl App {
     }
 
     /// Reloads the tab once its session cut the events the tab fell too far behind on: the
-    /// transcript from the session's live history, then each question and permission prompt
-    /// `snapshot` holds that the tab never got.
+    /// transcript and each open task's from the session's live histories, then the questions
+    /// and permission prompts as `snapshot` has them.
     pub(crate) fn reload_after_cut(&mut self, snapshot: &SessionSnapshot) -> Vec<Action> {
         self.update_record();
         let active_history = self.read_transcript();
         let decisions = self.stored_engine_decisions();
         let (display_msgs, restore_items) = self.main_display(&active_history, &decisions);
-        self.main_chat().load_messages(display_msgs);
-        self.sync_todo_panel();
+        self.main_chat().reload_messages(display_msgs);
         self.fire_restore_items(restore_items);
-        let missed: Vec<_> = snapshot
-            .state
-            .pending_asks
-            .iter()
-            .filter(|ask| !self.holds_ask(&ask.request_id))
-            .map(|ask| Envelope::clone(&ask.envelope))
-            .collect();
-        missed
-            .into_iter()
-            .flat_map(|envelope| self.update(Msg::Agent(Box::new(envelope))))
-            .collect()
+        self.reload_open_tasks(&decisions);
+        self.sync_todo_panel();
+        self.reconcile_asks(&snapshot.state.pending_asks)
+    }
+
+    /// Rebuilds the chat of each task still running from the transcript it commits to.
+    fn reload_open_tasks(&mut self, decisions: &[StoredEngineDecision]) {
+        let Some(store) = self.context_store.clone() else {
+            return;
+        };
+        for index in 1..self.chats.len() {
+            let chat = &self.chats[index];
+            let Some(task_id) = chat.task_id().filter(|_| !chat.is_finished()).cloned() else {
+                continue;
+            };
+            let Some(history) = store.live_history(&ContextKey::task(Arc::clone(&task_id))) else {
+                continue;
+            };
+            let (display, restore_items) = subagent_display(
+                &task_id,
+                &history.load().messages,
+                decisions,
+                self.state.session.tool_outputs(),
+                &self.ui_config.tool_output_lines,
+                self.ui_config.show_reminders,
+                Path::new(&self.state.session.cwd),
+            );
+            self.chats[index].reload_messages(display);
+            self.fire_restore_items(restore_items);
+        }
     }
 
     fn read_transcript(&mut self) -> Vec<HistoryItem> {
@@ -2081,6 +2100,34 @@ pub(crate) fn source_target_id(source: DisplaySource) -> CaudraId {
     }
 }
 
+/// The rows of the chat of task `task_id`, whose transcript is `messages`, with the decision
+/// rows made for it.
+fn subagent_display(
+    task_id: &str,
+    messages: &[HistoryItem],
+    decisions: &[StoredEngineDecision],
+    tool_outputs: &HashMap<String, Arc<caudra_agent::ToolOutput>>,
+    tool_output_lines: &caudra_config::ToolOutputLines,
+    show_reminders: bool,
+    root: &Path,
+) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
+    let rows = decisions
+        .iter()
+        .filter(|row| row.agent.as_deref() == Some(task_id));
+    let restored = decision_inserts(messages, rows);
+    let (mut display, restore) = interleaved_history_to_display(
+        messages,
+        tool_outputs,
+        tool_output_lines,
+        show_reminders,
+        restored.rows,
+        restored.turns,
+        root,
+    );
+    attach_card_decisions(&mut display, restored.cards);
+    (display, restore)
+}
+
 /// Renders each restored subagent's transcript on its own core. The work is
 /// per-chat, independent, and reads nothing but shared state, and a long-lived
 /// session carries enough subagents that doing it serially is the largest
@@ -2094,21 +2141,15 @@ pub(super) fn render_subagent_displays(
     root: &Path,
 ) -> Vec<(Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>)> {
     let render = |(subagent, messages): &(StoredSubagent, Arc<Vec<HistoryItem>>)| {
-        let rows = decisions
-            .iter()
-            .filter(|row| row.agent.as_deref() == Some(subagent.tool_use_id.as_str()));
-        let restored = decision_inserts(messages, rows);
-        let (mut display, restore) = interleaved_history_to_display(
+        subagent_display(
+            &subagent.tool_use_id,
             messages,
+            decisions,
             tool_outputs,
             tool_output_lines,
             show_reminders,
-            restored.rows,
-            restored.turns,
             root,
-        );
-        attach_card_decisions(&mut display, restored.cards);
-        (display, restore)
+        )
     };
     let workers = restore_workers(restorable.len());
     if workers == 1 {

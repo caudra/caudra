@@ -29,7 +29,37 @@ pub struct SessionSnapshot {
     pub queue: Option<Box<QueueListing>>,
     /// What the session showed its controllers once the events before `sequence` landed.
     pub state: Box<SessionState>,
+    /// Where the main agent last ended a run or started a queued one.
+    pub run_boundary: Option<Box<RunBoundary>>,
 }
+
+/// The event that ended the main agent's run or started its next from the queue, and the
+/// sequence it was published at, so a reader that missed it can still take it.
+#[derive(Debug, Clone)]
+pub struct RunBoundary {
+    pub sequence: u64,
+    pub envelope: Arc<Envelope>,
+}
+
+impl RunBoundary {
+    pub(crate) fn marks(event: &AgentEvent) -> bool {
+        matches!(
+            event,
+            AgentEvent::Done { .. }
+                | AgentEvent::Error { .. }
+                | AgentEvent::QueueItemConsumed { .. }
+                | AgentEvent::QueueBatchConsumed { .. }
+        )
+    }
+}
+
+impl PartialEq for RunBoundary {
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence == other.sequence && Arc::ptr_eq(&self.envelope, &other.envelope)
+    }
+}
+
+impl Eq for RunBoundary {}
 
 /// What a controller mirrors to show the session as every other controller does. The events
 /// that change it fold into it as they are published, so a snapshot and the events after it

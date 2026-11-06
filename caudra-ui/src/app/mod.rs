@@ -821,6 +821,9 @@ pub struct App {
     pub(crate) shared_history: Option<SharedHistory>,
     /// The tab reads its session's events slower than the session sends them.
     pub(crate) lagging_events: bool,
+    /// What answers each question and permission prompt the session raised and the tab holds,
+    /// replayed when a reload finds the session no longer waits on it.
+    session_asks: HashMap<String, Envelope>,
     /// The rewrite generation the agent produces its events in: the one it
     /// was spawned in, until a compaction it reports carries it on. Never
     /// read off the mirror, which can run ahead of the events still queued.
@@ -1174,6 +1177,7 @@ impl App {
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
             lagging_events: false,
+            session_asks: HashMap::new(),
             agent_rewrite_generation: 0,
             agent_first_run_id: 0,
             btw_prompt: None,
@@ -5285,6 +5289,7 @@ impl App {
     }
 
     fn handle_agent_event(&mut self, mut envelope: Envelope) -> Vec<Action> {
+        self.note_session_ask(&envelope);
         let session_owned = self
             .background
             .as_ref()
