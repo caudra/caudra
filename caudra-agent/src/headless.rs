@@ -9373,6 +9373,9 @@ mod tests {
     const NO_CONTROL_REPLY: &str = "session control did not reply";
     const GUIDE_NOT_ANSWERED_AT_ONCE: &str = "a guide must answer before the caller's next step";
     const NO_GUIDANCE_ANNOUNCED: &str = "the session never announced the queued guidance";
+    const FAILED_STATE: &str = "failed";
+    const FAILED_TASK_ID: &str = "failed-task";
+    const NO_CONTINUED_ADMISSION: &str = "the session never announced the continued task";
     const MCP_SERVER: &str = "control-server";
     /// What the server loop publishes for two toggles and its own stop.
     const COMMANDS_AND_SHUTDOWN: u64 = 3;
@@ -12454,11 +12457,24 @@ return { report: first.output };
     ) -> (flume::Sender<StreamResponse>, Receiver<()>, String) {
         let (responses, rx) = flume::unbounded();
         let (started, starts) = flume::unbounded();
-        let mut ctx = stub_ctx_with(&mode, None, Some(id));
-        ctx.provider = Arc::new(ControlledChild {
+        let provider = Arc::new(ControlledChild {
             responses: rx,
             started,
         });
+        let task_id = admit_background_child(tasks, id, mode, provider).await;
+        starts.recv_async().await.unwrap();
+        (responses, starts, task_id)
+    }
+
+    /// Admits a background task `id` whose requests go to `provider`.
+    async fn admit_background_child(
+        tasks: &BackgroundTasks,
+        id: &str,
+        mode: AgentMode,
+        provider: Arc<dyn Provider>,
+    ) -> String {
+        let mut ctx = stub_ctx_with(&mode, None, Some(id));
+        ctx.provider = provider;
         let (event_tx, events) = flume::unbounded();
         ctx.event_tx = EventSender::new(event_tx, 0);
         let TaskDelivery::Background(receipt) = tasks
@@ -12503,8 +12519,45 @@ return { report: first.output };
             }])
             .await
             .unwrap();
-        starts.recv_async().await.unwrap();
-        (responses, starts, card.task_id)
+        card.task_id
+    }
+
+    /// Fails every request, as a provider that lost its connection does.
+    struct FailingChild;
+
+    impl Provider for FailingChild {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a flume::Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async { Err(AgentError::Channel) })
+        }
+
+        fn list_models(
+            &self,
+        ) -> BoxFuture<'_, Result<Vec<caudra_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// A background task `id` the main chat started, once it failed.
+    async fn failed_background_child(tasks: &BackgroundTasks, id: &str) -> TaskCard {
+        let task_id =
+            admit_background_child(tasks, id, AgentMode::Build, Arc::new(FailingChild)).await;
+        loop {
+            let changed = tasks.listen();
+            let card = tasks.resident_status(&task_id).unwrap();
+            if card.state == FAILED_STATE {
+                return card;
+            }
+            changed.await;
+        }
     }
 
     #[test]
@@ -12751,6 +12804,45 @@ return { report: first.output };
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].text, CHANGE_PROMPT);
             assert_eq!(entries[0].admission, admission);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_users_message_continues_a_failed_background_task_for_its_subscribers() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.tab.task_host = true;
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let failed = failed_background_child(tasks, FAILED_TASK_ID).await;
+
+            let receipt = request_guide(&handle, &failed.task_id, false)
+                .try_recv()
+                .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
+                .unwrap();
+
+            assert_eq!(receipt.task_id, failed.task_id);
+            let TaskGuideState::Continuing { call_id, outcome } = receipt.state else {
+                panic!("expected a continuation, got {:?}", receipt.state);
+            };
+            let admitted = within(NO_CONTINUED_ADMISSION, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::TaskAdmitted(card) = envelope.event
+                        && card.call_id == call_id
+                    {
+                        return card;
+                    }
+                }
+            })
+            .await;
+            assert_eq!(admitted.task_id, failed.task_id);
+            let continued = outcome.recv().await.unwrap().unwrap();
+            assert_eq!(continued.task_id, failed.task_id);
+            assert_eq!(continued.call_id, call_id);
+            assert_ne!(continued.invocation_id, failed.invocation_id);
+            tasks.stop().await.unwrap();
             shutdown_interactive(handle).await;
         });
     }

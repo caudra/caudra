@@ -171,6 +171,17 @@ enum Reply {
     Task {
         id: &'static str,
     },
+    /// Delegates to a subagent in the background, so the turn goes on.
+    BackgroundTask {
+        id: &'static str,
+    },
+    /// Answers the parent's request with `parent` and a subagent's with
+    /// `subagent`, whichever of them takes it. A subagent with no answer
+    /// fails, as on a lost connection.
+    Routed {
+        parent: &'static str,
+        subagent: Option<&'static str>,
+    },
     /// Views the image at `path`, as the model wrote it.
     ViewImage {
         id: &'static str,
@@ -221,6 +232,13 @@ impl Provider for ScriptedModel {
                 let _ = self.requests.send(());
                 self.replies.recv_async().await.expect("the script ended")
             };
+            let reply = match reply {
+                Reply::Routed { subagent, .. } if delegated(messages) => {
+                    Reply::Text(subagent.ok_or(AgentError::Channel)?)
+                }
+                Reply::Routed { parent, .. } => Reply::Text(parent),
+                reply => reply,
+            };
             let (content, stop_reason) = match reply {
                 Reply::Text(text) => {
                     let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
@@ -248,6 +266,17 @@ impl Provider for ScriptedModel {
                     TASK_TOOL_NAME,
                     json!({"description": SUBAGENT_DESCRIPTION, "prompt": SUBAGENT_PROMPT}),
                 ),
+                Reply::BackgroundTask { id } => call(
+                    event_tx,
+                    id,
+                    TASK_TOOL_NAME,
+                    json!({
+                        "description": SUBAGENT_DESCRIPTION,
+                        "prompt": SUBAGENT_PROMPT,
+                        "background": true,
+                    }),
+                ),
+                Reply::Routed { .. } => unreachable!("routed to a text reply above"),
                 Reply::StreamingTool { id } => {
                     let _ = event_tx.send(ProviderEvent::ToolUseStart {
                         id: id.into(),
@@ -296,6 +325,16 @@ impl Provider for ScriptedModel {
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+}
+
+/// Whether `messages` are a subagent's, which open on the prompt its
+/// parent delegated.
+fn delegated(messages: &[Message]) -> bool {
+    messages.first().is_some_and(|first| {
+        first.content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text } if text.contains(SUBAGENT_PROMPT)),
+        )
+    })
 }
 
 /// Streams a call to `name` with `input`, then ends the reply on it.
@@ -1168,8 +1207,8 @@ mod tests {
     use super::{
         Client, Ending, FAKE_API_KEY, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models,
         OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
-        SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, bound_apart, delegating,
-        is_response, isolated, isolated_with, lease_is_free, methods, option_of_kind,
+        SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, bound_apart, delegated,
+        delegating, is_response, isolated, isolated_with, lease_is_free, methods, option_of_kind,
         orca_initialize, params, parse, prompt_params, reading_files, resuming_interrupted,
         script_for, stopping_slowly, titling, update_kind, updates, viewing_images, writing_files,
     };
@@ -1306,6 +1345,9 @@ mod tests {
     const END_TURN: &str = "end_turn";
     const COMPLETED: &str = "completed";
     const FAILED: &str = "failed";
+    /// The continued subagent's turn, and the turn its parent may be woken
+    /// to for each of the subagent's two ends.
+    const CONTINUATION_REPLIES: usize = 3;
     const ALLOW_ONCE: &str = "allow_once";
     const REJECT_ONCE: &str = "reject_once";
     const RESOURCE_NOT_FOUND: i64 = -32002;
@@ -3001,6 +3043,70 @@ mod tests {
                 .map(|update| &update["content"]["text"])
                 .collect();
             assert_eq!(replies, [REPLY, RETRIED_REPLY], "{page:#}");
+        });
+    }
+
+    fn subagent_finished(frame: &Value) -> bool {
+        frame["method"] == SUBAGENT_FINISHED
+    }
+
+    /// Guidance a client sends a background subagent that failed answers
+    /// as queued, and the subagent takes it as the turn it runs next.
+    #[test]
+    fn guidance_to_a_failed_background_subagent_is_queued_and_runs() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut prompter =
+                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true}}));
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            script.reply(Reply::BackgroundTask { id: TASK_CALL_ID });
+            let fails = || Reply::Routed {
+                parent: REPLY,
+                subagent: None,
+            };
+            script.reply(fails());
+            script.reply(fails());
+            let id = prompter.prompt(&sid, PROMPT);
+            let mut turn = prompter.turn(id, ALLOW_ONCE);
+            if !turn.iter().any(subagent_finished) {
+                turn.extend(prompter.until(subagent_finished));
+            }
+
+            let failed =
+                turn.iter().rfind(|frame| subagent_finished(frame)).unwrap()["params"].clone();
+            let task_id = &failed["subagentId"];
+            let guide = prompter.request(
+                methods::TASK_GUIDE,
+                json!({"sessionId": sid, "taskId": task_id, "message": GUIDANCE}),
+            );
+            let guided = prompter.response(guide)["result"].take();
+            for _ in 0..CONTINUATION_REPLIES {
+                script.reply(Reply::Routed {
+                    parent: OTHER_REPLY,
+                    subagent: Some(RETRIED_REPLY),
+                });
+            }
+            let ended = prompter.until(subagent_finished).pop().unwrap()["params"].take();
+            let continued = script.sent.try_iter().filter(|sent| delegated(sent)).last();
+            host.shutdown();
+
+            assert_eq!(failed["status"], FAILED, "{failed}");
+            assert_eq!(
+                guided,
+                json!({"taskId": task_id, "state": GUIDANCE_QUEUED, "guidance": GUIDANCE_QUEUED})
+            );
+            let asked = continued.as_deref().and_then(<[Message]>::last).unwrap();
+            assert!(
+                asked.content.iter().any(
+                    |block| matches!(block, ContentBlock::Text { text } if text.contains(GUIDANCE))
+                ),
+                "{asked:?}"
+            );
+            assert_eq!(&ended["subagentId"], task_id, "{ended}");
+            assert_eq!(ended["status"], COMPLETED, "{ended}");
         });
     }
 
