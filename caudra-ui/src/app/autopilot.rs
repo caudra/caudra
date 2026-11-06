@@ -579,7 +579,7 @@ impl App {
 
     /// Spend outside the main agent's own turns, which the goal and an
     /// engaged autopilot both count. The delegate's spend is counted where it
-    /// is made.
+    /// is made, and a subagent's by the session's runtime.
     pub(super) fn record_external_spend(
         &mut self,
         usage: TokenUsage,

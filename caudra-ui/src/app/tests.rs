@@ -1339,12 +1339,13 @@ mod background_runtime {
     };
     use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
     use caudra_automation::event::StartedBy;
-    use caudra_config::{Feature, FeatureFlags};
+    use caudra_config::{AutopilotConfig, Feature, FeatureFlags};
     use caudra_lua::EventHandle;
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent,
-        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, project_messages,
+        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, TokenUsage,
+        project_messages,
     };
     use caudra_storage::StorageError;
     use caudra_storage::id::CaudraId;
@@ -1515,13 +1516,15 @@ mod background_runtime {
         flume::Receiver<Request>,
         Tab,
     ) {
-        live_app_saved_by(show_reminders, Duty::Client)
+        live_app_with(show_reminders, Duty::Client, |_| {})
     }
 
-    /// [`live_app`], its session saved by `persistence`.
-    fn live_app_saved_by(
+    /// [`live_app`], its session saved by `persistence`, with `prepare` run on the app before
+    /// its tab opens.
+    fn live_app_with(
         show_reminders: bool,
         persistence: Duty,
+        prepare: impl FnOnce(&mut App),
     ) -> (
         Box<App>,
         AgentHandles,
@@ -1543,6 +1546,7 @@ mod background_runtime {
         app.storage_writer
             .save_sync(Arc::clone(&app.state.session))
             .unwrap();
+        prepare(&mut app);
         let (requests, received) = flume::unbounded();
         let mut tab = Tab::new(&app.storage, &app, Arc::new(ControlledProvider(requests)));
         tab.without_background = false;
@@ -1761,6 +1765,94 @@ mod background_runtime {
         .await;
     }
 
+    const SPEND_GOAL: &str = "Ship the audited change.";
+    const SUBAGENT_REPLY: &str = "The audit passed.";
+    const SUBAGENT_USAGE: TokenUsage = TokenUsage {
+        input: 12_000,
+        output: 3_000,
+        cache_creation: 0,
+        cache_read: 0,
+    };
+    const COUNTED_ONCE: &str = "a subagent turn adds its spend once";
+
+    /// A tab on a live runtime, with a goal and an engaged autopilot, counts what a foreground
+    /// subagent's turn spent once in each: the runtime and the app read the same two handles.
+    #[test]
+    fn a_subagent_turn_adds_its_spend_to_the_goal_and_autopilot_once() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) =
+                live_app_with(true, Duty::Client, |app| {
+                    app.restore_autopilot(AutopilotConfig::default());
+                    app.state.goal.set(SPEND_GOAL).unwrap();
+                    app.engage_autopilot(false);
+                });
+            let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }) else {
+                panic!("parent prompt was not admitted");
+            };
+            enqueue(&app, &handles, actions);
+            requests
+                .recv_async()
+                .await
+                .unwrap()
+                .reply
+                .send(response(
+                    ContentBlock::ToolUse {
+                        id: TASK.into(),
+                        name: "task".into(),
+                        input: json!({"description": TASK, "prompt": CHILD}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                ))
+                .unwrap();
+            let child = requests.recv_async().await.unwrap();
+            child
+                .reply
+                .send(Ok(StreamResponse {
+                    usage: SUBAGENT_USAGE,
+                    ..response(
+                        ContentBlock::Text {
+                            text: SUBAGENT_REPLY.into(),
+                        },
+                        StopReason::EndTurn,
+                    )
+                    .unwrap()
+                }))
+                .unwrap();
+            let cost = loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let turn = match &envelope.event {
+                    AgentEvent::TurnComplete(turn) if envelope.subagent.is_some() => {
+                        Some(turn.cost)
+                    }
+                    _ => None,
+                };
+                app.update(Msg::Agent(Box::new(envelope)));
+                if let Some(cost) = turn {
+                    break cost;
+                }
+            };
+
+            let goal = app.state.goal.snapshot().unwrap();
+            let autopilot = app.state.autopilot.stored().unwrap();
+            assert!(
+                cost.is_some_and(|cost| cost > 0.0),
+                "{COUNTED_ONCE}: {cost:?}"
+            );
+            assert_eq!(
+                (goal.usage, goal.cost, Some(autopilot.cost_usd)),
+                (SUBAGENT_USAGE, cost, cost),
+                "{COUNTED_ONCE}"
+            );
+        }));
+    }
+
     const ADOPTION_LEFT_PENDING: &str = "the adopted selection must leave nothing to adopt";
     const ADOPTION_SENT_A_REQUEST: &str = "adopting a selection must not call the model";
 
@@ -1869,7 +1961,7 @@ mod background_runtime {
     /// tab at its ceiling. A reader beside the tab gets every event either way.
     async fn one_exchange(stalled: bool) -> Vec<String> {
         let (mut app, mut handles, _history, requests, _tab) =
-            live_app_saved_by(false, Duty::Runtime);
+            live_app_with(false, Duty::Runtime, |_| {});
         if stalled {
             handles.bound(&STALL_LIMITS);
         }
@@ -15998,12 +16090,12 @@ fn repair_accounting_persists_once_without_changing_context(subagent: bool, stal
         output: GOAL_OUTPUT,
         ..Default::default()
     };
+    app.state
+        .goal
+        .record_external_usage(usage, Some(GOAL_COST), Billing::Api);
     let chat_idx = if subagent {
         app.resolve_or_create_chat(&subagent_info(TASK_ID, RESEARCH_NAME))
     } else {
-        app.state
-            .goal
-            .record_external_usage(usage, Some(GOAL_COST), Billing::Api);
         0
     };
     app.state.context_size = TITLE_CONTEXT_SIZE;
@@ -32143,14 +32235,12 @@ mod autopilot {
     use caudra_automation::event::{AutopilotView, InputKind, SessionStatus};
     use caudra_automation::snapshot::PauseSource;
     use caudra_config::{AutopilotConfig, ToolKey};
-    use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Billing, Message, TokenUsage};
+    use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message, TokenUsage};
     use caudra_storage::autopilot::{
-        AutopilotBudget, AutopilotEnd, AutopilotStopper, StoredAutopilotDecision,
-        StoredAutopilotEngagement,
+        AutopilotEnd, AutopilotStopper, StoredAutopilotDecision, StoredAutopilotEngagement,
     };
     use caudra_storage::goal_log::GoalEvaluationOutcome;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::usage_ledger::LedgerPurpose;
     use crossterm::event::{KeyCode, KeyEvent};
     use test_case::test_case;
 
@@ -32162,8 +32252,8 @@ mod autopilot {
     use super::{
         App, BlockKind, Msg, Notification, PaneState, PaneStatus, PlanState, Status, agent_msg,
         btw_ready_app, build_app, cancel_app, click_status, done_event, drain_writer, key,
-        open_question, plan_app, queued_msg, rendered, rendered_wide, sent_input, subagent_msg,
-        tempdir_app, test_app, test_model, test_writer,
+        open_question, plan_app, queued_msg, rendered, rendered_wide, sent_input, tempdir_app,
+        test_app, test_model, test_writer,
     };
     use crate::AppSession;
     use crate::app::Mode;
@@ -32196,19 +32286,12 @@ mod autopilot {
     const GOAL: &str = "the tests pass";
     const HAND_SET_GOAL: &str = "/goal the build is green";
     const GOAL_CLEAR: &str = "/goal clear";
-    const SUBAGENT_TASK: &str = "task-1";
-    const SUBAGENT_NAME: &str = "research";
-    const PROVIDER: &str = "anthropic";
-    const MODEL: &str = "claude-haiku-4-5";
-    const SPEND: f64 = 0.25;
-    const COST_LIMIT: f64 = 0.1;
     const SEQ: u32 = 0;
     const AUTOPILOT_ENGAGEMENT: u32 = 1;
     /// The run `agent_msg` sends under.
     const RUN_ID: u64 = 1;
     const DECISION_SUBJECT: &str = "bash";
     const DECISION_REASON: &str = "the tests need running";
-    const NOTHING_SPENT: f64 = 0.0;
     const SHARED_HANDLE: &str = "the agents must read the session's own handle";
     const STOP_IS_KEPT: &str = "only the user's stops end autopilot";
     const PANEL_OPENS: &str = "an engaged session's bare /autopilot opens the panel";
@@ -32314,18 +32397,6 @@ mod autopilot {
             item: None,
             payload: None,
             outcome: None,
-        }
-    }
-
-    fn model_usage(cost: f64, purpose: LedgerPurpose) -> AgentEvent {
-        AgentEvent::ModelUsage {
-            usage: TokenUsage::default(),
-            cost: Some(cost),
-            billing: Billing::Api,
-            provider: PROVIDER.into(),
-            model: MODEL.into(),
-            purpose,
-            account: None,
         }
     }
 
@@ -32494,48 +32565,6 @@ mod autopilot {
             "{STOP_IS_KEPT}"
         );
         assert_eq!(last_end(&app), expected);
-    }
-
-    #[test_case(true, LedgerPurpose::Chat, SPEND ; "a_subagent")]
-    #[test_case(true, LedgerPurpose::Autopilot, NOTHING_SPENT ; "the_delegate")]
-    #[test_case(false, LedgerPurpose::Chat, NOTHING_SPENT ; "the_main_agent")]
-    fn autopilot_counts_spend_outside_the_main_agent_and_its_delegate(
-        subagent: bool,
-        purpose: LedgerPurpose,
-        counted: f64,
-    ) {
-        let mut app = engaged_app();
-        let event = model_usage(SPEND, purpose);
-
-        app.update(if subagent {
-            subagent_msg(event, SUBAGENT_TASK, Some(SUBAGENT_NAME))
-        } else {
-            agent_msg(event)
-        });
-
-        assert_eq!(app.state.autopilot.stored().unwrap().cost_usd, counted);
-    }
-
-    #[test]
-    fn subagent_spend_past_the_cost_limit_ends_autopilot() {
-        let mut app = engaged_app();
-        app.state.autopilot.set_limits(AutopilotConfig {
-            max_cost: Some(COST_LIMIT),
-            ..AutopilotConfig::default()
-        });
-
-        app.update(subagent_msg(
-            model_usage(SPEND, LedgerPurpose::Chat),
-            SUBAGENT_TASK,
-            Some(SUBAGENT_NAME),
-        ));
-
-        assert_eq!(
-            last_end(&app),
-            Some(AutopilotEnd::Budget {
-                kind: AutopilotBudget::Cost
-            })
-        );
     }
 
     /// The decision's row lands after the session's, and a reload restores

@@ -5937,9 +5937,6 @@ impl App {
             if main_agent && matches!(tc.purpose, LedgerPurpose::Chat) {
                 self.automation_turn_complete(&tc.message);
             }
-            if subagent_id.is_some() {
-                self.record_external_spend(tc.usage, tc.cost, tc.billing, tc.purpose);
-            }
             self.record_model_usage(Spend {
                 provider: &tc.provider,
                 account: tc.account.as_deref(),
@@ -6000,9 +5997,6 @@ impl App {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
-                if subagent_id.is_some() {
-                    self.record_external_spend(usage, cost, billing, purpose);
-                }
                 self.record_model_usage(Spend {
                     provider: &provider,
                     account: account.as_deref(),
