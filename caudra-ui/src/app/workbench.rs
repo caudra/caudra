@@ -625,7 +625,7 @@ mod tests {
         agent_msg, focused_task_composer, press_chord, private_tempdir, rendered, sent_input,
         test_app,
     };
-    use crate::app::{App, KeyFocus, Mode, Msg, PlanState, PlanTrigger};
+    use crate::app::{App, KeyFocus, Mode, Msg, PlanState, PlanTrigger, prefs};
     use crate::components::keybindings::{Bind, key, leader};
     use crate::components::memory_inspector::MemoryAction;
     use crate::components::workbench::styles as workbench_styles;
@@ -1846,6 +1846,7 @@ mod tests {
 
         let _ = remote.app.tick_workbench();
 
+        prefs::flushed().recv().unwrap();
         assert!(
             caudra_storage::workbench::read::<WorkbenchLayout>(&remote.app.storage, &cwd).is_none(),
             "{LAYOUT_STORED}"

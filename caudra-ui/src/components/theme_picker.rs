@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use crate::app::prefs::Prefs;
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction};
 use crate::components::tooltip::Tip;
@@ -20,12 +23,14 @@ pub enum ThemePickerAction {
 
 pub struct ThemePicker {
     picker: ListPicker<String>,
+    prefs: Arc<Prefs>,
 }
 
 impl ThemePicker {
-    pub fn new() -> Self {
+    pub(crate) fn new(prefs: Arc<Prefs>) -> Self {
         Self {
             picker: ListPicker::new().with_max_visible(MAX_VISIBLE),
+            prefs,
         }
     }
 
@@ -82,7 +87,7 @@ impl ThemePicker {
                 if let Ok(selected) = theme::load_by_name(&name) {
                     theme::set(selected);
                 }
-                theme::persist_theme(&name);
+                self.prefs.select_theme(&name);
                 ThemePickerAction::Closed
             }
             PickerAction::Close => {
@@ -150,20 +155,30 @@ impl Overlay for ThemePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::private_tempdir;
     use crate::components::key;
     use crate::components::keybindings::key as kb;
+    use caudra_storage::StateDir;
     use crossterm::event::KeyCode;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     const DARK_THEME: &str = "caudra-dark";
     const LIGHT_THEME: &str = "caudra-light";
+
+    /// A picker whose pick lands in a state dir of its own.
+    fn picker() -> (TempDir, ThemePicker) {
+        let tmp = private_tempdir();
+        let prefs = Prefs::shared(&StateDir::from_path(tmp.path().to_path_buf()));
+        (tmp, ThemePicker::new(prefs))
+    }
 
     #[test_case(key(KeyCode::Esc); "escape")]
     #[test_case(kb::QUIT.to_key_event(); "ctrl_c")]
     fn cancel_after_appearance_change_restores_latest_palette(cancel_key: KeyEvent) {
         theme::set_current_name(DARK_THEME);
         theme::set(theme::load_by_name(DARK_THEME).unwrap());
-        let mut picker = ThemePicker::new();
+        let (_tmp, mut picker) = picker();
         picker.open();
         picker.handle_key(key(KeyCode::Down));
 
@@ -184,7 +199,7 @@ mod tests {
     #[test]
     fn enter_after_appearance_change_applies_selection_and_closes() {
         let selected_name = theme::current_theme_name();
-        let mut p = ThemePicker::new();
+        let (_tmp, mut p) = picker();
         p.open();
         let reported_name = if selected_name == LIGHT_THEME {
             DARK_THEME
@@ -205,7 +220,7 @@ mod tests {
     #[test_case(key(KeyCode::Esc) ; "escape_restores_and_closes")]
     #[test_case(kb::QUIT.to_key_event() ; "ctrl_c_restores_and_closes")]
     fn cancel_restores(cancel_key: crossterm::event::KeyEvent) {
-        let mut p = ThemePicker::new();
+        let (_tmp, mut p) = picker();
         p.open();
         p.handle_key(key(KeyCode::Down));
         let action = p.handle_key(cancel_key);

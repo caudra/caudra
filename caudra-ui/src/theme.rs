@@ -420,13 +420,6 @@ pub fn set_current_name(name: &str) {
     *CURRENT_NAME.lock().unwrap() = Some(name.to_owned());
 }
 
-pub fn persist_theme(name: &str) {
-    set_current_name(name);
-    if let Ok(dir) = StateDir::resolve() {
-        caudra_storage::theme::persist_theme_name(&dir, name);
-    }
-}
-
 fn read_theme_name() -> Option<String> {
     let dir = StateDir::resolve().ok()?;
     caudra_storage::theme::read_theme_name(&dir)

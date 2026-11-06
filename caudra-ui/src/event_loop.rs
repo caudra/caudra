@@ -113,7 +113,6 @@ use caudra_providers::{AgentError, Message, Model, UserFailure};
 use caudra_storage::StateDir;
 use caudra_storage::StorageError;
 use caudra_storage::accounts::AccountName;
-use caudra_storage::changelog;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
 use caudra_storage::id::{CaudraId, CaudraIdParseError};
@@ -144,7 +143,7 @@ use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
 use crate::app::background_delivery::{DeliveryFailure, DeliveryReply};
 use crate::app::decisions::feature_saved;
 use crate::app::permission_editor::{ConversationPermissions, attach_session_permissions};
-use crate::app::prefs;
+use crate::app::prefs::{self, Prefs};
 use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
@@ -171,7 +170,7 @@ use crate::loading_screen::{LoadPhase, LoadProgress, LoadingScreen};
 use crate::off_loop::{Releases, let_go_off_loop};
 use crate::repaint::{Dirty, FrameLimiter, IDLE_POLL};
 use crate::theme;
-use crate::update::{self, UpdateFlow, UpdateNotice};
+use crate::update::{UpdateFlow, UpdateNotice};
 use crate::{
     AppSession, PatternSuggestionLoader, PermissionAuthorityFactory, SessionRelocationHandoff,
     SessionTab,
@@ -2760,7 +2759,7 @@ impl<'t> EventLoop<'t> {
             // inventory loads, after this.
             app.any_overlay_open() || app.permission_job_pending(),
         );
-        match changelog::on_start(&self.ctx.storage, update::CURRENT, open_now) {
+        match Prefs::shared(&self.ctx.storage).start_changelog(open_now) {
             Ok(Some(since)) => self.focused_app().open_changelog_after_update(since),
             Ok(None) => {}
             Err(error) => warn!(%error, open_now, "failed to record the release this start runs"),

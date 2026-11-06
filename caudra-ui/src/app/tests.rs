@@ -10770,13 +10770,14 @@ fn open_changelog(app: &mut App, args: &str) {
 fn the_changelog_command_shows_what_is_new_since_the_last_release_and_settles_it() {
     let (_tmp, dir, _writer, mut app) = tempdir_app();
     changelog::on_start(&dir, changelog_fixture::MIDDLE, false).unwrap();
-    changelog::on_start(&dir, update::CURRENT, false).unwrap();
+    app.prefs.start_changelog(false).unwrap();
 
     open_changelog(&mut app, "");
 
     let screen = rendered(&mut app);
     let title = format!("{SINCE_CHANGELOG_TITLE}{}", changelog_fixture::MIDDLE);
     assert!(screen.contains(&title), "{screen}");
+    prefs::flushed().recv().unwrap();
     assert!(
         !changelog::read(&dir).unwrap().pending,
         "{CHANGELOG_UNSETTLED}"

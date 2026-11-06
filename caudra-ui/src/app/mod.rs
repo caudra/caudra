@@ -948,7 +948,8 @@ impl App {
             &model_policy,
             ui_config.default_mode.into(),
         );
-        let view = caudra_storage::view::read(&storage).unwrap_or_default();
+        let prefs = Prefs::shared(&storage);
+        let view = prefs.view();
         let flash = ui_config.flash_duration();
         let status_bar = StatusBar::new(flash, &state.session.cwd, workspace_session.is_some());
         let mut input_box = InputBox::new(
@@ -982,7 +983,7 @@ impl App {
             .with_lua_handle(lua_event_handle.clone()),
             no_commands: false,
             command_modal: CommandModal::new(),
-            theme_picker: ThemePicker::new(),
+            theme_picker: ThemePicker::new(Arc::clone(&prefs)),
             thinking_picker: ThinkingPicker::new(),
             accounts_modal: AccountsModal::new(),
             routed_account: None,
@@ -1000,8 +1001,8 @@ impl App {
                         move || image_choices(&storage, &ProvidersConfig::load())
                     },
                     {
-                        let storage = storage.clone();
-                        move || images::picked_image_model(&storage)
+                        let prefs = Arc::clone(&prefs);
+                        move || images::picked_image_model(&prefs)
                     },
                 ),
             login_picker: LoginPicker::new(),
@@ -1173,7 +1174,7 @@ impl App {
             clipboard: ClipboardState::new(),
             last_esc: None,
             last_exit: None,
-            prefs: Prefs::shared(&storage),
+            prefs,
             storage,
             workspace_session: workspace_session.clone(),
             remote_project_context: None,
@@ -3949,7 +3950,7 @@ impl App {
                 for chat in &mut self.chats {
                     chat.set_view(self.view);
                 }
-                caudra_storage::view::persist(&self.storage, self.view);
+                self.prefs.select_view(self.view);
                 self.flash(
                     match self.view {
                         ViewMode::Auto => AUTO_VIEW_MSG,
@@ -3997,8 +3998,7 @@ impl App {
             self.workbench_layout = Some(WorkbenchLayout::default());
             return;
         }
-        let layout: WorkbenchLayout =
-            caudra_storage::workbench::read(&self.storage, &cwd).unwrap_or_default();
+        let layout = self.prefs.workbench_layout(&cwd);
         self.workbench.restore(layout.clone());
         self.workbench_layout = Some(layout);
     }
@@ -4839,10 +4839,8 @@ impl App {
                 return;
             }
         };
-        let since = caudra_storage::changelog::read(&self.storage)
-            .filter(|mark| mark.seen == update::CURRENT)
-            .and_then(|mark| mark.since);
-        caudra_storage::changelog::acknowledge(&self.storage);
+        let since = self.prefs.changelog_since();
+        self.prefs.acknowledge_changelog();
         self.changelog_modal.open(view, since);
     }
 
@@ -7965,7 +7963,7 @@ impl App {
             return;
         }
         let cwd = PathBuf::from(&self.state.session.cwd);
-        caudra_storage::workbench::persist(&self.storage, &cwd, &layout);
+        self.prefs.store_workbench_layout(cwd, layout.clone());
         self.workbench_layout = Some(layout);
     }
 

@@ -4,22 +4,21 @@
 use caudra_config::images::ImageSpec;
 use caudra_config::providers::ProvidersConfig;
 use caudra_providers::images::{BackendStatus, backend_status};
-use caudra_storage::StateDir;
-use caudra_storage::images::{persist_selected_image_model, read_selected_image_model};
 use tracing::warn;
 
 use super::App;
+use super::prefs::Prefs;
 use crate::components::Action;
 
 const PICKED_PREFIX: &str = "Image model: ";
 const PICKED_DEFAULT: &str = "Image model: default";
 const NO_CREDENTIAL: &str = ", which has no credential yet: ";
-const SAVE_FAILED: &str = "Could not save the image model: ";
 
 /// The model picked on the Images page, `None` when none is or the row no
 /// longer parses.
-pub(super) fn picked_image_model(dir: &StateDir) -> Option<ImageSpec> {
-    read_selected_image_model(dir)?
+pub(super) fn picked_image_model(prefs: &Prefs) -> Option<ImageSpec> {
+    prefs
+        .image_model()?
         .parse()
         .inspect_err(|error| warn!(%error, "ignoring the picked image model"))
         .ok()
@@ -52,12 +51,8 @@ impl App {
     }
 
     pub(super) fn select_image_model(&mut self, spec: Option<ImageSpec>) {
-        let saved = spec.as_ref().map(ImageSpec::to_string);
-        if let Err(error) = persist_selected_image_model(&self.storage, saved.as_deref()) {
-            warn!(%error, "image model switch failed");
-            self.flash(format!("{SAVE_FAILED}{error}"));
-            return;
-        }
+        self.prefs
+            .select_image_model(spec.as_ref().map(ImageSpec::to_string));
         let message = picked_message(spec.as_ref(), |spec| {
             backend_status(&self.storage, spec, &ProvidersConfig::load())
         });
@@ -68,6 +63,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::StateDir;
+    use caudra_storage::images::persist_selected_image_model;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -103,7 +100,7 @@ mod tests {
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         persist_selected_image_model(&dir, stored).unwrap();
         assert_eq!(
-            picked_image_model(&dir)
+            picked_image_model(&Prefs::shared(&dir))
                 .map(|spec| spec.to_string())
                 .as_deref(),
             expected
