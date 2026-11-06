@@ -4825,12 +4825,14 @@ mod tests {
         });
 
         let signed_out = Instant::now();
-        rig.server.sign_out(&device);
-        rig.read_until(&mut client, &mut page, |_| false);
+        let closed_after = rig.server.while_signing_out(&device, || {
+            rig.read_until(&mut client, &mut page, |_| false);
+            signed_out.elapsed()
+        });
 
         assert_eq!(page.close, Some(u16::from(CloseCode::Away)));
         assert!(
-            signed_out.elapsed() < SIGNED_OUT_WITHIN,
+            closed_after < SIGNED_OUT_WITHIN,
             "{SOCKET_OUTLIVED_SIGN_OUT}"
         );
     }
@@ -4865,29 +4867,34 @@ mod tests {
             .expect(NO_SNAPSHOT);
         });
 
-        let signed_out = Instant::now();
-        rig.server.sign_out(&rig.server.device_id(&token));
+        let device = rig.server.device_id(&token);
 
-        rig.read_until(&mut terminal, &mut page, |_| false);
+        let signed_out = Instant::now();
+        let (chat_close, rest, closed_after) = rig.server.while_signing_out(&device, || {
+            rig.read_until(&mut terminal, &mut page, |_| false);
+            let chat_close = rig.close_code(&mut chat);
+            let rest = rig.server.block_on(async {
+                time::timeout(SIGNED_OUT_WITHIN, async {
+                    while status.chunk().await.is_ok_and(|chunk| chunk.is_some()) {}
+                })
+                .await
+            });
+            (chat_close, rest, signed_out.elapsed())
+        });
+
         assert_eq!(
             page.close,
             Some(u16::from(CloseCode::Away)),
             "{SOCKET_OUTLIVED_SIGN_OUT}"
         );
         assert_eq!(
-            rig.close_code(&mut chat),
+            chat_close,
             Some(u16::from(CloseCode::Away)),
             "{SOCKET_OUTLIVED_SIGN_OUT}"
         );
-        let rest = rig.server.block_on(async {
-            time::timeout(SIGNED_OUT_WITHIN, async {
-                while status.chunk().await.is_ok_and(|chunk| chunk.is_some()) {}
-            })
-            .await
-        });
         assert!(rest.is_ok(), "{STREAM_OUTLIVED_SIGN_OUT}");
         assert!(
-            signed_out.elapsed() < SIGNED_OUT_WITHIN,
+            closed_after < SIGNED_OUT_WITHIN,
             "{SOCKET_OUTLIVED_SIGN_OUT}"
         );
     }

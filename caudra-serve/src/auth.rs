@@ -235,6 +235,9 @@ struct SignIn {
     terminal_tickets: Codes<(TerminalId, Principal)>,
     workbench_tickets: Codes<(String, Principal)>,
     playback_tickets: Codes<(String, Principal)>,
+    /// How often every device was signed out, so a sign-in that spent its
+    /// code before one finished signs nobody in.
+    signed_out_all: u64,
 }
 
 /// Who sent a request to `/api`. A browser may read, but only the command
@@ -255,7 +258,10 @@ pub(crate) enum Principal {
 pub(crate) struct Auth {
     secret: Secret,
     sign_in: Mutex<SignIn>,
-    devices: Devices,
+    /// Held by a sign-in until its device is saved, and by signing every
+    /// device out, so neither holds the codes while it writes the devices.
+    signing: Mutex<()>,
+    devices: Arc<Devices>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -286,8 +292,10 @@ impl Auth {
                 terminal_tickets: Codes::new(TERMINAL_TICKET_LIFETIME),
                 workbench_tickets: Codes::new(TICKET_LIFETIME),
                 playback_tickets: Codes::new(PLAYBACK_TICKET_LIFETIME),
+                signed_out_all: 0,
             }),
-            devices,
+            signing: Mutex::new(()),
+            devices: Arc::new(devices),
         }
     }
 
@@ -295,7 +303,7 @@ impl Auth {
         &self.secret
     }
 
-    pub(crate) fn devices(&self) -> &Devices {
+    pub(crate) fn devices(&self) -> &Arc<Devices> {
         &self.devices
     }
 
@@ -304,17 +312,26 @@ impl Auth {
     }
 
     /// Signs in the browser `label` names, which keeps the token it gets
-    /// until it goes unused, grows too old, or is signed out. The sign-in
-    /// holds the codes, so signing out every device cannot miss it.
+    /// until it goes unused, grows too old, or is signed out. Signing out
+    /// every device cannot miss it: one that finishes after this spent its
+    /// code refuses it, and one that starts after waits for its save.
     pub(crate) fn redeem(
         &self,
         code: &str,
         label: String,
         now: Instant,
     ) -> Result<DeviceToken, LoginRefusal> {
-        let mut sign_in = self.sign_in();
-        if sign_in.login_codes.redeem(code, now).is_none() {
-            tracing::debug!("refused an unknown or expired login code");
+        let signed_out_all = {
+            let mut sign_in = self.sign_in();
+            if sign_in.login_codes.redeem(code, now).is_none() {
+                tracing::debug!("refused an unknown or expired login code");
+                return Err(LoginRefusal::Unknown);
+            }
+            sign_in.signed_out_all
+        };
+        let _signing = self.signing();
+        if self.sign_in().signed_out_all != signed_out_all {
+            tracing::debug!("refused a login code that signing out every device spent");
             return Err(LoginRefusal::Unknown);
         }
         let refusal = |error: ServeError| {
@@ -334,12 +351,16 @@ impl Auth {
     /// Signs out every device, and spends every login code and ticket not
     /// yet used, so a link that leaked signs nobody in after.
     pub(crate) fn sign_out_all(&self) -> Result<(), UnsavedSignOut> {
-        let mut sign_in = self.sign_in();
-        sign_in.login_codes.clear();
-        sign_in.tickets.clear();
-        sign_in.terminal_tickets.clear();
-        sign_in.workbench_tickets.clear();
-        sign_in.playback_tickets.clear();
+        let _signing = self.signing();
+        {
+            let mut sign_in = self.sign_in();
+            sign_in.login_codes.clear();
+            sign_in.tickets.clear();
+            sign_in.terminal_tickets.clear();
+            sign_in.workbench_tickets.clear();
+            sign_in.playback_tickets.clear();
+            sign_in.signed_out_all += 1;
+        }
         self.devices.sign_out_all()
     }
 
@@ -468,7 +489,7 @@ impl Auth {
                 Some(Principal::Cli)
             } else {
                 self.devices
-                    .admit(fingerprint(token), Timestamp::now())
+                    .admit_saving_later(fingerprint(token), Timestamp::now())
                     .map(Principal::Device)
             }
         })
@@ -480,6 +501,10 @@ impl Auth {
 
     fn sign_in(&self) -> MutexGuard<'_, SignIn> {
         self.sign_in.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn signing(&self) -> MutexGuard<'_, ()> {
+        self.signing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -923,7 +948,7 @@ mod tests {
         let token = auth.redeem(&code.0, LABEL.to_owned(), now).unwrap();
         Principal::Device(
             auth.devices()
-                .admit(fingerprint(&token.0), Timestamp::now())
+                .admit_saving_later(fingerprint(&token.0), Timestamp::now())
                 .unwrap(),
         )
     }

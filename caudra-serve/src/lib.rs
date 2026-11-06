@@ -165,8 +165,9 @@ const FINISHING_CHANGES_LINE: &str = "Finishing a worktree change before the ser
 /// connection upgraded to a socket leaves its slot and this lifetime behind
 /// once the upgrade is answered, and lives by the socket's own pings. One
 /// creating or removing a worktree, which runs git over a whole tree, holds
-/// its connection until it answers, and one that carries a session status
-/// stream until the stream ends.
+/// its connection until it answers, one that signs a device in or out until
+/// the device list is written, and one that carries a session status stream
+/// until the stream ends.
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
 /// Far below a default descriptor limit of 1024, so the process never runs
 /// out of descriptors and stops accepting altogether.
@@ -475,8 +476,7 @@ impl Server {
                 links.as_ref().ok().cloned(),
                 stop.clone(),
             );
-            let expiring = Arc::clone(&auth);
-            tokio::spawn(async move { expiring.devices().expire_when_due(Timestamp::now).await });
+            tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
             let serving = Serving {
                 web: Pool::new(TcpListener::from_std(listener)?, limits),
                 #[cfg(unix)]

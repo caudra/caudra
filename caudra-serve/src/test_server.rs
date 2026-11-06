@@ -460,6 +460,16 @@ impl TestServer {
         });
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
     }
+
+    /// Signs `device` out on a thread of its own while `meanwhile` runs,
+    /// so what `meanwhile` sees does not wait for the reply, which waits
+    /// for the device list's write.
+    pub(crate) fn while_signing_out<T>(&self, device: &str, meanwhile: impl FnOnce() -> T) -> T {
+        thread::scope(|scope| {
+            scope.spawn(|| self.sign_out(device));
+            meanwhile()
+        })
+    }
 }
 
 /// Stands in for the ACP host: writes each line it reads back twice in one

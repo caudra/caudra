@@ -294,13 +294,22 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
 async fn login(
     State(state): State<Arc<AppState>>,
     Extension(peer): Extension<Peer>,
+    Extension(lifetime): Extension<Lifetime>,
     headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginReply>, LoginRefusal> {
     let label = device_label(&headers);
-    let token = state
-        .auth
-        .redeem(&request.code, label.clone(), Instant::now())?;
+    let now = Instant::now();
+    let auth = Arc::clone(&state.auth);
+    let signing_in = label.clone();
+    let token = devices::off_workers(&lifetime, move || {
+        auth.redeem(&request.code, signing_in, now)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "a sign-in did not finish");
+        Err(LoginRefusal::NotSaved)
+    })?;
     print_line(format_args!("{SIGNED_IN_LINE}: {label} from {peer}"));
     Ok(Json(LoginReply { token }))
 }

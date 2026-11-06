@@ -13,7 +13,9 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Condvar;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -29,12 +31,14 @@ use jiff::{SignedDuration, Timestamp};
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
-use tokio::{task, time};
+use tokio::task::{self, JoinError};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Fingerprint, Principal, SHA256_BYTES};
 #[cfg(unix)]
 use crate::instance::{MODE_BITS, OTHERS_ACCESS, open_private_directory};
+use crate::lifetime::Lifetime;
 use crate::routes::AppState;
 use crate::{ServeError, print_warning};
 
@@ -225,15 +229,88 @@ struct Held {
     not_saved: NotSaved,
 }
 
+/// The device a token belongs to, and whether checking the token changed
+/// what the file must keep.
+#[derive(Default)]
+struct Admission {
+    device: Option<DeviceId>,
+    changed: bool,
+}
+
+impl Held {
+    fn sign_outs(&self) -> Vec<DeviceId> {
+        self.unsaved_sign_outs.keys().cloned().collect()
+    }
+
+    fn saved(&mut self, sign_outs: &[DeviceId]) {
+        for id in sign_outs {
+            self.unsaved_sign_outs.remove(id);
+        }
+    }
+}
+
 /// What tests observe of the file's writes, and how they make one fail.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct WriteProbe {
-    pub writes: AtomicUsize,
+    writes: Mutex<Writes>,
+    changed: Condvar,
     pub failing: AtomicBool,
     pub removal_failing: AtomicBool,
     /// Each write waits while a test holds it, as on a disk slow to sync.
     pub disk: Mutex<()>,
+}
+
+/// The writes started, and the writes [`Devices::keep_later`] handed to a
+/// blocking thread that have not ended yet.
+#[cfg(test)]
+#[derive(Default)]
+struct Writes {
+    started: usize,
+    pending: usize,
+}
+
+#[cfg(test)]
+impl WriteProbe {
+    pub(crate) fn writes(&self) -> usize {
+        self.counts().started
+    }
+
+    /// Whether `count` writes have started within `within`.
+    pub(crate) fn started(&self, count: usize, within: Duration) -> bool {
+        self.waited(within, |writes| writes.started < count)
+    }
+
+    /// Whether every write handed to a blocking thread ended within `within`.
+    pub(crate) fn settled(&self, within: Duration) -> bool {
+        self.waited(within, |writes| writes.pending > 0)
+    }
+
+    fn waited(&self, within: Duration, waiting: impl FnMut(&mut Writes) -> bool) -> bool {
+        let (_writes, waited) = self
+            .changed
+            .wait_timeout_while(self.counts(), within, waiting)
+            .unwrap();
+        !waited.timed_out()
+    }
+
+    fn start(&self) {
+        self.counts().started += 1;
+        self.changed.notify_all();
+    }
+
+    fn hand_off(&self) {
+        self.counts().pending += 1;
+    }
+
+    fn end_handed_off(&self) {
+        self.counts().pending -= 1;
+        self.changed.notify_all();
+    }
+
+    fn counts(&self) -> MutexGuard<'_, Writes> {
+        self.writes.lock().unwrap()
+    }
 }
 
 /// A sign-out that took effect though the file does not hold it. A retry,
@@ -256,6 +333,9 @@ pub(crate) struct Devices {
     path: PathBuf,
     stop: CancellationToken,
     held: Mutex<Held>,
+    /// Taken for each write of the file, so writes land in turn and the
+    /// devices stay free to read while one syncs.
+    saving: Mutex<()>,
     /// Wakes [`Devices::expire_when_due`] when a device signs in.
     signed_in: Notify,
     #[cfg(test)]
@@ -303,6 +383,7 @@ impl Devices {
             path,
             stop,
             held: Mutex::new(held),
+            saving: Mutex::new(()),
             signed_in: Notify::new(),
             #[cfg(test)]
             probe: WriteProbe::default(),
@@ -320,15 +401,6 @@ impl Devices {
         now: Timestamp,
     ) -> Result<DeviceId, ServeError> {
         let id = DeviceId::generate()?;
-        let mut held = self.held();
-        let unused = (held.devices.len() >= MAX_DEVICES)
-            .then(|| {
-                held.devices
-                    .iter()
-                    .min_by_key(|(_, device)| device.record.last_seen)
-                    .map(|(digest, _)| digest.clone())
-            })
-            .flatten();
         let record = DeviceRecord {
             id: id.clone(),
             label,
@@ -337,13 +409,28 @@ impl Devices {
             last_seen: now,
             expires_at: expires(now, now),
         };
-        let kept = held
-            .devices
-            .iter()
-            .filter(|(digest, _)| Some(*digest) != unused.as_ref())
-            .map(|(_, device)| &device.record);
-        self.write(kept.chain([&record]))?;
-        held.unsaved_sign_outs.clear();
+        let _saving = self.saving();
+        let (unused, kept, sign_outs) = {
+            let held = self.held();
+            let unused = (held.devices.len() >= MAX_DEVICES)
+                .then(|| {
+                    held.devices
+                        .iter()
+                        .min_by_key(|(_, device)| device.record.last_seen)
+                        .map(|(digest, _)| digest.clone())
+                })
+                .flatten();
+            let kept: Vec<DeviceRecord> = held
+                .devices
+                .iter()
+                .filter(|(digest, _)| Some(*digest) != unused.as_ref())
+                .map(|(_, device)| device.record.clone())
+                .collect();
+            (unused, kept, held.sign_outs())
+        };
+        self.write(kept.iter().chain([&record]))?;
+        let mut held = self.held();
+        held.saved(&sign_outs);
         if let Some(evicted) = unused.and_then(|unused| held.devices.remove(&unused)) {
             tracing::info!(max = MAX_DEVICES, "signed out the device unused longest");
             evicted.signed_out.cancel();
@@ -359,29 +446,49 @@ impl Devices {
         Ok(id)
     }
 
+    /// [`Devices::check`], with the file written on a blocking thread, so
+    /// the request it admits waits for neither the write nor its fsync.
+    pub(crate) fn admit_saving_later(
+        self: &Arc<Self>,
+        fingerprint: Fingerprint,
+        now: Timestamp,
+    ) -> Option<DeviceId> {
+        let admission = self.check(fingerprint, now);
+        if admission.changed {
+            self.keep_later();
+        }
+        admission.device
+    }
+
     /// The device that holds the token `fingerprint` digests, while it is
     /// signed in. Its first use in each [`LAST_SEEN_STEP`] moves its expiry.
     /// Both writes are best-effort: a device whose expiry was not saved is
     /// still refused after a restart, and one whose last use was not saved
     /// expires sooner.
-    pub(crate) fn admit(&self, fingerprint: Fingerprint, now: Timestamp) -> Option<DeviceId> {
+    fn check(&self, fingerprint: Fingerprint, now: Timestamp) -> Admission {
         let digest = TokenDigest(fingerprint);
         let mut held = self.held();
-        let device = held.devices.get_mut(&digest)?;
+        let Some(device) = held.devices.get_mut(&digest) else {
+            return Admission::default();
+        };
         if device.record.expires_at <= now {
             if let Some(expired) = held.devices.remove(&digest) {
                 expired.signed_out.cancel();
             }
-            self.keep(&mut held);
-            return None;
+            return Admission {
+                device: None,
+                changed: true,
+            };
         }
-        let id = device.record.id.clone();
-        if now.duration_since(device.record.last_seen) >= LAST_SEEN_STEP {
+        let changed = now.duration_since(device.record.last_seen) >= LAST_SEEN_STEP;
+        if changed {
             device.record.last_seen = now;
             device.record.expires_at = expires(device.record.created_at, now);
-            self.keep(&mut held);
         }
-        Some(id)
+        Admission {
+            device: Some(device.record.id.clone()),
+            changed,
+        }
     }
 
     /// What closes the sockets `holder` opens: the server's stop for the
@@ -415,7 +522,7 @@ impl Devices {
     /// expiry; a sign-in wakes it, since only that may add a nearer one. It
     /// wakes at least every [`LONGEST_EXPIRY_WAIT`], so a suspend or a step of
     /// the wall clock delays an expiry by no more than that.
-    pub(crate) async fn expire_when_due(&self, clock: impl Fn() -> Timestamp) {
+    pub(crate) async fn expire_when_due(self: Arc<Self>, clock: impl Fn() -> Timestamp) {
         loop {
             let now = clock();
             let wait = self.expire(now).map(|next| {
@@ -437,9 +544,9 @@ impl Devices {
         }
     }
 
-    /// Signs out the devices expired at `now`, and returns when the next
-    /// one expires.
-    fn expire(&self, now: Timestamp) -> Option<Timestamp> {
+    /// Signs out the devices expired at `now`, writing the file on a
+    /// blocking thread, and returns when the next one expires.
+    fn expire(self: &Arc<Self>, now: Timestamp) -> Option<Timestamp> {
         let mut held = self.held();
         let before = held.devices.len();
         held.devices.retain(|_, device| {
@@ -449,17 +556,18 @@ impl Devices {
             }
             live
         });
-        if held.devices.len() < before {
-            tracing::info!(
-                expired = before - held.devices.len(),
-                "signed out expired devices"
-            );
-            self.keep(&mut held);
-        }
-        held.devices
+        let next = held
+            .devices
             .values()
             .map(|device| device.record.expires_at)
-            .min()
+            .min();
+        let expired = before - held.devices.len();
+        drop(held);
+        if expired > 0 {
+            tracing::info!(expired, "signed out expired devices");
+            self.keep_later();
+        }
+        next
     }
 
     /// The sign-outs not saved first, then newest use first.
@@ -492,35 +600,39 @@ impl Devices {
     /// comes back, and a retry with the same id writes the file again. False
     /// when no device has that id.
     pub(crate) fn sign_out(&self, id: &DeviceId) -> Result<bool, UnsavedSignOut> {
-        let mut held = self.held();
-        let digest = held
-            .devices
-            .iter()
-            .find(|(_, device)| device.record.id == *id)
-            .map(|(digest, _)| digest.clone());
-        match digest.and_then(|digest| held.devices.remove(&digest)) {
-            Some(device) => {
-                device.signed_out.cancel();
-                held.unsaved_sign_outs.insert(id.clone(), device.record);
+        {
+            let mut held = self.held();
+            let digest = held
+                .devices
+                .iter()
+                .find(|(_, device)| device.record.id == *id)
+                .map(|(digest, _)| digest.clone());
+            match digest.and_then(|digest| held.devices.remove(&digest)) {
+                Some(device) => {
+                    device.signed_out.cancel();
+                    held.unsaved_sign_outs.insert(id.clone(), device.record);
+                }
+                None if held.unsaved_sign_outs.contains_key(id) => {}
+                None => return Ok(false),
             }
-            None if held.unsaved_sign_outs.contains_key(id) => {}
-            None => return Ok(false),
         }
-        self.save_sign_outs(&mut held)?;
+        self.save_sign_outs()?;
         Ok(true)
     }
 
     /// Signs out every device at once, as rotating the secret would, and
     /// writes the file as [`Devices::sign_out`] does.
     pub(crate) fn sign_out_all(&self) -> Result<(), UnsavedSignOut> {
-        let mut held = self.held();
-        let signed_out: Vec<Device> = held.devices.drain().map(|(_, device)| device).collect();
-        for device in signed_out {
-            device.signed_out.cancel();
-            held.unsaved_sign_outs
-                .insert(device.record.id.clone(), device.record);
+        {
+            let mut held = self.held();
+            let signed_out: Vec<Device> = held.devices.drain().map(|(_, device)| device).collect();
+            for device in signed_out {
+                device.signed_out.cancel();
+                held.unsaved_sign_outs
+                    .insert(device.record.id.clone(), device.record);
+            }
         }
-        self.save_sign_outs(&mut held)
+        self.save_sign_outs()
     }
 
     /// Writes the devices left after a sign-out. When it cannot, it removes
@@ -528,12 +640,13 @@ impl Devices {
     /// every browser out rather than signing the one signed out back in.
     /// When it cannot remove the file either, nothing on disk can hold the
     /// sign-out, which then lasts only until the server restarts.
-    fn save_sign_outs(&self, held: &mut Held) -> Result<(), UnsavedSignOut> {
-        let Err(error) = self.save(held) else {
+    fn save_sign_outs(&self) -> Result<(), UnsavedSignOut> {
+        let _saving = self.saving();
+        let Err(error) = self.save_in_turn() else {
             return Ok(());
         };
         let removed = self.remove();
-        held.not_saved = match removed {
+        self.held().not_saved = match removed {
             Ok(()) => NotSaved::FileRemoved,
             Err(_) => NotSaved::FileKept,
         };
@@ -570,16 +683,43 @@ impl Devices {
         }
     }
 
+    /// [`Devices::keep`] on a blocking thread, so no worker waits for the
+    /// write. A task woken on a worker runs next on that worker, and no
+    /// other worker takes it, so a write there would also hold back the
+    /// sockets an expiry just closed.
+    fn keep_later(self: &Arc<Self>) {
+        let devices = Arc::clone(self);
+        #[cfg(test)]
+        self.probe.hand_off();
+        task::spawn_blocking(move || {
+            devices.keep();
+            #[cfg(test)]
+            devices.probe.end_handed_off();
+        });
+    }
+
     /// Writes the devices, or logs why it could not.
-    fn keep(&self, held: &mut Held) {
-        if let Err(error) = self.save(held) {
+    fn keep(&self) {
+        let _saving = self.saving();
+        if let Err(error) = self.save_in_turn() {
             tracing::error!(path = %self.path.display(), %error, "signed-in devices not saved");
         }
     }
 
-    fn save(&self, held: &mut Held) -> Result<(), ServeError> {
-        self.write(held.devices.values().map(|device| &device.record))?;
-        held.unsaved_sign_outs.clear();
+    /// Writes the devices signed in now, once the caller holds
+    /// [`Devices::saving`], so the last write holds the latest of them.
+    fn save_in_turn(&self) -> Result<(), ServeError> {
+        let (records, sign_outs) = {
+            let held = self.held();
+            let records: Vec<DeviceRecord> = held
+                .devices
+                .values()
+                .map(|device| device.record.clone())
+                .collect();
+            (records, held.sign_outs())
+        };
+        self.write(records.iter())?;
+        self.held().saved(&sign_outs);
         Ok(())
     }
 
@@ -588,7 +728,7 @@ impl Devices {
     fn write<'a>(&self, records: impl Iterator<Item = &'a DeviceRecord>) -> Result<(), ServeError> {
         #[cfg(test)]
         {
-            self.probe.writes.fetch_add(1, Ordering::Relaxed);
+            self.probe.start();
             drop(self.probe.disk.lock());
             if self.probe.failing.load(Ordering::Relaxed) {
                 return Err(io::Error::other(INJECTED_FAILURE).into());
@@ -608,6 +748,10 @@ impl Devices {
 
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn saving(&self) -> MutexGuard<'_, ()> {
+        self.saving.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -697,12 +841,13 @@ pub(crate) async fn list(
 
 pub(crate) async fn sign_out(
     State(state): State<Arc<AppState>>,
+    Extension(lifetime): Extension<Lifetime>,
     RoutePath(id): RoutePath<String>,
 ) -> Result<StatusCode, (StatusCode, &'static str)> {
     let Ok(id) = DeviceId::try_from(id) else {
         return Ok(StatusCode::NOT_FOUND);
     };
-    if !off_workers(move || state.auth.devices().sign_out(&id)).await? {
+    if !signing_out(&lifetime, move || state.auth.devices().sign_out(&id)).await? {
         return Ok(StatusCode::NOT_FOUND);
     }
     tracing::info!("signed out a device");
@@ -711,20 +856,32 @@ pub(crate) async fn sign_out(
 
 pub(crate) async fn sign_out_all(
     State(state): State<Arc<AppState>>,
+    Extension(lifetime): Extension<Lifetime>,
 ) -> Result<StatusCode, (StatusCode, &'static str)> {
-    off_workers(move || state.auth.sign_out_all()).await?;
+    signing_out(&lifetime, move || state.auth.sign_out_all()).await?;
     tracing::info!("signed out every device");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Runs `sign_out` on a blocking thread. It wakes the sockets it closes
-/// before it writes the file. A task that a worker wakes runs next on that
-/// worker, and no other worker takes it, so on a worker the sockets would
-/// wait out the file's fsync.
-async fn off_workers<T: Send + 'static>(
+/// Runs `writing`, which writes the device list, on a blocking thread, and
+/// holds the connection open until it ends, so the reply the write holds
+/// back still reaches its client. A sign-out wakes the sockets it closes
+/// before it writes. A task that a worker wakes runs next on that worker,
+/// and no other worker takes it, so on a worker those sockets would wait
+/// out the file's fsync.
+pub(crate) async fn off_workers<T: Send + 'static>(
+    lifetime: &Lifetime,
+    writing: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, JoinError> {
+    let _held = lifetime.hold_open();
+    task::spawn_blocking(writing).await
+}
+
+async fn signing_out<T: Send + 'static>(
+    lifetime: &Lifetime,
     sign_out: impl FnOnce() -> Result<T, UnsavedSignOut> + Send + 'static,
 ) -> Result<T, (StatusCode, &'static str)> {
-    match task::spawn_blocking(sign_out).await {
+    match off_workers(lifetime, sign_out).await {
         Ok(signed_out) => signed_out.map_err(unsaved_reply),
         Err(error) => {
             tracing::error!(%error, "a sign-out did not finish");
@@ -751,15 +908,38 @@ fn unsaved_reply(unsaved: UnsavedSignOut) -> (StatusCode, &'static str) {
 mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::pin::pin;
+    use std::sync::LazyLock;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::task::Poll;
+    use std::thread;
+    use std::time::Instant;
 
-    use http::HeaderValue;
+    use http::{HeaderValue, Method};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::runtime::{Builder, Runtime};
+    use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::acp_socket::TICKET_PATH;
     use crate::auth::fingerprint;
     use crate::instance::SERVE_DIRECTORY;
+    use crate::routes::INFO_PATH;
+    use crate::test_server::TestServer;
+    use crate::{DRAIN_BUDGET, Limits, SERVE_LIMITS, WORKER_THREADS};
 
+    const WAIT: Duration = Duration::from_secs(10);
+    const SHORT_LIFETIME: Duration = Duration::from_millis(500);
+    /// Past a connection's lifetime and the drain after it, with room for a
+    /// loaded machine to drop it.
+    const OUTLIVES_THE_CONNECTION: Duration = SHORT_LIFETIME
+        .saturating_add(DRAIN_BUDGET)
+        .saturating_add(SHORT_LIFETIME);
+    const NOT_WRITTEN: &str = "the device list was never written";
+    const WAITED_FOR_THE_WRITE: &str = "a request waited for the device list's write";
+    const ANSWERED_BEFORE_SAVED: &str = "answered before the device list was saved";
+    const NOT_SETTLED: &str = "a write handed to a blocking thread never ended";
     const TOKEN: &str = "a device token";
     const OTHER_TOKEN: &str = "another device token";
     const LABEL: &str = "Firefox on Linux";
@@ -786,6 +966,11 @@ mod tests {
     const CURL: &str = "curl/8.5.0";
     const MARKUP: &str = "<script>alert(1)</script> Firefox/1";
 
+    /// Where a test outside a runtime runs the writes
+    /// [`Devices::admit_saving_later`] hands off.
+    static BLOCKING: LazyLock<Runtime> =
+        LazyLock::new(|| Builder::new_current_thread().build().unwrap());
+
     fn now() -> Timestamp {
         Timestamp::from_second(1_800_000_000).unwrap()
     }
@@ -800,11 +985,11 @@ mod tests {
         directory(dir).join(DEVICES_FILE)
     }
 
-    fn load(dir: &TempDir, now: Timestamp) -> Devices {
-        Devices::load(&directory(dir), CancellationToken::new(), now).unwrap()
+    fn load(dir: &TempDir, now: Timestamp) -> Arc<Devices> {
+        Arc::new(Devices::load(&directory(dir), CancellationToken::new(), now).unwrap())
     }
 
-    fn signed_in(dir: &TempDir) -> (Devices, DeviceId) {
+    fn signed_in(dir: &TempDir) -> (Arc<Devices>, DeviceId) {
         let devices = load(dir, now());
         let id = devices
             .add(fingerprint(TOKEN), LABEL.to_owned(), now())
@@ -829,7 +1014,22 @@ mod tests {
     }
 
     fn writes(devices: &Devices) -> usize {
-        devices.probe.writes.load(Ordering::Relaxed)
+        devices.probe.writes()
+    }
+
+    impl Devices {
+        /// [`Devices::admit_saving_later`], once the write it hands to a
+        /// blocking thread has ended.
+        fn admit_settled(
+            self: &Arc<Self>,
+            fingerprint: Fingerprint,
+            now: Timestamp,
+        ) -> Option<DeviceId> {
+            let _blocking = BLOCKING.enter();
+            let device = self.admit_saving_later(fingerprint, now);
+            assert!(self.probe.settled(WAIT), "{NOT_SETTLED}");
+            device
+        }
     }
 
     fn after(duration: SignedDuration) -> Timestamp {
@@ -846,6 +1046,219 @@ mod tests {
         Duration::try_from(duration).unwrap()
     }
 
+    /// A runtime with as many workers as the server's.
+    fn workers() -> Runtime {
+        Builder::new_multi_thread()
+            .worker_threads(WORKER_THREADS)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A task on `runtime` that ends once `sockets` close, as a socket's
+    /// task does, already waiting on them when this returns.
+    fn waiting_for_close(runtime: &Runtime, sockets: CancellationToken) -> JoinHandle<()> {
+        let (waiting, waits) = mpsc::channel();
+        let closed = runtime.spawn(async move {
+            let mut closed = pin!(sockets.cancelled_owned());
+            let open =
+                future::poll_fn(|context| Poll::Ready(closed.as_mut().poll(context).is_pending()))
+                    .await;
+            waiting.send(open).unwrap();
+            closed.await;
+        });
+        assert!(waits.recv().unwrap(), "{SOCKETS_LEFT_OPEN}");
+        closed
+    }
+
+    enum Saving {
+        Login,
+        SignOut,
+        SignOutAll,
+    }
+
+    impl Saving {
+        /// Sends the request that writes the device list, signing `device`
+        /// out for a sign-out, and returns its status.
+        fn send(&self, server: &TestServer, device: &str) -> StatusCode {
+            let secret = server.server.secret().expose();
+            let path = match self {
+                Self::Login => return server.redeem(&server.login_code()).status,
+                Self::SignOut => format!("{DEVICES_PATH}/{device}"),
+                Self::SignOutAll => DEVICES_PATH.to_owned(),
+            };
+            server
+                .send(Method::DELETE, &path, |request| request.bearer_auth(secret))
+                .status
+        }
+
+        fn saved(&self) -> StatusCode {
+            match self {
+                Self::Login => StatusCode::OK,
+                Self::SignOut | Self::SignOutAll => StatusCode::NO_CONTENT,
+            }
+        }
+
+        /// What a device the write does not sign out gets meanwhile.
+        fn staying(&self) -> StatusCode {
+            match self {
+                Self::Login | Self::SignOut => StatusCode::OK,
+                Self::SignOutAll => StatusCode::UNAUTHORIZED,
+            }
+        }
+    }
+
+    /// The status `credential` gets for `path`, unless it takes longer than
+    /// [`WAIT`].
+    fn answered(
+        server: &TestServer,
+        method: Method,
+        path: &str,
+        credential: &str,
+    ) -> Option<StatusCode> {
+        let request = server.request(method, path).bearer_auth(credential);
+        server
+            .block_on(async { time::timeout(WAIT, request.send()).await })
+            .ok()
+            .map(|sent| sent.unwrap().status())
+    }
+
+    /// The write stalls, as on a disk slow to sync, while other requests
+    /// read the devices and the codes it changes.
+    #[test_case(Saving::Login ; "sign_in")]
+    #[test_case(Saving::SignOut ; "sign_out")]
+    #[test_case(Saving::SignOutAll ; "sign_out_of_every_device")]
+    fn requests_are_answered_while_the_device_list_is_written(saving: Saving) {
+        let server = TestServer::start();
+        let leaving = server.device_token();
+        let staying = server.device_token();
+        let device = server.device_id(&leaving);
+        let secret = server.server.secret().expose();
+        let probe = &server.server.auth.devices().probe;
+        let writes = probe.writes();
+        let disk = probe.disk.lock().unwrap();
+
+        let (started, answers, replied_first, reply) = thread::scope(|scope| {
+            let writing = scope.spawn(|| saving.send(&server, &device));
+            let started = probe.started(writes + 1, WAIT);
+            let answers = [
+                answered(&server, Method::GET, DEVICES_PATH, secret),
+                answered(&server, Method::POST, TICKET_PATH, secret),
+                answered(&server, Method::GET, INFO_PATH, &staying),
+            ];
+            let replied_first = writing.is_finished();
+            drop(disk);
+            (started, answers, replied_first, writing.join().unwrap())
+        });
+
+        assert!(started, "{NOT_WRITTEN}");
+        assert_eq!(
+            answers,
+            [
+                Some(StatusCode::OK),
+                Some(StatusCode::OK),
+                Some(saving.staying())
+            ],
+            "{WAITED_FOR_THE_WRITE}"
+        );
+        assert!(!replied_first, "{ANSWERED_BEFORE_SAVED}");
+        assert_eq!(reply, saving.saved());
+    }
+
+    /// The write outlasts its connection's lifetime and the drain after it,
+    /// as on a disk slow to sync, so only a connection held open carries the
+    /// reply.
+    #[test_case(Saving::Login ; "sign_in")]
+    #[test_case(Saving::SignOut ; "sign_out")]
+    #[test_case(Saving::SignOutAll ; "sign_out_of_every_device")]
+    fn reply_outlives_its_connection_while_the_device_list_is_written(saving: Saving) {
+        let server = TestServer::start_with(Limits {
+            lifetime: SHORT_LIFETIME,
+            ..SERVE_LIMITS
+        });
+        let auth = &server.server.auth;
+        auth.redeem(&server.login_code(), LABEL.to_owned(), Instant::now())
+            .unwrap();
+        let device = String::from(auth.devices().list(None, Timestamp::now()).remove(0).id);
+        let probe = &auth.devices().probe;
+        let writes = probe.writes();
+        let disk = probe.disk.lock().unwrap();
+        let (replied, replies) = mpsc::channel();
+
+        let (started, early, reply) = thread::scope(|scope| {
+            scope.spawn(|| replied.send(saving.send(&server, &device)));
+            let started = probe.started(writes + 1, WAIT);
+            let early = replies.recv_timeout(OUTLIVES_THE_CONNECTION);
+            drop(disk);
+            (started, early, replies.recv_timeout(WAIT))
+        });
+
+        assert!(started, "{NOT_WRITTEN}");
+        assert_eq!(
+            early,
+            Err(RecvTimeoutError::Timeout),
+            "{ANSWERED_BEFORE_SAVED}"
+        );
+        assert_eq!(reply, Ok(saving.saved()));
+    }
+
+    /// The expiry's write stalls, as on a disk slow to sync, and the expired
+    /// device's sockets close before it ends.
+    #[test]
+    fn expired_device_sockets_close_while_the_expiry_is_saved() {
+        let dir = TempDir::new().unwrap();
+        let (devices, id) = signed_in(&dir);
+        let runtime = workers();
+        let sockets = devices.closer(&Principal::Device(id), now()).unwrap();
+        let closed = waiting_for_close(&runtime, sockets);
+        let writes = writes(&devices);
+        let disk = devices.probe.disk.lock().unwrap();
+
+        let expiring =
+            runtime.spawn(Arc::clone(&devices).expire_when_due(|| after(DEVICE_LIFETIME)));
+        let closed = runtime.block_on(async { time::timeout(WAIT, closed).await });
+        let started = devices.probe.started(writes + 1, WAIT);
+        drop(disk);
+        expiring.abort();
+
+        assert!(closed.is_ok(), "{SOCKETS_LEFT_OPEN}");
+        assert!(started, "{NOT_WRITTEN}");
+    }
+
+    /// The use's write stalls, as on a disk slow to sync, and the request it
+    /// admits or refuses does not wait for it.
+    #[test_case(LAST_SEEN_STEP, true ; "a_use_that_moves_its_expiry")]
+    #[test_case(DEVICE_LIFETIME, false ; "a_use_past_its_expiry")]
+    fn request_is_answered_while_its_use_is_saved(used: SignedDuration, admitted: bool) {
+        let dir = TempDir::new().unwrap();
+        let (devices, id) = signed_in(&dir);
+        let runtime = workers();
+        let sockets = devices.closer(&Principal::Device(id), now()).unwrap();
+        let writes = writes(&devices);
+        let disk = devices.probe.disk.lock().unwrap();
+
+        let admitting = runtime.spawn({
+            let devices = Arc::clone(&devices);
+            async move {
+                devices
+                    .admit_saving_later(fingerprint(TOKEN), after(used))
+                    .is_some()
+            }
+        });
+        let answered = runtime.block_on(async { time::timeout(WAIT, admitting).await });
+        let started = devices.probe.started(writes + 1, WAIT);
+        let closed = sockets.is_cancelled();
+        drop(disk);
+
+        assert_eq!(
+            answered.ok().map(Result::unwrap),
+            Some(admitted),
+            "{WAITED_FOR_THE_WRITE}"
+        );
+        assert!(started, "{NOT_WRITTEN}");
+        assert_eq!(closed, !admitted, "{SOCKETS_LEFT_OPEN}");
+    }
+
     #[test]
     fn restart_keeps_the_device() {
         let dir = TempDir::new().unwrap();
@@ -854,7 +1267,7 @@ mod tests {
 
         let restarted = load(&dir, now());
 
-        assert_eq!(restarted.admit(fingerprint(TOKEN), now()), Some(id));
+        assert_eq!(restarted.admit_settled(fingerprint(TOKEN), now()), Some(id));
         assert_eq!(restarted.list(None, now())[0].label, LABEL);
     }
 
@@ -875,7 +1288,7 @@ mod tests {
         signed_in(&dir);
 
         assert_eq!(
-            load(&dir, now()).admit(fingerprint(OTHER_TOKEN), now()),
+            load(&dir, now()).admit_settled(fingerprint(OTHER_TOKEN), now()),
             None
         );
     }
@@ -891,9 +1304,14 @@ mod tests {
             devices.closer(&Principal::Device(id), later).is_some(),
             admitted
         );
-        assert_eq!(devices.admit(fingerprint(TOKEN), later).is_some(), admitted);
         assert_eq!(
-            load(&dir, later).admit(fingerprint(TOKEN), later).is_some(),
+            devices.admit_settled(fingerprint(TOKEN), later).is_some(),
+            admitted
+        );
+        assert_eq!(
+            load(&dir, later)
+                .admit_settled(fingerprint(TOKEN), later)
+                .is_some(),
             admitted
         );
     }
@@ -917,13 +1335,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (devices, _) = signed_in(&dir);
         let used = now().checked_add(LAST_SEEN_STEP).unwrap();
-        devices.admit(fingerprint(TOKEN), used).unwrap();
+        devices.admit_settled(fingerprint(TOKEN), used).unwrap();
 
         let past_first_expiry = expires(now(), now()).checked_add(MINUTE).unwrap();
 
         assert!(
             load(&dir, past_first_expiry)
-                .admit(fingerprint(TOKEN), past_first_expiry)
+                .admit_settled(fingerprint(TOKEN), past_first_expiry)
                 .is_some(),
             "{NOT_SIGNED_IN}"
         );
@@ -936,12 +1354,14 @@ mod tests {
         let (devices, _) = signed_in(&dir);
         for uses in 1..=USES_BEFORE_MAX_AGE {
             devices
-                .admit(fingerprint(TOKEN), after(USED_AGAIN_AFTER * uses))
+                .admit_settled(fingerprint(TOKEN), after(USED_AGAIN_AFTER * uses))
                 .unwrap();
         }
 
         assert_eq!(
-            devices.admit(fingerprint(TOKEN), after(age)).is_some(),
+            devices
+                .admit_settled(fingerprint(TOKEN), after(age))
+                .is_some(),
             admitted
         );
     }
@@ -953,12 +1373,14 @@ mod tests {
         let signed_in_writes = writes(&devices);
 
         for used in [MINUTE, LAST_SEEN_STEP - MINUTE] {
-            devices.admit(fingerprint(TOKEN), after(used)).unwrap();
+            devices
+                .admit_settled(fingerprint(TOKEN), after(used))
+                .unwrap();
         }
         assert_eq!(writes(&devices), signed_in_writes);
 
         devices
-            .admit(fingerprint(TOKEN), after(LAST_SEEN_STEP))
+            .admit_settled(fingerprint(TOKEN), after(LAST_SEEN_STEP))
             .unwrap();
         assert_eq!(writes(&devices), signed_in_writes + 1);
     }
@@ -974,7 +1396,7 @@ mod tests {
         assert!(devices.sign_out(&id).unwrap());
 
         assert_eq!(
-            devices.admit(fingerprint(TOKEN), now()),
+            devices.admit_settled(fingerprint(TOKEN), now()),
             None,
             "{STILL_SIGNED_IN}"
         );
@@ -984,7 +1406,10 @@ mod tests {
                 .closer(&Principal::Device(id.clone()), now())
                 .is_none()
         );
-        assert_eq!(load(&dir, now()).admit(fingerprint(TOKEN), now()), None);
+        assert_eq!(
+            load(&dir, now()).admit_settled(fingerprint(TOKEN), now()),
+            None
+        );
         assert!(!devices.sign_out(&id).unwrap());
     }
 
@@ -1002,15 +1427,20 @@ mod tests {
 
         assert!(devices.sign_out(&id).is_err(), "{SAVED_ANYWAY}");
 
-        assert_eq!(devices.admit(fingerprint(TOKEN), now()), None);
+        assert_eq!(devices.admit_settled(fingerprint(TOKEN), now()), None);
         assert!(sockets.is_cancelled(), "{SOCKETS_LEFT_OPEN}");
-        assert_eq!(load(&dir, now()).admit(fingerprint(TOKEN), now()), None);
+        assert_eq!(
+            load(&dir, now()).admit_settled(fingerprint(TOKEN), now()),
+            None
+        );
         fail_writes(&devices, false);
         assert!(devices.sign_out(&id).unwrap());
         let restarted = load(&dir, now());
-        assert_eq!(restarted.admit(fingerprint(TOKEN), now()), None);
+        assert_eq!(restarted.admit_settled(fingerprint(TOKEN), now()), None);
         assert!(
-            restarted.admit(fingerprint(OTHER_TOKEN), now()).is_some(),
+            restarted
+                .admit_settled(fingerprint(OTHER_TOKEN), now())
+                .is_some(),
             "{NOT_SIGNED_IN}"
         );
         assert!(!devices.sign_out(&id).unwrap());
@@ -1025,12 +1455,18 @@ mod tests {
 
         assert!(devices.sign_out_all().is_err(), "{SAVED_ANYWAY}");
 
-        assert_eq!(devices.admit(fingerprint(TOKEN), now()), None);
+        assert_eq!(devices.admit_settled(fingerprint(TOKEN), now()), None);
         assert!(sockets.is_cancelled(), "{SOCKETS_LEFT_OPEN}");
-        assert_eq!(load(&dir, now()).admit(fingerprint(TOKEN), now()), None);
+        assert_eq!(
+            load(&dir, now()).admit_settled(fingerprint(TOKEN), now()),
+            None
+        );
         fail_writes(&devices, false);
         devices.sign_out_all().unwrap();
-        assert_eq!(load(&dir, now()).admit(fingerprint(TOKEN), now()), None);
+        assert_eq!(
+            load(&dir, now()).admit_settled(fingerprint(TOKEN), now()),
+            None
+        );
     }
 
     /// With the file neither written nor removed, nothing on disk holds the
@@ -1057,9 +1493,11 @@ mod tests {
         let kept = matches!(unsaved, Err(UnsavedSignOut::ListKept { .. }));
         let removed = matches!(unsaved, Err(UnsavedSignOut::ListRemoved(_)));
         assert_eq!((kept, removed), (removal_fails, !removal_fails));
-        assert_eq!(devices.admit(fingerprint(TOKEN), now()), None);
+        assert_eq!(devices.admit_settled(fingerprint(TOKEN), now()), None);
         assert_eq!(
-            load(&dir, now()).admit(fingerprint(TOKEN), now()).is_some(),
+            load(&dir, now())
+                .admit_settled(fingerprint(TOKEN), now())
+                .is_some(),
             removal_fails
         );
         fail_writes(&devices, false);
@@ -1068,12 +1506,14 @@ mod tests {
             .unwrap();
         let restarted = load(&dir, now());
         assert_eq!(
-            restarted.admit(fingerprint(TOKEN), now()),
+            restarted.admit_settled(fingerprint(TOKEN), now()),
             None,
             "{STILL_SIGNED_IN}"
         );
         assert!(
-            restarted.admit(fingerprint(OTHER_TOKEN), now()).is_some(),
+            restarted
+                .admit_settled(fingerprint(OTHER_TOKEN), now())
+                .is_some(),
             "{NOT_SIGNED_IN}"
         );
     }
@@ -1126,10 +1566,10 @@ mod tests {
             "{SAVED_ANYWAY}"
         );
 
-        assert_eq!(devices.admit(fingerprint(OTHER_TOKEN), now()), None);
-        assert!(devices.admit(fingerprint(TOKEN), now()).is_some());
+        assert_eq!(devices.admit_settled(fingerprint(OTHER_TOKEN), now()), None);
+        assert!(devices.admit_settled(fingerprint(TOKEN), now()).is_some());
         assert_eq!(
-            load(&dir, now()).admit(fingerprint(OTHER_TOKEN), now()),
+            load(&dir, now()).admit_settled(fingerprint(OTHER_TOKEN), now()),
             None
         );
         fail_writes(&devices, false);
@@ -1138,7 +1578,7 @@ mod tests {
             .unwrap();
         assert!(
             load(&dir, now())
-                .admit(fingerprint(OTHER_TOKEN), now())
+                .admit_settled(fingerprint(OTHER_TOKEN), now())
                 .is_some(),
             "{NOT_SIGNED_IN}"
         );
@@ -1147,7 +1587,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn device_signed_in_while_none_were_expires_on_time() {
         let dir = TempDir::new().unwrap();
-        let devices = Arc::new(load(&dir, now()));
+        let devices = load(&dir, now());
         let clock = paused_clock(time::Instant::now());
         let expiring = tokio::spawn({
             let devices = Arc::clone(&devices);
@@ -1173,7 +1613,6 @@ mod tests {
     async fn request_moves_when_the_sockets_close() {
         let dir = TempDir::new().unwrap();
         let (devices, id) = signed_in(&dir);
-        let devices = Arc::new(devices);
         let clock = paused_clock(time::Instant::now());
         let sockets = devices.closer(&Principal::Device(id), clock()).unwrap();
         let expiring = tokio::spawn({
@@ -1182,7 +1621,7 @@ mod tests {
         });
 
         time::sleep(std_duration(LAST_SEEN_STEP)).await;
-        devices.admit(fingerprint(TOKEN), clock()).unwrap();
+        devices.admit_settled(fingerprint(TOKEN), clock()).unwrap();
         time::sleep(std_duration(DEVICE_LIFETIME - MINUTE)).await;
         assert!(!sockets.is_cancelled());
         time::timeout(std_duration(MINUTE * 2), sockets.cancelled())
@@ -1198,7 +1637,6 @@ mod tests {
     async fn expiry_missed_while_suspended_is_caught_within_a_step() {
         let dir = TempDir::new().unwrap();
         let (devices, id) = signed_in(&dir);
-        let devices = Arc::new(devices);
         let paused = paused_clock(time::Instant::now());
         let suspended = Arc::new(AtomicBool::new(false));
         let clock = {
@@ -1243,7 +1681,7 @@ mod tests {
         );
         let past_lifetime = after(DEVICE_LIFETIME);
         assert_eq!(
-            load(&dir, past_lifetime).admit(fingerprint(TOKEN), past_lifetime),
+            load(&dir, past_lifetime).admit_settled(fingerprint(TOKEN), past_lifetime),
             None,
             "{NOT_EXPIRED}"
         );
@@ -1265,11 +1703,14 @@ mod tests {
 
         for token in [TOKEN, OTHER_TOKEN] {
             assert_eq!(
-                devices.admit(fingerprint(token), now()),
+                devices.admit_settled(fingerprint(token), now()),
                 None,
                 "{STILL_SIGNED_IN}"
             );
-            assert_eq!(load(&dir, now()).admit(fingerprint(token), now()), None);
+            assert_eq!(
+                load(&dir, now()).admit_settled(fingerprint(token), now()),
+                None
+            );
         }
         assert!(
             closers.iter().all(CancellationToken::is_cancelled),
@@ -1294,10 +1735,10 @@ mod tests {
         let latest = now().checked_add(MINUTE * MAX_DEVICES as i32).unwrap();
 
         assert_eq!(devices.list(None, latest).len(), MAX_DEVICES);
-        assert_eq!(devices.admit(fingerprint(&tokens[0]), latest), None);
+        assert_eq!(devices.admit_settled(fingerprint(&tokens[0]), latest), None);
         assert!(
             devices
-                .admit(fingerprint(&tokens[MAX_DEVICES]), latest)
+                .admit_settled(fingerprint(&tokens[MAX_DEVICES]), latest)
                 .is_some()
         );
         assert!(
