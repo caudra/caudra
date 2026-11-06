@@ -1353,31 +1353,10 @@ async fn accepted(listener: &TcpListener) -> Frames {
     WebSocketTransport.from_socket(socket).unwrap()
 }
 
-/// A hub that restarts mid-handshake time after time, closing the socket or
-/// dropping it, never un-pairs its node: the node keeps its pin and links
-/// once the hub answers again.
-#[tokio::test(start_paused = true)]
-async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
-    let (hub_state, node_state) = (private_dir(), private_dir());
-    let hub = link_hub(&hub_state.path().canonicalize().unwrap());
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ANY_PORT))
-        .await
-        .unwrap();
-    let address = Url::parse(&format!(
-        "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
-        listener.local_addr().unwrap()
-    ))
-    .unwrap();
-    let invitation = Invitation::parse(&hub.invite(&[address]).await.unwrap().urls[0]).unwrap();
-    let store = LinkStore::open(node_state.path()).unwrap();
-    let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
-        hub.accept(accepted(&listener).await).await
-    });
-    let pin = pin.unwrap();
-    paired.unwrap();
+/// A headless node that dials with `store` until `stop`, serving nothing.
+fn dialer(store: LinkStore, stop: CancellationToken) -> Arc<Dialer> {
     let instance = random_id().unwrap();
-    let stop = CancellationToken::new();
-    let dialer = Arc::new(Dialer {
+    Arc::new(Dialer {
         activity: Default::default(),
         hello: hello(
             store.identity().public(),
@@ -1400,8 +1379,34 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
                 kind: ProcessKind::Headless,
             },
         }),
-        stop: stop.clone(),
+        stop,
+    })
+}
+
+/// A hub that restarts mid-handshake time after time, closing the socket or
+/// dropping it, never un-pairs its node: the node keeps its pin and links
+/// once the hub answers again.
+#[tokio::test(start_paused = true)]
+async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
+    let (hub_state, node_state) = (private_dir(), private_dir());
+    let hub = link_hub(&hub_state.path().canonicalize().unwrap());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ANY_PORT))
+        .await
+        .unwrap();
+    let address = Url::parse(&format!(
+        "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let invitation = Invitation::parse(&hub.invite(&[address]).await.unwrap().urls[0]).unwrap();
+    let store = LinkStore::open(node_state.path()).unwrap();
+    let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
+        hub.accept(accepted(&listener).await).await
     });
+    let pin = pin.unwrap();
+    paired.unwrap();
+    let stop = CancellationToken::new();
+    let dialer = dialer(store, stop.clone());
     let mut linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {
         id: pin.id.clone(),
         label: pin.label.clone(),

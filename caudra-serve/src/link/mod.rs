@@ -535,7 +535,8 @@ impl LinkHub {
     /// Adds the process `hello` names to node `id`, in place of a link it
     /// had open before, and names a paired node as its hello does when it
     /// has no name yet. Its initial policy is registered with the process.
-    /// False when the node was revoked meanwhile.
+    /// False when the node was revoked meanwhile: a revoke that lands after
+    /// [`Self::admit`] is seen under `linked`, the lock it closes links in.
     async fn attach(
         &self,
         id: &str,
@@ -544,11 +545,12 @@ impl LinkHub {
         hello: &Hello,
         link: &HubLink,
     ) -> bool {
-        if kind == NodeKind::Remote && !self.admit(id, hello.label.clone()).await {
+        let admitted = kind == NodeKind::Local || self.admit(id, hello.label.clone()).await;
+        let mut linked = self.linked();
+        if !admitted || self.noted_revoked(id) {
             link.close(CloseCode::Revoked);
             return false;
         }
-        let mut linked = self.linked();
         let node = linked.entry(id.to_owned()).or_insert_with(|| Linked {
             kind,
             instances: Vec::new(),
@@ -741,6 +743,14 @@ impl LinkHub {
         };
         self.noted_presences()
             .insert(presence.node.clone(), presence);
+    }
+
+    /// Whether this hub revoked node `id` since it started. Revoking notes
+    /// it with `linked` held, and nothing notes the node again after.
+    fn noted_revoked(&self, id: &str) -> bool {
+        self.noted_presences()
+            .get(id)
+            .is_some_and(|presence| presence.revoked)
     }
 
     fn note_policy(&self, id: &str, instance: &Locator, policy: PolicyView) {

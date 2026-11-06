@@ -1,4 +1,5 @@
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
+use futures::future::{self, BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -50,8 +51,30 @@ struct Registry {
     hubs: Vec<HubPin>,
 }
 
+/// The pins a node's handshakes read and save. [`HubTrust`] reaches its
+/// file on the caller's thread; a store on an async runtime can reach it
+/// off the runtime's workers instead.
+pub trait HubPins: Send + Sync {
+    fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>>>;
+    fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<()>>;
+}
+
 pub struct HubTrust {
     file: PrivateFile,
+}
+
+impl HubPins for HubTrust {
+    fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>>> {
+        future::ready(
+            self.list()
+                .map(|pins| pins.into_iter().find(|pin| pin.id == id)),
+        )
+        .boxed()
+    }
+
+    fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<()>> {
+        future::ready(self.save(pin)).boxed()
+    }
 }
 
 impl HubTrust {

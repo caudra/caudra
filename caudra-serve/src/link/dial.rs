@@ -10,6 +10,8 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -17,10 +19,12 @@ use caudra_link::control::{Counter, Hello, Message, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{
-    CloseCode, HANDSHAKE_DEADLINE, HubPin, HubTrust, Invitation, Link, LinkError, LinkOptions,
-    NodeIdentity, Session,
+    CloseCode, HANDSHAKE_DEADLINE, HubPin, HubPins, HubTrust, Invitation, Link, LinkError,
+    LinkOptions, NodeIdentity, Session,
 };
 use caudra_storage::private_file::PrivateFileError;
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -48,7 +52,35 @@ const DIALING_AGAIN: &str = "dialing it again";
 /// This machine's link key and the hubs it trusts.
 pub struct LinkStore {
     identity: NodeIdentity,
+    pins: Arc<Pins>,
+}
+
+/// The hubs a node trusts. Every call reads or writes their file, so async
+/// code calls it off the runtime's workers.
+struct Pins {
     trust: HubTrust,
+    /// Runs before every read or write of the file, as a slow disk would
+    /// stall it.
+    #[cfg(test)]
+    stall: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Pins {
+    fn trust(&self) -> &HubTrust {
+        #[cfg(test)]
+        if let Some(stall) = self.stall.get() {
+            stall();
+        }
+        &self.trust
+    }
+
+    fn list(&self) -> Result<Vec<HubPin>, LinkError> {
+        self.trust().list()
+    }
+
+    fn pin(&self, id: &str) -> Result<Option<HubPin>, LinkError> {
+        Ok(self.list()?.into_iter().find(|pin| pin.id == id))
+    }
 }
 
 impl LinkStore {
@@ -60,25 +92,37 @@ impl LinkStore {
         let identity = when_unlocked(|| NodeIdentity::load_or_create(&root))?;
         let trust = HubTrust::open(&root)?;
         trust.list()?;
-        Ok(Self { identity, trust })
+        Ok(Self {
+            identity,
+            pins: Arc::new(Pins {
+                trust,
+                #[cfg(test)]
+                stall: OnceLock::new(),
+            }),
+        })
     }
 
     pub(crate) fn identity(&self) -> &NodeIdentity {
         &self.identity
     }
 
+    #[cfg(test)]
+    pub(super) fn stall(&self) -> &OnceLock<Box<dyn Fn() + Send + Sync>> {
+        &self.pins.stall
+    }
+
     pub(crate) fn pins(&self) -> Result<Vec<HubPin>, LinkError> {
-        self.trust.list()
+        self.pins.list()
     }
 
     pub(crate) fn pin(&self, id: &str) -> Result<Option<HubPin>, LinkError> {
-        Ok(self.pins()?.into_iter().find(|pin| pin.id == id))
+        self.pins.pin(id)
     }
 
     /// Forgets hub `id`, so a new invitation pairs it again. False when no
     /// hub has that id.
     pub(crate) fn remove(&self, id: &str) -> Result<bool, LinkError> {
-        when_unlocked(|| self.trust.remove(id))
+        when_unlocked(|| self.pins.trust().remove(id))
     }
 
     /// Notes hub `id` as revoked, so the node never dials it again.
@@ -86,7 +130,24 @@ impl LinkStore {
         let Some(pin) = self.pin(id)? else {
             return Ok(());
         };
-        when_unlocked(|| self.trust.revoke(&pin.identity.ed25519_public, now_ms()))
+        when_unlocked(|| {
+            self.pins
+                .trust()
+                .revoke(&pin.identity.ed25519_public, now_ms())
+        })
+    }
+}
+
+/// The pins each handshake reads and saves, off the runtime's workers.
+impl HubPins for LinkStore {
+    fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>, LinkError>> {
+        let (pins, id) = (Arc::clone(&self.pins), id.to_owned());
+        async move { blocking(move || pins.pin(&id)).await? }.boxed()
+    }
+
+    fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
+        let (pins, pin) = (Arc::clone(&self.pins), pin.clone());
+        async move { blocking(move || pins.trust().save(&pin)).await? }.boxed()
     }
 }
 
@@ -145,14 +206,16 @@ pub(crate) async fn pair(
     label: &str,
 ) -> Result<HubPin, LinkError> {
     let frames = WebSocketTransport.dial(invitation.dial_address()).await?;
-    let session =
-        Session::pair(frames, &store.identity, invitation, &store.trust, now_ms()).await?;
+    let session = Session::pair(frames, &store.identity, invitation, store, now_ms()).await?;
     let id = session.peer_identity().fingerprint().to_string();
     drop(session);
-    let mut pin = store.pin(&id)?.ok_or(LinkError::Authentication)?;
+    let mut pin = store
+        .load_pin(&id)
+        .await?
+        .ok_or(LinkError::Authentication)?;
     label.clone_into(&mut pin.label);
-    when_unlocked(|| store.trust.save(&pin))?;
-    Ok(pin)
+    let pins = Arc::clone(&store.pins);
+    blocking(move || when_unlocked(|| pins.trust().save(&pin)).map(|()| pin)).await?
 }
 
 /// What a node needs to link to its hubs, shared by each hub it dials.
@@ -251,7 +314,7 @@ impl Dialer {
     async fn try_link(&self, hub: &Hub) -> Result<Tried, LinkError> {
         let session = match hub {
             Hub::Paired { id, .. } => {
-                let pin = match self.pin(id).await {
+                let pin = match self.store.load_pin(id).await {
                     Ok(Some(pin)) => pin,
                     Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
                     Err(error) => return unreachable(error),
@@ -267,14 +330,7 @@ impl Dialer {
                     Ok(frames) => frames,
                     Err(error) => return unreachable(error),
                 };
-                Session::reconnect(
-                    frames,
-                    &self.store.identity,
-                    &self.store.trust,
-                    id,
-                    now_ms(),
-                )
-                .await
+                Session::reconnect(frames, &self.store.identity, &*self.store, id, now_ms()).await
             }
             #[cfg(unix)]
             Hub::Local(path) => {
@@ -379,7 +435,7 @@ impl Dialer {
         let mut reads = time::interval(PINS_READ_EVERY);
         loop {
             reads.tick().await;
-            match self.pin(id).await {
+            match self.store.load_pin(id).await {
                 Ok(Some(pin)) if pin.authorize(now_ms()).is_ok() => {}
                 Ok(Some(_)) => return Ok(HubEnd::Revoked),
                 Ok(None) => return Ok(HubEnd::Removed),
@@ -387,12 +443,6 @@ impl Dialer {
                 Err(error) => tracing::debug!(%hub, %error, "could not read a hub's pin"),
             }
         }
-    }
-
-    /// Hub `id`'s pin, read off the runtime's workers.
-    async fn pin(&self, id: &str) -> Result<Option<HubPin>, LinkError> {
-        let (store, id) = (Arc::clone(&self.store), id.to_owned());
-        blocking(move || store.pin(&id)).await?
     }
 
     /// Notes hub `id` as revoked here, off the runtime's workers, so the

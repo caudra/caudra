@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::{
-    CloseCode, HubPin, HubTrust, Invitation, LinkError, MAX_HANDSHAKE, NodeIdentity,
-    PublicIdentity, PublicKey, Result, TrustState, WIRE_VERSION,
+    CloseCode, HubPin, HubPins, Invitation, LinkError, MAX_HANDSHAKE, NodeIdentity, PublicIdentity,
+    PublicKey, Result, TrustState, WIRE_VERSION,
     identity::{Encoded, Locator, PAIR_PATTERN},
     secure::SecureRecords,
     transport::{Frames, VerifiedLocalFrames},
@@ -132,7 +132,7 @@ impl Session {
         frames: Frames,
         identity: &NodeIdentity,
         invitation: &Invitation,
-        trust: &HubTrust,
+        trust: &impl HubPins,
         now_ms: u64,
     ) -> Result<Self> {
         deadline(async {
@@ -166,12 +166,12 @@ impl Session {
                 expires_at: None,
                 revoked_at: None,
             };
-            trust.save(&pin)?;
+            trust.save_pin(&pin).await?;
             send_handshake(&mut frames, &mut noise, &identity.public().payload()).await?;
             let mut records = SecureRecords::new(frames, noise.into_transport_mode()?);
             node_confirmation(&mut records, identity.public(), &peer).await?;
             pin.state = TrustState::Active;
-            trust.save(&pin)?;
+            trust.save_pin(&pin).await?;
             send_json(&mut records, &Confirmation::AuthenticatedAck).await?;
             Ok(Self {
                 records,
@@ -187,21 +187,17 @@ impl Session {
     pub async fn reconnect(
         frames: Frames,
         identity: &NodeIdentity,
-        trust: &HubTrust,
+        trust: &impl HubPins,
         id: &str,
         now_ms: u64,
     ) -> Result<Self> {
-        let mut pin = trust
-            .list()?
-            .into_iter()
-            .find(|pin| pin.id == id)
-            .ok_or(LinkError::Authentication)?;
+        let mut pin = trust.load_pin(id).await?.ok_or(LinkError::Authentication)?;
         pin.authorize(now_ms)?;
         deadline(async {
             let mut session =
                 Self::initiate_ik(frames, identity, &pin.identity, Mode::Reconnect).await?;
             pin.state = TrustState::Active;
-            trust.save(&pin)?;
+            trust.save_pin(&pin).await?;
             send_json(&mut session.records, &Confirmation::AuthenticatedAck).await?;
             Ok(session)
         })
