@@ -146,6 +146,53 @@
         "verification": "The published archive SHA-256 matches Cargo.lock. All 22 original packaged files match the exact upstream revision or its pinned generated submodule's IOKit directory; the remaining three are Cargo's generated manifest, lockfile and VCS metadata. The root LICENSE.md is the only upstream legal file; no separate NOTICE or copyright notice was found in the crate source or generated submodule. The full Apache-2.0 text comes from the explicit link in that declaration, not from SPDX or author metadata. Preserve the upstream Apple SDK licensing caveat without claiming to resolve it."
       }
     },
+    "yamux@0.14.1": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE-APACHE and LICENSE-MIT cover its yamux workspace member, which declares Apache-2.0 OR MIT. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "4f4e661d6ba6f09a768e31c6f3d88f9fac596ad5d376515d598a37b62d220b34",
+        "declared_license": "Apache-2.0 OR MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "cc3d0e89f615ef4f329f7a246c95a8ff1e8cc12d"
+          },
+          "path_in_vcs": "yamux"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/yamux-0.14.1/LICENSE-APACHE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/yamux-0.14.1/LICENSE-MIT",
+          "sha256": "ec353d4fecf7963b4c054384557e5dbc3c7a717997eb4a3815b315721a6aa75a"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/yamux-0.14.1/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/yamux-0.14.1/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/libp2p/rust-yamux",
+        "upstream_revision": "cc3d0e89f615ef4f329f7a246c95a8ff1e8cc12d",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+            "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "940c8e733f007b3e6f6dc2e83d9eb9ae42108080",
+            "sha256": "ec353d4fecf7963b4c054384557e5dbc3c7a717997eb4a3815b315721a6aa75a"
+          }
+        ],
+        "manifest_git_blob_sha1": "6f53305f344e48d1dffec42a76b4ab639ba16b79",
+        "manifest_sha256": "84d8992bd55a71452c30baf7186758d0cc4df2435e74282d2096e9ebe7f7d486",
+        "verification": "The published archive SHA-256 matches Cargo.lock. All 14 original packaged files, Cargo.toml.orig and 13 Rust sources, match the yamux directory at the exact upstream revision; the remaining three are Cargo's generated manifest, lockfile and VCS metadata. The original manifest does not inherit from the upstream workspace. The root LICENSE-APACHE and LICENSE-MIT are the only upstream legal files; no NOTICE was found in the pinned repository or published source. The manifest's repository, https://github.com/paritytech/yamux, redirects to the recorded repository."
+      }
+    },
     "caudra-highlight@0.2.0-preview.17": {
       "expression": "Apache-2.0 AND MIT AND MPL-2.0",
       "reason": "The first-party highlighting implementation remains Apache-2.0. The embedded sublime-rhai grammar and local modifications remain MPL-2.0. Preserve its upstream license and ship the complete caudra-highlight source, including the modified grammar, using the existing MPL source-archive mechanism. The TLA+, PlusCal and TLC config grammars converted from vscode-tlaplus remain MIT; preserve its upstream license. This aggregate expression does not relicense individual files.",
