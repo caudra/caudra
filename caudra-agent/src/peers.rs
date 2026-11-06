@@ -2981,14 +2981,18 @@ impl PeerSession {
             }
         }
         state.observer = observer;
-        for index in 0..state.inbox.len() {
-            if matches!(
-                state.inbox[index].state,
-                ItemState::Pending | ItemState::Held(_)
-            ) {
-                state.offer(index);
-            }
+        state.offer_waiting();
+        self.0.host.changed.notify(usize::MAX);
+    }
+
+    /// Offers the installed observer every message still waiting for review
+    /// or a turn again, as installing it did.
+    pub fn offer_waiting(&self) {
+        let mut state = lock(&self.0.state);
+        if !state.open {
+            return;
         }
+        state.offer_waiting();
         self.0.host.changed.notify(usize::MAX);
     }
 
@@ -3323,6 +3327,17 @@ impl SessionState {
                 if was_held != reason.is_some() {
                     self.offer(index);
                 }
+            }
+        }
+    }
+
+    fn offer_waiting(&mut self) {
+        for index in 0..self.inbox.len() {
+            if matches!(
+                self.inbox[index].state,
+                ItemState::Pending | ItemState::Held(_)
+            ) {
+                self.offer(index);
             }
         }
     }

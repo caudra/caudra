@@ -718,6 +718,7 @@ fn listed_script(tab: TabParams) -> AutomationSnapshot {
         .runtimes
         .automations()
         .expect(UNREAD_AUTOMATIONS);
+    smol::block_on(automations.handle().booted());
     let listed = automations
         .handle()
         .state()

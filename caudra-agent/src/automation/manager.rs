@@ -175,6 +175,8 @@ struct Boot {
     restored: Restored,
     launch: Vec<LaunchArming>,
     inbox: Inbox,
+    /// Dropped once the runtime armed what it restored and launched.
+    booting: flume::Sender<()>,
 }
 
 /// When a schedule trigger was armed and last acted on, in unix seconds. The binding keeps
@@ -352,12 +354,13 @@ struct Manager {
 }
 
 impl AutomationRuntime {
-    /// Opens the store, applies the startup rules, arms the resumed bindings, the launch list
-    /// and the `arm: "always"` scripts, queues what restore takes back, and starts serving.
-    /// Refuses before touching the store or the user scope while the experiment is off.
+    /// Opens the store, then boots off the caller: applies the startup rules, arms the resumed
+    /// bindings, the launch list and the `arm: "always"` scripts, queues what restore takes
+    /// back, and starts serving. Commands sent meanwhile wait for the boot. Refuses before
+    /// touching the store or the user scope while the experiment is off.
     pub async fn spawn(deps: RuntimeDeps) -> Result<Self, AutomationError> {
         let (manager, boot) = Manager::open(deps).await?;
-        Ok(manager.start(boot).await)
+        Ok(manager.start(boot))
     }
 
     pub fn handle(&self) -> AutomationHandle {
@@ -430,6 +433,7 @@ impl Manager {
             .unwrap_or_default();
         let outbox = Outbox::new(controls, &deps.config, deps.clock.now_ms());
         let (commands, inbox) = flume::unbounded();
+        let (booting, booted) = flume::bounded(0);
         let forwarder = deps.workflows.as_ref().map(|workflows| {
             forward(
                 workflows.observe(),
@@ -450,6 +454,7 @@ impl Manager {
             outbox,
             deps.clock,
             directories,
+            booted,
         ));
         *shared.reminder() = Reminder::new(&deps.cwd.to_string_lossy());
         if !restored.bindings.is_empty() {
@@ -501,19 +506,28 @@ impl Manager {
             restored,
             launch: deps.launch,
             inbox: Inbox::new(Arc::clone(&manager.shared), inbox),
+            booting,
         };
         Ok((manager, boot))
     }
 
-    async fn start(mut self, boot: Boot) -> AutomationRuntime {
-        self.rescan();
-        self.restore(boot.restored, boot.launch).await;
+    fn start(self, boot: Boot) -> AutomationRuntime {
         let shared = Arc::clone(&self.shared);
         registry::register(&shared);
         AutomationRuntime {
             handle: AutomationHandle::new(shared),
-            task: smol::spawn(self.serve(boot.inbox)),
+            task: smol::spawn(self.boot(boot)),
         }
+    }
+
+    /// Arms what the runtime restored and launched, then serves.
+    async fn boot(mut self, boot: Boot) {
+        #[cfg(any(test, feature = "test-support"))]
+        super::testing::held_boot(self.shared.session_id).await;
+        self.rescan();
+        self.restore(boot.restored, boot.launch).await;
+        drop(boot.booting);
+        self.serve(boot.inbox).await;
     }
 
     /// Serves until shutdown. Due timers, schedules and expiries are handled before each
@@ -673,7 +687,7 @@ impl Manager {
                 self.observed(*observed).await;
                 self.pump().await;
             }
-            Command::Messaging(messaging) => self.attach(messaging),
+            Command::Messaging { messaging, booting } => self.attach(messaging, booting),
             Command::Released {
                 release,
                 attachment,
@@ -2830,7 +2844,12 @@ impl Manager {
     }
 
     /// Messages through `messaging` from now on, and releases what waited for a session.
-    fn attach(&mut self, messaging: Option<Arc<dyn Messaging>>) {
+    /// Attached while `booting`, its observer saw the waiting messages before anything armed,
+    /// so it sees them again.
+    fn attach(&mut self, messaging: Option<Arc<dyn Messaging>>, booting: bool) {
+        if booting && let Some(messaging) = &messaging {
+            messaging.offer_again();
+        }
         self.messaging = messaging;
         self.attachment += 1;
         self.release_waiting();
@@ -4389,6 +4408,13 @@ state.seen = seen;"#;
     }
 
     async fn boot(deps: RuntimeDeps) -> Live {
+        let live = booting(deps).await;
+        live.handle.booted().await;
+        live
+    }
+
+    /// A runtime that may still be arming what it restored and launched.
+    async fn booting(deps: RuntimeDeps) -> Live {
         let (entered_sender, entered) = flume::unbounded();
         let (release, released) = flume::unbounded();
         let (mut manager, boot) = Manager::open(deps).await.unwrap();
@@ -4397,7 +4423,7 @@ state.seen = seen;"#;
             release: released,
         });
         let dry_runs = Arc::clone(&manager.dry_runs.turns);
-        let runtime = manager.start(boot).await;
+        let runtime = manager.start(boot);
         let handle = runtime.handle();
         Live {
             events: handle.events(),
@@ -8659,9 +8685,12 @@ state.report_bytes = event.report!.length;"#;
 
         use super::*;
         use crate::AgentMode;
+        use crate::automation::testing::BootHold;
         use crate::peers::{MessageChannel, PeerDescriptor, PeerHost, PeerSession};
 
         const DIRECTORY_MODE: u32 = 0o700;
+        const BOOT_WAIT: Duration = Duration::from_secs(30);
+        const BOOT_HELD: &str = "the runtime's boot must reach the hold";
         const ASKER: &str = "asker";
         const ANSWERER: &str = "answerer";
         const QUESTION_REQUEST: &str = "question-1";
@@ -8776,6 +8805,32 @@ state.report_bytes = event.report!.length;"#;
                     (answer.automation.as_deref(), answer.reply_to.is_some()),
                     (Some(TAKER), true),
                     "{ANSWERED}"
+                );
+                live.stop().await;
+            });
+        }
+
+        #[test]
+        fn a_message_received_while_the_runtime_boots_is_consumed_once_it_booted() {
+            smol::block_on(async {
+                let fixture = Fixture::new();
+                let body = format!(r#"reply("{ANSWER}");"#);
+                fixture.script(TAKER, &[CONSUMING], &[MESSAGING], &body);
+                let peers = Peers::new();
+                let hold = BootHold::of(fixture.session.id);
+                let live = booting(fixture.deps(&[TAKER])).await;
+                assert!(hold.entered(BOOT_WAIT), "{BOOT_HELD}");
+
+                peers.attach(&live);
+                peers.ask().await;
+                drop(hold);
+                live.firing(TAKER, FiringStatus::Completed).await;
+
+                assert!(peers.answerer.claim().is_none(), "{KEPT_FROM_MODEL}");
+                assert_eq!(
+                    peers.recorded().await,
+                    (STATUS_CONSUMED.to_owned(), Some(TAKER.to_owned())),
+                    "{CONSUMED_BY}"
                 );
                 live.stop().await;
             });

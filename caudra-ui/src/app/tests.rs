@@ -31797,7 +31797,7 @@ pub(crate) mod automation_runtime {
     use caudra_agent::automation::handle::AutomationHandle;
     use caudra_agent::automation::manager::{GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, RuntimeDeps};
     use caudra_agent::automation::store::AutomationStore;
-    use caudra_agent::automation::testing::AutomationFixture;
+    use caudra_agent::automation::testing::{AutomationFixture, BootHold};
     use caudra_agent::session::persist::WriterPause;
     use caudra_agent::session::{PlanEntry, SaveResponder, SessionRuntimes};
     use caudra_automation::event::{InputKind, SessionStatus};
@@ -31824,7 +31824,7 @@ pub(crate) mod automation_runtime {
     };
     use crate::app::{Mode, PlanState, REVERT_BUSY_MSG};
     use crate::components::Action;
-    use crate::components::automation_inspector::AutomationAction;
+    use crate::components::automation_inspector::{AutomationAction, EMPTY_CATALOG, LOADING};
     use crate::components::command::words::{ARM_ARG, DISARM_ARG};
     use crate::components::status_bar::{AutomationChip, StatusBarHitTarget};
 
@@ -31865,6 +31865,9 @@ pub(crate) mod automation_runtime {
     const OPENING_ANSWERED: &str =
         "the opening must ask for other sessions' automations and the script it opens on";
     const EVENT_WAIT: Duration = Duration::from_secs(30);
+    const BOOT_HELD: &str = "the runtime's boot must reach the hold";
+    const BOOTING_SHOWN: &str = "an inspector opened during the boot must say it is loading";
+    const BOOTED_LISTED: &str = "the inspector must list the scripts once the runtime booted";
     const FIRING_LIMIT: usize = 16;
     const SAVE_ASKED: &str = "an arming in an unsaved session must ask for a save";
     const SAVED_FIRST: &str = "an arming must wait until the save it asked for is on disk";
@@ -32488,6 +32491,28 @@ pub(crate) mod automation_runtime {
 
         assert!(app.automation_inspector.is_open());
         assert_eq!(app.status_bar.automations(), &armed_courier(0));
+        linked.stop();
+    }
+
+    #[test]
+    fn an_inspector_opened_during_the_boot_lists_the_scripts_once_booted() {
+        let mut app = test_app();
+        let hold = BootHold::of(app.state.session.id);
+        let linked = LinkedAutomations::new(&mut app, courier_fixture(), &[]);
+        assert!(hold.entered(EVENT_WAIT), "{BOOT_HELD}");
+
+        automations_command(&mut app, "");
+        let booting = rendered_wide(&mut app, INSPECTOR_WIDTH);
+        drop(hold);
+        smol::block_on(linked.handle.booted());
+        let _ = app.poll_automations();
+        let booted = rendered_wide(&mut app, INSPECTOR_WIDTH);
+
+        assert!(
+            booting.contains(LOADING) && !booting.contains(EMPTY_CATALOG),
+            "{BOOTING_SHOWN}"
+        );
+        assert!(booted.contains(COURIER), "{BOOTED_LISTED}");
         linked.stop();
     }
 

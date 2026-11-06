@@ -86,8 +86,12 @@ pub(super) enum Command {
     WorkflowSettled(Box<Settled>),
     /// A message the session offered the observer, which matched it.
     Observed(Box<Observed>),
-    /// The session's peers to message through from now on, or none.
-    Messaging(Option<Arc<dyn Messaging>>),
+    /// The session's peers to message through from now on, or none. `booting` when it was sent
+    /// before the runtime armed what its observer watches.
+    Messaging {
+        messaging: Option<Arc<dyn Messaging>>,
+        booting: bool,
+    },
     /// A release that ended off the actor, sent through the session of attach `attachment`.
     Released {
         release: AutomationRelease,
@@ -122,6 +126,8 @@ pub(super) struct Shared {
     receiver: flume::Receiver<AutomationEvent>,
     /// What the message observers match against; only the actor replaces it.
     pub(super) watching: Arc<ArcSwap<Watching>>,
+    /// Disconnects once the actor armed what it restored and launched.
+    booted: flume::Receiver<()>,
 }
 
 #[derive(Clone)]
@@ -143,6 +149,7 @@ impl Shared {
         outbox: Outbox,
         clock: Arc<dyn Clock>,
         directories: AutomationDirs,
+        booted: flume::Receiver<()>,
     ) -> Self {
         let (events, receiver) = flume::bounded(EVENT_CAPACITY);
         let state = AutomationState {
@@ -162,6 +169,7 @@ impl Shared {
             events,
             receiver,
             watching: Arc::new(ArcSwap::from_pointee(Watching::default())),
+            booted,
         }
     }
 
@@ -364,6 +372,17 @@ impl AutomationHandle {
         self.0.session_id
     }
 
+    /// Resolves once the runtime armed what it restored and launched, which its mirror shows. A
+    /// main run waits for it before it takes in its prompt.
+    pub async fn booted(&self) {
+        let _ = self.0.booted.recv_async().await;
+    }
+
+    /// Whether the runtime armed what it restored and launched.
+    pub fn is_booted(&self) -> bool {
+        self.0.booted.is_disconnected()
+    }
+
     pub async fn request(
         &self,
         request: AutomationRequest,
@@ -435,7 +454,10 @@ impl AutomationHandle {
             paused: watching.paused,
             armed: watching.armed.clone(),
         });
-        let _ = self.0.commands.send(Command::Messaging(messaging));
+        let _ = self.0.commands.send(Command::Messaging {
+            messaging,
+            booting: !self.is_booted(),
+        });
     }
 
     /// For [`PeerSession::set_observer`]: turns the messages the session receives into

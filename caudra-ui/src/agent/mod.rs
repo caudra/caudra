@@ -872,7 +872,7 @@ mod tests {
     use std::time::Instant;
 
     use caudra_agent::automation::store::AutomationStore;
-    use caudra_agent::automation::testing::AutomationFixture;
+    use caudra_agent::automation::testing::{AutomationFixture, BootHold};
     use caudra_agent::automation::workflows::NO_WORKFLOWS;
     use caudra_agent::context::ContextKey;
     use caudra_agent::headless::{Refusable, Refuse};
@@ -942,6 +942,7 @@ mod tests {
     const REVIEW_WORKFLOW: &str = "review-changes";
     const WORKFLOW_BUDGET: u32 = 1;
     const STARTER: &str = "starter";
+    const ATTACH_WAITED_ON_BOOT: &str = "the tab must attach while its automations still boot";
     const STARTER_FIELDS: &str = r#"triggers: [{ kind: "armed" }], workflows: ["review-changes"]"#;
     const START_BODY: &str =
         r#"await start_workflow("review-changes", { scope: "main" }, { agent_budget: 1 });"#;
@@ -2447,6 +2448,28 @@ mod tests {
                 .any(|run| run.run_id == run_id),
             "{RUN_REACHED}"
         );
+        handles.close();
+    }
+
+    #[test]
+    fn a_tab_attaches_while_its_automations_boot() {
+        let (mut app, mut tab, fixture) = automated_session();
+        fixture.script(&fixture.user_scripts(), STARTER, STARTER_FIELDS, START_BODY);
+        let hold = BootHold::of(app.state.session.id);
+        let (attached_tx, attached) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let entered = hold.entered(LONG_TIMEOUT);
+            let attached_while_held = attached.recv_timeout(LONG_TIMEOUT).is_ok();
+            drop(hold);
+            entered && attached_while_held
+        });
+
+        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER, true);
+        let _ = attached_tx.send(());
+
+        assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_BOOT}");
+        let action = only_action(&handles, STARTER);
+        assert_eq!(action.status, ActionStatus::Done, "{:?}", action.error);
         handles.close();
     }
 

@@ -1114,6 +1114,9 @@ impl<'h> Agent<'h> {
                 .any(|message| message.first_text_content().is_some_and(is_resume_nudge));
             self.prepare_resume(prompted, reminded);
         }
+        if let Some(automation) = &self.automation {
+            automation.booted().await;
+        }
         self.rollback_len = self.history.len();
         let message = self.push_user_inputs(inputs, queued).await;
         if !self.tools_fixed {

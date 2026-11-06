@@ -5,7 +5,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use caudra_automation::event::{SessionStatus, SessionView, WorkView};
@@ -58,6 +59,61 @@ pub const RELEASE_REFUSED: &str = "the session is closed";
 const NO_PUBLISHER: &str = "the fake session published no work";
 const START_DROPPED: &str = "the runtime must never drop a workflow start it sent";
 const FEED_OBSERVED_ONCE: &str = "the runtime must observe the settle feed once";
+
+static BOOT_HOLDS: Mutex<Vec<BootGate>> = Mutex::new(Vec::new());
+
+/// The boot a [`BootHold`] holds: it says when it got there, then waits for the release.
+struct BootGate {
+    session_id: CaudraId,
+    entered: flume::Sender<()>,
+    released: flume::Receiver<()>,
+}
+
+/// Holds the next boot of the session's automation runtime before it arms anything, until
+/// dropped. Runtimes of other sessions boot as usual.
+pub struct BootHold {
+    entered: flume::Receiver<()>,
+    _release: flume::Sender<()>,
+}
+
+impl BootHold {
+    pub fn of(session_id: CaudraId) -> Self {
+        let (entered_tx, entered) = flume::bounded(1);
+        let (release, released) = flume::bounded(0);
+        let mut holds = BOOT_HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+        holds.retain(|gate| gate.session_id != session_id);
+        holds.push(BootGate {
+            session_id,
+            entered: entered_tx,
+            released,
+        });
+        Self {
+            entered,
+            _release: release,
+        }
+    }
+
+    /// Whether the held runtime reached its boot within `timeout`.
+    pub fn entered(&self, timeout: Duration) -> bool {
+        self.entered.recv_timeout(timeout).is_ok()
+    }
+}
+
+/// Waits while a [`BootHold`] holds the boot of `session_id`'s runtime.
+pub(super) async fn held_boot(session_id: CaudraId) {
+    let gate = {
+        let mut holds = BOOT_HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = holds.iter().position(|gate| gate.session_id == session_id);
+        held.map(|index| holds.swap_remove(index))
+    };
+    if let Some(BootGate {
+        entered, released, ..
+    }) = gate
+    {
+        let _ = entered.send(());
+        let _ = released.recv_async().await;
+    }
+}
 
 /// What the runtime asked of its session's peers, in the order it asked.
 #[derive(Debug, Clone, PartialEq)]
@@ -233,6 +289,8 @@ impl Messaging for FakeMessaging {
         let _ = self.calls.send(MessagingCall::GiveBack(key.clone()));
         true
     }
+
+    fn offer_again(&self) {}
 
     fn release(&self, delivery: &str) -> MessagingFuture<Result<(), ReleaseError>> {
         let _ = self.calls.send(MessagingCall::Release(delivery.to_owned()));
@@ -598,10 +656,13 @@ impl AutomationFixture {
         self.spawn_session(self.session.id, launch).await
     }
 
+    /// A runtime for `session_id`, booted with `launch` armed.
     pub async fn spawn_session(&self, session_id: CaudraId, launch: &[&str]) -> AutomationRuntime {
-        AutomationRuntime::spawn(self.deps(session_id, launch))
+        let runtime = AutomationRuntime::spawn(self.deps(session_id, launch))
             .await
-            .expect(SPAWNS)
+            .expect(SPAWNS);
+        runtime.handle().booted().await;
+        runtime
     }
 
     /// The user's config directory, whose `automations/` and `workflows/` scopes the runtimes

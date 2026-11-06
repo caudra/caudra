@@ -1,6 +1,7 @@
 mod automation_tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use caudra_automation::host::{ActionKind, DeliveryMode};
     use caudra_automation::request::{AutomationRequest, AutomationResponse};
@@ -11,6 +12,7 @@ mod automation_tests {
         CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
         StopReason, StreamResponse,
     };
+    use futures_lite::future;
     use serde_json::Value;
     use test_case::test_case;
 
@@ -20,7 +22,7 @@ mod automation_tests {
     };
     use crate::automation::handle::AutomationHandle;
     use crate::automation::manager::AutomationRuntime;
-    use crate::automation::testing::{AutomationFixture, until};
+    use crate::automation::testing::{AutomationFixture, BootHold, until};
     use crate::prompt::AUTOMATIONS_MARKER;
     use crate::tools::ToolAudience;
     use crate::{AgentError, DoneReason, Envelope};
@@ -51,6 +53,10 @@ mod automation_tests {
         "guidance queued during the last response must wait instead of extending the run";
     const NO_FIRING: &str = "the launch firing must be listed";
     const NO_TRACE: &str = "history with a fire_id must answer with the firing's trace";
+    const RESUMED: &str = "resumed";
+    const BOOT_WAIT: Duration = Duration::from_secs(30);
+    const BOOT_HELD: &str = "the resumed runtime's boot must reach the hold";
+    const RESTORED_FIRST: &str = "guidance restored at resume must ride with the first turn";
 
     /// Queues guidance around a `next` message and a goal.
     fn mixed_body() -> String {
@@ -252,6 +258,46 @@ mod automation_tests {
                 "{RECORDED}"
             );
             turn.runtime.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn a_restored_guide_item_reaches_the_first_turn() {
+        smol::block_on(async {
+            let fixture = AutomationFixture::default();
+            let body = format!(
+                "if (event.reason === \"resume\") skip(\"{RESUMED}\");\n\
+                 await message(\"{FIRST_GUIDANCE}\", {{ delivery: \"guide\" }});"
+            );
+            fixture.script(&fixture.user_scripts(), GUIDE, ARMED, &body);
+            let first = fixture.spawn(&[GUIDE]).await;
+            until(&first.handle(), |state| {
+                state.outbox.len() == 1
+                    && state
+                        .recent
+                        .iter()
+                        .all(|firing| !firing.status.is_pending())
+            })
+            .await;
+            first.shutdown().await;
+            let hold = BootHold::of(fixture.session_id());
+            let resumed = AutomationRuntime::spawn(fixture.deps(fixture.session_id(), &[]))
+                .await
+                .unwrap();
+            assert!(hold.entered(BOOT_WAIT), "{BOOT_HELD}");
+            let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let mut history = History::default();
+            let (mut agent, _events) =
+                session_agent(provider, &mut history, &fixture, ToolAudience::MAIN, None);
+
+            let (done, ()) =
+                future::zip(agent.run(default_input()), async { drop(hold) }).await;
+
+            assert_eq!(done.unwrap(), DoneReason::EndTurn);
+            let sent = request_text(&requests.lock().unwrap()[0]);
+            assert!(sent.contains(FIRST_GUIDANCE), "{RESTORED_FIRST}");
+            resumed.shutdown().await;
         });
     }
 

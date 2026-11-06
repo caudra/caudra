@@ -85,8 +85,8 @@ const H_PAD: u16 = 1;
 const TABS_ROWS: u16 = 1;
 const INPUT_ROWS: u16 = 1;
 const FOOTER_ROWS: u16 = 1;
-const LOADING: &str = "Loading\u{2026}";
-const EMPTY_CATALOG: &str = "No automation scripts in this session's catalog";
+pub(crate) const LOADING: &str = "Loading\u{2026}";
+pub(crate) const EMPTY_CATALOG: &str = "No automation scripts in this session's catalog";
 const NO_MATCH: &str = "No automation matches";
 const GONE: &str = "This automation left the catalog";
 const OTHER_GONE: &str = "Its session no longer lists this automation";
@@ -531,8 +531,15 @@ fn guarded(span: Span<'static>, untrusted_key: &str) -> Span<'static> {
     Span::styled(escape_terminal_controls(&span.content), style)
 }
 
+/// What an inspector opened while the runtime booted opens on once it booted.
+struct PendingOpen {
+    focus: Option<String>,
+}
+
 pub struct AutomationInspector {
     open: bool,
+    /// Opened while the runtime still boots: the focus it opens on once the runtime booted.
+    booting: Option<PendingOpen>,
     state: Arc<AutomationState>,
     selection: Selection,
     session_section: SessionSection,
@@ -587,6 +594,7 @@ impl AutomationInspector {
     pub fn new() -> Self {
         Self {
             open: false,
+            booting: None,
             state: Arc::default(),
             selection: Selection::Session,
             session_section: SessionSection::Overview,
@@ -632,6 +640,7 @@ impl AutomationInspector {
         focus: Option<&str>,
     ) -> Vec<AutomationRequest> {
         self.open = true;
+        self.booting = None;
         self.state = state;
         self.selection = Selection::Session;
         self.session_section = SessionSection::Overview;
@@ -680,10 +689,36 @@ impl AutomationInspector {
         requests
     }
 
+    /// Opens before the runtime booted, which the list shows as loading until
+    /// [`Self::booted`] opens on `focus`.
+    pub fn open_booting(&mut self, focus: Option<&str>) {
+        let _ = self.open(Arc::default(), None);
+        self.booting = Some(PendingOpen {
+            focus: focus.map(str::to_owned),
+        });
+    }
+
+    pub fn awaits_boot(&self) -> bool {
+        self.open && self.booting.is_some()
+    }
+
+    /// The runtime booted with `state`: opens on the focus [`Self::open_booting`] kept, and
+    /// says what to ask the runtime for, as [`Self::open`] does.
+    pub fn booted(&mut self, state: Arc<AutomationState>) -> Vec<AutomationRequest> {
+        let Some(PendingOpen { focus }) = self.booting.take() else {
+            return Vec::new();
+        };
+        self.open(state, focus.as_deref())
+    }
+
     /// Adopts the runtime's mirror. What to ask again: the selected script's
     /// detail when the script moved, and the open trace when its firing or the
-    /// deliveries it waits on did.
+    /// deliveries it waits on did. A mirror that is still booting waits for
+    /// [`Self::booted`].
     pub fn sync(&mut self, state: Arc<AutomationState>) -> Vec<AutomationRequest> {
+        if self.awaits_boot() {
+            return Vec::new();
+        }
         let previous = mem::replace(&mut self.state, state);
         if !self.open {
             return Vec::new();
@@ -1958,7 +1993,9 @@ impl AutomationInspector {
         let now = now_ms();
         let filter = self.filter.text();
         let entries = list::entries(&self.state, &self.sessions, &filter);
-        let hint = if self.state.automations.is_empty() {
+        let hint = if self.booting.is_some() {
+            Some(LOADING)
+        } else if self.state.automations.is_empty() {
             Some(EMPTY_CATALOG)
         } else if entries.iter().all(|entry| matches!(entry, Entry::Session)) {
             Some(NO_MATCH)

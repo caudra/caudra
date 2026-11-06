@@ -58,8 +58,8 @@ impl<'a> SessionRecord<'a> {
     }
 
     /// Writes into `meta` what the session's runtime keeps there: its goal,
-    /// and its automation controls while a runtime serves it. Without one,
-    /// the stored controls stay as they are.
+    /// and its automation controls while a booted runtime serves it. Without
+    /// one, the stored controls stay as they are.
     pub fn keep_runtime(
         meta: &mut SessionMeta,
         goal: &GoalHandle,
@@ -70,7 +70,7 @@ impl<'a> SessionRecord<'a> {
         meta.goal_result = goal.result;
         meta.goal_continuation_limit = goal.continuation_limit;
         meta.goal_log = goal.log;
-        if let Some(automations) = automations {
+        if let Some(automations) = automations.filter(|automations| automations.is_booted()) {
             meta.automations = Some(saved_controls(automations));
         }
     }

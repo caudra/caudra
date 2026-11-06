@@ -65,6 +65,9 @@ pub trait Messaging: Send + Sync {
     fn settle(&self, key: &MessageKey, automation: &str) -> bool;
     /// [`PeerSession::return_consumed`], which is cheap and never blocks.
     fn give_back(&self, key: &MessageKey) -> bool;
+    /// [`PeerSession::offer_waiting`], for an observer installed before the runtime armed what
+    /// it watches.
+    fn offer_again(&self);
     /// [`PeerSession::release_consumed`] of a delivery as a firing's row stores it.
     fn release(&self, delivery: &str) -> MessagingFuture<Result<(), ReleaseError>>;
     /// [`PeerSession::history_version`].
@@ -182,6 +185,10 @@ impl Messaging for PeerSession {
 
     fn give_back(&self, key: &MessageKey) -> bool {
         self.return_consumed(key)
+    }
+
+    fn offer_again(&self) {
+        self.offer_waiting();
     }
 
     fn release(&self, delivery: &str) -> MessagingFuture<Result<(), ReleaseError>> {

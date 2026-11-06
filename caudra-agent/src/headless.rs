@@ -9259,7 +9259,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes
         };
         *automations = match (&self.automation_launch, &mut *self.store.lock().await) {
             (Some(launch), Some(store)) => {
-                store.session.meta.automations = Some(saved_controls(previous.handle()));
+                if previous.handle().is_booted() {
+                    store.session.meta.automations = Some(saved_controls(previous.handle()));
+                }
                 PendingAutomations::new(
                     launch.clone(),
                     cwd,
@@ -18820,6 +18822,7 @@ return { report: first.output };
                 .spawn_arming(AutomationsConfig::default(), vec![cli])
                 .await;
             let before = handle.automations.current().expect(NO_AUTOMATIONS);
+            before.booted().await;
             let launched = saved_controls(&before).armed;
             before
                 .request(AutomationRequest::Disarm {
@@ -18838,6 +18841,7 @@ return { report: first.output };
             .await
             .unwrap();
             let after = handle.automations.current().expect(NO_AUTOMATIONS);
+            after.booted().await;
             let armed = saved_controls(&after).armed;
             let origin = after
                 .state()

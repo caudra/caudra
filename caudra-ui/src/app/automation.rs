@@ -356,13 +356,31 @@ impl App {
     /// keeps the chip on the mirror: a session change replaces the runtime without an event to
     /// say so.
     pub(super) fn poll_automations(&mut self) -> Dirty {
-        let mut dirty = self.land_automation_save();
+        let mut dirty = self.land_automation_save() | self.open_booted_inspector();
         while let Ok(reply) = self.automation.replies.rx.try_recv() {
             self.land_automation_reply(reply);
             dirty = Dirty::YES;
         }
         self.reread_automations(Instant::now());
         dirty | self.refresh_automation_chip()
+    }
+
+    /// Opens the inspector that waited for the runtime's boot, once the runtime booted.
+    fn open_booted_inspector(&mut self) -> Dirty {
+        if !self.automation_inspector.awaits_boot() {
+            return Dirty::NO;
+        }
+        let Some(state) = self
+            .automation_handle()
+            .filter(|handle| handle.is_booted())
+            .map(AutomationHandle::state)
+        else {
+            return Dirty::NO;
+        };
+        for request in self.automation_inspector.booted(state) {
+            self.request_automations(ReplyTo::Inspector, request);
+        }
+        Dirty::YES
     }
 
     /// Sends what the inspector reads again at `now`: another session's selected automation.
@@ -376,7 +394,9 @@ impl App {
     /// promptly rather than on the inspector's one-second clock.
     pub(super) fn automation_cadence(&self) -> Cadence {
         Cadence::when(
-            self.automation.replies.awaited() || self.automation.saving.is_some(),
+            self.automation.replies.awaited()
+                || self.automation.saving.is_some()
+                || self.automation_inspector.awaits_boot(),
             Cadence::PENDING,
         )
     }
@@ -476,13 +496,21 @@ impl App {
         if self.refuse_disabled(Feature::Automations) {
             return;
         }
-        let Some(state) = self.automation_handle().map(AutomationHandle::state) else {
+        let Some(booted) = self
+            .automation_handle()
+            .map(|handle| handle.is_booted().then(|| handle.state()))
+        else {
             self.flash(UNAVAILABLE_MSG.into());
             return;
         };
         self.automation.unseen_failures = 0;
-        for request in self.automation_inspector.open(state, focus) {
-            self.request_automations(ReplyTo::Inspector, request);
+        match booted {
+            Some(state) => {
+                for request in self.automation_inspector.open(state, focus) {
+                    self.request_automations(ReplyTo::Inspector, request);
+                }
+            }
+            None => self.automation_inspector.open_booting(focus),
         }
         let _ = self.refresh_automation_chip();
     }
