@@ -6,6 +6,8 @@ use crate::components::Status;
 use crate::components::status_bar::ModeLabel;
 use crate::theme;
 use caudra_agent::mentions;
+pub(super) use caudra_agent::session_fork::PLAN_COPY_FAILED;
+use caudra_agent::session_fork::PLAN_STORE_UNAVAILABLE;
 use caudra_agent::tools::native::plan::{PlanTarget, PlanWriteResult};
 use caudra_agent::{AgentInput, AgentMode, CommitRef, Mention, commits};
 use caudra_providers::ModelPurpose;
@@ -31,8 +33,6 @@ const TO_BUILD_LABEL: &str = "[PLAN\u{2192}BUILD]";
 const TO_BUILD_SHORT_LABEL: &str = "[P\u{2192}B]";
 const PLAN_NOT_ACTIVE: &str = "The ready plan is not the executing plan";
 const PLAN_EMPTY: &str = "The plan has not been written yet";
-const PLAN_STORE_UNAVAILABLE: &str = "The plan document store is unavailable";
-pub(super) const PLAN_COPY_FAILED: &str = "Could not copy the plan to the new session";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {

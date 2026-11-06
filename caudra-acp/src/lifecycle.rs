@@ -1740,6 +1740,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use caudra_agent::session_fork::ForkStart;
+
     use crate::errors::TRY_AGAIN_ERROR_CODE;
     use crate::outbound::{ConnectionId, LOAD_ADMITTED_BYTES};
     use crate::policy::NEW_SESSIONS_OFF;
@@ -1996,6 +1998,7 @@ mod tests {
                 cwd: FORK_CWD,
                 workspace_binding: None,
                 permission_mode: live,
+                start: ForkStart::default(),
             },
             None,
         )

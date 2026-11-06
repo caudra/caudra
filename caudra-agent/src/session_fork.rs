@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::iter;
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_providers::{
@@ -7,14 +8,21 @@ use caudra_providers::{
     active_history_items, resolve_history_head,
 };
 use caudra_storage::id::{CaudraId, SessionRef};
-use caudra_storage::sessions::{PermissionMode, SessionError, StoredSubagentTaskSpec};
+use caudra_storage::local_documents::LocalDocumentStore;
+use caudra_storage::plans::{PlanFile, create_plan_file};
+use caudra_storage::sessions::{
+    PermissionMode, SessionError, SessionMeta, StoredImage, StoredMode, StoredPlanTarget,
+    StoredSubagentTaskSpec,
+};
 use caudra_storage::tool_outputs::ToolOutputId;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
+use caudra_workspace::{LocalDocumentRef, WorkspaceSession};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::session::control::ForkPlace;
+use crate::session::control::{ForkDraft, ForkPlace};
+use crate::tools::native::plan::PlanTarget;
 use crate::{
     History, StoredSession, active_task_history_versions_with_outputs, recover_session_activity,
 };
@@ -22,6 +30,10 @@ use crate::{
 const TASK_METADATA_OPEN: &str = "<task_metadata>";
 const TASK_METADATA_CLOSE: &str = "</task_metadata>";
 const TASK_ID_PREFIX: &str = "task_id: ";
+const FORK_NUMBER_OPEN: &str = " (fork #";
+const FORK_NUMBER_CLOSE: &str = ")";
+pub const PLAN_STORE_UNAVAILABLE: &str = "The plan document store is unavailable";
+pub const PLAN_COPY_FAILED: &str = "Could not copy the plan to the new session";
 
 #[derive(Debug, Error)]
 pub enum SessionForkError {
@@ -43,6 +55,8 @@ pub enum SessionForkError {
         target: SessionRef,
         source: Box<SessionError>,
     },
+    #[error("number the fork: {0}")]
+    Number(Box<SessionError>),
 }
 
 impl From<HistoryProjectionError> for SessionForkError {
@@ -59,6 +73,75 @@ pub struct ForkTarget<'a> {
     /// Conversation approval rules never carry over; the mode does only when
     /// the caller passes one.
     pub permission_mode: Option<PermissionMode>,
+    pub start: ForkStart,
+}
+
+/// What a fork starts with that its source's record may not hold yet: what the
+/// running source selected, its own copy of the source's plan, and the prompt
+/// it hands back to edit.
+#[derive(Default)]
+pub struct ForkStart {
+    pub mode: Option<StoredMode>,
+    /// Kept from the source's record when `None`.
+    pub system_prompt_profile: Option<String>,
+    pub plan: Option<ForkedPlan>,
+    pub draft: Option<ForkDraft>,
+}
+
+pub struct ForkedPlan {
+    pub target: PlanTarget,
+    /// Whether the source's plan was ready to implement.
+    pub written: bool,
+}
+
+/// Copies `source`'s `plan` into a document of its own for the fork `owner`, so
+/// the fork revises a plan of its own, ready to implement if the source's was.
+/// A remote plan's documents live in `documents`, beside the workspace they
+/// belong to.
+pub fn copy_plan(
+    storage: &StateDir,
+    source: &StoredSession,
+    owner: CaudraId,
+    plan: ForkedPlan,
+    documents: Option<(Arc<LocalDocumentStore>, WorkspaceSession)>,
+) -> Result<ForkedPlan, String> {
+    let cwd = Path::new(&source.cwd);
+    let target = match plan.target {
+        PlanTarget::Local(path) => {
+            let content = PlanFile::new(cwd.join(path))
+                .and_then(|plan| plan.read())
+                .map_err(|error| error.to_string())?;
+            PlanTarget::Local(
+                create_plan_file(storage, cwd, &content).map_err(|error| error.to_string())?,
+            )
+        }
+        PlanTarget::Remote(reference) => {
+            let (documents, workspace) = documents.ok_or(PLAN_STORE_UNAVAILABLE)?;
+            let project = workspace.binding().project().key();
+            let copied = documents
+                .validate_binding(workspace.binding())
+                .and_then(|()| {
+                    documents.read(
+                        project,
+                        Some(&source.id.to_string()),
+                        &LocalDocumentRef::Plan(reference),
+                    )
+                })
+                .and_then(|document| {
+                    documents.create_plan_with_content(
+                        project,
+                        &owner.to_string(),
+                        &document.content,
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+            PlanTarget::Remote(copied)
+        }
+    };
+    Ok(ForkedPlan {
+        target,
+        written: plan.written,
+    })
 }
 
 impl<'a> ForkTarget<'a> {
@@ -79,8 +162,71 @@ impl<'a> ForkTarget<'a> {
             cwd,
             workspace_binding,
             permission_mode,
+            start: ForkStart::default(),
         }
     }
+}
+
+/// Binds `plan` as the session's plan, as its record keeps it.
+pub fn bind_plan(meta: &mut SessionMeta, plan: PlanTarget) {
+    match plan {
+        PlanTarget::Local(path) => {
+            let path = path.to_string_lossy().into_owned();
+            meta.plan_path = Some(path.clone());
+            meta.plan_target = Some(StoredPlanTarget::LocalPath { path });
+        }
+        PlanTarget::Remote(reference) => {
+            meta.plan_path = None;
+            meta.plan_target = Some(StoredPlanTarget::PlanRef { reference });
+        }
+    }
+}
+
+/// The title the next fork of a session titled `title` takes: its base title,
+/// numbered one past the highest fork of that base among `siblings` and
+/// `title` itself, so a fork of a fork counts with its source's forks.
+pub fn fork_title<'a>(title: &str, siblings: impl IntoIterator<Item = &'a str>) -> String {
+    let (base, own_number) = split_fork_title(title);
+    let number = siblings
+        .into_iter()
+        .filter_map(|sibling| {
+            let (candidate, number) = split_fork_title(sibling);
+            (candidate == base).then_some(number).flatten()
+        })
+        .chain(own_number)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    format!("{base}{FORK_NUMBER_OPEN}{number}{FORK_NUMBER_CLOSE}")
+}
+
+fn split_fork_title(title: &str) -> (&str, Option<u32>) {
+    let Some((base, suffix)) = title.rsplit_once(FORK_NUMBER_OPEN) else {
+        return (title, None);
+    };
+    let Some(number) = suffix
+        .strip_suffix(FORK_NUMBER_CLOSE)
+        .and_then(|number| number.parse().ok())
+    else {
+        return (title, None);
+    };
+    (base, Some(number))
+}
+
+/// The title of `source`'s next fork, numbered among the sessions of its
+/// workspace when it is remote, else of its directory.
+fn next_fork_title(storage: &StateDir, source: &StoredSession) -> Result<String, SessionError> {
+    let siblings = match source
+        .workspace_binding()
+        .filter(|binding| !binding.is_local())
+    {
+        Some(binding) => StoredSession::list_for_workspace(binding, storage),
+        None => StoredSession::list(&source.cwd, storage),
+    }?;
+    Ok(fork_title(
+        &source.title,
+        siblings.iter().map(|sibling| sibling.title.as_str()),
+    ))
 }
 
 /// Where a conversation stood before one of its prompts: the item that
@@ -196,10 +342,18 @@ pub fn fork_stored_session_before(
     target: ForkTarget<'_>,
     message: CaudraId,
 ) -> Result<Vec<HistoryItem>, SessionForkError> {
-    let active = active_history_items(source.messages(), active_head(source))?;
-    let before = before_prompt(&active, message).ok_or(SessionForkError::UnknownPrompt(message))?;
+    let before = stored_prompt(source, message)?;
     let kept = active_history_items(source.messages(), before.head)?;
     fork_history(storage, source, target, kept)
+}
+
+/// The prompt committed as `message` on `source`'s active branch.
+pub fn stored_prompt(
+    source: &StoredSession,
+    message: CaudraId,
+) -> Result<BeforePrompt, SessionForkError> {
+    let active = active_history_items(source.messages(), active_head(source))?;
+    before_prompt(&active, message).ok_or(SessionForkError::UnknownPrompt(message))
 }
 
 fn active_head(source: &StoredSession) -> Option<CaudraId> {
@@ -294,12 +448,32 @@ fn save_fork(
         |binding| StoredSession::new_with_workspace(&source.model, target.cwd, binding.clone()),
     );
     fork.id = target.id.id();
-    fork.meta.system_prompt_profile = source.meta.system_prompt_profile.clone();
+    let ForkStart {
+        mode,
+        system_prompt_profile,
+        plan,
+        draft,
+    } = &target.start;
+    fork.meta.mode = *mode;
+    fork.meta.system_prompt_profile = system_prompt_profile
+        .clone()
+        .or_else(|| source.meta.system_prompt_profile.clone());
     fork.meta.permission_mode = target.permission_mode.clone();
     fork.meta.thinking = source.meta.thinking.clone();
     fork.meta.fast = source.meta.fast;
+    if let Some(plan) = plan {
+        bind_plan(&mut fork.meta, plan.target.clone());
+        fork.meta.plan_written = plan.written;
+    }
+    if let Some(draft) = draft {
+        fork.meta.input_draft = Some(draft.text.clone());
+        fork.meta.input_draft_images = draft.images.iter().map(StoredImage::from).collect();
+    }
     fork.replace_messages(history.to_vec());
-    fork.set_title(format!("{} (fork)", source.title));
+    fork.set_title(
+        next_fork_title(storage, source)
+            .map_err(|error| SessionForkError::Number(Box::new(error)))?,
+    );
     fork.copy_saved_outputs_from(
         source.id,
         history_output_ids(
@@ -616,6 +790,29 @@ mod tests {
         StateDir::from_path(temp.path().join("state"))
     }
 
+    #[test_case("Investigate", &[], "Investigate (fork #1)" ; "a_first_fork_is_number_one")]
+    #[test_case(
+        "Investigate",
+        &["Investigate (fork #2)", "Other (fork #7)"],
+        "Investigate (fork #3)" ;
+        "the_next_number_after_the_forks_of_its_base_only"
+    )]
+    #[test_case("Investigate (fork #3)", &[], "Investigate (fork #4)" ; "a_fork_of_a_fork_numbers_on_from_its_own")]
+    #[test_case(
+        "Investigate (fork #1)",
+        &["Investigate (fork #5)"],
+        "Investigate (fork #6)" ;
+        "a_fork_of_a_fork_counts_its_sources_forks"
+    )]
+    #[test_case("Plan (fork #x)", &[], "Plan (fork #x) (fork #1)" ; "a_suffix_without_a_number_is_part_of_the_base")]
+    fn a_fork_title_numbers_on_from_its_base_titles_forks(
+        title: &str,
+        siblings: &[&str],
+        expected: &str,
+    ) {
+        assert_eq!(fork_title(title, siblings.iter().copied()), expected);
+    }
+
     fn history_messages(items: Vec<HistoryItem>) -> Vec<Message> {
         History::restored(items).unwrap().into_vec()
     }
@@ -635,6 +832,7 @@ mod tests {
             cwd: FORK_CWD,
             workspace_binding: None,
             permission_mode: None,
+            start: ForkStart::default(),
         }
     }
 
@@ -1146,6 +1344,7 @@ mod tests {
                 cwd,
                 workspace_binding: binding.as_ref(),
                 permission_mode: None,
+                start: ForkStart::default(),
             },
         )
         .unwrap();

@@ -38,7 +38,7 @@ use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::PlanPlace;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::session_fork::{ForkTarget, fork_stored_session};
+use caudra_agent::session_fork::{ForkStart, ForkTarget, fork_stored_session};
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{
@@ -2180,6 +2180,7 @@ fn resolve_session(
                     cwd,
                     workspace_binding,
                     permission_mode: None,
+                    start: ForkStart::default(),
                 },
             )?;
             return Ok(ResolvedSession {

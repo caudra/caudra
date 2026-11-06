@@ -313,6 +313,7 @@ pub(crate) fn refusal(error: &RewindError) -> AcpError {
     match error {
         RewindError::UnknownPrompt(_) => invalid_params(error),
         RewindError::NoPrompt | RewindError::PromptsWaiting => invalid_request(&error.to_string()),
+        RewindError::Busy => invalid_request(REWIND_BUSY),
         RewindError::Ended => session_ended(),
         RewindError::Unstored | RewindError::History(_) | RewindError::Save(_) => internal(error),
     }

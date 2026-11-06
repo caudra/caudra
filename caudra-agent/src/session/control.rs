@@ -666,6 +666,7 @@ pub struct ForkPlace {
     pub workspace_binding: Option<StoredWorkspaceBinding>,
 }
 
+#[derive(Clone)]
 pub struct ForkDraft {
     pub text: String,
     pub images: Vec<ImageSource>,

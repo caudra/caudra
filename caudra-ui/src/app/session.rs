@@ -38,7 +38,9 @@ use caudra_agent::session::control::{
     RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
 };
 use caudra_agent::session::persist::SessionRecord;
-use caudra_agent::session_fork::{ForkTarget, before_prompt, history_output_ids, last_prompt};
+use caudra_agent::session_fork::{
+    ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
+};
 use caudra_agent::worktree::ClosePlan;
 use caudra_config::Feature;
 use caudra_providers::{
@@ -1869,7 +1871,6 @@ impl App {
     }
 
     fn next_fork_title(&self) -> Result<String, String> {
-        let (base, own_number) = split_fork_title(&self.state.session.title);
         let sessions = if self.workspace_session.is_some() {
             let binding = self
                 .state
@@ -1882,17 +1883,10 @@ impl App {
             AppSession::list(&self.state.session.cwd, &self.storage)
         }
         .map_err(|error| format!("Failed to number fork: {error}"))?;
-        let number = sessions
-            .iter()
-            .filter_map(|session| {
-                let (candidate, number) = split_fork_title(&session.title);
-                (candidate == base).then_some(number).flatten()
-            })
-            .chain(own_number)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        Ok(format!("{base} (fork #{number})"))
+        Ok(fork_title(
+            &self.state.session.title,
+            sessions.iter().map(|session| session.title.as_str()),
+        ))
     }
 
     fn update_context_for_head(&mut self, previous_head: Option<CaudraId>) {
@@ -2286,19 +2280,6 @@ pub(crate) fn reachable_subagent_ids(
         }
     }
     reachable
-}
-
-fn split_fork_title(title: &str) -> (&str, Option<u32>) {
-    let Some((base, suffix)) = title.rsplit_once(" (fork #") else {
-        return (title, None);
-    };
-    let Some(number) = suffix
-        .strip_suffix(')')
-        .and_then(|number| number.parse().ok())
-    else {
-        return (title, None);
-    };
-    (base, Some(number))
 }
 
 fn is_sanitizer_only_unavailable_extension(

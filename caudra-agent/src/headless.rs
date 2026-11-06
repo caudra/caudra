@@ -45,8 +45,8 @@ use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
-    HistoryProjectionError, Message, RequestOptions, TokenUsage, WorkflowEventOrigin,
-    active_history_items, resolve_history_head, transcript_history_items,
+    HistoryItemKind, HistoryProjectionError, Message, RequestOptions, TokenUsage, UserOrigin,
+    WorkflowEventOrigin, active_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(test)]
 use caudra_providers::{ContentBlock, Role};
@@ -64,8 +64,8 @@ use caudra_storage::permission_state::mutation::{
 };
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
-    SessionLease, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget, StoredSubagent,
-    StoredSubagentOutcome, normalize_title,
+    SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget,
+    StoredSubagent, StoredSubagentOutcome, normalize_title,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -131,12 +131,12 @@ use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
-    ControlError, ControlReply, Departed, ForkInto, ForkedSession, GoalRequest, LearnerControl,
-    Leave, LiveCommand, LiveControl, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
-    RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest, SessionSettings,
-    TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched,
-    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    ControlError, ControlReply, Departed, ForkDraft, ForkInto, ForkedSession, GoalRequest,
+    LearnerControl, Leave, LiveCommand, LiveControl, RemoteDirectoryChange, RestoreMode,
+    RestoreOutcome, RestoreRefusal, RunControl, SessionCommand, SessionControl, SessionModel,
+    SessionRequest, SessionSettings, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
+    TaskOperation, TaskSwitched, TaskTarget, Transition, TransitionReceipt, UnsupportedControl,
+    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
@@ -168,8 +168,9 @@ use crate::session::{
     WorkflowStart, compact_between_runs,
 };
 use crate::session_fork::{
-    BeforePrompt, ForkTarget, ReachableTasks, SessionForkError, before_prompt, fork_stored_session,
-    fork_stored_session_before, last_prompt,
+    BeforePrompt, ForkStart, ForkTarget, ForkedPlan, PLAN_COPY_FAILED, ReachableTasks,
+    SessionForkError, before_prompt, bind_plan, copy_plan, fork_stored_session,
+    fork_stored_session_before, last_prompt, stored_prompt,
 };
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
@@ -812,11 +813,9 @@ impl SessionStore {
     }
 
     fn set_mode(&mut self, mode: &AgentMode) {
-        self.session.meta.mode = match mode {
-            AgentMode::Build => Some(StoredMode::Build),
-            AgentMode::Plan(_) | AgentMode::RemotePlan(_) => Some(StoredMode::Plan),
-            AgentMode::ReadOnly => return,
-        };
+        if let Some(mode) = stored_mode(mode) {
+            self.session.meta.mode = Some(mode);
+        }
     }
 
     /// The reasoning a turn ran with, as asked rather than as snapped, so a
@@ -827,18 +826,7 @@ impl SessionStore {
     }
 
     fn bind_plan(&mut self, plan: PlanTarget) {
-        let meta = &mut self.session.meta;
-        match plan {
-            PlanTarget::Local(path) => {
-                let path = path.to_string_lossy().into_owned();
-                meta.plan_path = Some(path.clone());
-                meta.plan_target = Some(StoredPlanTarget::LocalPath { path });
-            }
-            PlanTarget::Remote(reference) => {
-                meta.plan_path = None;
-                meta.plan_target = Some(StoredPlanTarget::PlanRef { reference });
-            }
-        }
+        bind_plan(&mut self.session.meta, plan);
     }
 
     fn verify_start_version(
@@ -3361,22 +3349,33 @@ async fn until_due(
     }
 }
 
+/// The plan a session's record binds.
+fn record_plan(meta: &SessionMeta) -> Option<PlanTarget> {
+    match &meta.plan_target {
+        Some(target) => Some(PlanTarget::from(target)),
+        None => meta
+            .plan_path
+            .as_ref()
+            .map(|path| PlanTarget::Local(path.into())),
+    }
+}
+
+/// How a session's record keeps `mode`, unless it is one a record never keeps.
+fn stored_mode(mode: &AgentMode) -> Option<StoredMode> {
+    match mode {
+        AgentMode::Build => Some(StoredMode::Build),
+        AgentMode::Plan(_) | AgentMode::RemotePlan(_) => Some(StoredMode::Plan),
+        AgentMode::ReadOnly => None,
+    }
+}
+
 /// The mode and plan the session was last saved in.
 async fn stored_selection(
     store: &Mutex<Option<SessionStore>>,
 ) -> (Option<AgentMode>, Option<PlanTarget>) {
     let store = store.lock().await;
     let meta = store.as_ref().map(|store| &store.session.meta);
-    let plan = meta.and_then(|meta| match &meta.plan_target {
-        Some(StoredPlanTarget::LocalPath { path }) => Some(PlanTarget::Local(path.into())),
-        Some(StoredPlanTarget::PlanRef { reference }) => {
-            Some(PlanTarget::Remote(reference.clone()))
-        }
-        None => meta
-            .plan_path
-            .as_ref()
-            .map(|path| PlanTarget::Local(path.into())),
-    });
+    let plan = meta.and_then(record_plan);
     let mode = meta.and_then(|meta| match (&meta.mode, &plan) {
         (Some(StoredMode::Plan), Some(PlanTarget::Local(path))) => {
             Some(AgentMode::Plan(path.clone()))
@@ -4013,6 +4012,9 @@ pub enum RewindError {
     NoPrompt,
     #[error("prompts are waiting to run")]
     PromptsWaiting,
+    /// A run was going when it was asked.
+    #[error("the session is running a turn")]
+    Busy,
     #[error("the session is no longer running")]
     Ended,
     #[error("the session stores no conversation to rewind")]
@@ -4278,12 +4280,11 @@ impl InteractiveHandle {
             SessionCommand::Rewind { message, reply } => {
                 let future = self.rewind(message);
                 smol::spawn(async move {
-                    reply.send(
+                    reply.send(restored(
                         future
                             .await
-                            .map(|prompt| RestoreOutcome::Rewound(Box::new(prompt)))
-                            .map_err(ControlError::Rewind),
-                    );
+                            .map(|prompt| RestoreOutcome::Rewound(Box::new(prompt))),
+                    ));
                 })
                 .detach();
             }
@@ -4485,14 +4486,14 @@ impl InteractiveHandle {
             } => {
                 let future = self.restore(RevertAction::Revert { item_id, mode });
                 smol::spawn(async move {
-                    reply.send(future.await.map_err(ControlError::Rewind));
+                    reply.send(restored(future.await));
                 })
                 .detach();
             }
             SessionCommand::Unrevert { reply } => {
                 let future = self.restore(RevertAction::Unrevert);
                 smol::spawn(async move {
-                    reply.send(future.await.map_err(ControlError::Rewind));
+                    reply.send(restored(future.await));
                 })
                 .detach();
             }
@@ -5415,31 +5416,51 @@ impl InteractiveHandle {
 
     /// Forks the conversation as the session holds it, whole or as far as
     /// the prompt committed as `before`, into the session `into` names, else
-    /// a new one under a lease of its own. What the session queued to storage
-    /// is stored first. The fork keeps the session's permission mode, and its
-    /// directory and workspace unless `into` places it elsewhere.
+    /// a new one under a lease of its own, as the TUI forks. A fork while a run
+    /// goes leaves that run behind and drafts the prompt that started it. What
+    /// the session queued to storage is stored first, unless its client stores
+    /// the record. The fork keeps the session's mode, profile, plan and
+    /// permission mode, and its directory and workspace unless `into` places
+    /// it elsewhere.
     pub fn fork(
         &self,
         before: Option<CaudraId>,
         into: Option<Box<ForkInto>>,
     ) -> impl Future<Output = Result<ForkedSession, ControlError>> + Send + 'static + use<> {
         let store = self.store.clone();
-        let permission_mode = self.permissions.mode();
+        let persistence = self.persistence;
+        let fork = ForkRequest {
+            before,
+            into,
+            permission_mode: self.permissions.mode(),
+            running: self
+                .cancels
+                .current()
+                .and_then(|_| running_prompt(&self.shares.history.load().messages)),
+            mode: self.mode_route.mode.load_full(),
+            documents: self
+                .choices
+                .documents
+                .clone()
+                .zip(self.remote_workspace_session()),
+        };
         async move {
             let store = store.upgrade().ok_or(ControlError::Closed)?;
-            let (dir, source) = {
+            let (dir, source, saved) = {
                 let mut store = store.lock().await;
                 let store = store
                     .as_mut()
                     .ok_or_else(|| ControlError::Failed(PERSIST_UNAVAILABLE.into()))?;
-                store
-                    .barrier()
+                let saved = (persistence == Duty::Runtime).then(|| store.barrier());
+                (store.dir.clone(), store.session.clone(), saved)
+            };
+            if let Some(saved) = saved {
+                saved
                     .acked()
                     .await
                     .map_err(|error| ControlError::Failed(error.to_string()))?;
-                (store.dir.clone(), store.session.clone())
-            };
-            smol::unblock(move || fork_session(&dir, &source, before, into, permission_mode)).await
+            }
+            smol::unblock(move || fork_session(&dir, &source, fork)).await
         }
     }
 
@@ -5732,15 +5753,20 @@ impl InteractiveHandle {
     }
 
     /// Takes the conversation back to before the prompt committed as
-    /// `message`, or the last one the user wrote when it is `None`, once no
-    /// run is going, handing that prompt back. Refused while prompts wait to
-    /// run.
+    /// `message`, or the last one the user wrote when it is `None`, handing
+    /// that prompt back. Refused as busy while a run is going, and while
+    /// prompts wait to run. One asked between runs that a prompt overtakes is
+    /// answered once that run ends.
     pub fn rewind(
         &self,
         message: Option<CaudraId>,
     ) -> impl Future<Output = Result<BeforePrompt, RewindError>> + Send + 'static + use<> {
         let transitions = self.transition_tx.clone();
+        let busy = self.cancels.current().is_some();
         async move {
+            if busy {
+                return Err(RewindError::Busy);
+            }
             let (response, received) = flume::bounded(1);
             transitions
                 .send_async(TransitionRequest::Rewind { message, response })
@@ -5753,14 +5779,18 @@ impl InteractiveHandle {
         }
     }
 
-    /// Reverts the session to an item, or undoes its pending revert, once no
-    /// run is going. Refused while prompts wait to run.
+    /// Reverts the session to an item, or undoes its pending revert, refused as
+    /// [`Self::rewind`] is.
     fn restore(
         &self,
         action: RevertAction,
     ) -> impl Future<Output = Result<RestoreOutcome, RewindError>> + Send + 'static + use<> {
         let transitions = self.transition_tx.clone();
+        let busy = self.cancels.current().is_some();
         async move {
+            if busy {
+                return Err(RewindError::Busy);
+            }
             let (response, received) = flume::bounded(1);
             transitions
                 .send_async(TransitionRequest::Revert { action, response })
@@ -5781,15 +5811,77 @@ impl InteractiveHandle {
     }
 }
 
+/// A revert, unrevert or rewind as a control answers it: refused as busy, as the TUI refuses one
+/// while a run goes.
+fn restored(result: Result<RestoreOutcome, RewindError>) -> Result<RestoreOutcome, ControlError> {
+    match result {
+        Err(RewindError::Busy) => Ok(RestoreOutcome::Refused(RestoreRefusal::Busy)),
+        result => result.map_err(ControlError::Rewind),
+    }
+}
+
+/// The prompt that started the run going on `items`, the session's live conversation, as
+/// the TUI finds it.
+fn running_prompt(items: &[HistoryItem]) -> Option<BeforePrompt> {
+    let started = items.iter().rev().find(|item| {
+        matches!(
+            item.kind,
+            HistoryItemKind::User {
+                origin: UserOrigin::Turn | UserOrigin::Observation,
+                ..
+            }
+        )
+    })?;
+    before_prompt(items, started.group_id)
+}
+
+/// What [`InteractiveHandle::fork`] read of the session for [`fork_session`].
+struct ForkRequest {
+    before: Option<CaudraId>,
+    into: Option<Box<ForkInto>>,
+    permission_mode: PermissionMode,
+    /// The prompt of the run going when the fork was asked.
+    running: Option<BeforePrompt>,
+    /// The mode the session's next prompted run starts in.
+    mode: Option<Arc<AgentMode>>,
+    /// Where the session's remote plan lives.
+    documents: Option<(Arc<LocalDocumentStore>, WorkspaceSession)>,
+}
+
 /// Writes the fork [`InteractiveHandle::fork`] describes and reads it back.
 fn fork_session(
     dir: &StateDir,
     source: &StoredSession,
-    before: Option<CaudraId>,
-    into: Option<Box<ForkInto>>,
-    permission_mode: PermissionMode,
+    request: ForkRequest,
 ) -> Result<ForkedSession, ControlError> {
     let failed = |error: &dyn Display| ControlError::Failed(error.to_string());
+    let unknown = |error| match error {
+        SessionForkError::UnknownPrompt(message) => {
+            ControlError::Rewind(RewindError::UnknownPrompt(message))
+        }
+        error => failed(&error),
+    };
+    let ForkRequest {
+        before,
+        into,
+        permission_mode,
+        running,
+        mode,
+        documents,
+    } = request;
+    let (before, prompt) = match (before, running) {
+        (Some(message), _) => (
+            Some(message),
+            Some(stored_prompt(source, message).map_err(unknown)?),
+        ),
+        (None, Some(running)) => (
+            stored_prompt(source, running.message)
+                .is_ok()
+                .then_some(running.message),
+            Some(running),
+        ),
+        (None, None) => (None, None),
+    };
     let ForkInto {
         session: fork,
         lease,
@@ -5806,23 +5898,54 @@ fn fork_session(
             }
         }
     };
-    let target = ForkTarget::placed(&fork, source, place.as_ref(), Some(permission_mode));
+    let (plan, warning) = match stored_plan_copy(source, mode.as_deref()) {
+        Some(copy) => match copy_plan(dir, source, fork.id(), copy, documents) {
+            Ok(plan) => (Some(plan), None),
+            Err(error) => (None, Some(format!("{PLAN_COPY_FAILED}: {error}"))),
+        },
+        None => (None, None),
+    };
+    let draft = prompt.map(|prompt| ForkDraft {
+        text: prompt.text,
+        images: prompt.images,
+    });
+    let target = ForkTarget {
+        start: ForkStart {
+            mode: mode.as_deref().and_then(stored_mode).or(source.meta.mode),
+            system_prompt_profile: Some(
+                source
+                    .meta
+                    .system_prompt_profile
+                    .clone()
+                    .unwrap_or_else(|| BUILTIN_PROFILE_NAME.to_owned()),
+            ),
+            plan,
+            draft: draft.clone(),
+        },
+        ..ForkTarget::placed(&fork, source, place.as_ref(), Some(permission_mode))
+    };
     match before {
         Some(message) => fork_stored_session_before(dir, source, target, message),
         None => fork_stored_session(dir, source, target),
     }
-    .map_err(|error| match error {
-        SessionForkError::UnknownPrompt(message) => {
-            ControlError::Rewind(RewindError::UnknownPrompt(message))
-        }
-        error => failed(&error),
-    })?;
+    .map_err(unknown)?;
     let session = crate::load_stored_session(fork.id(), dir).map_err(|error| failed(&error))?;
     Ok(ForkedSession {
         session,
         lease,
-        draft: None,
-        warning: None,
+        draft,
+        warning,
+    })
+}
+
+/// The plan a fork of `source` copies: the one its next prompted run plans in, else the
+/// one its record binds, ready when the record says so.
+fn stored_plan_copy(source: &StoredSession, mode: Option<&AgentMode>) -> Option<ForkedPlan> {
+    let stored = record_plan(&source.meta);
+    let target = mode.and_then(AgentMode::plan_target).or(stored.clone())?;
+    Some(ForkedPlan {
+        written: source.meta.plan_written && stored.as_ref() == Some(&target),
+        target,
     })
 }
 
@@ -9401,6 +9524,7 @@ mod tests {
     use caudra_storage::permission_state::mutation::{
         PermissionMutation, PermissionRecordIdentity, prepare_mutation,
     };
+    use caudra_storage::plans::PlanFile;
     use caudra_storage::sessions::{
         RecordCoverage, RuntimeRetry, StoredPasteRange, StoredPromptAdmission, StoredQueuedDraft,
         StoredQueuedPrompt, generate_title,
@@ -15759,8 +15883,8 @@ return { report: first.output };
     }
 
     /// D7 flipped the runtime's refusal: a spawned session forks itself,
-    /// whole or before a prompt, keeping its title and permission mode as the
-    /// ACP path did.
+    /// whole or before a prompt, numbering its title as the TUI does and
+    /// keeping its permission mode.
     #[test_case(false; "whole")]
     #[test_case(true; "before_the_last_prompt")]
     fn session_control_forks_the_stored_conversation(before_last: bool) {
@@ -15808,7 +15932,7 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert_ne!(forked.session.id, session_id());
-            assert_eq!(forked.session.title, format!("{USER_TITLE} (fork)"));
+            assert_eq!(forked.session.title, format!("{USER_TITLE} (fork #1)"));
             assert_eq!(
                 forked.session.meta.permission_mode,
                 Some(PermissionMode::Yolo)
@@ -15833,6 +15957,247 @@ return { report: first.output };
                 refused,
                 Err(ControlError::Rewind(RewindError::UnknownPrompt(id))) if id == unknown
             ));
+        });
+    }
+
+    const FORK_PLAN: &str = "1. Rename foo to bar";
+    const FORK_LIKE_THE_TUI: &str = "a runtime fork starts as a TUI fork does";
+    const FORK_ASKED_NO_SAVE: &str = "the fork never asked the writer for a save";
+    const RECORD_HELD: &str = "a fork must not hold the record while it waits on the writer";
+    const RESTORE_BUSY: &str =
+        "a revert, unrevert or rewind sent during a run is refused at once, never applied after it";
+
+    async fn fork_now(
+        handle: &InteractiveHandle,
+        item_id: Option<CaudraId>,
+    ) -> Result<ForkedSession, ControlError> {
+        within(
+            NO_CONTROL_REPLY,
+            command(handle, |reply| SessionCommand::Fork {
+                item_id,
+                into: None,
+                reply,
+            }),
+        )
+        .await
+    }
+
+    #[test]
+    fn each_runtime_fork_takes_the_next_number_of_its_base_title() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.set_title(USER_TITLE.into()).await.unwrap();
+
+            let first = fork_now(&handle, None).await.unwrap();
+            let second = fork_now(&handle, None).await.unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(first.session.title, format!("{USER_TITLE} (fork #1)"));
+            assert_eq!(second.session.title, format!("{USER_TITLE} (fork #2)"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_fork_keeps_the_mode_and_profile_and_copies_the_plan() {
+        const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            std::fs::set_permissions(
+                session.state_dir.persistent_path(),
+                Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
+            )
+            .unwrap();
+            let handle = session.spawn(false).await;
+            let planned = command(&handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Plan,
+                reply,
+            })
+            .await
+            .unwrap();
+            let AgentMode::Plan(plan) = planned else {
+                panic!("{FORK_LIKE_THE_TUI}");
+            };
+            PlanFile::new(plan.clone())
+                .unwrap()
+                .write(FORK_PLAN)
+                .unwrap();
+
+            let forked = fork_now(&handle, None).await.unwrap();
+            shutdown_interactive(handle).await;
+
+            let meta = &forked.session.meta;
+            assert_eq!(meta.mode, Some(StoredMode::Plan), "{FORK_LIKE_THE_TUI}");
+            assert_eq!(
+                meta.system_prompt_profile.as_deref(),
+                Some(BUILTIN_PROFILE_NAME),
+                "{FORK_LIKE_THE_TUI}"
+            );
+            let copy = PathBuf::from(meta.plan_path.as_deref().unwrap());
+            assert_ne!(copy, plan, "{FORK_LIKE_THE_TUI}");
+            assert_eq!(
+                PlanFile::new(copy).unwrap().read().unwrap(),
+                FORK_PLAN,
+                "{FORK_LIKE_THE_TUI}"
+            );
+            assert!(forked.warning.is_none(), "{:?}", forked.warning);
+        });
+    }
+
+    #[test]
+    fn a_fork_during_a_run_leaves_it_behind_and_drafts_its_prompt() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            responses.send(text_answer()).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            session.started.recv_async().await.unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+
+            let forked = fork_now(&handle, None).await.unwrap();
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            let draft = forked.draft.as_ref().map(|draft| draft.text.as_str());
+            assert_eq!(draft, Some(SECOND_PROMPT), "{FORK_LIKE_THE_TUI}");
+            assert_eq!(
+                forked.session.meta.input_draft.as_deref(),
+                Some(SECOND_PROMPT),
+                "{FORK_LIKE_THE_TUI}"
+            );
+            let prompts: Vec<_> = forked
+                .session
+                .messages()
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    HistoryItemKind::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .filter(|text| [PROMPT, SECOND_PROMPT].contains(text))
+                .collect();
+            assert_eq!(prompts, [PROMPT], "{FORK_LIKE_THE_TUI}");
+        });
+    }
+
+    #[test_case(Duty::Runtime ; "while_the_runtime_saves_the_record_first")]
+    #[test_case(Duty::Client ; "while_its_client_stores_the_record")]
+    fn a_fork_never_holds_the_record_while_the_writer_stalls(persistence: Duty) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence,
+                ..TabRuntime::default()
+            });
+            let other = session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(false).await;
+            let paused = handle.writer.upgrade().unwrap().pause();
+            let (reply, forking) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::Fork {
+                        item_id: None,
+                        into: None,
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+
+            let forked = match persistence {
+                Duty::Runtime => {
+                    within(FORK_ASKED_NO_SAVE, paused.passes().recv_async())
+                        .await
+                        .unwrap();
+                    drop(within(RECORD_HELD, handle.store.upgrade().unwrap().lock()).await);
+                    drop(paused);
+                    within(NO_CONTROL_REPLY, forking.recv_async())
+                        .await
+                        .unwrap()
+                }
+                Duty::Client => {
+                    let moved = transition(
+                        &handle,
+                        Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                            cwd: other,
+                            permissions: PermissionsConfig::default(),
+                        })),
+                    )
+                    .await;
+                    assert!(moved.is_ok(), "{RECORD_HELD}: {moved:?}");
+                    let forked = within(NO_CONTROL_REPLY, forking.recv_async())
+                        .await
+                        .unwrap();
+                    drop(paused);
+                    forked
+                }
+            };
+            shutdown_interactive(handle).await;
+
+            assert!(forked.is_ok(), "{RECORD_HELD}");
+        });
+    }
+
+    #[test]
+    fn a_restore_during_a_run_is_refused_as_busy() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            let message = CaudraId::generate();
+            handle
+                .queue
+                .prompt(AgentInput {
+                    message_id: Some(message),
+                    ..prompt(PROMPT)
+                })
+                .unwrap();
+            session.started.recv_async().await.unwrap();
+
+            let rewound = within(
+                RESTORE_BUSY,
+                command(&handle, |reply| SessionCommand::Rewind {
+                    message: None,
+                    reply,
+                }),
+            )
+            .await;
+            let reverted = within(
+                RESTORE_BUSY,
+                command(&handle, |reply| SessionCommand::Revert {
+                    item_id: message,
+                    mode: RestoreMode::Conversation,
+                    reply,
+                }),
+            )
+            .await;
+            let unreverted = within(
+                RESTORE_BUSY,
+                command(&handle, |reply| SessionCommand::Unrevert { reply }),
+            )
+            .await;
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            for outcome in [rewound, reverted, unreverted] {
+                assert!(
+                    matches!(outcome, Ok(RestoreOutcome::Refused(RestoreRefusal::Busy))),
+                    "{RESTORE_BUSY}: {outcome:?}"
+                );
+            }
+            let saved = crate::load_stored_session(session_id(), &session.state_dir).unwrap();
+            assert_eq!(
+                last_prompt(saved.messages()),
+                Some(message),
+                "{RESTORE_BUSY}"
+            );
         });
     }
 
@@ -16794,6 +17159,17 @@ return { report: first.output };
                 AgentEvent::Done { .. } if envelope.subagent.is_none() => return,
                 AgentEvent::Error { message } => panic!("turn failed: {message}"),
                 _ => {}
+            }
+        }
+    }
+
+    /// A rewind the loop answers once no run is going and nothing it may claim waits: one
+    /// refused as busy waits out the run and asks again.
+    async fn rewind_when_settled(handle: &InteractiveHandle) -> Result<BeforePrompt, RewindError> {
+        loop {
+            match handle.rewind(None).await {
+                Err(RewindError::Busy) => wait_for_turn(&handle.event_rx).await,
+                answered => return answered,
             }
         }
     }
@@ -19602,8 +19978,7 @@ return { report: first.output };
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
-            // The loop answers a rewind only once nothing it may claim waits.
-            let rewound = handle.rewind(None).await;
+            let rewound = rewind_when_settled(&handle).await;
 
             if !gated {
                 assert_eq!(
@@ -20733,8 +21108,7 @@ return { report: first.output };
                     .event,
                 AgentEvent::Error { .. }
             ) {}
-            // The loop answers a rewind only once nothing it may claim waits.
-            let rewound = handle.rewind(None).await;
+            let rewound = rewind_when_settled(&handle).await;
             shutdown_interactive(handle).await;
 
             let prompts = session.provider.user_prompts();
