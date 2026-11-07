@@ -3247,6 +3247,11 @@ impl MainSwitch {
             && self.mode_route.adoption().is_none()
     }
 
+    /// Whether a main run is under way, which a level pick reaches whatever started it.
+    fn running(&self) -> bool {
+        self.cancels.current().is_some()
+    }
+
     fn request(&self, change: SettingsChange) {
         self.cancels.control().live.request(change);
     }
@@ -5456,18 +5461,28 @@ impl InteractiveHandle {
         async move { setting?.await.map_err(|error| error.user_message()) }
     }
 
+    /// Selects the level `input` names and remembers it for the model. A main run under way
+    /// takes a changed level at its next request, as the TUI's does.
     pub fn select_thinking(&self, input: &str) -> Result<ThinkingConfig, String> {
         let news = self.selection_news();
         let before = news.selection();
-        let thinking = {
+        let (thinking, changed) = {
             let mut selected = self.choices.selected();
             let Selected { model, reasoning } = &mut *selected;
+            let previous = reasoning.thinking.clone();
             reasoning.select_thinking(model, input)?;
             self.choices
                 .prefs
                 .remember_thinking(&model.spec(), reasoning.thinking.clone().into());
-            reasoning.thinking.clone()
+            (reasoning.thinking.clone(), reasoning.thinking != previous)
         };
+        if changed {
+            self.shares.cache_warmer.stop(WarmStop::PrefixChanged);
+            let main = self.main_switch();
+            if main.running() {
+                main.request(SettingsChange::thinking(thinking.clone()));
+            }
+        }
         news.announce_change(&before);
         Ok(thinking)
     }
@@ -5475,10 +5490,15 @@ impl InteractiveHandle {
     pub fn select_fast(&self, fast: bool) -> Result<(), String> {
         let news = self.selection_news();
         let before = news.selection();
-        {
+        let changed = {
             let mut selected = self.choices.selected();
             let Selected { model, reasoning } = &mut *selected;
+            let previous = reasoning.fast;
             reasoning.select_fast(model, fast)?;
+            reasoning.fast != previous
+        };
+        if changed {
+            self.shares.cache_warmer.stop(WarmStop::PrefixChanged);
         }
         news.announce_change(&before);
         Ok(())
@@ -19553,6 +19573,70 @@ return { report: first.output };
             assert!(handle.cancels.control().live.is_pending());
             respond.send(text_answer()).unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    const LIVE_LEVEL: &str = "high";
+    const LEVEL_REACHED_RUN: &str =
+        "a level picked while a prompted run streams must reach that run's next request";
+    const IDLE_LEVEL_WAITED: &str = "a level picked while idle must wait for the next run";
+
+    #[test]
+    fn a_level_picked_during_a_prompted_run_reaches_its_next_request() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            let (respond, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+
+            let thinking = command(&handle, |reply| SessionCommand::SetThinking {
+                thinking: LIVE_LEVEL.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+            respond.send(unoffered_call()).unwrap();
+            respond.send(text_answer()).unwrap();
+            let label = thinking.label_for(&session.model);
+            within(LEVEL_REACHED_RUN, async {
+                while !matches!(
+                    handle.event_rx.recv_async().await.expect(EVENTS_CLOSED).event,
+                    AgentEvent::SettingsChanged { ref thinking, .. } if label.is_some() && *thinking == label
+                ) {}
+            })
+            .await;
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+            shutdown_interactive(handle).await;
+
+            let asked = session.provider.thinking.lock().unwrap().clone();
+            assert_eq!(asked.len(), 2, "{LEVEL_REACHED_RUN}");
+            assert_ne!(asked[0], thinking, "{LEVEL_REACHED_RUN}");
+            assert_eq!(asked[1], thinking, "{LEVEL_REACHED_RUN}");
+        });
+    }
+
+    #[test]
+    fn a_level_picked_while_idle_waits_for_the_next_run() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            let handle = session.spawn(false).await;
+
+            command(&handle, |reply| SessionCommand::SetThinking {
+                thinking: LIVE_LEVEL.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+
+            assert!(
+                !handle.cancels.control().live.is_pending(),
+                "{IDLE_LEVEL_WAITED}"
+            );
             shutdown_interactive(handle).await;
         });
     }
