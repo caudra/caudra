@@ -68,6 +68,14 @@ const AUTOPILOT_LOG: &str = "autopilot";
 /// Autopilot retries the main agent's runs alone.
 const MAIN_CHAT: usize = 0;
 
+/// Who made an autopilot transition: the session, which announced it on its stream and records
+/// it itself when it writes the session, or the app on the handle the two share.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MadeBy {
+    Session,
+    App,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AutopilotCommand<'a> {
     Engage,
@@ -637,25 +645,34 @@ impl App {
     pub(super) fn on_autopilot_event(&mut self, event: AutopilotEvent, run_id: u64) {
         match event {
             AutopilotEvent::ImplementPlan { seq } => self.autopilot_implement = Some((run_id, seq)),
-            event => self.note_autopilot_event(event),
+            event => self.take_autopilot_event(event, MadeBy::Session),
         }
+    }
+
+    /// An engagement change or decision the App made itself.
+    pub(crate) fn note_autopilot_event(&mut self, event: AutopilotEvent) {
+        self.take_autopilot_event(event, MadeBy::App);
     }
 
     /// Where every engagement change and decision lands, from the agent or
     /// from the App itself.
-    pub(crate) fn note_autopilot_event(&mut self, event: AutopilotEvent) {
+    fn take_autopilot_event(&mut self, event: AutopilotEvent, made_by: MadeBy) {
         match event {
             AutopilotEvent::Engaged { engagement, goal } => {
-                self.autopilot_engaged(engagement, goal);
+                self.autopilot_engaged(engagement, goal, made_by);
             }
-            AutopilotEvent::Decided(decision) => self.log_autopilot_decision(*decision),
-            AutopilotEvent::StoodDown(stood_down) => self.autopilot_stood_down(*stood_down),
-            AutopilotEvent::Settled { seq, outcome } => self.autopilot_settled(seq, outcome),
+            AutopilotEvent::Decided(decision) => self.log_autopilot_decision(*decision, made_by),
+            AutopilotEvent::StoodDown(stood_down) => {
+                self.autopilot_stood_down(*stood_down, made_by);
+            }
+            AutopilotEvent::Settled { seq, outcome } => {
+                self.autopilot_settled(seq, outcome, made_by);
+            }
             AutopilotEvent::Ended {
                 reason,
                 engagement,
                 spend,
-            } => self.autopilot_ended(reason, engagement, &spend),
+            } => self.autopilot_ended(reason, engagement, &spend, made_by),
             AutopilotEvent::Retrying {
                 attempt,
                 limit,
@@ -743,11 +760,11 @@ impl App {
 
     /// A decision autopilot gave up before it answered: its card stays with
     /// whoever holds it, and the log says who.
-    fn autopilot_stood_down(&mut self, stood_down: StoodDown) {
+    fn autopilot_stood_down(&mut self, stood_down: StoodDown, made_by: MadeBy) {
         self.release_deciding_card(stood_down.seq);
         let decision = StoredAutopilotDecision::from(stood_down);
         self.main_chat().push(decision_message(&decision));
-        self.record_autopilot(|_| AutopilotWrite::Decision(Box::new(decision)));
+        self.record_autopilot(made_by, |_| AutopilotWrite::Decision(Box::new(decision)));
     }
 
     /// The card stops saying autopilot is deciding it.
@@ -778,16 +795,16 @@ impl App {
         self.main_chat().push(DisplayMessage::autopilot(text));
     }
 
-    fn log_autopilot_decision(&mut self, decision: AutopilotDecision) {
+    fn log_autopilot_decision(&mut self, decision: AutopilotDecision, made_by: MadeBy) {
         self.settle_autopilot_card(&decision);
         let decision = StoredAutopilotDecision::from(decision);
         self.main_chat().push(decision_message(&decision));
-        self.record_autopilot(|_| AutopilotWrite::Decision(Box::new(decision)));
+        self.record_autopilot(made_by, |_| AutopilotWrite::Decision(Box::new(decision)));
     }
 
     /// What became of a logged decision. Its row is retitled while the
     /// handle still holds the decision, and the log learns it either way.
-    fn autopilot_settled(&mut self, seq: u32, outcome: DecisionOutcome) {
+    fn autopilot_settled(&mut self, seq: u32, outcome: DecisionOutcome, made_by: MadeBy) {
         let settled = self
             .state
             .autopilot
@@ -802,13 +819,13 @@ impl App {
             self.main_chat()
                 .rewrite_autopilot_decision(decision.seq, decision_body(&decision));
         }
-        self.record_autopilot(|_| AutopilotWrite::Settle {
+        self.record_autopilot(made_by, |_| AutopilotWrite::Settle {
             seq: u64::from(seq),
             outcome,
         });
     }
 
-    fn autopilot_engaged(&mut self, engagement: u32, goal: Option<String>) {
+    fn autopilot_engaged(&mut self, engagement: u32, goal: Option<String>, made_by: MadeBy) {
         self.push_autopilot_row(ENGAGED_ROW.to_owned());
         let stored = self.state.autopilot.stored();
         let engaged_at_ms = stored
@@ -816,7 +833,7 @@ impl App {
             .and_then(|stored| stored.engaged_at_ms)
             .unwrap_or_else(|| self.state.autopilot.now_ms());
         let owns_goal = stored.is_some_and(|stored| stored.owns_goal);
-        self.record_autopilot(|app| {
+        self.record_autopilot(made_by, |app| {
             AutopilotWrite::Engaged(StoredAutopilotEngagement {
                 engagement,
                 engaged_at_ms,
@@ -837,7 +854,13 @@ impl App {
 
     /// The row says why the engagement ended and what it spent. The notice
     /// says only why, as a notification carries fixed text alone.
-    fn autopilot_ended(&mut self, end: AutopilotEnd, engagement: u32, spend: &EngagementSpend) {
+    fn autopilot_ended(
+        &mut self,
+        end: AutopilotEnd,
+        engagement: u32,
+        spend: &EngagementSpend,
+        made_by: MadeBy,
+    ) {
         let ended_at_ms = self.state.autopilot.now_ms();
         let ended = StoredAutopilotEngagement {
             engagement,
@@ -858,7 +881,7 @@ impl App {
         self.autopilot_notice = Some(Notification::AutopilotEnded {
             reason: end_notice(&end),
         });
-        self.record_autopilot(|app| {
+        self.record_autopilot(made_by, |app| {
             AutopilotWrite::Ended(StoredAutopilotEngagement {
                 ended_history_len: Some(app.autopilot_history_len()),
                 ..ended
@@ -868,13 +891,16 @@ impl App {
 
     /// The session's row goes to the writer first, so the log has one to
     /// reference, and `write` is built after it, so a history length it
-    /// measures counts what that merged. An open panel's Log takes it too.
-    fn record_autopilot(&mut self, write: impl FnOnce(&Self) -> AutopilotWrite) {
+    /// measures counts what that merged. An open panel's Log takes it too. A runtime that writes
+    /// the session records what the session made itself.
+    fn record_autopilot(&mut self, made_by: MadeBy, write: impl FnOnce(&Self) -> AutopilotWrite) {
         self.checkpoint_now();
         let write = write(self);
         self.autopilot_panel.note(&write);
-        self.storage_writer
-            .record_autopilot(self.state.session.id, write);
+        if made_by == MadeBy::App || !self.runtime_records_events {
+            self.storage_writer
+                .record_autopilot(self.state.session.id, write);
+        }
     }
 
     /// History items the session holds, counted as a decision's row counts

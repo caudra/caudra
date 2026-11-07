@@ -865,11 +865,11 @@ pub struct App {
     /// remain valid until a replacement starts at a later run.
     pub(crate) agent_first_run_id: u64,
     pub(crate) btw_prompt: Option<crate::agent::SharedBtwPrompt>,
-    /// Whether the session's runtime ledgers the side spend it reports and counts it and the
-    /// title's spend toward the goal and autopilot, as it does for a session it writes itself.
-    /// Until then the tab does.
+    /// Whether the session's runtime writes the session, and so ledgers what its events spent
+    /// and did and counts the side and title spend toward the goal and autopilot. The tab still
+    /// ledgers what it does itself, such as `/extract` and the autopilot changes it makes.
     /// RT5-10 deletes this along with [`Duty::Client`](caudra_agent::headless::Duty::Client).
-    pub(crate) runtime_counts_side_spend: bool,
+    pub(crate) runtime_records_events: bool,
     /// Every finished task's transcript, which a `/btw` over a task reads once
     /// the task is no longer open.
     pub(crate) subagent_history: Option<SubagentHistoryStore>,
@@ -1234,7 +1234,7 @@ impl App {
             agent_rewrite_generation: 0,
             agent_first_run_id: 0,
             btw_prompt: None,
-            runtime_counts_side_spend: false,
+            runtime_records_events: false,
             subagent_history: None,
             btw: btw::Btw::default(),
             context_store: None,
@@ -5605,7 +5605,7 @@ impl App {
                 cost,
                 billing,
             });
-            if !self.runtime_counts_side_spend {
+            if !self.runtime_records_events {
                 self.record_external_spend(usage, cost, billing, LedgerPurpose::Title);
             }
             if let Some(title) = title {
@@ -6096,29 +6096,31 @@ impl App {
                     cost,
                     billing,
                 };
-                let side = purpose == LedgerPurpose::Btw && envelope.run_id == HOST_EVENT_RUN_ID;
-                if side && self.runtime_counts_side_spend {
-                    self.fold_model_usage(&spend);
-                    return vec![];
-                }
                 self.record_model_usage(spend);
-                if side {
+                let side = purpose == LedgerPurpose::Btw && envelope.run_id == HOST_EVENT_RUN_ID;
+                if side && !self.runtime_records_events {
                     self.record_external_spend(usage, cost, billing, purpose);
                 }
                 return vec![];
             }
             AgentEvent::CacheWarmEpisode(episode) => {
-                self.storage_writer
-                    .record_cache_warm(WarmingWrite::Episode(episode));
+                if !self.runtime_records_events {
+                    self.storage_writer
+                        .record_cache_warm(WarmingWrite::Episode(episode));
+                }
                 return vec![];
             }
             AgentEvent::CacheHitSamples(samples) => {
-                self.storage_writer
-                    .record_cache_warm(WarmingWrite::Samples(samples));
+                if !self.runtime_records_events {
+                    self.storage_writer
+                        .record_cache_warm(WarmingWrite::Samples(samples));
+                }
                 return vec![];
             }
             AgentEvent::TokenCalibration(calibration) => {
-                self.storage_writer.record_calibration(calibration);
+                if !self.runtime_records_events {
+                    self.storage_writer.record_calibration(calibration);
+                }
                 return vec![];
             }
             AgentEvent::Learned(notice) => {
@@ -8167,7 +8169,9 @@ impl App {
     fn record_tool_call(&mut self, done: &caudra_agent::ToolDoneEvent) {
         for call in tool_calls(done, &self.state.session.cwd) {
             file_tool_call(self.state.session_mut(), &call);
-            self.storage_writer.record_tool_call(call);
+            if !self.runtime_records_events {
+                self.storage_writer.record_tool_call(call);
+            }
         }
     }
 
@@ -8180,9 +8184,16 @@ impl App {
     /// provider, and billing them to the conversation's provider would make
     /// `--group-by provider` describe a session that never happened. `account`
     /// is the provider account that served the turn, when routing named one.
-    /// The ledger row is the one headless records.
+    /// The ledger row is the one headless records, and a runtime that writes the session
+    /// records it itself.
     fn record_model_usage(&mut self, spend: Spend<'_>) {
         self.fold_model_usage(&spend);
+        if !self.runtime_records_events {
+            self.ledger_usage(&spend);
+        }
+    }
+
+    fn ledger_usage(&self, spend: &Spend<'_>) {
         if let Some(turn) = spend.ledger_row(&self.state.session.cwd) {
             self.storage_writer.record_usage(turn);
         }
@@ -8216,10 +8227,11 @@ impl App {
         }
     }
 
-    /// A side request (`/btw`, `/extract`) spends real tokens outside any
-    /// turn, so it settles into the same ledger as compaction and the goal
-    /// evaluator. It deliberately leaves `context_size` alone: the request
-    /// never enters history.
+    /// A side request the tab makes itself (`/extract`) spends real tokens
+    /// outside any turn, so it settles into the same ledger as compaction and
+    /// the goal evaluator. Its runtime never sees it, so the tab ledgers it
+    /// whoever writes the session. It deliberately leaves `context_size`
+    /// alone: the request never enters history.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn settle_side_spend(
         &mut self,
@@ -8234,7 +8246,7 @@ impl App {
         self.state.token_usage += usage;
         self.add_session_spend(cost, billing);
         add_chat_spend(self.main_chat(), cost, billing);
-        self.record_model_usage(Spend {
+        let spend = Spend {
             provider,
             account,
             model,
@@ -8242,7 +8254,9 @@ impl App {
             usage,
             cost,
             billing,
-        });
+        };
+        self.fold_model_usage(&spend);
+        self.ledger_usage(&spend);
         self.record_external_spend(usage, cost, billing, purpose);
     }
 

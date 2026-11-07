@@ -325,8 +325,12 @@ impl App {
 
     /// Keeps the row a note drew for `agent`, `None` being the main agent,
     /// whatever `show_decisions` says. The session's row goes to the writer
-    /// first, so the decision has one to reference.
+    /// first, so the decision has one to reference. A runtime that writes
+    /// the session keeps the row itself.
     pub(super) fn record_engine_decision(&mut self, note: &DecisionNote, agent: Option<String>) {
+        if self.runtime_records_events {
+            return;
+        }
         self.checkpoint_now();
         let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
         self.storage_writer

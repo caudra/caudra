@@ -102,8 +102,8 @@ pub(crate) struct AgentHandles {
     /// from the session. Only a session its runtime writes may: a tab whose client writes the
     /// session keeps every event. RT5-10 deletes this along with [`Duty::Client`].
     cut_at_ceiling: bool,
-    /// See [`App::runtime_counts_side_spend`].
-    runtime_counts_side_spend: bool,
+    /// See [`App::runtime_records_events`].
+    runtime_records_events: bool,
     pub(crate) agent_tx: EnvelopeSender,
     pub(crate) events: SessionEvents,
     pub(crate) answers: Arc<AnswerBroker>,
@@ -233,7 +233,7 @@ impl AgentHandles {
             Arc::new(move || current.lock().ok()?.as_ref()?())
         });
         let cut_at_ceiling = tab.runtime.persistence == Duty::Runtime;
-        let runtime_counts_side_spend = tab.runtime.persistence == Duty::Runtime;
+        let runtime_records_events = tab.runtime.persistence == Duty::Runtime;
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
         let NativeAttachment {
@@ -282,7 +282,7 @@ impl AgentHandles {
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
             cut_at_ceiling,
-            runtime_counts_side_spend,
+            runtime_records_events,
             events,
             answers,
             history: Arc::clone(&shares.history),
@@ -561,7 +561,7 @@ impl AgentHandles {
         app.agent_first_run_id = app.run_id;
         app.forget_merged_history();
         app.btw_prompt = Some(Arc::clone(&self.btw_prompt));
-        app.runtime_counts_side_spend = self.runtime_counts_side_spend;
+        app.runtime_records_events = self.runtime_records_events;
         app.subagent_history = Some(self.shares.subagent_history.clone());
         app.learner = Some(Arc::clone(&self.shares.learner));
         app.context_store = Some(self.context_store.clone());

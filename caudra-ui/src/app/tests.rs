@@ -2136,6 +2136,515 @@ mod background_runtime {
         }));
     }
 
+    /// Each ledger keeps one row for what a tab's session did, whoever writes the session: the
+    /// app while the tab writes it, and the runtime once it does, the app then keeping only the
+    /// rows of what it does itself.
+    mod ledgered_once {
+        use std::borrow::Cow;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use caudra_agent::autopilot::{
+            ActionName, AutopilotDecision, DecisionKind, EngagementSpend,
+        };
+        use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
+        use caudra_agent::headless::Duty;
+        use caudra_agent::session::persist::AutopilotWrite;
+        use caudra_agent::tools::registry::{
+            ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult,
+            ToolInvocation,
+        };
+        use caudra_agent::tools::test_support::NamedMock;
+        use caudra_agent::tools::{DescriptionContext, ToolContext, ToolEffect, ToolRegistry};
+        use caudra_agent::types::AutopilotEvent;
+        use caudra_agent::{AgentEvent, ToolOutput};
+        use caudra_config::AutopilotConfig;
+        use caudra_config::decisions::FeatureMode;
+        use caudra_providers::{Billing, ContentBlock, StopReason, StreamResponse, TokenUsage};
+        use caudra_storage::StateDir;
+        use caudra_storage::autopilot::{AutopilotBudget, AutopilotEnd, AutopilotStopper};
+        use caudra_storage::cache_warming::{
+            Boundary, CacheWarmEpisode, CacheWarmLedger, EpisodeKind, EpisodeOutcome,
+        };
+        use caudra_storage::deferred;
+        use caudra_storage::id::CaudraId;
+        use caudra_storage::sessions::SessionDatabase;
+        use caudra_storage::token_calibration::{StoredCalibration, TokenCalibrationStore};
+        use caudra_storage::tool_ledger::ToolLedger;
+        use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
+        use serde_json::{Value, json};
+        use test_case::test_case;
+
+        use super::{
+            AgentHandles, App, Msg, PARENT, QueuedMessage, SessionWriter, SubmitOutcome, TIMEOUT,
+            Tab, bounded, enqueue, live_app_with, response,
+        };
+
+        const ANNOUNCE_TOOL: &str = "announce";
+        const ANNOUNCE_CALL: &str = "announce-call";
+        const ANNOUNCED: &str = "announced";
+        const ANNOUNCED_REPLY: &str = "Announced.";
+        const LEDGER_PROVIDER: &str = "ledger-provider";
+        const LEDGER_MODEL: &str = "ledger-model";
+        const LEDGER_COST: f64 = 0.25;
+        const LEDGER_USAGE: TokenUsage = TokenUsage {
+            input: 1_200,
+            output: 300,
+            cache_creation: 0,
+            cache_read: 0,
+        };
+        const LEDGER_GOAL: &str = "Keep the ledger honest.";
+        const DECISION_SEQ: u32 = 41;
+        const FIRST_ENGAGEMENT: u32 = 1;
+        const DECISION_SUBJECT: &str = "the plan";
+        const DECISION_REASON: &str = "it needs a human";
+        const LEDGERED_ONCE: &str = "a ledger keeps one row for what the session did";
+        const LOGGED_ONCE: &str =
+            "the autopilot log keeps one row for each change, written by whoever saw it";
+
+        /// A tool whose call announces its events on the agent's stream, as the agent's own
+        /// features announce theirs.
+        struct Announces(Vec<AgentEvent>);
+
+        impl Tool for Announces {
+            fn name(&self) -> &str {
+                ANNOUNCE_TOOL
+            }
+
+            fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+                ANNOUNCED.into()
+            }
+
+            fn schema(&self) -> Value {
+                json!({"type": "object"})
+            }
+
+            fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+                Ok(Box::new(Announces(self.0.clone())))
+            }
+        }
+
+        impl ToolInvocation for Announces {
+            fn start_header(&self, _root: &Path) -> HeaderFuture {
+                HeaderFuture::Ready(HeaderResult::plain(ANNOUNCED.into()))
+            }
+
+            fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+                Box::pin(async move {
+                    for event in self.0 {
+                        ctx.event_tx.send(event).unwrap();
+                    }
+                    ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(ANNOUNCED.into())))
+                })
+            }
+        }
+
+        /// A tab whose session `duty` writes, after one run that calls [`Announces`] with
+        /// `events` and ends, the app having read all of it. What `before` makes of the app
+        /// before the run is handed back with it.
+        async fn announced_run<T>(
+            duty: Duty,
+            events: Vec<AgentEvent>,
+            before: impl FnOnce(&mut App) -> T,
+        ) -> (Box<App>, AgentHandles, Tab, T) {
+            let (mut app, handles, _history, requests, tab) = live_app_with(
+                true,
+                |tab| {
+                    let registry = ToolRegistry::new();
+                    registry
+                        .register_audited(
+                            Arc::new(Announces(events)),
+                            NamedMock::source(),
+                            ToolEffect::ReadOnly,
+                        )
+                        .unwrap();
+                    tab.registry = Arc::new(registry);
+                    tab.persistence = duty;
+                },
+                |app| app.restore_autopilot(AutopilotConfig::default()),
+            );
+            let made = before(&mut app);
+            let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }) else {
+                panic!("parent prompt was not admitted");
+            };
+            enqueue(&app, &handles, actions);
+            let replies = [
+                (
+                    ContentBlock::ToolUse {
+                        id: ANNOUNCE_CALL.into(),
+                        name: ANNOUNCE_TOOL.into(),
+                        input: json!({}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                ),
+                (
+                    ContentBlock::Text {
+                        text: ANNOUNCED_REPLY.into(),
+                    },
+                    StopReason::EndTurn,
+                ),
+            ];
+            for (content, stop) in replies {
+                requests
+                    .recv_async()
+                    .await
+                    .unwrap()
+                    .reply
+                    .send(Ok(StreamResponse {
+                        usage: LEDGER_USAGE,
+                        ..response(content, stop).unwrap()
+                    }))
+                    .unwrap();
+            }
+            loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let done = envelope.subagent.is_none()
+                    && matches!(envelope.event, AgentEvent::Done { .. });
+                app.update(Msg::Agent(Box::new(envelope)));
+                if done {
+                    break;
+                }
+            }
+            (app, handles, tab, made)
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Ledger {
+            Usage,
+            ToolCalls,
+            CacheWarm,
+            Calibration,
+            EngineDecisions,
+            GoalLog,
+        }
+
+        impl Ledger {
+            fn announced(self) -> Vec<AgentEvent> {
+                match self {
+                    Self::Usage => vec![AgentEvent::ModelUsage {
+                        usage: LEDGER_USAGE,
+                        cost: Some(LEDGER_COST),
+                        billing: Billing::Api,
+                        provider: LEDGER_PROVIDER.into(),
+                        model: LEDGER_MODEL.into(),
+                        purpose: LedgerPurpose::Compaction,
+                        account: None,
+                    }],
+                    Self::CacheWarm => vec![AgentEvent::CacheWarmEpisode(Box::new(episode()))],
+                    Self::Calibration => vec![AgentEvent::TokenCalibration(StoredCalibration {
+                        provider: LEDGER_PROVIDER.into(),
+                        model: LEDGER_MODEL.into(),
+                        ratio: 1.25,
+                        weight: 2.0,
+                        samples: 3,
+                        updated_at: 4,
+                    })],
+                    Self::EngineDecisions => {
+                        vec![AgentEvent::Decision(Box::new(DecisionNote::new(
+                            DecisionFeature::PermissionAdvice,
+                            FeatureMode::Shadow,
+                            NoteOutcome::Shadow,
+                            ANNOUNCED,
+                            Vec::new(),
+                            NoteAnchor::History(0),
+                        )))]
+                    }
+                    Self::ToolCalls | Self::GoalLog => Vec::new(),
+                }
+            }
+
+            fn act(self, app: &mut App) {
+                if let Self::GoalLog = self {
+                    app.state.goal.set(LEDGER_GOAL).unwrap();
+                    app.flush_goal_log();
+                }
+            }
+
+            fn rows(self, dir: &StateDir, session_id: CaudraId) -> usize {
+                match self {
+                    Self::Usage => UsageLedger::open(dir)
+                        .unwrap()
+                        .lifetime()
+                        .unwrap()
+                        .by_purpose
+                        .into_iter()
+                        .find(|slice| slice.label == LedgerPurpose::Compaction.storage_name())
+                        .map_or(0, |slice| usize::try_from(slice.turns).unwrap()),
+                    Self::ToolCalls => ToolLedger::open(dir)
+                        .unwrap()
+                        .lifetime()
+                        .unwrap()
+                        .by_tool
+                        .into_iter()
+                        .find(|slice| slice.tool == ANNOUNCE_TOOL)
+                        .map_or(0, |slice| usize::try_from(slice.calls).unwrap()),
+                    Self::CacheWarm => CacheWarmLedger::open(dir)
+                        .unwrap()
+                        .summary(None)
+                        .unwrap()
+                        .values()
+                        .map(|totals| usize::try_from(totals.episodes).unwrap())
+                        .sum(),
+                    Self::Calibration => TokenCalibrationStore::open(dir)
+                        .unwrap()
+                        .load_all()
+                        .unwrap()
+                        .len(),
+                    Self::EngineDecisions => SessionDatabase::open(dir)
+                        .unwrap()
+                        .load_engine_decisions(session_id)
+                        .unwrap()
+                        .len(),
+                    Self::GoalLog => SessionDatabase::open(dir)
+                        .unwrap()
+                        .load_goals(session_id)
+                        .unwrap()
+                        .len(),
+                }
+            }
+        }
+
+        fn episode() -> CacheWarmEpisode {
+            CacheWarmEpisode {
+                session_id: ANNOUNCED.into(),
+                agent: ANNOUNCED.into(),
+                kind: EpisodeKind::Real,
+                mode: ANNOUNCED.into(),
+                provider: LEDGER_PROVIDER.into(),
+                account: String::new(),
+                model: LEDGER_MODEL.into(),
+                cwd: ANNOUNCED.into(),
+                started_at: 1_000,
+                ended_at: 2_000,
+                gap_ms: Some(1_000),
+                boundary: Some(Boundary::WithinRun),
+                prompt_tokens: 1_000,
+                warms: 1,
+                input_tokens: 0,
+                cache_read: 1_000,
+                cache_creation: 0,
+                warm_cost: LEDGER_COST,
+                subscription: false,
+                outcome: EpisodeOutcome::Saved,
+                next_cache_read: Some(1_000),
+                saved_tokens: 1_000,
+                saved_cost: LEDGER_COST,
+                stop_reason: String::new(),
+            }
+        }
+
+        #[test_case(Ledger::Usage, Duty::Client; "usage_client_writes")]
+        #[test_case(Ledger::Usage, Duty::Runtime; "usage_runtime_writes")]
+        #[test_case(Ledger::ToolCalls, Duty::Client; "tool_calls_client_writes")]
+        #[test_case(Ledger::ToolCalls, Duty::Runtime; "tool_calls_runtime_writes")]
+        #[test_case(Ledger::CacheWarm, Duty::Client; "cache_warm_client_writes")]
+        #[test_case(Ledger::CacheWarm, Duty::Runtime; "cache_warm_runtime_writes")]
+        #[test_case(Ledger::Calibration, Duty::Client; "calibration_client_writes")]
+        #[test_case(Ledger::Calibration, Duty::Runtime; "calibration_runtime_writes")]
+        #[test_case(Ledger::EngineDecisions, Duty::Client; "engine_decisions_client_writes")]
+        #[test_case(Ledger::EngineDecisions, Duty::Runtime; "engine_decisions_runtime_writes")]
+        #[test_case(Ledger::GoalLog, Duty::Client; "goal_log_client_writes")]
+        #[test_case(Ledger::GoalLog, Duty::Runtime; "goal_log_runtime_writes")]
+        fn a_tab_ledgers_what_its_session_did_once(ledger: Ledger, duty: Duty) {
+            smol::block_on(bounded(async {
+                let (mut app, _handles, _tab, ()) =
+                    announced_run(duty, ledger.announced(), |_| ()).await;
+                ledger.act(&mut app);
+                // Flushed rather than settled: until the runtime is the record's only writer, a
+                // runtime tab's own saves of the record conflict with the runtime's, and those
+                // saves are not what this counts.
+                app.storage_writer
+                    .flushed()
+                    .recv_timeout(TIMEOUT)
+                    .unwrap()
+                    .unwrap();
+                SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
+                deferred::flush(&app.storage).unwrap();
+
+                assert_eq!(
+                    ledger.rows(&app.storage, app.state.session.id),
+                    1,
+                    "{LEDGERED_ONCE}: {ledger:?}"
+                );
+            }));
+        }
+
+        /// Who made an autopilot change, and how the app made it on the handle it shares with
+        /// the runtime.
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            /// Announced on the session's stream, which the runtime also records.
+            Decided,
+            /// `/autopilot <goal>`.
+            EngagedWithAGoal,
+            /// Esc Esc, Ctrl-C and the question form's Cancel.
+            StoppedByTheUser,
+            /// Counted by the runtime as it starts a run of autopilot's, which announces the
+            /// end on the session's stream.
+            ContinuationBudgetSpent,
+            /// Spent by a side request only the tab sees (`/extract`).
+            CostBudgetSpent,
+            /// The user's answer to the plan autopilot left to them.
+            PlanAnswered,
+        }
+
+        impl Change {
+            fn announced(self) -> Vec<AgentEvent> {
+                match self {
+                    Self::Decided => vec![AgentEvent::Autopilot(AutopilotEvent::Decided(
+                        Box::new(decision()),
+                    ))],
+                    Self::ContinuationBudgetSpent => {
+                        vec![AgentEvent::Autopilot(AutopilotEvent::Ended {
+                            reason: AutopilotEnd::Budget {
+                                kind: AutopilotBudget::Continuations,
+                            },
+                            engagement: FIRST_ENGAGEMENT,
+                            spend: EngagementSpend::default(),
+                        })]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+
+            /// What the session holds before its run. The runtime engages, so the end it
+            /// announces closes an engagement it logged itself.
+            fn prepare(self, app: &mut App) {
+                if let Self::ContinuationBudgetSpent = self {
+                    app.engage_autopilot_alone();
+                }
+            }
+
+            fn act(self, app: &mut App) {
+                let autopilot = &app.state.autopilot;
+                match self {
+                    Self::Decided | Self::ContinuationBudgetSpent => {}
+                    Self::EngagedWithAGoal => {
+                        app.state.goal.set(LEDGER_GOAL).unwrap();
+                        app.engage_autopilot(true);
+                    }
+                    Self::StoppedByTheUser => {
+                        app.engage_autopilot(false);
+                        app.user_stopped(AutopilotStopper::Interrupt);
+                    }
+                    Self::CostBudgetSpent => {
+                        autopilot.set_limits(AutopilotConfig {
+                            max_cost: Some(LEDGER_COST),
+                            ..AutopilotConfig::default()
+                        });
+                        app.engage_autopilot(false);
+                        app.record_external_spend(
+                            LEDGER_USAGE,
+                            Some(LEDGER_COST),
+                            Billing::Api,
+                            LedgerPurpose::Btw,
+                        );
+                    }
+                    Self::PlanAnswered => {
+                        app.engage_autopilot(false);
+                        app.autopilot_plan_escalation = Some(DECISION_SEQ);
+                        app.answer_plan_escalation(ActionName::Implement);
+                    }
+                }
+            }
+
+            /// Whether `write` logs this change.
+            fn logs(self, write: &AutopilotWrite) -> bool {
+                match self {
+                    Self::Decided => matches!(write, AutopilotWrite::Decision(_)),
+                    Self::EngagedWithAGoal => matches!(write, AutopilotWrite::Engaged(_)),
+                    Self::StoppedByTheUser
+                    | Self::ContinuationBudgetSpent
+                    | Self::CostBudgetSpent => matches!(write, AutopilotWrite::Ended(_)),
+                    Self::PlanAnswered => matches!(write, AutopilotWrite::Settle { .. }),
+                }
+            }
+
+            /// The rows the runtime wrote for this change.
+            fn written(self, dir: &StateDir, session_id: CaudraId) -> usize {
+                let database = SessionDatabase::open(dir).unwrap();
+                let decisions = database.load_autopilot_decisions(session_id).unwrap();
+                let engagements = database.load_autopilot_engagements(session_id).unwrap();
+                match self {
+                    Self::Decided => decisions.len(),
+                    Self::EngagedWithAGoal => engagements.len(),
+                    Self::StoppedByTheUser
+                    | Self::ContinuationBudgetSpent
+                    | Self::CostBudgetSpent => engagements
+                        .iter()
+                        .filter(|engagement| engagement.end.is_some())
+                        .count(),
+                    Self::PlanAnswered => decisions
+                        .iter()
+                        .filter(|decision| decision.outcome.is_some())
+                        .count(),
+                }
+            }
+        }
+
+        fn decision() -> AutopilotDecision {
+            AutopilotDecision {
+                seq: DECISION_SEQ,
+                at_ms: 0,
+                kind: DecisionKind::Plan,
+                action: ActionName::Escalate,
+                subject: DECISION_SUBJECT.into(),
+                reason: DECISION_REASON.into(),
+                agent: None,
+                tool_use_id: None,
+                history_len: 0,
+                model: None,
+                usage: None,
+                cost: None,
+                engagement: None,
+                item: None,
+                payload: None,
+                outcome: None,
+            }
+        }
+
+        /// The tab's writer holds what the tab queues until the change is counted, so what the
+        /// tab queued and what the runtime wrote are told apart.
+        #[test_case(Change::Decided; "announced_on_the_stream")]
+        #[test_case(Change::EngagedWithAGoal; "engaged_with_a_goal")]
+        #[test_case(Change::StoppedByTheUser; "stopped_by_the_user")]
+        #[test_case(Change::ContinuationBudgetSpent; "continuation_budget_spent")]
+        #[test_case(Change::CostBudgetSpent; "cost_budget_spent")]
+        #[test_case(Change::PlanAnswered; "plan_answered")]
+        fn a_runtime_tab_logs_each_autopilot_change_once(change: Change) {
+            smol::block_on(bounded(async {
+                let (mut app, _handles, _tab, _held) =
+                    announced_run(Duty::Runtime, change.announced(), |app| {
+                        change.prepare(app);
+                        app.storage_writer.pause()
+                    })
+                    .await;
+                change.act(&mut app);
+                SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
+
+                let session_id = app.state.session.id;
+                let queued = app
+                    .storage_writer
+                    .unwritten_autopilot(session_id)
+                    .iter()
+                    .filter(|write| change.logs(write))
+                    .count();
+                assert_eq!(
+                    queued + change.written(&app.storage, session_id),
+                    1,
+                    "{LOGGED_ONCE}: {change:?}"
+                );
+            }));
+        }
+    }
+
     const RUNTIME_GOAL: &str = "Keep the migration green.";
     const GOAL_LIMIT: u32 = 7;
     const ANNOUNCED_TO_EVERY_CONTROLLER: &str =
