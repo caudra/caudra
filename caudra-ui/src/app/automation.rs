@@ -87,6 +87,17 @@ pub(crate) struct AutomationLink {
     unseen_failures: usize,
     /// When each automation's failure last flashed.
     failure_flashes: HashMap<String, Instant>,
+    /// The `next` delivery between its admitted turn and the start of that turn.
+    claim: Option<DeliveryClaim>,
+}
+
+type ClaimAnswer = Result<Option<OutboxClaim>, AutomationError>;
+
+/// A `next` delivery on its way to its turn: the runtime's answer still to land, or the item
+/// it handed over, which starts once the session is idle.
+enum DeliveryClaim {
+    Asked(flume::Receiver<ClaimAnswer>),
+    Claimed(OutboxClaim),
 }
 
 /// A save for the automations that asked for it: they hear `Saved` once it and the rows queued
@@ -395,6 +406,7 @@ impl App {
     pub(super) fn automation_cadence(&self) -> Cadence {
         Cadence::when(
             self.automation.replies.awaited()
+                || self.automation.claim.is_some()
                 || self.automation.saving.is_some()
                 || self.automation_inspector.awaits_boot(),
             Cadence::PENDING,
@@ -762,24 +774,85 @@ impl App {
             && automations.due()
     }
 
-    /// Starts the turn the next `next` item asks for. The turn is admitted before the claim,
-    /// because the runtime records an item delivered as it hands it over.
+    /// Whether a `next` delivery is on its way to its turn. It counts as session work, so what
+    /// a person submits meanwhile queues behind that turn and nothing else starts one.
+    pub(crate) fn automation_claim_pending(&self) -> bool {
+        self.automation.claim.is_some() && self.has_automations()
+    }
+
+    /// Whether the runtime has yet to answer the claim of a `next` delivery.
+    pub(crate) fn awaits_automation_claim(&self) -> bool {
+        matches!(self.automation.claim, Some(DeliveryClaim::Asked(_)))
+    }
+
+    /// Moves the next `next` delivery on: claims its item once its turn is admitted, and starts
+    /// that turn on a later tick, once the runtime's answer landed and the session is idle. The
+    /// turn is admitted before the claim, because the runtime records an item delivered as it
+    /// hands it over.
     pub(crate) fn deliver_automation_item(&mut self) -> Option<Vec<Action>> {
+        match &self.automation.claim {
+            None => self.claim_automation_item(),
+            Some(DeliveryClaim::Asked(answer)) => match answer.try_recv() {
+                Ok(answer) => self.land_automation_claim(answer),
+                Err(flume::TryRecvError::Empty) => return None,
+                Err(flume::TryRecvError::Disconnected) => {
+                    self.land_automation_claim(Err(AutomationError::Unavailable));
+                }
+            },
+            Some(DeliveryClaim::Claimed(_)) => {}
+        }
+        self.start_claimed_automation_run()
+    }
+
+    /// Blocks until the runtime answers the claim in flight, then starts its turn as the next
+    /// tick would.
+    #[cfg(test)]
+    pub(crate) fn await_automation_claim(&mut self) -> Option<Vec<Action>> {
+        if let Some(DeliveryClaim::Asked(answer)) = &self.automation.claim {
+            let answer = answer.recv_timeout(REPLY_WAIT).expect(REPLY_MISSING);
+            self.land_automation_claim(answer);
+        }
+        self.start_claimed_automation_run()
+    }
+
+    /// Admits the turn, then asks for its item from a task of its own.
+    fn claim_automation_item(&mut self) {
         if let Err(error) = self.admit_run() {
             self.flash(error);
+            return;
+        }
+        let Some(handle) = self.automation_handle().cloned() else {
+            return;
+        };
+        let (answered, answer) = flume::bounded(1);
+        smol::spawn(async move {
+            let _ = answered.send(claim_next(&handle).await);
+        })
+        .detach();
+        self.automation.claim = Some(DeliveryClaim::Asked(answer));
+    }
+
+    fn start_claimed_automation_run(&mut self) -> Option<Vec<Action>> {
+        if self.status != Status::Idle {
             return None;
         }
-        let claim = self.claim_automation_item()?;
+        let Some(DeliveryClaim::Claimed(claim)) = self
+            .automation
+            .claim
+            .take_if(|claim| matches!(claim, DeliveryClaim::Claimed(_)))
+        else {
+            return None;
+        };
         Some(self.start_automation_run(claim))
     }
 
-    /// Claims the next item for a turn. The runtime records it delivered before answering, so
-    /// the caller has already checked everything that could stop that turn. A runtime that is
-    /// stopping answers `Unavailable` and keeps its items, which is no failure to show.
-    fn claim_automation_item(&mut self) -> Option<OutboxClaim> {
-        let handle = self.automation_handle()?.clone();
-        match smol::block_on(claim_next(&handle)) {
-            Ok(claim) => claim,
+    /// Keeps the item the runtime handed over. The runtime records it delivered before
+    /// answering, so everything that could stop its turn was checked before the claim. A
+    /// runtime that is stopping answers `Unavailable` and keeps its items, which is no failure
+    /// to show.
+    fn land_automation_claim(&mut self, answer: ClaimAnswer) {
+        self.automation.claim = match answer {
+            Ok(claim) => claim.map(DeliveryClaim::Claimed),
             Err(AutomationError::Unavailable) => {
                 debug!(
                     session_id = %self.state.session.id,
@@ -796,7 +869,7 @@ impl App {
                 self.flash(format!("{CLAIM_FAILED}: {error}"));
                 None
             }
-        }
+        };
     }
 
     /// Starts the turn a claimed item asked for. Unlike a mailbox wake it ignores

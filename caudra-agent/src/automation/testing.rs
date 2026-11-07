@@ -60,59 +60,106 @@ const NO_PUBLISHER: &str = "the fake session published no work";
 const START_DROPPED: &str = "the runtime must never drop a workflow start it sent";
 const FEED_OBSERVED_ONCE: &str = "the runtime must observe the settle feed once";
 
-static BOOT_HOLDS: Mutex<Vec<BootGate>> = Mutex::new(Vec::new());
+static BOOT_GATES: Gates = Gates::new();
+static CLAIM_GATES: Gates = Gates::new();
 
-/// The boot a [`BootHold`] holds: it says when it got there, then waits for the release.
-struct BootGate {
+/// The step a hold closes, one per session: it says when it got there, then waits for the
+/// release.
+struct Gate {
     session_id: CaudraId,
     entered: flume::Sender<()>,
     released: flume::Receiver<()>,
 }
 
-/// Holds the next boot of the session's automation runtime before it arms anything, until
-/// dropped. Runtimes of other sessions boot as usual.
-pub struct BootHold {
-    entered: flume::Receiver<()>,
-    _release: flume::Sender<()>,
-}
+struct Gates(Mutex<Vec<Gate>>);
 
-impl BootHold {
-    pub fn of(session_id: CaudraId) -> Self {
+impl Gates {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn hold(&self, session_id: CaudraId) -> Held {
         let (entered_tx, entered) = flume::bounded(1);
         let (release, released) = flume::bounded(0);
-        let mut holds = BOOT_HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
-        holds.retain(|gate| gate.session_id != session_id);
-        holds.push(BootGate {
+        let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        gates.retain(|gate| gate.session_id != session_id);
+        gates.push(Gate {
             session_id,
             entered: entered_tx,
             released,
         });
-        Self {
+        Held {
             entered,
             _release: release,
         }
     }
 
+    /// Waits while a hold closes this step for `session_id`.
+    async fn pass(&self, session_id: CaudraId) {
+        let gate = {
+            let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let held = gates.iter().position(|gate| gate.session_id == session_id);
+            held.map(|index| gates.swap_remove(index))
+        };
+        if let Some(Gate {
+            entered, released, ..
+        }) = gate
+        {
+            let _ = entered.send(());
+            let _ = released.recv_async().await;
+        }
+    }
+}
+
+struct Held {
+    entered: flume::Receiver<()>,
+    _release: flume::Sender<()>,
+}
+
+impl Held {
+    fn entered(&self, timeout: Duration) -> bool {
+        self.entered.recv_timeout(timeout).is_ok()
+    }
+}
+
+/// Holds the next boot of the session's automation runtime before it arms anything, until
+/// dropped. Runtimes of other sessions boot as usual.
+pub struct BootHold(Held);
+
+impl BootHold {
+    pub fn of(session_id: CaudraId) -> Self {
+        Self(BOOT_GATES.hold(session_id))
+    }
+
     /// Whether the held runtime reached its boot within `timeout`.
     pub fn entered(&self, timeout: Duration) -> bool {
-        self.entered.recv_timeout(timeout).is_ok()
+        self.0.entered(timeout)
+    }
+}
+
+/// Holds the next delivery claim the session's automation runtime serves before it reads its
+/// outbox, until dropped, so every command after it waits too.
+pub struct ClaimHold(Held);
+
+impl ClaimHold {
+    pub fn of(session_id: CaudraId) -> Self {
+        Self(CLAIM_GATES.hold(session_id))
+    }
+
+    /// Whether the held runtime reached the claim within `timeout`.
+    pub fn entered(&self, timeout: Duration) -> bool {
+        self.0.entered(timeout)
     }
 }
 
 /// Waits while a [`BootHold`] holds the boot of `session_id`'s runtime.
 pub(super) async fn held_boot(session_id: CaudraId) {
-    let gate = {
-        let mut holds = BOOT_HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
-        let held = holds.iter().position(|gate| gate.session_id == session_id);
-        held.map(|index| holds.swap_remove(index))
-    };
-    if let Some(BootGate {
-        entered, released, ..
-    }) = gate
-    {
-        let _ = entered.send(());
-        let _ = released.recv_async().await;
-    }
+    BOOT_GATES.pass(session_id).await;
+}
+
+/// Waits while a [`ClaimHold`] holds the next claim of `session_id`'s runtime.
+pub(super) async fn held_claim(session_id: CaudraId) {
+    CLAIM_GATES.pass(session_id).await;
 }
 
 /// What the runtime asked of its session's peers, in the order it asked.

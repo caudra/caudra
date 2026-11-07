@@ -32130,13 +32130,14 @@ pub(crate) mod automation_runtime {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::thread;
     use std::time::Duration;
 
     use caudra_agent::AgentEvent;
     use caudra_agent::automation::handle::AutomationHandle;
     use caudra_agent::automation::manager::{GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, RuntimeDeps};
     use caudra_agent::automation::store::AutomationStore;
-    use caudra_agent::automation::testing::{AutomationFixture, BootHold};
+    use caudra_agent::automation::testing::{AutomationFixture, BootHold, ClaimHold};
     use caudra_agent::session::persist::WriterPause;
     use caudra_agent::session::{PlanEntry, SaveResponder, SessionRuntimes};
     use caudra_automation::event::{InputKind, SessionStatus};
@@ -32183,6 +32184,12 @@ pub(crate) mod automation_runtime {
     /// Wide enough that the trace heading shows the whole firing id.
     const INSPECTOR_WIDTH: u16 = 160;
     const NOTHING_CLAIMED: &str = "a turn that is not admitted must leave its item in the outbox";
+    const DELIVERY_STALLED: &str = "a delivery must not wait on the runtime's claim";
+    const CLAIM_HELD: &str = "the runtime must reach the held claim";
+    const SUBMISSION_QUEUED: &str = "a prompt submitted during a claim must queue behind its turn";
+    /// How long a delivery may hold the screen's thread before it counts as waiting on the
+    /// runtime.
+    const STALL_DEADLINE: Duration = Duration::from_secs(5);
     const STOPPING_IS_NO_FAILURE: &str =
         "a runtime that stopped keeps its items, which is no failure to show";
     const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
@@ -32904,13 +32911,79 @@ pub(crate) mod automation_runtime {
         let mut app = test_app();
         let linked = LinkedAutomations::courier(&mut app);
 
-        let actions = app.deliver_automation_item();
+        let _ = app.deliver_automation_item();
+        let actions = app.await_automation_claim();
 
         assert!(
             matches!(actions.as_deref(), Some([Action::SendMessage(_)])),
             "{TURN_STARTS}"
         );
         assert!(linked.state().outbox.is_empty());
+        linked.stop();
+    }
+
+    /// Holds the session's next claim on a thread of its own until the test says it is done or
+    /// the deadline passed. The thread tells whether the deadline passed, and whether the
+    /// runtime reached the claim.
+    fn hold_claim(app: &App) -> (flume::Sender<()>, thread::JoinHandle<(bool, bool)>) {
+        let hold = ClaimHold::of(app.state.session.id);
+        let (done, finished) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = finished.recv_timeout(STALL_DEADLINE).is_err();
+            let entered = hold.entered(EVENT_WAIT);
+            drop(hold);
+            (stalled, entered)
+        });
+        (done, watchdog)
+    }
+
+    /// The runtime serves one command at a time, so a claim waits behind whatever it serves
+    /// first, then on the store write that marks the item delivered. The hold stands in for
+    /// both.
+    #[test]
+    fn a_delivery_never_waits_on_the_runtime_for_its_claim() {
+        let mut app = test_app();
+        let linked = LinkedAutomations::courier(&mut app);
+        let (done, watchdog) = hold_claim(&app);
+
+        let asked = app.deliver_automation_item();
+        let _ = done.send(());
+
+        let (stalled, entered) = watchdog.join().unwrap();
+        assert!(!stalled, "{DELIVERY_STALLED}");
+        assert!(entered, "{CLAIM_HELD}");
+        assert!(asked.is_none());
+        assert!(
+            matches!(
+                app.await_automation_claim().as_deref(),
+                Some([Action::SendMessage(_)])
+            ),
+            "{TURN_STARTS}"
+        );
+        assert!(linked.state().outbox.is_empty());
+        linked.stop();
+    }
+
+    #[test]
+    fn a_prompt_submitted_during_a_claim_queues_behind_its_turn() {
+        let mut app = test_app();
+        let linked = LinkedAutomations::courier(&mut app);
+        let (done, watchdog) = hold_claim(&app);
+        let _ = app.deliver_automation_item();
+
+        let submitted = type_and_submit(&mut app, PROMPT);
+        let _ = done.send(());
+
+        assert!(!watchdog.join().unwrap().0, "{DELIVERY_STALLED}");
+        assert!(submitted.is_empty(), "{SUBMISSION_QUEUED}");
+        assert_eq!(app.queue.pending_prompts().len(), 1, "{SUBMISSION_QUEUED}");
+        assert!(
+            matches!(
+                app.await_automation_claim().as_deref(),
+                Some([Action::SendMessage(_)])
+            ),
+            "{TURN_STARTS}"
+        );
         linked.stop();
     }
 
@@ -32933,6 +33006,7 @@ pub(crate) mod automation_runtime {
         LinkedAutomations::courier(&mut app).stop();
 
         assert!(app.deliver_automation_item().is_none());
+        assert!(app.await_automation_claim().is_none());
 
         assert_eq!(
             app.status_bar.flash_text(),

@@ -1012,16 +1012,24 @@ impl SessionRuntime {
 
     /// Tells the session's automations what this tick saw, then claims the turn its next `next`
     /// delivery asks for once nothing waits ahead of it. The claim marks the item delivered, so
-    /// it comes only after every check that could stop the turn.
+    /// it comes only after every check that could stop the turn. A claim counts as session
+    /// work, so the session tells its automations nothing until the answer lands: they would
+    /// see it busy before its turn has started, and idle again when no item came.
     fn sync_automations(&mut self) -> Option<Vec<Action>> {
         if !self.app.has_automations() {
             return None;
+        }
+        if self.app.awaits_automation_claim() {
+            return self.app.deliver_automation_item();
         }
         self.sync_peer_facts();
         let blockers = self.settle_blockers();
         let held_messages = self.holds_peer_messages();
         let name = self.messaging_name();
         self.app.observe_automations(held_messages, name, blockers);
+        if self.app.automation_claim_pending() {
+            return self.app.deliver_automation_item();
+        }
         if !self.admits(AutomaticInput::Automation)
             || crate::sandbox::transfer::active()
             || !self.app.automation_delivery_due()
@@ -8107,7 +8115,8 @@ mod tests {
         let linked = LinkedAutomations::courier(&mut runtime.app);
         hold(&mut runtime);
 
-        let actions = runtime.sync_automations();
+        let _ = runtime.sync_automations();
+        let actions = runtime.app.await_automation_claim();
 
         let delivered = actions.is_some_and(|actions| {
             matches!(&actions[..], [Action::SendMessage(input)] if input.preamble.iter().any(|message| message.display_text.as_deref() == Some(COURIER_MESSAGE)))
