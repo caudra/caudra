@@ -1359,6 +1359,7 @@ mod background_runtime {
     use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
     use caudra_automation::event::StartedBy;
     use caudra_automation::request::{AutomationRequest, SessionSignal};
+    use caudra_automation::snapshot::PauseSource;
     use caudra_config::{AutopilotConfig, Feature, FeatureFlags, ResumeInterrupted};
     use caudra_lua::EventHandle;
     use caudra_providers::provider::{BoxFuture, Provider};
@@ -1371,7 +1372,8 @@ mod background_runtime {
     use caudra_storage::id::CaudraId;
     use caudra_storage::now_epoch;
     use caudra_storage::sessions::{
-        PermissionMode, SessionDatabase, SessionError, StoredOpenRun, StoredQueuedPrompt,
+        PermissionMode, SessionDatabase, SessionError, StoredActiveGoal, StoredGoalVerdict,
+        StoredGoalWait, StoredOpenRun, StoredQueuedPrompt, StoredTokenUsage,
     };
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workflow::{
@@ -1383,8 +1385,8 @@ mod background_runtime {
     use test_case::test_case;
 
     use super::{
-        App, ImageMediaType, ImageSource, Msg, SHELL_TOOL_NAME, SessionWriter, Status,
-        subagent_info, test_app, tool_start,
+        App, GOAL_CONDITION, GOAL_KICKS_OFF_ONCE, GOAL_NOT_QUEUED, ImageMediaType, ImageSource,
+        Msg, SHELL_TOOL_NAME, SessionWriter, Status, subagent_info, test_app, tool_start,
     };
     use crate::AppSession;
     use crate::agent::ModelSlot;
@@ -1631,12 +1633,23 @@ mod background_runtime {
         }
 
         async fn after_final_with_options(show_reminders: bool, rearm: bool) -> Self {
-            let (mut app, handles, history, received, tab) = live_app(show_reminders);
+            let (app, handles, history, received, tab) = live_app(show_reminders);
             if rearm {
                 let background = handles.background().unwrap();
                 background.stop().await.unwrap();
                 background.rearm();
             }
+            Self::launched(app, handles, history, received, tab).await
+        }
+
+        /// `app`'s parent turn launched the background child and ended, the child still running.
+        async fn launched(
+            mut app: Box<App>,
+            handles: AgentHandles,
+            history: SubagentHistoryStore,
+            received: flume::Receiver<Request>,
+            tab: Tab,
+        ) -> Self {
             let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
                 text: PARENT.into(),
                 images: Vec::new(),
@@ -2717,6 +2730,177 @@ mod background_runtime {
 
             assert!(mentions(&request, PARENT), "{ONE_REMINDER}");
             assert_eq!(reminders(&request), 1, "{ONE_REMINDER}");
+        }));
+    }
+
+    const KICKOFF_MODE_LOST: &str =
+        "a goal set while busy kicks off in the mode and plan the tab selected";
+    const KICKOFF_UNSHOWN: &str = "a goal's kickoff shows as the prompt it stands for, once";
+    const CHECKIN_MISSED: &str = "a goal owed a check-in checks in once in the mode in force";
+    const AUTOPILOT_CHECKIN_MISCOUNTED: &str =
+        "a reopened engagement checks in once, as one autopilot continuation";
+
+    /// Drafts `app`'s plan in an owner-only file under its session's directory.
+    fn draft_plan(app: &mut App) {
+        let path = Path::new(&app.state.session.cwd).join(PLAN_FILE);
+        fs::write(&path, PLAN_TEXT).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(PLAN_FILE_MODE)).unwrap();
+        app.state.plan = PlanState::Drafting(path);
+    }
+
+    fn plan_mode(app: &mut App) {
+        draft_plan(app);
+        app.state.mode = super::Mode::Plan;
+        app.state.applied_mode = super::Mode::Plan;
+    }
+
+    fn user_rows(app: &mut App, text: &str) -> usize {
+        let chat = &mut app.chats[0];
+        chat.flush();
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .filter(|message| message.role == DisplayRole::User && message.text == text)
+            .count()
+    }
+
+    #[test_case(false; "build")]
+    #[test_case(true; "plan")]
+    fn a_goal_set_while_busy_kicks_off_once_in_the_tabs_mode(planning: bool) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) =
+                live_app_with(false, |_| {}, if planning { plan_mode } else { draft_plan });
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            app.run_cmdline(&format!("/goal {GOAL_CONDITION}"), 0)
+                .unwrap();
+            assert!(app.state.goal.kickoff_pending(), "{GOAL_NOT_QUEUED}");
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+
+            let kickoff = requests.recv_async().await.unwrap();
+            let drafted_planning = handles.execution_mode.load().is_planning();
+            let preamble = caudra_agent::goal_kickoff_message(GOAL_CONDITION);
+            let read = (
+                mentions(&kickoff, GOAL_CONDITION),
+                mentions(&kickoff, &preamble),
+            );
+            let kickoff = read_plan(kickoff, &requests).await;
+            let plan_read = mentions(&kickoff, PLAN_TEXT);
+            answer(&mut app, &handles, kickoff, WOKEN).await;
+
+            assert_eq!(drafted_planning, planning, "{KICKOFF_MODE_LOST}");
+            assert!(plan_read, "{KICKOFF_MODE_LOST}");
+            assert_eq!(read, (true, true), "{GOAL_KICKS_OFF_ONCE}");
+            assert!(!app.state.goal.kickoff_pending(), "{GOAL_KICKS_OFF_ONCE}");
+            assert!(!app.goal_checkin_due(), "{GOAL_KICKS_OFF_ONCE}");
+            assert_eq!(user_rows(&mut app, GOAL_CONDITION), 1, "{KICKOFF_UNSHOWN}");
+        }));
+    }
+
+    #[test]
+    fn a_deferred_goal_checks_in_once_the_tabs_work_settles() {
+        smol::block_on(bounded(async {
+            let (app, handles, history, requests, tab) = live_app(false);
+            app.state.goal.set(GOAL_CONDITION).unwrap();
+            let Fixture {
+                mut app,
+                handles,
+                requests,
+                child: _child,
+                _tab,
+                ..
+            } = Fixture::launched(app, handles, history, requests, tab).await;
+            assert!(app.goal_checkin_due(), "{CHECKIN_MISSED}");
+
+            handles.background().unwrap().stop().await.unwrap();
+            let_next_turn_go(&handles).await;
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let checkin = caudra_agent::goal_checkin_message(GOAL_CONDITION);
+            let read = mentions(&request, &checkin);
+            answer(&mut app, &handles, request, WOKEN).await;
+
+            assert!(read, "{CHECKIN_MISSED}");
+            assert!(!app.goal_checkin_due(), "{CHECKIN_MISSED}");
+        }));
+    }
+
+    #[test]
+    fn a_reopened_goal_whose_wait_is_over_checks_in_in_the_tabs_mode() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    plan_mode(app);
+                    app.state.session_mut().meta.active_goal = Some(Box::new(StoredActiveGoal {
+                        goal: 1,
+                        set_at_ms: 0,
+                        condition: GOAL_CONDITION.into(),
+                        evaluations: 1,
+                        elapsed_ms: 0,
+                        usage: StoredTokenUsage::default(),
+                        last_verdict: Some(StoredGoalVerdict::NotMet),
+                        last_reason: None,
+                        wait: Some(StoredGoalWait {
+                            attempt: 1,
+                            until_ms: 0,
+                        }),
+                        kickoff_pending: false,
+                    }));
+                },
+            );
+            assert!(app.goal_checkin_due(), "{CHECKIN_MISSED}");
+
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let planning = handles.execution_mode.load().is_planning();
+            let waited = caudra_agent::goal_wait_message(GOAL_CONDITION);
+            let read = mentions(&request, &waited);
+            answer(&mut app, &handles, request, WOKEN).await;
+
+            assert!(read, "{CHECKIN_MISSED}");
+            assert!(planning, "{CHECKIN_MISSED}");
+            assert!(!app.goal_checkin_due(), "{CHECKIN_MISSED}");
+            assert!(app.state.goal.wait().is_none(), "{CHECKIN_MISSED}");
+        }));
+    }
+
+    #[test]
+    fn a_reopened_engagement_checks_in_once_as_autopilot() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    app.restore_autopilot(AutopilotConfig::default());
+                    app.state.goal.set(GOAL_CONDITION).unwrap();
+                    app.engage_autopilot(true);
+                    app.checkpoint_with(Duration::ZERO);
+                },
+            );
+            let automations = LinkedAutomations::idle(&mut app);
+            app.pause_automations();
+
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let checkin = caudra_agent::goal_checkin_message(GOAL_CONDITION);
+            let read = mentions(&request, &checkin);
+            answer(&mut app, &handles, request, WOKEN).await;
+            let pause = automations.state().session.controls.pause.clone();
+            automations.stop();
+
+            assert!(read, "{AUTOPILOT_CHECKIN_MISCOUNTED}");
+            assert_eq!(
+                app.state.autopilot.stored().unwrap().continuations,
+                1,
+                "{AUTOPILOT_CHECKIN_MISCOUNTED}"
+            );
+            assert_eq!(
+                pause.map(|latch| latch.source),
+                Some(PauseSource::User),
+                "{AUTOPILOT_CHECKIN_MISCOUNTED}"
+            );
         }));
     }
 
@@ -16793,7 +16977,7 @@ fn editing_a_held_prompt_keeps_it_held() {
 
 #[test_case("/goal" ; "goal")]
 #[test_case("/autopilot" ; "autopilot")]
-fn a_goal_set_while_busy_kicks_off_after_the_turn_without_queueing(command: &str) {
+fn a_goal_set_while_busy_owes_its_kickoff_after_the_turn_without_queueing(command: &str) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
@@ -16825,30 +17009,8 @@ fn a_goal_set_while_busy_kicks_off_after_the_turn_without_queueing(command: &str
     );
 
     end_turn(&mut app);
-    assert!(app.goal_checkin_due());
-    let actions = app.start_goal_checkin();
-
-    let inputs: Vec<_> = actions
-        .iter()
-        .filter_map(|action| match action {
-            Action::SendMessage(input) => Some(input),
-            _ => None,
-        })
-        .collect();
-    let [input] = inputs.as_slice() else {
-        panic!("{GOAL_KICKS_OFF_ONCE}: {} runs", inputs.len());
-    };
-    let kickoff = caudra_agent::goal_kickoff_message(GOAL_CONDITION);
-    assert_eq!(input.message, GOAL_CONDITION, "{GOAL_KICKS_OFF_ONCE}");
-    assert!(
-        input
-            .preamble
-            .iter()
-            .any(|message| message.first_text_content() == Some(kickoff.as_str())),
-        "{GOAL_KICKS_OFF_ONCE}"
-    );
-    assert!(!app.state.goal.kickoff_pending(), "{GOAL_KICKS_OFF_ONCE}");
-    assert!(!app.goal_checkin_due(), "{GOAL_KICKS_OFF_ONCE}");
+    assert!(app.state.goal.kickoff_pending(), "{GOAL_NOT_QUEUED}");
+    assert!(app.goal_checkin_due(), "{GOAL_NOT_QUEUED}");
 }
 
 #[test]
@@ -17778,7 +17940,7 @@ fn the_session_usage_key_always_names_its_provider(provider: &str, model: &str, 
 }
 
 #[test]
-fn deferred_goal_builds_an_automatic_checkin() {
+fn a_deferred_goal_owes_its_checkin() {
     let mut app = test_app();
     app.state.goal.set("background result reviewed").unwrap();
     app.status = Status::Streaming;
@@ -17790,29 +17952,13 @@ fn deferred_goal_builds_an_automatic_checkin() {
     app.update(done_event());
 
     assert!(app.goal_checkin_due());
-    let actions = app.start_goal_checkin();
-    let input = actions
-        .iter()
-        .find_map(|action| match action {
-            Action::SendMessage(input) => Some(input),
-            _ => None,
-        })
-        .expect("check-in should start a run");
-    assert!(input.message.is_empty());
-    assert!(input.preamble.iter().any(|message| {
-        message
-            .first_text_content()
-            .is_some_and(|text| text.contains("Goal check-in"))
-    }));
-    assert!(!app.goal_checkin_due());
 }
 
 /// A wait is saved with the goal on wall-clock time, so a session resumed
-/// before it is over keeps waiting, and one resumed after checks in at once.
+/// before it is over keeps waiting, and one resumed after owes its check-in at once.
 #[test_case(u64::MAX, false ; "resumed_before_the_wait_is_over")]
 #[test_case(0, true ; "resumed_after_the_wait_is_over")]
-fn a_resumed_waiting_goal_checks_in_once_its_wait_is_over(until_ms: u64, due: bool) {
-    const WAIT_OVER: &str = "the wait is over";
+fn a_resumed_waiting_goal_owes_its_checkin_once_its_wait_is_over(until_ms: u64, due: bool) {
     const WAIT_SURVIVES: &str = "a goal's wait must survive a resume";
     let mut app = test_app();
     app.state.session_mut().meta.active_goal = Some(Box::new(StoredActiveGoal {
@@ -17842,24 +17988,6 @@ fn a_resumed_waiting_goal_checks_in_once_its_wait_is_over(until_ms: u64, due: bo
 
     assert_eq!(resumed.goal_waits(), !due, "{WAIT_SURVIVES}");
     assert_eq!(resumed.goal_checkin_due(), due, "{WAIT_SURVIVES}");
-    if !due {
-        return;
-    }
-    let actions = resumed.start_goal_checkin();
-    let input = actions
-        .iter()
-        .find_map(|action| match action {
-            Action::SendMessage(input) => Some(input),
-            _ => None,
-        })
-        .expect("the wait's end should start a run");
-    assert!(input.preamble.iter().any(|message| {
-        message
-            .first_text_content()
-            .is_some_and(|text| text.contains(WAIT_OVER))
-    }));
-    assert!(!resumed.goal_checkin_due());
-    assert!(resumed.state.goal.wait().is_none());
 }
 
 #[test]
@@ -34185,9 +34313,6 @@ mod autopilot {
         assert_eq!(decision_rows(&restored, SEQ), [row]);
         assert!(restored.state.autopilot.owns_goal());
         assert_eq!(restored.state.autopilot.recent_decisions(), vec![decision]);
-        assert!(!restored.start_goal_checkin().is_empty());
-        assert_eq!(restored.state.autopilot.stored().unwrap().continuations, 1);
-        assert!(!restored.goal_checkin_due());
     }
 
     fn engage_and_stop(app: &mut App) {
@@ -35225,17 +35350,9 @@ mod autopilot {
         assert!(implements(&actions), "{TURN_STARTED}");
     }
 
-    fn autopilot_checks_in_on_resume(app: &mut App) {
-        app.update(done_event());
-        app.state.goal.set(GOAL).unwrap();
-        app.autopilot_checkin_due = true;
-        assert!(!app.start_goal_checkin().is_empty(), "{TURN_STARTED}");
-    }
-
     #[test_case(the_delegate_answers_a_permission ; "a_permission_answer")]
     #[test_case(the_delegate_answers_a_question ; "a_question_answer")]
     #[test_case(autopilot_implements_the_plan ; "the_implement_turn")]
-    #[test_case(autopilot_checks_in_on_resume ; "the_resume_check_in")]
     fn what_autopilot_does_for_the_user_is_no_human_input(act: fn(&mut App)) {
         let mut app = plan_app();
         enable(&mut app);

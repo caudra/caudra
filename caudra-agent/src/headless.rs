@@ -2365,6 +2365,10 @@ pub struct TabRuntime {
     /// and sends none for such a run. Strangler step: RT5-10 deletes it with
     /// [`Self::persistence`].
     pub client_plan: Option<Arc<ArcSwapOption<PlanTarget>>>,
+    /// The mode the client's goal runs in as it holds it: a goal's kickoff and its check-ins
+    /// draft in it, with [`Self::client_plan`], once the client published one. Strangler step:
+    /// RT5-10 deletes it with [`Self::client_plan`].
+    pub client_mode: Option<Arc<ArcSwapOption<AgentMode>>>,
     /// Why the front end refuses what a person submits now, such as a choice it still waits on
     /// or a network change its sandbox is making. A goal set meanwhile is refused with it.
     pub submission_refusal: Option<SubmissionRefusal>,
@@ -6546,11 +6550,11 @@ async fn next_claim(
     session_queue: &SessionQueue,
     closed: &flume::Receiver<()>,
     paused: impl Fn() -> bool,
+    automatic_held: impl Fn() -> bool,
     floor: impl Fn() -> Option<u64>,
     unclaimed: impl Fn(),
 ) -> NextInput {
     let held = || paused() || session_queue.turn_held();
-    let automatic_held = || session_queue.automatic_held();
     let held_before = (held(), automatic_held());
     loop {
         if let Some(input) = queue.claim_adoption() {
@@ -7389,6 +7393,19 @@ async fn spawn_prepared_session(
             let stop_latch = StopLatch::default();
             let run_gate = params.tab.run_gate.clone();
             let client_plan = params.tab.client_plan.clone();
+            let client_mode = params.tab.client_mode.clone();
+            let client_goal_mode = || {
+                client_mode
+                    .as_ref()
+                    .and_then(|mode| mode.load_full())
+                    .map(|mode| (*mode).clone())
+            };
+            // A client that names the mode its goal runs draft in holds them until it did.
+            let goal_mode_ready = || {
+                client_mode
+                    .as_ref()
+                    .is_none_or(|mode| mode.load().is_some())
+            };
             let run_refusal = || match run_gate.as_deref() {
                 Some(gate) => gate.admission_error(),
                 None => stop_latch.refusal(),
@@ -7474,7 +7491,9 @@ async fn spawn_prepared_session(
                             .checked_sub(1)
                             .is_some_and(|last| goal_deferral.deferred(last)))
                         && cancels.epoch() == run_epoch
-                        && (continuation.is_some()
+                        && goal_mode_ready()
+                        && (client_mode.is_some()
+                            || continuation.is_some()
                             || resumed_checkin
                             || (goal.wait_over() && wait_fallback.is_some()))
                         && goal.snapshot().is_some()
@@ -7482,8 +7501,11 @@ async fn spawn_prepared_session(
                 };
                 // The first run a goal set while the session was busy owes, gated as its
                 // check-in is.
-                let kickoff_due =
-                    || goal.kickoff_pending() && admitted(AutomaticInput::GoalCheckin);
+                let kickoff_due = || {
+                    goal.kickoff_pending()
+                        && goal_mode_ready()
+                        && admitted(AutomaticInput::GoalCheckin)
+                };
                 let goal_waits = || {
                     goal.wait_left().is_some_and(|left| !left.is_zero())
                         && cancels.epoch() == run_epoch
@@ -7806,6 +7828,8 @@ async fn spawn_prepared_session(
                                     &session_queue,
                                     &closed,
                                     || queue_tx.controller_paused(),
+                                    // A goal's run also waits for the client to name its mode.
+                                    || session_queue.automatic_held() || !goal_mode_ready(),
                                     // Until the swap behind the boundary the client opened last
                                     // is taken up, no run starts, and a boundary opened before
                                     // the claimed run is armed comes after it.
@@ -7980,7 +8004,15 @@ async fn spawn_prepared_session(
                         if let Some(active) = goal.snapshot()
                             && goal.take_kickoff()
                         {
-                            let _ = session_queue.prompt(goal_kickoff_input(&active.condition));
+                            let mut kickoff = goal_kickoff_input(&active.condition);
+                            if let Some(mode) = client_goal_mode() {
+                                kickoff.mode = mode;
+                                kickoff.plan = client_plan
+                                    .as_ref()
+                                    .and_then(|plan| plan.load_full())
+                                    .map(|plan| (*plan).clone());
+                            }
+                            let _ = session_queue.prompt(kickoff);
                         }
                         continue;
                     }
@@ -8230,9 +8262,11 @@ async fn spawn_prepared_session(
                             .filter(|_| autopilots_run)
                             .or(wait_fallback.as_ref().filter(|_| waited))
                             .map(|(mode, fast)| (mode(), params.thinking.clone(), *fast));
-                        let (Some(continuation), Some(active)) =
-                            (continuation.clone().or(resumed), goal.snapshot())
-                        else {
+                        let drafted = client_goal_mode()
+                            .map(|mode| (mode, params.thinking.clone(), false))
+                            .or_else(|| continuation.clone())
+                            .or(resumed);
+                        let (Some(continuation), Some(active)) = (drafted, goal.snapshot()) else {
                             continue;
                         };
                         let checkin = if waited {

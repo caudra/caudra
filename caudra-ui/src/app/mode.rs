@@ -573,6 +573,7 @@ mod tests {
     use std::sync::Arc;
 
     use arc_swap::ArcSwap;
+    use caudra_agent::session::goal as goal_admission;
     use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use caudra_agent::{AgentEvent, PromptAdmission, ToolDoneEvent};
     use caudra_automation::event::StartedBy;
@@ -991,17 +992,9 @@ mod tests {
         assert_eq!(selection.is_some(), pending);
     }
 
-    #[test_case(Mode::Build, false, false; "mailbox_applied_build")]
-    #[test_case(Mode::Plan, false, false; "mailbox_applied_plan")]
-    #[test_case(Mode::Build, true, false; "mailbox_actual_build")]
-    #[test_case(Mode::Plan, true, false; "mailbox_actual_plan")]
-    #[test_case(Mode::Build, false, true; "goal_applied_build")]
-    #[test_case(Mode::Plan, false, true; "goal_applied_plan")]
-    #[test_case(Mode::Build, true, true; "goal_actual_build")]
-    #[test_case(Mode::Plan, true, true; "goal_actual_plan")]
-    fn automatic_continuations_keep_the_execution_mode(mode: Mode, shared: bool, goal: bool) {
+    /// A mode toggled but not yet in force.
+    fn toggled_in(mode: Mode, shared: bool) -> App {
         let mut app = app_in_mode(mode);
-        let expected = app.execution_agent_mode();
         app.toggle_mode();
         if shared {
             app.state.applied_mode = app.state.mode;
@@ -1009,17 +1002,22 @@ mod tests {
             app.execution_mode = None;
         }
         app.status = Status::Idle;
+        app
+    }
+
+    #[test_case(Mode::Build, false; "applied_build")]
+    #[test_case(Mode::Plan, false; "applied_plan")]
+    #[test_case(Mode::Build, true; "actual_build")]
+    #[test_case(Mode::Plan, true; "actual_plan")]
+    fn automatic_continuations_keep_the_execution_mode(mode: Mode, shared: bool) {
+        let expected = app_in_mode(mode).execution_agent_mode();
+        let mut app = toggled_in(mode, shared);
         assert_eq!(app.continuation_input().mode, expected);
 
-        let actions = if goal {
-            app.state.goal.set(GOAL).unwrap();
-            app.start_goal_checkin()
-        } else {
-            app.start_mailbox_run(
-                vec![Message::synthetic(MAILBOX_RESULT.into())],
-                StartedBy::Mailbox,
-            )
-        };
+        let actions = app.start_mailbox_run(
+            vec![Message::synthetic(MAILBOX_RESULT.into())],
+            StartedBy::Mailbox,
+        );
 
         let [Action::SendMessage(input)] = actions.as_slice() else {
             panic!("{EXPECTED_SEND}");
@@ -1029,9 +1027,27 @@ mod tests {
         assert!(input.preamble.iter().any(|message| {
             message
                 .first_text_content()
-                .is_some_and(|text| text.contains(if goal { GOAL } else { MAILBOX_RESULT }))
+                .is_some_and(|text| text.contains(MAILBOX_RESULT))
         }));
         assert!(!app.mode_submission.is_open());
+    }
+
+    /// The session drafts a goal's runs in the mode the tab names for them: a check-in keeps the
+    /// mode in force, and a kickoff takes the one selected, as the prompt it stands for does.
+    #[test_case(Mode::Build, false, false; "checkin_applied_build")]
+    #[test_case(Mode::Plan, false, false; "checkin_applied_plan")]
+    #[test_case(Mode::Build, true, false; "checkin_actual_build")]
+    #[test_case(Mode::Plan, true, false; "checkin_actual_plan")]
+    #[test_case(Mode::Build, true, true; "kickoff_from_build")]
+    #[test_case(Mode::Plan, true, true; "kickoff_from_plan")]
+    fn a_goal_run_drafts_in_the_mode_it_stands_for(mode: Mode, shared: bool, kickoff: bool) {
+        let in_force = app_in_mode(mode).execution_agent_mode();
+        let app = toggled_in(mode, shared);
+        goal_admission::admit(&app.state.goal, None, GOAL, kickoff).unwrap();
+
+        let expected = if kickoff { app.agent_mode() } else { in_force };
+        assert_ne!(app.agent_mode(), app.execution_agent_mode());
+        assert_eq!(app.goal_run_mode(), expected);
     }
 
     /// Composed and automatic runs alike name the session's plan, so a Build

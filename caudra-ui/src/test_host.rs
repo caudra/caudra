@@ -127,6 +127,7 @@ impl Tab {
                 AutomaticInput::Peer,
                 AutomaticInput::Wake,
                 AutomaticInput::Resume,
+                AutomaticInput::GoalCheckin,
             ],
             pick_hold: None,
         }

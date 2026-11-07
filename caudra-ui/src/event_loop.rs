@@ -1735,6 +1735,7 @@ impl SpawnCtx {
                     AutomaticInput::Peer,
                     AutomaticInput::Wake,
                     AutomaticInput::Resume,
+                    AutomaticInput::GoalCheckin,
                 ],
                 peer_hold: Some(app.peer_hold.clone()),
                 without_background: !self.background_enabled,
@@ -3824,7 +3825,6 @@ impl<'t> EventLoop<'t> {
             runtime.request_settled_adoption();
         }
         dirty |= self.restore_interruptions();
-        dirty |= self.start_goal_checkins();
         dirty |= self.sync_automations();
         self.sync_config_watches();
         self.emit_status_changes();
@@ -4149,27 +4149,6 @@ impl<'t> EventLoop<'t> {
                     .restore_interruption(work, dangling, configured, max_age_hours);
                 dirty = Dirty::YES;
             }
-        }
-        dirty
-    }
-
-    fn start_goal_checkins(&mut self) -> Dirty {
-        if crate::sandbox::transfer::active() {
-            return Dirty::NO;
-        }
-        let ready: Vec<_> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, runtime)| {
-                (runtime.admits(AutomaticInput::GoalCheckin) && runtime.app.goal_checkin_due())
-                    .then_some(index)
-            })
-            .collect();
-        let dirty = Dirty::from(!ready.is_empty());
-        for index in ready {
-            let actions = self.sessions[index].app.start_goal_checkin();
-            self.dispatch(index, actions);
         }
         dirty
     }

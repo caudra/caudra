@@ -2101,57 +2101,6 @@ impl App {
         self.submit_explicit_input(input, String::new())
     }
 
-    /// The check-in a resumed engaged session owes is autopilot's, and counts
-    /// as one of its continuations.
-    pub(crate) fn start_goal_checkin(&mut self) -> Vec<Action> {
-        let Some(goal) = self.state.goal.snapshot() else {
-            self.goal_deferred = false;
-            self.autopilot_checkin_due = false;
-            return vec![];
-        };
-        if goal.kickoff_pending {
-            return self.start_goal_kickoff(&goal.condition);
-        }
-        let resumed = mem::take(&mut self.autopilot_checkin_due);
-        let checkin = if self.state.goal.wait().is_some() && !self.goal_deferred {
-            caudra_agent::goal_wait_message(&goal.condition)
-        } else {
-            caudra_agent::goal_checkin_message(&goal.condition)
-        };
-        let mut input = self.continuation_input();
-        input
-            .preamble
-            .push(caudra_providers::Message::synthetic(checkin));
-        if !resumed {
-            return self.start_run(input, String::new(), StartedBy::Goal);
-        }
-        let actions = self.start_run(input, String::new(), StartedBy::Autopilot);
-        if !actions.is_empty() {
-            self.count_autopilot_continuation();
-        }
-        actions
-    }
-
-    /// The first run of a goal set while the session was busy, shown as the
-    /// prompt it would have been had the session been idle.
-    fn start_goal_kickoff(&mut self, condition: &str) -> Vec<Action> {
-        let mut input = self.build_agent_input(&QueuedMessage {
-            text: condition.to_owned(),
-            images: Vec::new(),
-            mentions: Vec::new(),
-            commits: Vec::new(),
-            paste_ranges: Vec::new(),
-        });
-        input
-            .preamble
-            .push(goal_admission::kickoff_preamble(condition));
-        let actions = self.start_run(input, condition.to_owned(), StartedBy::User);
-        if !actions.is_empty() {
-            self.state.goal.take_kickoff();
-        }
-        actions
-    }
-
     /// The one place a fresh run starts: every path that emits
     /// `Action::SendMessage` must go through here so `run_id` bumps exactly
     /// once per run.

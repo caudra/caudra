@@ -133,6 +133,8 @@ pub(crate) struct AgentHandles {
     delivery_fence: Arc<DeliveryFence>,
     /// The plan the app plans in, as it last published it for the runs nobody prompted.
     client_plan: Arc<ArcSwapOption<PlanTarget>>,
+    /// The mode the app's goal runs in, as it last published it for the runs nobody prompted.
+    client_mode: Arc<ArcSwapOption<AgentMode>>,
     session_id: CaudraId,
     background_wake: Option<BackgroundWake>,
     /// The close [`Self::begin_close`] started, which exit joins.
@@ -212,6 +214,8 @@ impl AgentHandles {
         tab.runtime.run_gate = Some(Arc::clone(&delivery_fence) as _);
         let client_plan = Arc::<ArcSwapOption<PlanTarget>>::default();
         tab.runtime.client_plan = Some(Arc::clone(&client_plan));
+        let client_mode = Arc::<ArcSwapOption<AgentMode>>::default();
+        tab.runtime.client_mode = Some(Arc::clone(&client_mode));
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
         tab.runtime.submission_refusal = Some({
             let current = Arc::clone(&submission_refusal);
@@ -293,6 +297,7 @@ impl AgentHandles {
             shares,
             delivery_fence,
             client_plan,
+            client_mode,
             session_id,
             background_wake,
             closing: None,
@@ -338,11 +343,16 @@ impl AgentHandles {
     }
 
     /// Lets the session's runs nobody prompted go once `app` may take one in, as of the last
-    /// run it heard start, or holds them. Each names the plan `app` plans in as it said so.
+    /// run it heard start, or holds them. Each names the plan `app` plans in as it said so, and
+    /// a goal's run drafts in the mode `app` names for it.
     pub(crate) fn allow_automatic_runs(&self, app: &App) {
         let plan = app.state.plan.target();
         if self.client_plan.load().as_deref() != plan.as_ref() {
             self.client_plan.store(plan.map(Arc::new));
+        }
+        let mode = app.goal_run_mode();
+        if self.client_mode.load().as_deref() != Some(&mode) {
+            self.client_mode.store(Some(Arc::new(mode)));
         }
         self.session_queue.allow_automatic_runs(
             self.turn_gate,
