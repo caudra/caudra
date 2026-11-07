@@ -140,8 +140,9 @@ use crate::session::control::{
     WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
-    GoalAdmission, QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt,
-    QueueReceipt, QueueRefusal, QueueRemoval, QueueRequest, QueuedMessage, TASK_UNAVAILABLE,
+    EMPTY_PROMPT_ERR, GoalAdmission, PLAN_TARGET_ERR, QueueAdmission, QueueControl, QueueItem,
+    QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRemoval, QueueRequest,
+    QueuedMessage, TASK_UNAVAILABLE,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::{PeerHold, PeerRegistrar, PeerSlot};
@@ -4825,6 +4826,16 @@ impl InteractiveHandle {
                     QueuePrompt::Draft(message) => drafted_input(message),
                     QueuePrompt::Prepared(input) => *input,
                 };
+                let refusal = if input.is_blank() && !input.resume {
+                    Some(EMPTY_PROMPT_ERR)
+                } else {
+                    queue.misses_plan_target(&input).then_some(PLAN_TARGET_ERR)
+                };
+                if let Some(refusal) = refusal {
+                    let refused = QueueRefusal::AdmissionBlocked(refusal.into());
+                    self.reply_queue_admission(reply, Ok(QueueOutcome::Refused(refused)));
+                    return;
+                }
                 let next_run = self
                     .cancels
                     .current()
@@ -4852,12 +4863,12 @@ impl InteractiveHandle {
             }
             QueueRequest::Edit {
                 id, input, reply, ..
-            } => reply.send(Ok(sender.edit_prepared(id, *input))),
-            QueueRequest::BeginEdit { id, reply, .. } => reply.send(Ok(sender.begin_edit(id))),
+            } => reply.send(Ok(queue.edit_prepared(id, *input))),
+            QueueRequest::BeginEdit { id, reply, .. } => reply.send(Ok(queue.begin_edit(id))),
             QueueRequest::FinishEdit {
                 id, message, reply, ..
-            } => reply.send(Ok(sender.finish_edit(id, message))),
-            QueueRequest::CancelEdit { id, reply, .. } => reply.send(Ok(sender.cancel_edit(id))),
+            } => reply.send(Ok(queue.finish_edit(id, message))),
+            QueueRequest::CancelEdit { id, reply, .. } => reply.send(Ok(queue.cancel_edit(id))),
             QueueRequest::Move { id, up, reply, .. } => reply.send(Ok(if up {
                 sender.move_up(id)
             } else {
@@ -5311,16 +5322,11 @@ impl InteractiveHandle {
 
     /// Cancels the run `target` names, or one not started yet; either stops
     /// the session's deferred work once it ends. Idle, it stops that work now.
-    /// A run that already ended is left alone. What was queued behind a
-    /// prompted run is dropped with it, as the TUI drops it; a run the
-    /// session started on its own goes alone, and the prompts wait on.
+    /// A run that already ended is left alone. What was queued behind the run
+    /// waits on for the next one.
     pub fn cancel_run(&self, target: CancelTarget) -> CancelOutcome {
-        let outcome = cancel_session_run(
-            &self.cancels,
-            &self.queue,
-            self.shares.peer.current().as_ref(),
-            target,
-        );
+        let outcome =
+            cancel_session_run(&self.cancels, self.shares.peer.current().as_ref(), target);
         if outcome == CancelOutcome::Idle {
             let _ = self.stop_work();
         }
@@ -7170,7 +7176,13 @@ async fn spawn_prepared_session(
                     permissions: Arc::clone(&permissions),
                     automations: live_automations.clone(),
                     stop: Arc::new(move |peer: &PeerSession| {
-                        cancel_session_run(&cancels, &queue, Some(peer), CancelTarget::Current);
+                        if cancels
+                            .current()
+                            .is_some_and(|running| !cancels.automatic(running))
+                        {
+                            queue.call_off();
+                        }
+                        cancel_session_run(&cancels, Some(peer), CancelTarget::Current);
                     }),
                 },
                 PeerDescriptor {
@@ -9416,24 +9428,19 @@ pub(crate) fn peer_name(title: &str) -> String {
 }
 
 /// Cancels the run `target` names. The group work that run took in pauses before the cancel
-/// lands, so no other member takes it over. What was queued behind a prompted run is called off
-/// before the cancel lands too, so the loop never claims it in the moment between the two.
+/// lands, so no other member takes it over.
 fn cancel_session_run(
     cancels: &RunCancels,
-    queue: &SessionQueue,
     peer: Option<&PeerSession>,
     target: CancelTarget,
 ) -> CancelOutcome {
-    if let Some(running) = cancels.current().filter(|running| match target {
-        CancelTarget::Current => true,
-        CancelTarget::Run(run_id) => run_id == *running,
-    }) {
-        if let Some(peer) = peer {
-            peer.pause_for_cancel();
-        }
-        if !cancels.automatic(running) {
-            queue.call_off();
-        }
+    if let Some(peer) = peer
+        && cancels.current().is_some_and(|running| match target {
+            CancelTarget::Current => true,
+            CancelTarget::Run(run_id) => run_id == running,
+        })
+    {
+        peer.pause_for_cancel();
     }
     cancels.cancel(target)
 }
@@ -9991,6 +9998,9 @@ mod tests {
     const REVISED_TODO: &str = "backfill the rows";
     const CHANGE_PROMPT: &str = "change the files";
     const QUEUE_UNANSWERED: &str = "the session answers a queue request at once";
+    const BLANK_PROMPT: &str = "   ";
+    const PROMPT_IMAGE: &str = "aGVsbG8=";
+    const OTHER_PLAN_FILE_NAME: &str = "other-plan.md";
     const VACATE_UNANSWERED: &str = "the session answers a removal once its writer stored";
     const VACATED_ROOT: &str = "/projects/removed";
     const STALE_CHANGE_APPLIED: &str =
@@ -11062,6 +11072,114 @@ mod tests {
             [CHANGE_PROMPT],
             "{STALE_CHANGE_APPLIED}"
         );
+    }
+
+    #[test_case(false => true ; "a_blank_prompt_is_refused")]
+    #[test_case(true => false ; "an_image_without_text_is_queued")]
+    fn a_submission_with_nothing_to_send_is_refused(image: bool) -> bool {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let _queue = handle.take_queue();
+        let input = AgentInput {
+            images: image
+                .then(|| ImageSource::new(ImageMediaType::Png, Arc::from(PROMPT_IMAGE)))
+                .into_iter()
+                .collect(),
+            ..prompt(BLANK_PROMPT)
+        };
+
+        let admission = queue_request(&handle, |reply| QueueRequest::Submit {
+            prompt: QueuePrompt::Prepared(Box::new(input)),
+            admission: PromptAdmission::Queue,
+            controller: None,
+            reply,
+        })
+        .unwrap();
+
+        let refused = matches!(
+            &admission.outcome,
+            QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(detail)) if detail == EMPTY_PROMPT_ERR
+        );
+        assert_eq!(handle.queue.listing().entries.is_empty(), refused);
+        refused
+    }
+
+    #[test_case(AgentMode::Plan(OTHER_PLAN_FILE_NAME.into()) => true ; "a_prompt_planning_another_target_is_refused")]
+    #[test_case(AgentMode::ReadOnly => true ; "a_read_only_prompt_while_the_session_plans_is_refused")]
+    #[test_case(AgentMode::Plan(PLAN_FILE_NAME.into()) => false ; "a_prompt_planning_the_session_target_is_queued")]
+    fn a_submission_planning_off_the_session_target_is_refused(mode: AgentMode) -> bool {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let (sender, _receiver) = queue();
+        handle.queue = SessionQueue::new(
+            sender,
+            Arc::default(),
+            Arc::new(|| Some(AgentMode::Plan(PLAN_FILE_NAME.into()))),
+        );
+        let input = AgentInput {
+            mode,
+            ..prompt(PLANNING_PROMPT)
+        };
+
+        let admission = queue_request(&handle, |reply| QueueRequest::Submit {
+            prompt: QueuePrompt::Prepared(Box::new(input)),
+            admission: PromptAdmission::Queue,
+            controller: None,
+            reply,
+        })
+        .unwrap();
+
+        matches!(
+            &admission.outcome,
+            QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(detail)) if detail == PLAN_TARGET_ERR
+        )
+    }
+
+    #[test]
+    fn a_restored_held_prompt_takes_an_edit_and_refuses_a_change_while_edited() {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let _queue = handle.take_queue();
+        let meta = SessionMeta {
+            held_queued_messages: vec![StoredQueuedPrompt {
+                text: CHANGE_PROMPT.into(),
+                mode: None,
+                images: Vec::new(),
+                paste_ranges: Vec::new(),
+            }],
+            ..SessionMeta::default()
+        };
+        handle.queue.restore(&meta);
+        let id = handle.queue.listing().entries[0].id;
+
+        let edited = queue_request(&handle, |reply| QueueRequest::Edit {
+            id,
+            expected_revision: None,
+            input: Box::new(prompt(SECOND_PROMPT)),
+            reply,
+        })
+        .unwrap();
+        let summary = handle.queue.listing().entries[0].summary.clone();
+        let draft = queue_request(&handle, |reply| QueueRequest::BeginEdit {
+            id,
+            expected_revision: None,
+            reply,
+        })
+        .unwrap();
+        let revision = handle.queue.listing().revision;
+        let removal = queue_request(&handle, |reply| QueueRequest::Remove {
+            id,
+            expected_revision: Some(revision),
+            reply,
+        });
+
+        assert!(edited);
+        assert_eq!(summary, SECOND_PROMPT);
+        assert_eq!(
+            draft.map(|draft| draft.text).as_deref(),
+            Some(SECOND_PROMPT)
+        );
+        assert!(matches!(
+            removal,
+            Err(ControlError::QueueEditing { id: refused }) if refused == id
+        ));
     }
 
     #[test_case(false; "input")]
@@ -15566,7 +15684,7 @@ return { report: first.output };
     }
 
     #[test]
-    fn a_cancel_drops_what_was_queued_behind_the_cancelled_run() {
+    fn a_cancel_keeps_what_was_queued_behind_the_cancelled_run() {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let (responses, rx) = flume::unbounded();
@@ -15582,11 +15700,63 @@ return { report: first.output };
             ));
             wait_for_turn(&handle.event_rx).await;
             handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
-            responses.send(text_answer()).unwrap();
-            wait_for_turn(&handle.event_rx).await;
+            for _ in 0..2 {
+                responses.send(text_answer()).unwrap();
+                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            }
             shutdown_interactive(handle).await;
 
-            assert_eq!(session.provider.user_prompts(), [PROMPT, RETRIED_PROMPT]);
+            assert_eq!(
+                session.provider.user_prompts(),
+                [PROMPT, SECOND_PROMPT, RETRIED_PROMPT]
+            );
+        });
+    }
+
+    #[test]
+    fn a_cancel_keeps_what_another_controller_queued_behind_the_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            let [first, second] = [CONTROLLER_LABEL, CONTROL_LABEL].map(|label| Controller {
+                id: CaudraId::generate(),
+                label: label.into(),
+            });
+            let submit = |text: &str, controller: Controller| {
+                queue_request(&handle, |reply| QueueRequest::Submit {
+                    prompt: QueuePrompt::Prepared(Box::new(prompt(text))),
+                    admission: PromptAdmission::Queue,
+                    controller: Some(controller),
+                    reply,
+                })
+                .unwrap()
+            };
+            submit(PROMPT, first);
+            session.started.recv_async().await.unwrap();
+            submit(SECOND_PROMPT, second);
+
+            let (reply, cancelled) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::CancelRun {
+                        target: CancelTarget::Current,
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            assert!(matches!(
+                cancelled.try_recv(),
+                Ok(Ok(CancelOutcome::Cancelled { .. }))
+            ));
+            wait_for_turn(&handle.event_rx).await;
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(session.provider.user_prompts(), [PROMPT, SECOND_PROMPT]);
         });
     }
 
@@ -24073,9 +24243,8 @@ return { report: first.output };
             let held = crate::peers::held_work().await;
             let cancels = Arc::new(RunCancels::default());
             let _run = cancels.arm(FIRST_RUN);
-            let (queue, _receiver) = detached_queue();
 
-            cancel_session_run(&cancels, &queue, Some(&held.worker), target);
+            cancel_session_run(&cancels, Some(&held.worker), target);
 
             let owned = held.worker.owned_work().await.unwrap();
             assert_eq!(owned[0].state, state, "{CANCEL_PAUSES}");

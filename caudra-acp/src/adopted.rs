@@ -1029,9 +1029,8 @@ mod tests {
         }
     }
 
-    /// One controller's cancel calls off what another queued behind the
-    /// run: the owner's queue drops it and announces the removal, which
-    /// answers it `cancelled` and relists the queue on both connections.
+    /// A removal the owner announces answers another controller's prompt
+    /// `cancelled` and relists the queue on both connections.
     #[test]
     fn a_cancel_answers_the_prompt_another_controller_queued_behind_the_run() {
         let mut test = TestServer::with_session();

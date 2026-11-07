@@ -124,6 +124,15 @@ impl SessionQueue {
         input
     }
 
+    /// Whether `input` plans for another target than the mode the session
+    /// routes its prompts to, or is read-only while that mode plans.
+    pub fn misses_plan_target(&self, input: &AgentInput) -> bool {
+        (self.route)().is_some_and(|routed| {
+            (input.mode.is_planning() && input.mode != routed)
+                || (input.mode.is_read_only() && routed.is_planning())
+        })
+    }
+
     pub fn sender(&self) -> &QueueSender {
         &self.sender
     }

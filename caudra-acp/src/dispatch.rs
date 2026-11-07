@@ -1568,7 +1568,7 @@ mod tests {
     use caudra_agent::restart::{HeldNotice, InterruptedNotice};
     use caudra_agent::session::SessionEvents;
     use caudra_agent::session::control::{
-        ControlError, QueueEntrySnapshot, QueueLane, QueueListing, SessionRequest,
+        ControlError, EMPTY_PROMPT_ERR, QueueEntrySnapshot, QueueLane, QueueListing, SessionRequest,
     };
     use caudra_agent::tools::PermissionScopes;
     use caudra_agent::types::AgentEvent;
@@ -1628,6 +1628,7 @@ mod tests {
     use caudra_providers::model::Model;
 
     const MCP_SERVER: &str = "deploys";
+    const BLANK_TEXT: &str = "   ";
     const INTERRUPTED_TASK: &str = "task-7";
     const MCP_ANSWER: &str = "main";
     const ELICITATION_METHOD: &str = "elicitation/create";
@@ -2884,6 +2885,25 @@ mod tests {
             owed_request(&test.session().pending),
             Some(RequestId::Number(PROMPT_ID))
         );
+    }
+
+    #[test]
+    fn a_prompt_with_nothing_to_send_is_refused_and_not_left_owed() {
+        let mut test = TestServer::with_session();
+        let inputs = agent_inputs(&mut test);
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_PROMPT,
+            json!({"sessionId": test.sid, "prompt": [{"type": "text", "text": BLANK_TEXT}]}),
+        ));
+
+        assert_eq!(
+            error_of(&test.awaited_message()),
+            (i32::from(ErrorCode::InvalidRequest), EMPTY_PROMPT_ERR)
+        );
+        assert_eq!(inputs.prompts(), 0);
+        assert_eq!(owed_request(&test.session().pending), None);
     }
 
     #[test]
