@@ -2149,6 +2149,8 @@ pub(crate) struct EventLoop<'t> {
     warn_tx: flume::Sender<String>,
     title_rx: flume::Receiver<GeneratedTitle>,
     title_tx: flume::Sender<GeneratedTitle>,
+    opening_rx: flume::Receiver<OpeningPrompt>,
+    opening_tx: flume::Sender<OpeningPrompt>,
     retitled_rx: flume::Receiver<Retitled>,
     retitled_tx: flume::Sender<Retitled>,
     caveat_rx: flume::Receiver<AutopilotCaveats>,
@@ -2251,6 +2253,7 @@ enum Wake {
     Shell(usize, ShellEvent),
     Warn(String),
     Title(GeneratedTitle),
+    OpeningPrompt(OpeningPrompt),
     Retitled(Retitled),
     Caveats(AutopilotCaveats),
     Config(ConfigChange),
@@ -2276,6 +2279,14 @@ struct GeneratedTitle {
 enum TitleAsker {
     Reply(flume::Sender<UiReply>),
     Tab(Option<CaudraId>),
+}
+
+/// The prompt that opened session `id`, read off the loop for the title
+/// tab `tab` asked for.
+struct OpeningPrompt {
+    id: CaudraId,
+    tab: CaudraId,
+    prompt: Result<String, String>,
 }
 
 /// How a stored session's retitle, written off the loop, went.
@@ -2526,6 +2537,7 @@ impl<'t> EventLoop<'t> {
         );
         let storage_writer = session_writer(&storage, bg.warn_tx.clone());
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
+        let (opening_tx, opening_rx) = flume::unbounded::<OpeningPrompt>();
         let (retitled_tx, retitled_rx) = flume::unbounded::<Retitled>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
 
@@ -2700,6 +2712,8 @@ impl<'t> EventLoop<'t> {
             warn_tx: bg.warn_tx,
             title_rx,
             title_tx,
+            opening_rx,
+            opening_tx,
             retitled_rx,
             retitled_tx,
             caveat_rx,
@@ -2965,6 +2979,7 @@ impl<'t> EventLoop<'t> {
         }
         sel = sel.recv(&self.warn_rx, |res| res.ok().map(Wake::Warn));
         sel = sel.recv(&self.title_rx, |res| res.ok().map(Wake::Title));
+        sel = sel.recv(&self.opening_rx, |res| res.ok().map(Wake::OpeningPrompt));
         sel = sel.recv(&self.retitled_rx, |res| res.ok().map(Wake::Retitled));
         if let Some(releases) = &self.release_rx {
             sel = sel.recv(releases, |res| res.ok().map(Wake::Release));
@@ -3043,6 +3058,7 @@ impl<'t> EventLoop<'t> {
                 self.focused_app().flash(warning);
             }
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
+            Wake::OpeningPrompt(opening) => self.name_session(opening),
             Wake::Retitled(Retitled { asker, outcome }) => self.answer_retitle(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
                 if let Some(index) = self.position(id) {
@@ -4274,17 +4290,33 @@ impl<'t> EventLoop<'t> {
     }
 
     /// The prompt that opened the session, which is what a title is about. A
-    /// live session answers from memory; a stored one is read under a lease,
-    /// the same way [`retitle_stored`] writes one back.
-    fn session_opening_prompt(&self, id: CaudraId) -> Result<String, String> {
+    /// live session answers from memory; a stored one is read under a lease
+    /// off the loop, the way [`retitle_stored`] writes one back, and comes
+    /// back as [`Wake::OpeningPrompt`].
+    fn read_opening_prompt(&mut self, id: CaudraId, tab: CaudraId) {
         if let Some(i) = self.position(id) {
-            return opening_prompt(self.sessions[i].app.state.session.messages());
+            let prompt = opening_prompt(self.sessions[i].app.state.session.messages());
+            self.name_session(OpeningPrompt { id, tab, prompt });
+            return;
         }
-        self.ctx.releases.settle(id);
-        let _lease =
-            SessionLease::acquire(&self.ctx.storage, id).map_err(|error| error.to_string())?;
-        let session = load_app_session(id, &self.ctx.storage).map_err(|e| e.to_string())?;
-        opening_prompt(session.messages())
+        let storage = self.ctx.storage.clone();
+        let opening = self.opening_tx.clone();
+        self.ctx.releases.lease_off_loop(id, move || {
+            let prompt = stored_opening_prompt(&storage, id);
+            let _ = opening.send(OpeningPrompt { id, tab, prompt });
+        });
+    }
+
+    /// Tells the tab that asked, or the focused one once it closed.
+    fn name_session(&mut self, OpeningPrompt { id, tab, prompt }: OpeningPrompt) {
+        let index = self.position(tab).unwrap_or(self.focused);
+        match prompt {
+            Ok(prompt) => {
+                self.spawn_title(id, prompt);
+                self.sessions[index].app.flash(NAMING_SESSION.into());
+            }
+            Err(error) => self.sessions[index].app.flash(error),
+        }
     }
 
     /// Detached, because a title takes a network round trip and the picker
@@ -5338,13 +5370,10 @@ impl<'t> EventLoop<'t> {
                 let tab = self.sessions[idx].id();
                 self.set_session_title(id, &title, TitleAsker::Tab(Some(tab)));
             }
-            Action::GenerateSessionTitle(id) => match self.session_opening_prompt(id) {
-                Ok(prompt) => {
-                    self.spawn_title(id, prompt);
-                    self.sessions[idx].app.flash(NAMING_SESSION.into());
-                }
-                Err(error) => self.sessions[idx].app.flash(error),
-            },
+            Action::GenerateSessionTitle(id) => {
+                let tab = self.sessions[idx].id();
+                self.read_opening_prompt(id, tab);
+            }
             Action::NewSession(lease) => self.sessions[idx].start_new_session(lease, &self.ctx),
             Action::LoadSession(loaded) => {
                 if let Err(error) = self.sessions[idx].load_history(*loaded, &self.ctx) {
@@ -6281,6 +6310,12 @@ fn retitle_stored(
         .map_err(|error| error.to_string())
 }
 
+fn stored_opening_prompt(storage: &StateDir, id: CaudraId) -> Result<String, String> {
+    let _lease = SessionLease::acquire(storage, id).map_err(|error| error.to_string())?;
+    let session = load_app_session(id, storage).map_err(|error| error.to_string())?;
+    opening_prompt(session.messages())
+}
+
 fn background_flash(title: &str, previous: SessionStatus, status: SessionStatus) -> Option<String> {
     let mark = match (previous, status) {
         (_, SessionStatus::NeedsInput) => NEEDS_INPUT_MARK,
@@ -6335,7 +6370,7 @@ mod tests {
     use caudra_providers::tokens::estimate_tokens;
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
-    use caudra_storage::sessions::PendingConversationRevert;
+    use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
     use caudra_workspace::WorkspacePath;
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
@@ -7895,6 +7930,7 @@ mod tests {
     ) -> EventLoop<'_> {
         let (warn_tx, warn_rx) = flume::unbounded();
         let (title_tx, title_rx) = flume::unbounded();
+        let (opening_tx, opening_rx) = flume::unbounded();
         let (retitled_tx, retitled_rx) = flume::unbounded();
         let (caveat_tx, caveat_rx) = flume::unbounded();
         EventLoop {
@@ -7915,6 +7951,8 @@ mod tests {
             warn_tx,
             title_rx,
             title_tx,
+            opening_rx,
+            opening_tx,
             retitled_rx,
             retitled_tx,
             caveat_rx,
@@ -8425,6 +8463,90 @@ mod tests {
         event_loop.answer_retitle(asker, outcome);
         assert_eq!(reply_rx.recv().unwrap().unwrap(), json!(true));
         assert_eq!(load_app_session(id, &storage).unwrap().title, STORED_TITLE);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const TITLE_READ_DEADLINE: Duration = Duration::from_secs(5);
+    const OPENING_PROMPT: &str = "name the session this opened";
+
+    fn stored_to_name(ctx: &SpawnCtx, cwd: &str) -> CaudraId {
+        let mut stored = AppSession::new(RELOCATION_MODEL, cwd);
+        stored.replace_messages(crate::history_items(&[Message::user(
+            OPENING_PROMPT.into(),
+        )]));
+        let id = stored.id;
+        ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
+        id
+    }
+
+    /// The holder is the lock every lease takes, which a stalled process
+    /// keeps; a stored session's opening prompt is read under its lease.
+    #[test_case(true; "stored")]
+    #[test_case(false; "missing")]
+    fn naming_a_stored_session_never_waits_on_the_state_database(stored: bool) {
+        const NAMING_STALLED: &str = "naming a stored session must not wait on the state database";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        let id = if stored {
+            stored_to_name(&ctx, &cwd)
+        } else {
+            CaudraId::generate()
+        };
+        let storage = ctx.storage.clone();
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let catalog = hold_lease_catalog(&storage).unwrap();
+        let (asked, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(TITLE_READ_DEADLINE).is_err();
+            drop(catalog);
+            stalled
+        });
+
+        event_loop.handle_action(0, Action::GenerateSessionTitle(id));
+        let _ = asked.send(());
+
+        assert!(!watchdog.join().unwrap(), "{NAMING_STALLED}");
+        let opening = event_loop.opening_rx.recv().unwrap();
+        if stored {
+            assert_eq!(opening.prompt.as_deref(), Ok(OPENING_PROMPT));
+        } else {
+            let missing = load_app_session(id, &storage).unwrap_err().to_string();
+            assert_eq!(opening.prompt.as_ref(), Err(&missing));
+            event_loop.name_session(opening);
+            let flash = event_loop.sessions[0].app.status_bar.flash_text();
+            assert_eq!(flash, Some(missing.as_str()));
+        }
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// The read waits for a release of the same session this process started,
+    /// as reopening it would, without the loop waiting with it.
+    #[test]
+    fn a_title_read_waits_for_its_leases_release() {
+        const READ_STALLED: &str = "a title read must wait for a release off the loop";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        let id = stored_to_name(&ctx, &cwd);
+        let releasing = Arc::new(SessionLease::acquire(&ctx.storage, id).unwrap());
+        ctx.releases.let_go(Arc::clone(&releasing));
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (asked, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(TITLE_READ_DEADLINE).is_err();
+            drop(releasing);
+            stalled
+        });
+
+        event_loop.handle_action(0, Action::GenerateSessionTitle(id));
+        let _ = asked.send(());
+
+        assert!(!watchdog.join().unwrap(), "{READ_STALLED}");
+        let opening = event_loop.opening_rx.recv().unwrap();
+        assert_eq!(opening.prompt.as_deref(), Ok(OPENING_PROMPT));
         event_loop.sessions.remove(0).handles.cancel();
     }
 }
