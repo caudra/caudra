@@ -8,7 +8,7 @@
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -71,6 +71,7 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
+use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
     AsidePrompt, BEING_REMOVED, ControlError, QueueControl, QueueOutcome, QueuePrompt,
     QueueRefusal, QueueRequest, RunControl, SessionCommand as ControlRequest,
@@ -96,8 +97,8 @@ use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::sandbox::SandboxName;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureMode, ModelPolicy, PermissionsConfig,
-    SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
+    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, FeatureMode, ModelPolicy,
+    PermissionsConfig, SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
@@ -128,7 +129,7 @@ use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::worktrees;
 use caudra_workbench::WorkbenchAction;
 use caudra_workcell::{ShellEnvironmentTarget, WebsearchControl, automation_http_client};
-use caudra_workspace::WorkspaceControlCommand;
+use caudra_workspace::{WorkspaceControlCommand, WorkspaceSession};
 use crossterm::event::KeyEventKind;
 use crossterm::event::{
     Event, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
@@ -1523,7 +1524,7 @@ struct SpawnCtx {
     update_notice: Arc<UpdateNotice>,
     update_flow: UpdateFlow,
     config_problems: Arc<ConfigProblems>,
-    workspace_session: Option<caudra_workspace::WorkspaceSession>,
+    workspace_session: Option<WorkspaceSession>,
     websearch: Option<WebsearchControl>,
     /// The directory Caudra itself runs in, kept only for a sandbox session:
     /// there `{cwd}` names a path inside the VM, and the host checkout is a
@@ -1802,7 +1803,8 @@ impl SpawnCtx {
         self.spawn_runtime_on(tab, self.model_slot.load_full(), automations, progress)
     }
 
-    /// [`Self::spawn_runtime`] on `model` instead of the new-tab default.
+    /// [`Self::spawn_runtime`] on `model` instead of the new-tab default. A remote session waits
+    /// here for the network; [`EventLoop::open_tab`] waits off the loop instead.
     fn spawn_runtime_on(
         &self,
         tab: SessionTab,
@@ -1810,15 +1812,27 @@ impl SpawnCtx {
         automations: Vec<ProfileArming>,
         progress: LoadProgress<'_>,
     ) -> Result<SessionRuntime, String> {
-        let started = Instant::now();
-        let mut phase_start = started;
-        let mut lap = || {
-            let elapsed = phase_start.elapsed().as_millis() as u64;
-            phase_start = Instant::now();
-            elapsed
+        let mut admitted = self.admit_tab(tab)?;
+        let remote = match &self.workspace_session {
+            Some(workspace) => {
+                let (session, remote) = smol::block_on(resume_remote(
+                    admitted.session,
+                    workspace.clone(),
+                    self.config.features,
+                ))?;
+                admitted.session = session;
+                Some(remote)
+            }
+            None => None,
         };
+        self.finish_runtime(admitted, remote, model, automations, progress)
+    }
+
+    /// Checks `tab`'s lease, the part of an open that never leaves this machine.
+    fn admit_tab(&self, tab: SessionTab) -> Result<AdmittedTab, String> {
+        let started = Instant::now();
         let SessionTab {
-            mut session,
+            session,
             lease,
             cursor,
             link_private,
@@ -1834,28 +1848,38 @@ impl SpawnCtx {
         lease
             .set_private(link_private)
             .map_err(|error| error.to_string())?;
-        let session_id = session.id;
-        let workspace_session = if let Some(workspace) = &self.workspace_session {
-            let workspace = smol::block_on(caudra_agent::resume_workspace_session(
-                &mut session,
-                workspace,
-            ))?;
-            Some(workspace)
-        } else {
-            None
+        Ok(AdmittedTab {
+            session,
+            lease,
+            started,
+        })
+    }
+
+    /// Starts the runtime of a tab [`Self::admit_tab`] admitted, on the workspace and project
+    /// context a remote session resumed with.
+    fn finish_runtime(
+        &self,
+        tab: AdmittedTab,
+        remote: Option<RemoteOpening>,
+        model: Arc<ModelSlot>,
+        automations: Vec<ProfileArming>,
+        progress: LoadProgress<'_>,
+    ) -> Result<SessionRuntime, String> {
+        let AdmittedTab {
+            session,
+            lease,
+            started,
+        } = tab;
+        let mut phase_start = started;
+        let mut lap = || {
+            let elapsed = phase_start.elapsed().as_millis() as u64;
+            phase_start = Instant::now();
+            elapsed
         };
-        let remote_project_context = workspace_session
-            .as_ref()
-            .map(|workspace| {
-                smol::block_on(
-                    caudra_agent::remote_project_context::load_remote_project_context(
-                        workspace,
-                        self.config.features,
-                    ),
-                )
-                .map_err(|error| error.to_string())
-            })
-            .transpose()?;
+        let session_id = session.id;
+        let (workspace_session, remote_project_context) = remote
+            .map(|remote| (remote.workspace, remote.context))
+            .unzip();
         let mut session = prepare_session_for_runtime(
             session,
             workspace_session.as_ref(),
@@ -2045,6 +2069,70 @@ impl SpawnCtx {
     }
 }
 
+/// A tab whose lease this process checked, waiting for its runtime.
+struct AdmittedTab {
+    session: AppSession,
+    lease: Arc<SessionLease>,
+    started: Instant,
+}
+
+/// The workspace a remote session resumed in and the project context it works with.
+struct RemoteOpening {
+    workspace: WorkspaceSession,
+    context: Arc<RemoteProjectContext>,
+}
+
+type Resumed = Result<(AppSession, RemoteOpening), String>;
+
+/// The network round trips of opening a remote session: resuming it in `workspace` and loading
+/// the project context there.
+async fn resume_remote(
+    mut session: AppSession,
+    workspace: WorkspaceSession,
+    features: FeatureFlags,
+) -> Resumed {
+    let workspace = caudra_agent::resume_workspace_session(&mut session, &workspace).await?;
+    let context = load_remote_project_context(&workspace, features)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((session, RemoteOpening { workspace, context }))
+}
+
+/// A remote session opening for focus in a tab of its own, which waits off
+/// the loop for the network behind every open asked before it.
+struct PendingOpen {
+    lease: Arc<SessionLease>,
+    started: Instant,
+    model: Arc<ModelSlot>,
+    focus: FocusAsk,
+    loading: LoadingScreen,
+    /// The round trips, until they start.
+    resume: Option<Boxed<Resumed>>,
+}
+
+/// Who asked to focus a stored session opening in a tab of its own, the
+/// hit to land on there, and what the open cost before its runtime starts.
+struct FocusAsk {
+    asker: Asker,
+    jump: Option<HistoryRef>,
+    timing: OpenTiming,
+}
+
+/// What opening a stored session for focus cost before its runtime starts.
+struct OpenTiming {
+    started: Instant,
+    lease_ms: u64,
+    read_ms: u64,
+    read: Instant,
+}
+
+/// A stored session [`EventLoop::focus_session`] opens in a tab of its own.
+struct FocusOpen {
+    tab: SessionTab,
+    loading: LoadingScreen,
+    timing: OpenTiming,
+}
+
 /// The servers `servers` holds, shared with a tab's session while it holds them.
 /// Installs the startup theme, following the terminal background when the
 /// theme in use has a light half. Only the in-memory name is set, so the pick
@@ -2155,6 +2243,10 @@ pub(crate) struct EventLoop<'t> {
     retitled_tx: flume::Sender<Retitled>,
     caveat_rx: flume::Receiver<AutopilotCaveats>,
     caveat_tx: flume::Sender<AutopilotCaveats>,
+    /// Remote opens, oldest first: only the oldest one's round trips run.
+    pending_opens: VecDeque<PendingOpen>,
+    resumed_rx: flume::Receiver<Box<Resumed>>,
+    resumed_tx: flume::Sender<Box<Resumed>>,
     ui_action_rx: flume::Receiver<UiAction>,
     worktrees: Backend,
     host_workspaces: Option<Arc<dyn Workspaces>>,
@@ -2254,6 +2346,7 @@ enum Wake {
     Warn(String),
     Title(GeneratedTitle),
     OpeningPrompt(OpeningPrompt),
+    Resumed(Box<Resumed>),
     Retitled(Retitled),
     Caveats(AutopilotCaveats),
     Config(ConfigChange),
@@ -2274,9 +2367,9 @@ struct GeneratedTitle {
     result: Result<String, String>,
 }
 
-/// Who hears how a retitle went: a Lua caller, or the tab that asked, the
-/// focused one when none did, and only when it failed.
-enum TitleAsker {
+/// Who hears how a retitle or a focus went: a Lua caller, or the tab that
+/// asked, the focused one when none did, and only when it failed.
+enum Asker {
     Reply(flume::Sender<UiReply>),
     Tab(Option<CaudraId>),
 }
@@ -2291,7 +2384,7 @@ struct OpeningPrompt {
 
 /// How a stored session's retitle, written off the loop, went.
 struct Retitled {
-    asker: TitleAsker,
+    asker: Asker,
     outcome: Result<(), String>,
 }
 
@@ -2540,6 +2633,7 @@ impl<'t> EventLoop<'t> {
         let (opening_tx, opening_rx) = flume::unbounded::<OpeningPrompt>();
         let (retitled_tx, retitled_rx) = flume::unbounded::<Retitled>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
+        let (resumed_tx, resumed_rx) = flume::unbounded::<Box<Resumed>>();
 
         match ui_config.math {
             caudra_config::MathStyle::Unicode => caudra_markdown::render::MathStyle::Unicode,
@@ -2718,6 +2812,9 @@ impl<'t> EventLoop<'t> {
             retitled_tx,
             caveat_rx,
             caveat_tx,
+            pending_opens: VecDeque::new(),
+            resumed_rx,
+            resumed_tx,
             ui_action_rx,
             worktrees,
             host_workspaces,
@@ -2847,6 +2944,9 @@ impl<'t> EventLoop<'t> {
     /// it; the next frame shows it again. A load that succeeds keeps the card
     /// in [`Self::loading`] until that frame is composed.
     fn show_loading(&mut self, title: &str) -> LoadingScreen {
+        if self.open_card_up() {
+            return LoadingScreen::idle();
+        }
         let screen = match self.paint() {
             Ok(frame) => frame.buffer.clone(),
             Err(error) => {
@@ -2858,6 +2958,12 @@ impl<'t> EventLoop<'t> {
             tracing::debug!(%error, "cursor failed to hide under the loading card");
         }
         LoadingScreen::show(&screen, title)
+    }
+
+    fn open_card_up(&self) -> bool {
+        self.pending_opens
+            .iter()
+            .any(|open| open.loading.is_active())
     }
 
     pub(crate) fn run(mut self, mut initial_prompt: Option<String>) -> Result<ShutdownReport> {
@@ -2904,7 +3010,8 @@ impl<'t> EventLoop<'t> {
                 .sessions
                 .iter()
                 .any(|rt| rt.app.exit_request != ExitRequest::None);
-            let owed = dirty.take();
+            // The card of a remote open paints its cells until the open ends.
+            let owed = !self.open_card_up() && dirty.take();
             let painted = owed && limiter.admit(Instant::now(), urgent);
             if painted {
                 urgent = false;
@@ -2969,14 +3076,22 @@ impl<'t> EventLoop<'t> {
     /// Wait for the next event from any source, or time out so animations
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
     /// already pending.
+    /// While a remote open waits, input, UI actions, linked tabs, tab controls
+    /// and config changes wait in their channels, as they did while the loop
+    /// waited on the network itself.
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
-        let mut sel = flume::Selector::new().recv(self.input.receiver(), |res| match res {
-            Ok(ev) => Some(Wake::Input(ev)),
-            Err(_) => Some(Wake::InputGone),
-        });
-        if !self.ui_action_rx.is_disconnected() {
-            sel = sel.recv(&self.ui_action_rx, |res| res.ok().map(Wake::Ui));
+        let holding = !self.pending_opens.is_empty();
+        let mut sel = flume::Selector::new();
+        if !holding {
+            sel = sel.recv(self.input.receiver(), |res| match res {
+                Ok(ev) => Some(Wake::Input(ev)),
+                Err(_) => Some(Wake::InputGone),
+            });
+            if !self.ui_action_rx.is_disconnected() {
+                sel = sel.recv(&self.ui_action_rx, |res| res.ok().map(Wake::Ui));
+            }
         }
+        sel = sel.recv(&self.resumed_rx, |res| res.ok().map(Wake::Resumed));
         sel = sel.recv(&self.warn_rx, |res| res.ok().map(Wake::Warn));
         sel = sel.recv(&self.title_rx, |res| res.ok().map(Wake::Title));
         sel = sel.recv(&self.opening_rx, |res| res.ok().map(Wake::OpeningPrompt));
@@ -2984,19 +3099,23 @@ impl<'t> EventLoop<'t> {
         if let Some(releases) = &self.release_rx {
             sel = sel.recv(releases, |res| res.ok().map(Wake::Release));
         }
-        if let Some(linked) = &self.linked {
+        if !holding && let Some(linked) = &self.linked {
             sel = sel.recv(&linked.incoming, |res| {
                 res.ok().map(|request| Wake::LinkedTab(Box::new(request)))
             });
         }
         sel = sel.recv(&self.caveat_rx, |res| res.ok().map(Wake::Caveats));
-        sel = sel.recv(self.config_reload.changes(), |res| {
-            res.ok().map(Wake::Config)
-        });
-        for (i, rt) in self.sessions.iter().enumerate() {
-            sel = sel.recv(&rt.handles.control_rx, move |res| {
-                res.ok().map(|request| Wake::Control(i, Box::new(request)))
+        if !holding {
+            sel = sel.recv(self.config_reload.changes(), |res| {
+                res.ok().map(Wake::Config)
             });
+        }
+        for (i, rt) in self.sessions.iter().enumerate() {
+            if !holding {
+                sel = sel.recv(&rt.handles.control_rx, move |res| {
+                    res.ok().map(|request| Wake::Control(i, Box::new(request)))
+                });
+            }
             sel = sel.recv(&rt.app.background_delivery.replies, move |res| {
                 res.ok().map(|reply| Wake::Delivery(i, Box::new(reply)))
             });
@@ -3059,7 +3178,8 @@ impl<'t> EventLoop<'t> {
             }
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
             Wake::OpeningPrompt(opening) => self.name_session(opening),
-            Wake::Retitled(Retitled { asker, outcome }) => self.answer_retitle(asker, outcome),
+            Wake::Resumed(resumed) => self.finish_open(*resumed),
+            Wake::Retitled(Retitled { asker, outcome }) => self.answer(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
                 if let Some(index) = self.position(id) {
                     for event in events {
@@ -4192,14 +4312,14 @@ impl<'t> EventLoop<'t> {
                 };
                 let _ = reply_tx.send(idx.and_then(|idx| self.submit_text(idx, text, admission)));
             }
-            SessionRequest::Focus { id } => {
-                let reply = parse_session_id(&id)
-                    .and_then(|id| self.focus_session(id))
-                    .map(|()| json!(true));
-                let _ = reply_tx.send(reply);
-            }
+            SessionRequest::Focus { id } => match parse_session_id(&id) {
+                Ok(id) => self.focus_session(id, Asker::Reply(reply_tx), None),
+                Err(error) => {
+                    let _ = reply_tx.send(Err(error));
+                }
+            },
             SessionRequest::SetTitle { id, title } => match parse_session_id(&id) {
-                Ok(id) => self.set_session_title(id, &title, TitleAsker::Reply(reply_tx)),
+                Ok(id) => self.set_session_title(id, &title, Asker::Reply(reply_tx)),
                 Err(error) => {
                     let _ = reply_tx.send(Err(error));
                 }
@@ -4255,7 +4375,7 @@ impl<'t> EventLoop<'t> {
     /// A live session is retitled in memory and saved on its own schedule; a
     /// stored one is loaded, retitled, and written back under a lease, off the
     /// loop, and `asker` hears how it went once it lands.
-    fn set_session_title(&mut self, id: CaudraId, title: &str, asker: TitleAsker) {
+    fn set_session_title(&mut self, id: CaudraId, title: &str, asker: Asker) {
         if let Some(i) = self.position(id) {
             let outcome = self
                 .session_control(i, |reply| ControlRequest::SetTitle {
@@ -4263,7 +4383,7 @@ impl<'t> EventLoop<'t> {
                     reply,
                 })
                 .map_err(|error| error.to_string());
-            self.answer_retitle(asker, outcome);
+            self.answer(asker, outcome);
             return;
         }
         let title = normalize_title(title);
@@ -4276,17 +4396,20 @@ impl<'t> EventLoop<'t> {
         });
     }
 
-    fn answer_retitle(&mut self, asker: TitleAsker, outcome: Result<(), String>) {
+    fn answer(&mut self, asker: Asker, outcome: Result<(), String>) {
         match (asker, outcome) {
-            (TitleAsker::Reply(reply), outcome) => {
+            (Asker::Reply(reply), outcome) => {
                 let _ = reply.send(outcome.map(|()| json!(true)));
             }
-            (TitleAsker::Tab(_), Ok(())) => {}
-            (TitleAsker::Tab(tab), Err(error)) => {
-                let index = tab.and_then(|id| self.position(id)).unwrap_or(self.focused);
-                self.sessions[index].app.flash(error);
-            }
+            (Asker::Tab(_), Ok(())) => {}
+            (Asker::Tab(tab), Err(error)) => self.flash_tab(tab, error),
         }
+    }
+
+    /// Flashes on tab `tab`, or on the focused one once it closed or when none is named.
+    fn flash_tab(&mut self, tab: Option<CaudraId>, message: String) {
+        let index = tab.and_then(|id| self.position(id)).unwrap_or(self.focused);
+        self.sessions[index].app.flash(message);
     }
 
     /// The prompt that opened the session, which is what a title is about. A
@@ -4309,13 +4432,12 @@ impl<'t> EventLoop<'t> {
 
     /// Tells the tab that asked, or the focused one once it closed.
     fn name_session(&mut self, OpeningPrompt { id, tab, prompt }: OpeningPrompt) {
-        let index = self.position(tab).unwrap_or(self.focused);
         match prompt {
             Ok(prompt) => {
                 self.spawn_title(id, prompt);
-                self.sessions[index].app.flash(NAMING_SESSION.into());
+                self.flash_tab(Some(tab), NAMING_SESSION.into());
             }
-            Err(error) => self.sessions[index].app.flash(error),
+            Err(error) => self.flash_tab(Some(tab), error),
         }
     }
 
@@ -4378,7 +4500,7 @@ impl<'t> EventLoop<'t> {
 
     fn apply_generated_title(&mut self, id: CaudraId, result: Result<String, String>) {
         match result {
-            Ok(title) => self.set_session_title(id, &title, TitleAsker::Tab(None)),
+            Ok(title) => self.set_session_title(id, &title, Asker::Tab(None)),
             Err(error) => self.focused_app().flash(error),
         }
     }
@@ -4478,8 +4600,31 @@ impl<'t> EventLoop<'t> {
 
     /// Focus a live session, or bring a stored one up: in place when the
     /// focused session is a blank idle one (nothing worth keeping), otherwise
-    /// as a new runtime so the session you came from stays live.
-    fn focus_session(&mut self, id: CaudraId) -> Result<(), String> {
+    /// as a new runtime so the session you came from stays live. `asker`
+    /// hears how it went, and `jump` is the hit to land on once it is focused.
+    fn focus_session(&mut self, id: CaudraId, asker: Asker, jump: Option<HistoryRef>) {
+        match self.bring_up(id) {
+            Ok(None) => self.focus_landed(id, asker, jump),
+            Ok(Some(FocusOpen {
+                tab,
+                loading,
+                timing,
+            })) => self.open_tab(
+                tab,
+                FocusAsk {
+                    asker,
+                    jump,
+                    timing,
+                },
+                loading,
+            ),
+            Err(error) => self.answer(asker, Err(error)),
+        }
+    }
+
+    /// Focuses session `id`, unless it needs a runtime of its own, which
+    /// comes back to open.
+    fn bring_up(&mut self, id: CaudraId) -> Result<Option<FocusOpen>, String> {
         if crate::sandbox::transfer::active() && self.sessions[self.focused].id() != id {
             self.cancel_transfers();
             return Err(
@@ -4492,7 +4637,7 @@ impl<'t> EventLoop<'t> {
                 self.sessions[i].app.workspace_session.as_ref(),
             )?;
             self.focused = i;
-            return Ok(());
+            return Ok(None);
         }
         let started = Instant::now();
         let mut phase_start = started;
@@ -4545,23 +4690,149 @@ impl<'t> EventLoop<'t> {
             log_session_opened(id, reuses_tab, lease_ms, read_ms, lap(), started);
             self.dispatch(self.focused, vec![Action::LoadSession(Box::new(loaded))]);
             self.ctx.releases.let_go(old_lease);
-            return Ok(());
+            return Ok(None);
         }
-        let runtime = self.ctx.spawn_runtime(
-            SessionTab {
+        Ok(Some(FocusOpen {
+            tab: SessionTab {
                 session,
                 lease,
                 link_private: false,
                 cursor: None,
             },
-            Vec::new(),
-            progress,
-        )?;
+            loading,
+            timing: OpenTiming {
+                started,
+                lease_ms,
+                read_ms,
+                read: phase_start,
+            },
+        }))
+    }
+
+    /// Tells `asker` session `id` is focused, then lands on `jump` in it.
+    fn focus_landed(&mut self, id: CaudraId, asker: Asker, jump: Option<HistoryRef>) {
+        self.answer(asker, Ok(()));
+        let focused = &mut self.sessions[self.focused].app;
+        if let Some(reference) = jump
+            && focused.state.session.id == id
+        {
+            focused.jump_to_history(reference);
+        }
+    }
+
+    /// Opens `tab` in a tab of its own and focuses it, as `focus` asked. A
+    /// remote session waits for its round trips off the loop, behind every
+    /// open asked before it, with `loading` up meanwhile.
+    fn open_tab(&mut self, tab: SessionTab, focus: FocusAsk, loading: LoadingScreen) {
+        let model = self.ctx.model_slot.load_full();
+        let Some(workspace) = self.ctx.workspace_session.clone() else {
+            let runtime = self
+                .ctx
+                .spawn_runtime_on(tab, model, Vec::new(), loading.progress());
+            return self.opened(runtime, focus, loading);
+        };
+        let AdmittedTab {
+            session,
+            lease,
+            started,
+        } = match self.ctx.admit_tab(tab) {
+            Ok(admitted) => admitted,
+            Err(error) => return self.opened(Err(error), focus, loading),
+        };
+        self.pending_opens.push_back(PendingOpen {
+            lease,
+            started,
+            model,
+            focus,
+            loading,
+            resume: Some(Box::pin(resume_remote(
+                session,
+                workspace,
+                self.ctx.config.features,
+            ))),
+        });
+        self.resume_next();
+    }
+
+    /// Starts the round trips of the oldest remote open, unless they run.
+    fn resume_next(&mut self) {
+        let Some(resume) = self
+            .pending_opens
+            .front_mut()
+            .and_then(|open| open.resume.take())
+        else {
+            return;
+        };
+        let resumed = self.resumed_tx.clone();
+        smol::spawn(async move {
+            let _ = resumed.send(Box::new(resume.await));
+        })
+        .detach();
+    }
+
+    /// Starts the runtime of the oldest remote open, whose round trips came
+    /// back, and the round trips of the next one.
+    fn finish_open(&mut self, resumed: Resumed) {
+        let Some(PendingOpen {
+            lease,
+            started,
+            model,
+            focus,
+            loading,
+            ..
+        }) = self.pending_opens.pop_front()
+        else {
+            return;
+        };
+        self.resume_next();
+        let runtime = resumed.and_then(|(session, remote)| {
+            self.ctx.finish_runtime(
+                AdmittedTab {
+                    session,
+                    lease,
+                    started,
+                },
+                Some(remote),
+                model,
+                Vec::new(),
+                loading.progress(),
+            )
+        });
+        self.opened(runtime, focus, loading);
+    }
+
+    /// Focuses the runtime an open started in a tab of its own, or tells
+    /// whoever asked why it did not start.
+    fn opened(
+        &mut self,
+        runtime: Result<SessionRuntime, String>,
+        FocusAsk {
+            asker,
+            jump,
+            timing,
+        }: FocusAsk,
+        loading: LoadingScreen,
+    ) {
+        let runtime = match runtime {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                drop(loading);
+                return self.answer(asker, Err(error));
+            }
+        };
+        let id = runtime.id();
         self.loading = loading;
-        log_session_opened(id, reuses_tab, lease_ms, read_ms, lap(), started);
-        let idx = self.push_runtime(runtime);
-        self.focused = idx;
-        Ok(())
+        let open_ms = timing.read.elapsed().as_millis() as u64;
+        log_session_opened(
+            id,
+            false,
+            timing.lease_ms,
+            timing.read_ms,
+            open_ms,
+            timing.started,
+        );
+        self.focused = self.push_runtime(runtime);
+        self.focus_landed(id, asker, jump);
     }
 
     fn cancel_transfers(&mut self) {
@@ -5077,14 +5348,14 @@ impl<'t> EventLoop<'t> {
     /// Inside a host that manages worktrees it resumes in that checkout's
     /// workspace; otherwise it opens in a tab of its own, working there.
     fn open_session_elsewhere(&mut self, idx: usize, id: CaudraId, cwd: &Path) {
-        let outcome = match self.worktrees.host() {
-            Some(host) => resume_in_host(host, &self.ctx.storage, id, cwd).map(Some),
-            None => self.focus_session(id).map(|()| None),
+        let Some(host) = self.worktrees.host() else {
+            let tab = self.sessions[idx].id();
+            return self.focus_session(id, Asker::Tab(Some(tab)), None);
         };
-        match outcome {
-            Ok(None) => {}
-            Ok(Some(message)) | Err(message) => self.sessions[idx].app.flash(message),
-        }
+        let outcome = resume_in_host(host, &self.ctx.storage, id, cwd);
+        self.sessions[idx]
+            .app
+            .flash(outcome.unwrap_or_else(|error| error));
     }
 
     /// Goes to a search hit in another session: focuses it, here or after moving to the
@@ -5095,27 +5366,18 @@ impl<'t> EventLoop<'t> {
         let here = canonical_cwd(Path::new(&self.sessions[idx].app.state.session.cwd)).ok();
         let elsewhere =
             cwd.filter(|cwd| self.position(id).is_none() && cwd.canonicalize().ok() != here);
-        match elsewhere {
-            Some(cwd) if let Some(host) = self.worktrees.host() => {
-                let outcome = resume_in_host(host, &self.ctx.storage, id, cwd)
-                    .map(|outcome| format!("{outcome}; {HIT_JUMP_STAYS}"));
-                self.sessions[idx]
-                    .app
-                    .flash(outcome.unwrap_or_else(|error| error));
-                return;
-            }
-            Some(cwd) => self.open_session_elsewhere(idx, id, cwd),
-            None => {
-                if let Err(error) = self.focus_session(id) {
-                    self.sessions[idx].app.flash(error);
-                    return;
-                }
-            }
+        if let Some(cwd) = elsewhere
+            && let Some(host) = self.worktrees.host()
+        {
+            let outcome = resume_in_host(host, &self.ctx.storage, id, cwd)
+                .map(|outcome| format!("{outcome}; {HIT_JUMP_STAYS}"));
+            self.sessions[idx]
+                .app
+                .flash(outcome.unwrap_or_else(|error| error));
+            return;
         }
-        let focused = &mut self.sessions[self.focused].app;
-        if focused.state.session.id == id {
-            focused.jump_to_history(reference);
-        }
+        let tab = self.sessions[idx].id();
+        self.focus_session(id, Asker::Tab(Some(tab)), Some(reference));
     }
 
     /// The host a fork from the session at `idx` opens a tab in, when a
@@ -5347,9 +5609,8 @@ impl<'t> EventLoop<'t> {
                 unreachable!("handled by dispatch")
             }
             Action::FocusSession(id) => {
-                if let Err(error) = self.focus_session(id) {
-                    self.sessions[idx].app.flash(error);
-                }
+                let tab = self.sessions[idx].id();
+                self.focus_session(id, Asker::Tab(Some(tab)), None);
             }
             Action::OpenSessionElsewhere { id, cwd } => self.open_session_elsewhere(idx, id, &cwd),
             Action::OpenHistoryHit { reference, cwd } => {
@@ -5368,7 +5629,7 @@ impl<'t> EventLoop<'t> {
             }
             Action::SetSessionTitle { id, title } => {
                 let tab = self.sessions[idx].id();
-                self.set_session_title(id, &title, TitleAsker::Tab(Some(tab)));
+                self.set_session_title(id, &title, Asker::Tab(Some(tab)));
             }
             Action::GenerateSessionTitle(id) => {
                 let tab = self.sessions[idx].id();
@@ -6074,6 +6335,8 @@ impl<'t> EventLoop<'t> {
     }
 
     fn shutdown(mut self, state: PaneState) -> Result<ShutdownReport> {
+        // An open still waiting saves nothing, as one that failed.
+        self.pending_opens.clear();
         let started = Instant::now();
         let relocating =
             self.relocation.is_some() || self.sandbox.is_some() || self.sandbox_control.is_some();
@@ -6357,7 +6620,9 @@ mod tests {
     use caudra_agent::McpConfigErrors;
     use caudra_agent::background::BackgroundTasks;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
+    use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
     use caudra_agent::session::BacklogLimits;
+    use caudra_agent::session::control::{ControlReply, SessionControl};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
     use caudra_agent::{AgentMode, McpSnapshotReader, QueueItemId, SubagentInfo, ToolDoneEvent};
@@ -6370,14 +6635,16 @@ mod tests {
     use caudra_providers::tokens::estimate_tokens;
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
+    use caudra_storage::history_search::HistoryStream;
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
-    use caudra_workspace::WorkspacePath;
+    use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
     use ratatui::{DefaultTerminal, Terminal, TerminalOptions, Viewport};
     use serde_json::Value;
     use std::process;
+    use std::thread::JoinHandle;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -7933,6 +8200,7 @@ mod tests {
         let (opening_tx, opening_rx) = flume::unbounded();
         let (retitled_tx, retitled_rx) = flume::unbounded();
         let (caveat_tx, caveat_rx) = flume::unbounded();
+        let (resumed_tx, resumed_rx) = flume::unbounded();
         EventLoop {
             linked: None,
             terminal,
@@ -7957,6 +8225,9 @@ mod tests {
             retitled_tx,
             caveat_rx,
             caveat_tx,
+            pending_opens: VecDeque::new(),
+            resumed_rx,
+            resumed_tx,
             ui_action_rx: flume::unbounded().1,
             worktrees: Backend::git(None),
             host_workspaces: None,
@@ -8460,7 +8731,7 @@ mod tests {
 
         assert!(!watchdog.join().unwrap(), "{RENAME_STALLED}");
         let Retitled { asker, outcome } = event_loop.retitled_rx.recv().unwrap();
-        event_loop.answer_retitle(asker, outcome);
+        event_loop.answer(asker, outcome);
         assert_eq!(reply_rx.recv().unwrap().unwrap(), json!(true));
         assert_eq!(load_app_session(id, &storage).unwrap().title, STORED_TITLE);
         event_loop.sessions.remove(0).handles.cancel();
@@ -8548,5 +8819,239 @@ mod tests {
         let opening = event_loop.opening_rx.recv().unwrap();
         assert_eq!(opening.prompt.as_deref(), Ok(OPENING_PROMPT));
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const OPEN_DEADLINE: Duration = Duration::from_secs(5);
+    const OPEN_STALLED: &str = "opening a remote tab must not wait on the network";
+    const OPEN_UNFINISHED: &str = "a remote open must finish once its round trips come back";
+    const LEASE_KEPT: &str = "a remote open that ended without a tab must let its lease go";
+    const STORED_BINDING: &str = "stored";
+    const REMOTE_BINDING: &str = "remote";
+    const REMOTE_CWD: &str = "nested";
+    const REMOTE_PLATFORM: &str = "linux";
+    const HELD_TITLE: &str = "titled once the open finished";
+
+    /// Where a site asked to open a session hears how it went, when not on its tab.
+    type Asked = Option<flume::Receiver<UiReply>>;
+
+    /// A stored session bound to a remote workspace, working in its `REMOTE_CWD`.
+    fn stored_remote_session(ctx: &SpawnCtx) -> CaudraId {
+        let (workspace, service) = remote_workspace(STORED_BINDING, "");
+        let nested = smol::block_on(service.resolve_directory(
+            workspace.binding(),
+            workspace.cursor(),
+            &WorkspacePath::new(REMOTE_CWD).unwrap(),
+        ))
+        .unwrap();
+        let binding = StoredWorkspaceBinding::new_with_cursor(
+            workspace.binding().clone(),
+            nested.cursor,
+            None,
+        )
+        .unwrap();
+        let stored = AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, binding);
+        let id = stored.id;
+        ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
+        id
+    }
+
+    /// An event loop on a remote workspace whose round trips wait on the
+    /// returned sender, and a stored session there to open.
+    fn remote_event_loop(
+        terminal: &mut DefaultTerminal,
+    ) -> (EventLoop<'_>, CaudraId, flume::Sender<WorkspaceError>) {
+        let (runtime, mut ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        let id = stored_remote_session(&ctx);
+        let (gate, held) = flume::unbounded();
+        ctx.workspace_session = Some(gated_remote_workspace(REMOTE_BINDING, "", held).0);
+        ctx.remote_platform = Some(REMOTE_PLATFORM.into());
+        ctx.host_cwd = Some(PathBuf::from(&cwd));
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        (
+            quiet_event_loop(terminal, vec![runtime], ctx, reload),
+            id,
+            gate,
+        )
+    }
+
+    /// Holds the round trips behind `gate` until the returned sender is heard
+    /// from or the deadline passes, then fails them with `failure` or lets
+    /// them through. The thread returns whether the deadline passed first.
+    fn hold_network(
+        gate: flume::Sender<WorkspaceError>,
+        failure: Option<WorkspaceError>,
+    ) -> (flume::Sender<()>, JoinHandle<bool>) {
+        let (done, heard) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = heard.recv_timeout(OPEN_DEADLINE).is_err();
+            if let Some(failure) = failure {
+                let _ = gate.send(failure);
+            }
+            stalled
+        });
+        (done, watchdog)
+    }
+
+    fn finish_remote_open(event_loop: &mut EventLoop<'_>) {
+        let resumed = event_loop
+            .resumed_rx
+            .recv_timeout(OPEN_DEADLINE)
+            .expect(OPEN_UNFINISHED);
+        event_loop.handle_wake(Wake::Resumed(resumed)).unwrap();
+    }
+
+    fn close_tabs(mut event_loop: EventLoop<'_>) {
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
+    }
+
+    fn focus_from_tab(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+        event_loop.handle_action(0, Action::FocusSession(id));
+        None
+    }
+
+    fn focus_from_lua(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        event_loop.handle_session_request(SessionRequest::Focus { id: id.to_string() }, reply_tx);
+        Some(reply_rx)
+    }
+
+    fn open_elsewhere(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+        let cwd = PathBuf::from(REMOTE_CWD);
+        event_loop.handle_action(0, Action::OpenSessionElsewhere { id, cwd });
+        None
+    }
+
+    fn open_history_hit(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+        let reference = HistoryRef {
+            session: id,
+            stream: HistoryStream::Main,
+            item: CaudraId::generate(),
+        };
+        event_loop.handle_action(
+            0,
+            Action::OpenHistoryHit {
+                reference,
+                cwd: None,
+            },
+        );
+        None
+    }
+
+    #[test_case(focus_from_tab, false; "focus_action")]
+    #[test_case(focus_from_lua, false; "lua_focus_request")]
+    #[test_case(open_elsewhere, false; "open_elsewhere")]
+    #[test_case(open_history_hit, true; "history_hit")]
+    fn opening_a_remote_tab_never_waits_on_the_network(
+        open: fn(&mut EventLoop<'_>, CaudraId) -> Asked,
+        jumps: bool,
+    ) {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let (opened, watchdog) = hold_network(gate, None);
+
+        let asked = open(&mut event_loop, id);
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        finish_remote_open(&mut event_loop);
+        let focused = &event_loop.sessions[event_loop.focused].app;
+        assert_eq!(focused.state.session.id, id);
+        assert_eq!(focused.history_jump_pending(), jumps);
+        assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
+        if let Some(reply) = asked {
+            assert_eq!(reply.recv().unwrap(), Ok(json!(true)));
+        }
+        close_tabs(event_loop);
+    }
+
+    #[test]
+    fn a_pending_remote_open_holds_input_and_controls() {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let (opened, watchdog) = hold_network(gate, None);
+
+        event_loop.handle_action(0, Action::FocusSession(id));
+        event_loop.input.feed(Event::FocusGained);
+        let (reply, titled) = ControlReply::channel();
+        event_loop.sessions[0]
+            .handles
+            .request(
+                ControlRequest::SetTitle {
+                    title: HELD_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let held = (
+            event_loop.input.receiver().len(),
+            event_loop.sessions[0].handles.control_rx.len(),
+        );
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        assert_eq!(held, (1, 1));
+        finish_remote_open(&mut event_loop);
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        while Instant::now() < deadline
+            && !(event_loop.input.receiver().is_empty()
+                && event_loop.sessions[0].handles.control_rx.is_empty())
+        {
+            if let Some(wake) = event_loop.next_wake(OPEN_DEADLINE) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+        }
+        assert!(event_loop.input.receiver().is_empty());
+        assert!(matches!(titled.try_recv(), Ok(Ok(()))));
+        assert_eq!(event_loop.sessions[0].app.state.session.title, HELD_TITLE);
+        close_tabs(event_loop);
+    }
+
+    #[test_case(focus_from_tab; "asked_from_a_tab")]
+    #[test_case(focus_from_lua; "asked_from_lua")]
+    fn a_failed_remote_open_tells_its_asker(open: fn(&mut EventLoop<'_>, CaudraId) -> Asked) {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let storage = event_loop.ctx.storage.clone();
+        let (opened, watchdog) = hold_network(gate, Some(WorkspaceError::Unavailable));
+
+        let asked = open(&mut event_loop, id);
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        finish_remote_open(&mut event_loop);
+        let failure = WorkspaceError::Unavailable.to_string();
+        match asked {
+            Some(reply) => assert_eq!(reply.recv().unwrap(), Err(failure)),
+            None => assert_eq!(
+                event_loop.sessions[0].app.status_bar.flash_text(),
+                Some(failure.as_str())
+            ),
+        }
+        assert_eq!((event_loop.sessions.len(), event_loop.focused), (1, 0));
+        assert!(SessionLease::acquire(&storage, id).is_ok(), "{LEASE_KEPT}");
+        close_tabs(event_loop);
+    }
+
+    #[test]
+    fn an_open_pending_at_exit_lets_its_lease_go() {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let storage = event_loop.ctx.storage.clone();
+        let (exited, watchdog) = hold_network(gate, None);
+
+        event_loop.handle_action(0, Action::FocusSession(id));
+        drop(event_loop.shutdown(PaneState::Idle).unwrap());
+        let lease = SessionLease::acquire(&storage, id);
+        let _ = exited.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        assert!(lease.is_ok(), "{LEASE_KEPT}");
     }
 }

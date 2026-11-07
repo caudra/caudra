@@ -30,7 +30,7 @@ pub(crate) struct InputReader {
     join: Option<JoinHandle<()>>,
     /// Holds a detached reader's input open, so it never reads as stopped.
     #[cfg(test)]
-    _input: Option<flume::Sender<Event>>,
+    input: Option<flume::Sender<Event>>,
 }
 
 impl InputReader {
@@ -46,7 +46,7 @@ impl InputReader {
             ctl_tx,
             join: Some(join),
             #[cfg(test)]
-            _input: None,
+            input: None,
         }
     }
 
@@ -59,7 +59,15 @@ impl InputReader {
             rx,
             ctl_tx,
             join: None,
-            _input: Some(input),
+            input: Some(input),
+        }
+    }
+
+    /// Hands a detached reader `event`, as the terminal would.
+    #[cfg(test)]
+    pub(crate) fn feed(&self, event: Event) {
+        if let Some(input) = &self.input {
+            let _ = input.send(event);
         }
     }
 

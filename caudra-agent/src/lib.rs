@@ -74,6 +74,8 @@ pub mod shell_environment;
 pub mod shell_eta;
 pub mod skill_pack;
 mod stored_session;
+#[cfg(any(test, feature = "test-support"))]
+pub use stored_session::testing as resume_testing;
 mod subagent_history;
 pub mod template;
 mod tool_output;
