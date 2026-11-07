@@ -11587,6 +11587,21 @@ fn a_click_on_docs_in_the_help_footer_opens_the_docs() {
     assert!(app.selection_state.is_none(), "{PRESS_SWEPT}");
 }
 
+/// A session counts the main chat's first snapshot after its tab opens, and no
+/// event follows it.
+#[test]
+fn a_first_context_snapshot_landing_after_attach_owes_one_frame() {
+    let mut app = app_without_splash();
+    let store = ContextStore::new();
+    app.context_store = Some(store.clone());
+    app.main_context_pending = true;
+    let snapshot = current_context_snapshot(&app);
+
+    assert_owes_one_frame(&mut app, || {
+        store.publisher(ContextKey::Main).publish(snapshot);
+    });
+}
+
 #[test]
 fn hidden_context_modal_does_not_repaint_for_publications() {
     let mut app = app_without_splash();

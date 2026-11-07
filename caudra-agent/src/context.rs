@@ -119,6 +119,14 @@ impl ContextPublisher {
         write(&self.store.snapshots).insert(self.key.clone(), Arc::new(snapshot));
     }
 
+    /// Publishes `snapshot` only while nothing describes this key yet, so a
+    /// snapshot counted off the caller's thread never replaces a newer one.
+    pub fn publish_if_absent(&self, snapshot: ContextSnapshot) {
+        write(&self.store.snapshots)
+            .entry(self.key.clone())
+            .or_insert_with(|| Arc::new(snapshot));
+    }
+
     pub fn publish_prefix(&self, prefix: RequestPrefix) {
         write(&self.store.prefixes).insert(self.key.clone(), Arc::new(prefix));
     }
@@ -297,6 +305,23 @@ pub struct ContextMemoryInventory {
 }
 
 impl ContextMemoryInventory {
+    /// The notes of the project memory `cwd` works in, as they stand on disk.
+    pub fn at(cwd: &Path) -> Self {
+        memory::inventory(cwd).map_or_else(Self::default, |found| Self {
+            directory: Some(found.directory),
+            files: found
+                .notes
+                .into_iter()
+                .map(|note| ContextMemoryFile {
+                    name: note.name,
+                    on_load_tokens: note.on_load_tokens,
+                })
+                .collect(),
+            unreadable_files: found.unreadable_files,
+            ..Self::default()
+        })
+    }
+
     pub fn on_load_tokens(&self) -> u32 {
         self.files
             .iter()
@@ -513,6 +538,29 @@ impl ContextInventory {
         builtins: Option<&BuiltinToolsInput<'_>>,
         mcp: Option<&McpSession>,
     ) -> Self {
+        Self {
+            memory: ContextMemoryInventory::at(cwd),
+            ..Self::configured(
+                registry,
+                profiles,
+                task_profiles,
+                active_profile,
+                builtins,
+                mcp,
+            )
+        }
+    }
+
+    /// [`Self::collect`] without the project's memory, the one part read
+    /// from disk.
+    pub fn configured(
+        registry: &ToolRegistry,
+        profiles: &PromptProfileCatalog,
+        task_profiles: &TaskProfileBindings,
+        active_profile: Option<&str>,
+        builtins: Option<&BuiltinToolsInput<'_>>,
+        mcp: Option<&McpSession>,
+    ) -> Self {
         let available = task_profiles
             .available()
             .map(|profile| profile.name().to_owned())
@@ -538,21 +586,6 @@ impl ContextInventory {
             task_unavailable_reason: disabled.get(profile.name()).cloned(),
         }));
 
-        let memory = memory::inventory(cwd).map_or_else(ContextMemoryInventory::default, |found| {
-            ContextMemoryInventory {
-                directory: Some(found.directory),
-                files: found
-                    .notes
-                    .into_iter()
-                    .map(|note| ContextMemoryFile {
-                        name: note.name,
-                        on_load_tokens: note.on_load_tokens,
-                    })
-                    .collect(),
-                unreadable_files: found.unreadable_files,
-                ..ContextMemoryInventory::default()
-            }
-        });
         let skills = skill::inventory(registry)
             .into_iter()
             .map(|entry| ContextSkill {
@@ -571,7 +604,7 @@ impl ContextInventory {
                 profiles: profile_entries,
                 request_tokens: 0,
             },
-            memory,
+            memory: ContextMemoryInventory::default(),
             skills: ContextSkillInventory {
                 skills,
                 ..ContextSkillInventory::default()

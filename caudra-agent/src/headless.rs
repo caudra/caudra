@@ -7102,7 +7102,7 @@ async fn spawn_prepared_session(
         &assembler,
     );
     sidecars.on_relocated(&assembler).await;
-    sidecars.publish(
+    sidecars.publish_at_start(
         &assembler,
         &history,
         &assembler.effective_model_slot().load_full(),
@@ -12955,6 +12955,12 @@ return { report: first.output };
                     .latest(&ContextKey::Main)
                     .expect(CONTEXT_UNPUBLISHED)
             };
+            within(CONTEXT_UNPUBLISHED, async {
+                while handle.context_store().latest(&ContextKey::Main).is_none() {
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
             let initial = latest();
             assert_eq!(initial.readiness, ContextReadiness::PreparedNextRequest);
             handle.queue.prompt(prompt(PROMPT)).unwrap();

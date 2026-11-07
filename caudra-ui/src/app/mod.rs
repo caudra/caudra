@@ -861,6 +861,9 @@ pub struct App {
     pub(crate) subagent_history: Option<SubagentHistoryStore>,
     pub(super) btw: btw::Btw,
     pub(crate) context_store: Option<ContextStore>,
+    /// Whether the tab attached before its session counted the main chat's
+    /// first snapshot, which lands with nothing else to announce it.
+    pub(crate) main_context_pending: bool,
     pub(crate) effective_model_slot: Option<Arc<ArcSwap<ModelSlot>>>,
     /// The main run's picks and backoff wake, while an agent loop serves it.
     pub(crate) main_control: Option<caudra_agent::ConversationControl>,
@@ -1218,6 +1221,7 @@ impl App {
             subagent_history: None,
             btw: btw::Btw::default(),
             context_store: None,
+            main_context_pending: false,
             effective_model_slot: None,
             main_control: None,
             subagent_controls: HashMap::new(),
@@ -7813,6 +7817,7 @@ impl App {
             | self.autopilot_panel.poll()
             | self.goal_panel.poll()
             | self.poll_goal_log()
+            | self.poll_main_context()
             | self.poll_context_snapshot()
             | self.poll_tools_snapshot()
             | self.logs_modal.poll()
@@ -7853,6 +7858,18 @@ impl App {
 
     fn refresh_mcp_picker(&mut self) -> Dirty {
         self.mcp_picker.refresh()
+    }
+
+    fn poll_main_context(&mut self) -> Dirty {
+        if !self.main_context_pending {
+            return Dirty::NO;
+        }
+        let landed = self
+            .context_store
+            .as_ref()
+            .is_some_and(|store| store.latest(&ContextKey::Main).is_some());
+        self.main_context_pending = !landed;
+        Dirty::from(landed)
     }
 
     fn poll_context_snapshot(&mut self) -> Dirty {

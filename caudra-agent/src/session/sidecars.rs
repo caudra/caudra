@@ -4,11 +4,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::{AgentConfig, ModelPolicy, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, RequestOptions, ThinkingConfig};
+#[cfg(any(test, feature = "test-support"))]
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use serde_json::Value;
 use tracing::warn;
@@ -31,6 +35,8 @@ use crate::memory::compactor::{Ledger, Pump};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile, TaskProfileBindings};
 use crate::template::{self, Vars};
+#[cfg(any(test, feature = "test-support"))]
+use crate::test_gate::{Gates, Held};
 use crate::tools::{ToolAudience, ToolContext, ToolDefinitions, ToolFilter, ToolRegistry};
 use crate::types::{LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID};
 use crate::workflow::WorkflowHandle;
@@ -38,6 +44,26 @@ use crate::{AgentMode, AnswerBroker, CancelToken, EventSender, History};
 
 const CWD_VAR: &str = "{cwd}";
 const TASK_CONTEXT_UNAVAILABLE: &str = "Remote project context unavailable for task continuation";
+
+#[cfg(any(test, feature = "test-support"))]
+static CONTEXT_GATES: Gates = Gates::new();
+
+/// Holds the count of the context snapshot the session's next start publishes,
+/// until dropped. Other sessions count as usual.
+#[cfg(any(test, feature = "test-support"))]
+pub struct StartContextHold(Held);
+
+#[cfg(any(test, feature = "test-support"))]
+impl StartContextHold {
+    pub fn of(session_id: CaudraId) -> Self {
+        Self(CONTEXT_GATES.hold(session_id))
+    }
+
+    /// Whether the held count began within `timeout`.
+    pub fn entered(&self, timeout: Duration) -> bool {
+        self.0.entered(timeout)
+    }
+}
 
 /// The prefix of the last live request and the route that sent it, captured
 /// where the run builds it and published as one unit so a model switch cannot
@@ -299,13 +325,38 @@ impl SessionSidecars {
     /// Publishes what the next turn on `slot` would send, as it stands between
     /// runs: the prefix a `/btw` continues and the context gauge's snapshot.
     pub fn publish(&self, assembler: &TurnAssembler, history: &History, slot: &ModelSlot) {
+        self.publish_prefix(assembler, slot);
+        assembler.publish_prepared_context(history, slot);
+    }
+
+    /// [`Self::publish`] for a session that is starting, whose opener must not
+    /// wait for the count: the prefix at once, and the snapshot from the
+    /// blocking pool once counted, unless a newer one landed first.
+    pub fn publish_at_start(&self, assembler: &TurnAssembler, history: &History, slot: &ModelSlot) {
+        self.publish_prefix(assembler, slot);
+        let Some(prepared) = assembler.prepared_context(history, slot) else {
+            return;
+        };
+        let prepared = prepared.into_owned();
+        #[cfg(any(test, feature = "test-support"))]
+        let session_id = assembler.base().session_id.as_ref().map(SessionRef::id);
+        smol::spawn(async move {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(session_id) = session_id {
+                CONTEXT_GATES.pass(session_id).await;
+            }
+            smol::unblock(move || prepared.publish_if_absent()).await;
+        })
+        .detach();
+    }
+
+    fn publish_prefix(&self, assembler: &TurnAssembler, slot: &ModelSlot) {
         self.prefix.publish(
             assembler,
             slot,
             assembler.context_system(),
             assembler.context_options().clone(),
         );
-        assembler.publish_prepared_context(history, slot);
     }
 
     /// The turn `turn` is about to run: the prefix it bound, a warmer that

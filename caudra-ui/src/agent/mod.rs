@@ -12,7 +12,7 @@ use caudra_agent::SubagentHistoryStore;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
-use caudra_agent::context::ContextStore;
+use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::headless::{Duty, InteractiveRun, SessionShares, SubmissionRefusal};
 use caudra_agent::restart::RestoredInterruption;
 pub(crate) use caudra_agent::session::control::AgentCommand;
@@ -493,6 +493,7 @@ impl AgentHandles {
         app.subagent_history = Some(self.shares.subagent_history.clone());
         app.learner = Some(Arc::clone(&self.shares.learner));
         app.context_store = Some(self.context_store.clone());
+        app.main_context_pending = self.context_store.latest(&ContextKey::Main).is_none();
         app.tools_preview_source = Some(Arc::clone(&self.tools_preview_source));
         if app
             .execution_mode
@@ -902,7 +903,6 @@ mod tests {
     use caudra_agent::automation::store::AutomationStore;
     use caudra_agent::automation::testing::{AutomationFixture, BootHold};
     use caudra_agent::automation::workflows::NO_WORKFLOWS;
-    use caudra_agent::context::ContextKey;
     use caudra_agent::headless::{Refusable, Refuse};
     use caudra_agent::prompt::profile::{PROFILE_DIR, PROFILE_EXTENSION, PromptProfileCatalog};
     use caudra_agent::prompt::{
@@ -910,6 +910,7 @@ mod tests {
         INSTRUCTIONS_CHANGED_MARKER, INSTRUCTIONS_RESTORED_PROMPT, MEMORY_UPDATED_MARKER,
     };
     use caudra_agent::session::SessionEvent;
+    use caudra_agent::session::StartContextHold;
     use caudra_agent::session::control::Controller;
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
@@ -971,6 +972,8 @@ mod tests {
     const WORKFLOW_BUDGET: u32 = 1;
     const STARTER: &str = "starter";
     const ATTACH_WAITED_ON_BOOT: &str = "the tab must attach while its automations still boot";
+    const ATTACH_WAITED_ON_CONTEXT: &str = "the tab must attach while its context is still counted";
+    const CONTEXT_NEVER_LANDED: &str = "the counted context must land once the count goes on";
     const STARTER_FIELDS: &str = r#"triggers: [{ kind: "armed" }], workflows: ["review-changes"]"#;
     const START_BODY: &str =
         r#"await start_workflow("review-changes", { scope: "main" }, { agent_budget: 1 });"#;
@@ -2498,6 +2501,38 @@ mod tests {
         assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_BOOT}");
         let action = only_action(&handles, STARTER);
         assert_eq!(action.status, ActionStatus::Done, "{:?}", action.error);
+        handles.close();
+    }
+
+    #[test]
+    fn a_tab_attaches_while_its_context_is_counted() {
+        let (app, tab) = stub_tab();
+        let hold = StartContextHold::of(app.state.session.id);
+        let (attached_tx, attached) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let entered = hold.entered(LONG_TIMEOUT);
+            let attached_while_held = attached.recv_timeout(LONG_TIMEOUT).is_ok();
+            drop(hold);
+            entered && attached_while_held
+        });
+
+        let mut handles = tab.open_app(&app, opening_config(FeatureFlags::NONE));
+        let _ = attached_tx.send(());
+
+        assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_CONTEXT}");
+        let landed = smol::block_on(future::or(
+            async {
+                while handles.context_store.latest(&ContextKey::Main).is_none() {
+                    future::yield_now().await;
+                }
+                true
+            },
+            async {
+                Timer::after(LONG_TIMEOUT).await;
+                false
+            },
+        ));
+        assert!(landed, "{CONTEXT_NEVER_LANDED}");
         handles.close();
     }
 

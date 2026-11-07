@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -35,6 +35,7 @@ use crate::peers::{
     RecipientReceipt, STATUS_QUEUED, SendFailure, SendFailureKind, SendOrigin, SendReceipt,
     StoredDelivery, WorkCursor, WorkItem,
 };
+use crate::test_gate::{Gates, Held};
 
 pub const DESCRIPTION: &str = "Exercises the runtime";
 const START_MS: i64 = 1_790_000_000_000;
@@ -62,65 +63,6 @@ const FEED_OBSERVED_ONCE: &str = "the runtime must observe the settle feed once"
 
 static BOOT_GATES: Gates = Gates::new();
 static CLAIM_GATES: Gates = Gates::new();
-
-/// The step a hold closes, one per session: it says when it got there, then waits for the
-/// release.
-struct Gate {
-    session_id: CaudraId,
-    entered: flume::Sender<()>,
-    released: flume::Receiver<()>,
-}
-
-struct Gates(Mutex<Vec<Gate>>);
-
-impl Gates {
-    const fn new() -> Self {
-        Self(Mutex::new(Vec::new()))
-    }
-
-    fn hold(&self, session_id: CaudraId) -> Held {
-        let (entered_tx, entered) = flume::bounded(1);
-        let (release, released) = flume::bounded(0);
-        let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        gates.retain(|gate| gate.session_id != session_id);
-        gates.push(Gate {
-            session_id,
-            entered: entered_tx,
-            released,
-        });
-        Held {
-            entered,
-            _release: release,
-        }
-    }
-
-    /// Waits while a hold closes this step for `session_id`.
-    async fn pass(&self, session_id: CaudraId) {
-        let gate = {
-            let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let held = gates.iter().position(|gate| gate.session_id == session_id);
-            held.map(|index| gates.swap_remove(index))
-        };
-        if let Some(Gate {
-            entered, released, ..
-        }) = gate
-        {
-            let _ = entered.send(());
-            let _ = released.recv_async().await;
-        }
-    }
-}
-
-struct Held {
-    entered: flume::Receiver<()>,
-    _release: flume::Sender<()>,
-}
-
-impl Held {
-    fn entered(&self, timeout: Duration) -> bool {
-        self.entered.recv_timeout(timeout).is_ok()
-    }
-}
 
 /// Holds the next boot of the session's automation runtime before it arms anything, until
 /// dropped. Runtimes of other sessions boot as usual.

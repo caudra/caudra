@@ -1,5 +1,6 @@
 //! Builds every turn of a main conversation, whichever front end runs it.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -7,9 +8,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use caudra_config::{AgentConfig, FeatureFlags, ProfileToolPolicy};
+use caudra_config::{AgentConfig, CompactionBuffer, FeatureFlags, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
-use caudra_providers::{AgentError, Model, ModelPurpose, RequestOptions, ThinkingConfig};
+use caudra_providers::{AgentError, Message, Model, ModelPurpose, RequestOptions, ThinkingConfig};
 use caudra_storage::id::SessionRef;
 use caudra_storage::media::MediaStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -28,8 +29,8 @@ use crate::background::BackgroundTasks;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::context::{
-    BuiltinToolsInput, ContextCapture, ContextInventory, ContextReadiness, ContextSnapshot,
-    MainPrefix,
+    BuiltinToolsInput, ContextCapture, ContextInventory, ContextMemoryInventory, ContextPublisher,
+    ContextReadiness, ContextSnapshot, MainPrefix,
 };
 use crate::headless::{prepare_background_transition, stop_session_work};
 use crate::mcp::config::McpServerStatus;
@@ -60,6 +61,72 @@ const CWD_VAR: &str = "{cwd}";
 const DATE_VAR: &str = "{date}";
 const REMOTE_CONTEXT_UNAVAILABLE: &str = "Remote project context unavailable";
 const REMOTE_POLICY_UNAVAILABLE: &str = "Remote permission policy unavailable";
+
+/// The request the next turn would send, taken from the assembler as it
+/// stands between runs. Counting it is the slow part, so the caller decides
+/// where that happens.
+pub struct PreparedContext<'a> {
+    publisher: ContextPublisher,
+    mode: AgentMode,
+    model: Model,
+    compaction_buffer: Option<CompactionBuffer>,
+    system: Cow<'a, str>,
+    tools: Cow<'a, Value>,
+    messages: Cow<'a, [Message]>,
+    cwd: PathBuf,
+    inventory: ContextInventory,
+}
+
+impl PreparedContext<'_> {
+    pub fn into_owned(self) -> PreparedContext<'static> {
+        PreparedContext {
+            publisher: self.publisher,
+            mode: self.mode,
+            model: self.model,
+            compaction_buffer: self.compaction_buffer,
+            system: Cow::Owned(self.system.into_owned()),
+            tools: Cow::Owned(self.tools.into_owned()),
+            messages: Cow::Owned(self.messages.into_owned()),
+            cwd: self.cwd,
+            inventory: self.inventory,
+        }
+    }
+
+    pub fn publish(self) {
+        let (publisher, snapshot) = self.counted();
+        publisher.publish(snapshot);
+    }
+
+    /// [`Self::publish`], unless something newer described the session while
+    /// this was being counted.
+    pub fn publish_if_absent(self) {
+        let (publisher, snapshot) = self.counted();
+        publisher.publish_if_absent(snapshot);
+    }
+
+    /// Reads the project's memory and counts the request.
+    fn counted(self) -> (ContextPublisher, ContextSnapshot) {
+        let mut inventory = self.inventory;
+        inventory.memory = ContextMemoryInventory::at(&self.cwd);
+        let snapshot = ContextSnapshot::capture(ContextCapture {
+            readiness: ContextReadiness::PreparedNextRequest,
+            mode: &self.mode,
+            audience: ToolAudience::MAIN,
+            model: &self.model,
+            auto_compact: agent::auto_compact_enabled(),
+            compaction_buffer: self.compaction_buffer,
+            system: &self.system,
+            tools: &self.tools,
+            projected_messages: &self.messages,
+            // Published between runs, when nothing the provider billed
+            // describes this transcript: startup has yet to send a request,
+            // and a manual compaction just replaced the one it had.
+            measured: None,
+            inventory,
+        });
+        (self.publisher, snapshot)
+    }
+}
 
 /// A route a conversation runs on.
 pub struct ModelSlot {
@@ -958,9 +1025,19 @@ impl TurnAssembler {
     /// Publishes the request the next turn would send on `slot`, as it stands
     /// between runs.
     pub fn publish_prepared_context(&self, history: &History, slot: &ModelSlot) {
-        let Some(publisher) = &self.base.context_publisher else {
-            return;
-        };
+        if let Some(prepared) = self.prepared_context(history, slot) {
+            prepared.publish();
+        }
+    }
+
+    /// The request the next turn would send on `slot`, taken as it stands
+    /// between runs and not yet counted. `None` when nothing reads it.
+    pub fn prepared_context<'a>(
+        &'a self,
+        history: &'a History,
+        slot: &ModelSlot,
+    ) -> Option<PreparedContext<'a>> {
+        let publisher = self.base.context_publisher.clone()?;
         let messages = agent::project_request(
             history.as_slice(),
             &self.tools,
@@ -975,10 +1052,8 @@ impl TurnAssembler {
             &self.base.model_policy,
             self.base.timeouts,
         );
-        let mode = self.mode.load();
         let filter = self.effective_tool_filter();
-        let inventory = ContextInventory::collect(
-            Path::new(&self.cwd()),
+        let inventory = ContextInventory::configured(
             &self.base.registry,
             &self.base.prompt_profiles,
             &task_profiles,
@@ -993,22 +1068,17 @@ impl TurnAssembler {
             }),
             self.mcp.as_ref(),
         );
-        publisher.publish(ContextSnapshot::capture(ContextCapture {
-            readiness: ContextReadiness::PreparedNextRequest,
-            mode: &mode,
-            audience: ToolAudience::MAIN,
-            model: &slot.model,
-            auto_compact: agent::auto_compact_enabled(),
+        Some(PreparedContext {
+            publisher,
+            mode: AgentMode::clone(&self.mode.load()),
+            model: slot.model.clone(),
             compaction_buffer: self.base.config.compaction_buffer,
-            system: &self.context_system,
-            tools: &self.tools,
-            projected_messages: messages.as_ref(),
-            // Published between runs, when nothing the provider billed
-            // describes this transcript: startup has yet to send a request,
-            // and a manual compaction just replaced the one it had.
-            measured: None,
+            system: Cow::Borrowed(&self.context_system),
+            tools: Cow::Borrowed(&self.tools),
+            messages,
+            cwd: PathBuf::from(self.cwd()),
             inventory,
-        }));
+        })
     }
 
     fn set_cwd(&mut self, cwd: String) {
