@@ -24,7 +24,7 @@ use flume::{Receiver, TryRecvError};
 
 use crate::agent::{AgentHandles, ModelSlot};
 use crate::app::queue::{
-    HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
+    HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome, UNTAGGED_RUN,
 };
 use crate::app::step::{Finish, Landed, Restore, Restoring, Step};
 use crate::app::{App, Msg};
@@ -552,13 +552,11 @@ impl SessionRuntime {
                 }));
             }
             SessionCommand::SendInput { input, reply } => {
-                self.send_prepared_input(input, None);
-                reply.send(Ok(()));
+                reply.send(self.send_prepared_input(input, None).map(drop));
             }
             SessionCommand::Compact { reply } => {
                 self.reset_run_notifications();
-                self.handles.queue.push(QueueItem::compact(self.app.run_id));
-                reply.send(Ok(()));
+                reply.send(self.handles.queue.compact(None, None).map(drop));
             }
             SessionCommand::Run { command, reply } => {
                 reply.send(self.handles.run_command(command));
@@ -624,7 +622,7 @@ impl SessionRuntime {
         &mut self,
         mut input: Box<AgentInput>,
         controller: Option<Controller>,
-    ) -> QueueItemId {
+    ) -> Result<QueueItemId, ControlError> {
         self.reset_run_notifications();
         prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
         self.handles.queue.push(QueueItem::Message {
@@ -632,7 +630,7 @@ impl SessionRuntime {
             image_count: input.images.len(),
             paste_ranges: Vec::new(),
             input,
-            run_id: self.app.run_id,
+            run_id: UNTAGGED_RUN,
             admission: PromptAdmission::Queue,
             displayed: true,
             prepared: false,
@@ -676,7 +674,7 @@ impl SessionRuntime {
     }
 
     fn apply_queue_request(&mut self, request: QueueRequest) {
-        let queue = self.handles.queue.clone();
+        let queue = self.handles.queue.sender().clone();
         let _dispatch = (request.expected_revision().is_some()
             || matches!(
                 &request,
@@ -734,11 +732,17 @@ impl SessionRuntime {
                 }
                 let _dispatch = queue.lock_dispatch();
                 self.reset_run_notifications();
-                let id = queue.push(QueueItem::Compact {
-                    run_id: self.app.run_id,
-                    message_id: Some(message_id),
-                    controller: Some(controller),
-                });
+                let id = match self
+                    .handles
+                    .queue
+                    .compact(Some(message_id), Some(controller))
+                {
+                    Ok(id) => id,
+                    Err(error) => {
+                        reply.send(Err(error));
+                        return;
+                    }
+                };
                 self.reply_queue_admission(
                     reply,
                     QueueOutcome::Queued(QueueReceipt {
@@ -767,9 +771,16 @@ impl SessionRuntime {
                 };
                 let result = match outcome {
                     SubmitOutcome::Started(effects) => {
-                        let Some(id) = self.apply_submission_effects(effects) else {
-                            reply.send(Err(ControlError::Failed(GOAL_QUEUE_OUTCOME.into())));
-                            return;
+                        let id = match self.apply_submission_effects(effects) {
+                            Some(Ok(id)) => id,
+                            Some(Err(error)) => {
+                                reply.send(Err(error));
+                                return;
+                            }
+                            None => {
+                                reply.send(Err(ControlError::Failed(GOAL_QUEUE_OUTCOME.into())));
+                                return;
+                            }
                         };
                         QueueOutcome::Started {
                             id,
@@ -845,7 +856,7 @@ impl SessionRuntime {
                 ..
             } => reply.send(Ok(self.app.set_main_queue_admission(id, admission))),
             QueueRequest::Pause { paused, reply } => {
-                self.handles.queue.set_paused(paused);
+                self.handles.queue.sender().set_paused(paused);
                 reply.send(Ok(()));
             }
             QueueRequest::SetDelivery {
@@ -903,7 +914,10 @@ impl SessionRuntime {
         }
     }
 
-    fn apply_submission_effects(&mut self, effects: Vec<SubmissionEffect>) -> Option<QueueItemId> {
+    fn apply_submission_effects(
+        &mut self,
+        effects: Vec<SubmissionEffect>,
+    ) -> Option<Result<QueueItemId, ControlError>> {
         let mut submitted = None;
         for effect in effects {
             match effect {
@@ -949,15 +963,18 @@ impl SessionRuntime {
 
     /// The app knows which run is live, since it admits them. The agent's
     /// cancels reach it whether or not it has started: the id a draining
-    /// native cancel hands its kept queue starts cancelled.
+    /// native cancel hands its kept queue starts cancelled, and a cancel of
+    /// the current run while one drains answers as the session's runtime does.
     fn cancel_target(&mut self, target: CancelTarget) -> CancelOutcome {
         let draining = self.app.cancelling_run.is_some();
         let current = (!draining
-            && (self.app.status == Status::Streaming || self.handles.queue.is_processing()))
+            && (self.app.status == Status::Streaming
+                || self.handles.queue.sender().is_processing()))
         .then_some(self.app.run_id);
         let run_id = match target {
             CancelTarget::Current => match current {
                 Some(run_id) => run_id,
+                None if draining => return self.handles.cancels.cancel(CancelTarget::Current),
                 None => return CancelOutcome::Idle,
             },
             CancelTarget::Run(run_id) if run_id > self.app.run_id => {
@@ -1668,13 +1685,15 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    /// The id a draining native cancel moves its kept queue to has not
-    /// started, so a cancel naming it waits for that run.
-    #[test_case(CancelTarget::Current, CancelOutcome::Idle, false; "current_is_idle")]
-    #[test_case(CancelTarget::Run(CURRENT_RUN), CancelOutcome::Cancelled { run_id: CURRENT_RUN }, true; "named_run_starts_cancelled")]
-    fn a_cancel_during_a_native_drain_reaches_only_the_named_next_run(
+    /// A cancel of the current run during a native drain reaches the draining run, as the
+    /// session's runtime answers it. The id the drain moves its kept queue to has not started,
+    /// so a cancel naming it waits for that run.
+    #[test_case(CancelTarget::Current, CancelOutcome::Cancelled { run_id: PREVIOUS_RUN }, true, false; "current_is_the_draining_run")]
+    #[test_case(CancelTarget::Run(CURRENT_RUN), CancelOutcome::Cancelled { run_id: CURRENT_RUN }, false, true; "named_run_starts_cancelled")]
+    fn a_cancel_during_a_native_drain_reaches_the_run_it_names(
         target: CancelTarget,
         expected: CancelOutcome,
+        draining_cancelled: bool,
         next_cancelled: bool,
     ) {
         let (mut runtime, ctx) = idle_runtime_with_context();
@@ -1688,7 +1707,7 @@ mod tests {
                 .unwrap(),
             expected
         );
-        assert!(!draining.token().is_cancelled());
+        assert_eq!(draining.token().is_cancelled(), draining_cancelled);
         drop(draining);
         let next = runtime.handles.cancels.arm(CURRENT_RUN);
         assert_eq!(next.token().is_cancelled(), next_cancelled);
@@ -2243,7 +2262,7 @@ mod tests {
                 Err(ControlError::Guide(GuideError::Empty))
             ));
         }
-        assert!(runtime.handles.queue.is_empty());
+        assert!(runtime.handles.queue.sender().is_empty());
         runtime.handles.cancel();
     }
 
@@ -2365,7 +2384,7 @@ mod tests {
             QueueOutcome::Queued(_)
         ));
         assert_eq!(sessions[0].app.state.session.messages(), items);
-        assert_eq!(receiver.claim_idle(sessions[1].app.run_id).len(), 1);
+        assert_eq!(receiver.claim_idle(generation(&sessions[1])).len(), 1);
         for runtime in sessions {
             runtime.handles.cancel();
         }
@@ -3233,7 +3252,7 @@ mod tests {
         assert!(matches!(titled.try_recv(), Ok(Ok(()))));
         assert_eq!(sessions[1].app.state.session.title, EARLIER_TITLE);
         assert_eq!(sessions[0].handles.events.snapshot().epoch, epoch);
-        assert_eq!(receiver.claim_idle(sessions[0].app.run_id).len(), 1);
+        assert_eq!(receiver.claim_idle(generation(&sessions[0])).len(), 1);
         for session in sessions {
             session.handles.cancel();
         }
@@ -3456,7 +3475,7 @@ mod tests {
         let goal = runtime.app.state.goal.snapshot().unwrap();
         assert_eq!(goal.condition.as_ref(), GOAL_CONDITION);
         assert_eq!(goal.kickoff_pending, deferred);
-        let claimed = receiver.claim_idle(runtime.app.run_id);
+        let claimed = receiver.claim_idle(generation(&runtime));
         if deferred {
             assert!(claimed.is_empty());
             assert_eq!(runtime.app.run_id, before);
@@ -3500,7 +3519,7 @@ mod tests {
             runtime.app.state.goal.active_condition().as_deref(),
             Some(PREVIOUS_GOAL)
         );
-        assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
+        assert!(receiver.claim_idle(generation(&runtime)).is_empty());
         runtime.handles.cancel();
     }
 
@@ -3523,7 +3542,7 @@ mod tests {
             })
         ));
         assert!(runtime.app.state.autopilot.owns_goal());
-        assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
+        assert!(receiver.claim_idle(generation(&runtime)).is_empty());
         assert_eq!(
             runtime
                 .control(
@@ -3648,7 +3667,7 @@ mod tests {
             ),
             Err(ControlError::Guide(GuideError::UnknownTask(task))) if task == LIVE_TASK
         ));
-        assert!(runtime.handles.queue.is_empty());
+        assert!(runtime.handles.queue.sender().is_empty());
         runtime.handles.cancel();
     }
 
@@ -3793,6 +3812,11 @@ mod tests {
         }
     }
 
+    /// The generation the tab's session queue tags what is queued now with.
+    fn generation(runtime: &SessionRuntime) -> u64 {
+        runtime.handles.queue.generations().current()
+    }
+
     fn queue_runtime() -> (SessionRuntime, SpawnCtx, shared_queue::QueueReceiver) {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (queue, receiver) = shared_queue::queue();
@@ -3807,6 +3831,7 @@ mod tests {
     fn controlled_compact_admission_preserves_owner_queue_identity(withdraw: bool) {
         let (runtime, ctx, receiver) = queue_runtime();
         let mut runtime = Box::new(runtime);
+        let generation = generation(&runtime);
         let controller = Controller {
             id: CaudraId::generate(),
             label: EARLIER_TITLE.into(),
@@ -3849,9 +3874,9 @@ mod tests {
             assert_eq!(removed.removed.len(), 1);
             assert_eq!(removed.removed[0].id, receipt.id);
             assert_eq!(removed.removed[0].message_id, Some(message_id));
-            assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
+            assert!(receiver.claim_idle(generation).is_empty());
         } else {
-            let claimed = receiver.claim_idle(runtime.app.run_id);
+            let claimed = receiver.claim_idle(generation);
             let [
                 (
                     id,
@@ -3868,7 +3893,7 @@ mod tests {
             assert_eq!(*id, receipt.id);
             assert_eq!(*actual_message, Some(message_id));
             assert_eq!(*actual_controller, Some(controller));
-            assert_eq!(*run_id, runtime.app.run_id);
+            assert_eq!(*run_id, generation);
         }
         runtime.handles.cancel();
     }
@@ -4115,8 +4140,12 @@ mod tests {
                                                 .unwrap()))
                                         },
                                         async {
-                                            let finished =
-                                                runtime.handles.queue.run_finished().recv_async();
+                                            let finished = runtime
+                                                .handles
+                                                .queue
+                                                .sender()
+                                                .run_finished()
+                                                .recv_async();
                                             if finished.await.is_err() {
                                                 future::pending::<()>().await;
                                             }
@@ -5433,7 +5462,7 @@ mod tests {
                 runtime
                     .handles
                     .events
-                    .track_queue(runtime.handles.queue.revision());
+                    .track_queue(runtime.handles.queue.sender().revision());
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, features) =
                     attach(&mut runtime, &ctx, &host, None).await;
@@ -5450,7 +5479,7 @@ mod tests {
                         "queue" => ("_caudra/queue/list", json!({})),
                         "queue/lanes" => (
                             "_caudra/queue/delivery",
-                            json!({"expectedRevision": runtime.handles.queue.revision().get(), "delivery": "batch"}),
+                            json!({"expectedRevision": runtime.handles.queue.sender().revision().get(), "delivery": "batch"}),
                         ),
                         "session/rewind" => (
                             "_caudra/session/rewind",
@@ -5642,15 +5671,15 @@ mod tests {
                 runtime
                     .handles
                     .events
-                    .track_queue(runtime.handles.queue.revision());
+                    .track_queue(runtime.handles.queue.sender().revision());
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
-                let revision = runtime.handles.queue.revision().get();
+                let revision = runtime.handles.queue.sender().revision().get();
                 client.send(json!({"id": CONTROL, "method": "_caudra/queue/delivery", "params": {"sessionId": runtime.id(), "delivery": "batch", "expectedRevision": revision}})).await;
                 let applied = service(&mut runtime, &ctx, client.response(CONTROL)).await;
                 assert_eq!(applied["result"]["outcome"]["status"], "applied");
                 assert_eq!(applied["result"]["queue"]["delivery"], "batch");
-                assert!(runtime.handles.queue.revision().get() > revision);
+                assert!(runtime.handles.queue.sender().revision().get() > revision);
                 client.send(json!({"id": CONTROL, "method": "_caudra/queue/delivery", "params": {"sessionId": runtime.id(), "delivery": "separate", "expectedRevision": revision}})).await;
                 let stale = service(&mut runtime, &ctx, client.response(CONTROL)).await;
                 assert_eq!(stale["result"]["outcome"]["status"], "stale");
@@ -5825,7 +5854,7 @@ mod tests {
                 runtime
                     .handles
                     .events
-                    .track_queue(runtime.handles.queue.revision());
+                    .track_queue(runtime.handles.queue.sender().revision());
                 let model = runtime.app.state.model.clone();
                 let host = AcpHost::without_discovery(
                     AcpParams {
@@ -5905,7 +5934,7 @@ mod tests {
                         client.send(json!({"id": CANCEL, "method": "_caudra/session/cancel", "params": {"sessionId": sid}})).await;
                     }
                     Ending::Consume => {
-                        let claimed = receiver.claim_idle(runtime.app.run_id);
+                        let claimed = receiver.claim_idle(super::generation(&runtime));
                         let [(id, QueueItem::Message { input, .. })] = claimed.as_slice() else {
                             panic!("{EXPECTED_INPUT}")
                         };
@@ -6009,12 +6038,13 @@ mod tests {
             return runtime
                 .handles
                 .queue
+                .sender()
                 .push(QueueItem::compact(runtime.app.run_id));
         }
         let input = runtime
             .app
             .build_agent_input(&queued_message(REMOTE_PROMPT));
-        let id = runtime.handles.queue.push(QueueItem::Message {
+        let id = runtime.handles.queue.sender().push(QueueItem::Message {
             input: Box::new(input),
             run_id: runtime.app.run_id,
             text: REMOTE_PROMPT.into(),
@@ -6060,7 +6090,10 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert_eq!(listing.revision, runtime.handles.queue.revision().get());
+        assert_eq!(
+            listing.revision,
+            runtime.handles.queue.sender().revision().get()
+        );
         assert_eq!(listing.entries.len(), lanes.len());
         for ((entry, lane), id) in listing.entries.iter().zip(lanes).zip(ids) {
             assert_eq!(entry.id, id);
@@ -6100,9 +6133,9 @@ mod tests {
         let native = controller_entry(&mut runtime, None, &lane);
         let compact = controller_entry(&mut runtime, None, &QueueLane::Compact);
         if running {
-            receiver.set_active_run(runtime.app.run_id);
+            receiver.set_active_run(runtime.app.queue.generation());
         }
-        let revision = runtime.handles.queue.revision().get();
+        let revision = runtime.handles.queue.sender().revision().get();
         let withdrawn = runtime
             .control(
                 |reply| {
@@ -6141,7 +6174,7 @@ mod tests {
             .unwrap();
         assert!(repeated.removed.is_empty());
         assert_eq!(repeated.revision, withdrawn.revision);
-        assert_eq!(runtime.handles.queue.is_processing(), running);
+        assert_eq!(runtime.handles.queue.sender().is_processing(), running);
         assert!(runtime.app.cancelling_run.is_none());
         runtime.handles.cancel();
     }
@@ -6231,7 +6264,7 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        let claimed = receiver.claim_idle(runtime.app.run_id);
+        let claimed = receiver.claim_idle(generation(&runtime));
         let [
             (
                 _,
@@ -6297,7 +6330,7 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
-        let revision = runtime.handles.queue.revision().get();
+        let revision = runtime.handles.queue.sender().revision().get();
         if stale {
             assert!(runtime.app.queue.begin_edit(item.id).is_some());
             assert!(
@@ -6307,7 +6340,7 @@ mod tests {
                     .finish_edit(item.id, queued_message(LOCAL_PROMPT))
             );
         }
-        let before = runtime.handles.queue.revision().get();
+        let before = runtime.handles.queue.sender().revision().get();
         let mut replacement = identity.clone();
         replacement.message = EDITED_PROMPT.into();
         replacement.message_id = Some(CaudraId::generate());
@@ -6344,12 +6377,12 @@ mod tests {
             assert!(
                 matches!(result, Err(ControlError::StaleQueue { expected, actual }) if expected == revision && actual == before)
             );
-            assert_eq!(runtime.handles.queue.revision().get(), before);
+            assert_eq!(runtime.handles.queue.sender().revision().get(), before);
         } else {
             assert!(matches!(result, Ok(true)));
-            assert!(runtime.handles.queue.revision().get() > revision);
+            assert!(runtime.handles.queue.sender().revision().get() > revision);
         }
-        let claimed = receiver.claim_idle(runtime.app.run_id);
+        let claimed = receiver.claim_idle(generation(&runtime));
         let [
             (
                 id,
@@ -6413,10 +6446,10 @@ mod tests {
         if held {
             assert!(runtime.app.queue.hold_item(item.id));
         }
-        let before_edit = runtime.handles.queue.revision().get();
+        let before_edit = runtime.handles.queue.sender().revision().get();
         runtime.app.queue.select(item.id);
         runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx);
-        let revision = runtime.handles.queue.revision().get();
+        let revision = runtime.handles.queue.sender().revision().get();
         assert!(revision > before_edit);
         assert!(runtime.app.queue.snapshot_entries()[0].editing);
         let input = runtime
@@ -6463,8 +6496,8 @@ mod tests {
                 .map(|_| ()),
         };
         assert!(matches!(result, Err(ControlError::QueueEditing { id }) if id == item.id));
-        assert_eq!(runtime.handles.queue.revision().get(), revision);
-        assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
+        assert_eq!(runtime.handles.queue.sender().revision().get(), revision);
+        assert!(receiver.claim_idle(generation(&runtime)).is_empty());
         runtime.app.input_box.set_input(LOCAL_PROMPT.into());
         runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx);
         let listing = runtime.app.queue.snapshot_entries();
@@ -6472,7 +6505,7 @@ mod tests {
         assert_eq!(listing[0].summary, LOCAL_PROMPT);
         assert!(!listing[0].editing);
         if !held {
-            let claimed = receiver.claim_idle(runtime.app.run_id);
+            let claimed = receiver.claim_idle(generation(&runtime));
             assert!(
                 matches!(claimed.as_slice(), [(_, QueueItem::Message { text, .. })] if text == LOCAL_PROMPT)
             );
@@ -6487,7 +6520,7 @@ mod tests {
         runtime
             .handles
             .events
-            .track_queue(runtime.handles.queue.revision());
+            .track_queue(runtime.handles.queue.sender().revision());
         let QueueOutcome::Queued(item) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
@@ -6497,7 +6530,7 @@ mod tests {
         };
         let expected = runtime.handles.events.snapshot().queue_revision.unwrap();
         if claimed {
-            assert_eq!(receiver.claim_idle(runtime.app.run_id).len(), 1);
+            assert_eq!(receiver.claim_idle(generation(&runtime)).len(), 1);
         } else {
             assert!(runtime.app.queue.begin_edit(item.id).is_some());
             assert!(
@@ -6554,7 +6587,7 @@ mod tests {
             panic!("{EXPECTED_QUEUED}");
         };
         assert!(runtime.app.queue.begin_edit(item.id).is_some());
-        let expected = runtime.handles.queue.revision().get();
+        let expected = runtime.handles.queue.sender().revision().get();
         let (first, first_reply) = ControlReply::channel();
         let (second, second_reply) = ControlReply::channel();
         for (message, reply) in [(LOCAL_PROMPT, first), (EDITED_PROMPT, second)] {
@@ -6578,7 +6611,7 @@ mod tests {
             Err(ControlError::StaleQueue {
                 expected: stale,
                 actual
-            }) if stale == expected && actual == runtime.handles.queue.revision().get()
+            }) if stale == expected && actual == runtime.handles.queue.sender().revision().get()
         ));
         assert_eq!(runtime.app.queue.pending_prompts()[0].text, LOCAL_PROMPT);
         runtime.handles.cancel();
@@ -6647,10 +6680,14 @@ mod tests {
             runtime.app.queue.pending_prompts().len(),
             usize::from(!removed)
         );
-        let documents = runtime.handles.queue.entries(|_, item, _| match item {
-            QueueItem::Message { input, .. } => input.documents.len(),
-            QueueItem::Compact { .. } => 0,
-        });
+        let documents = runtime
+            .handles
+            .queue
+            .sender()
+            .entries(|_, item, _| match item {
+                QueueItem::Message { input, .. } => input.documents.len(),
+                QueueItem::Compact { .. } => 0,
+            });
         assert_eq!(documents, vec![1; usize::from(!removed)]);
         assert_eq!(notices(&mut runtime), notices_before);
         runtime.handles.cancel();
@@ -6870,28 +6907,10 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    #[test_case(false; "controller_pause")]
-    #[test_case(true; "closed_queue")]
-    fn queue_refusal_does_not_admit_or_advance_the_run(closed: bool) {
+    #[test]
+    fn queue_refusal_does_not_admit_or_advance_the_run() {
         let (mut runtime, ctx, receiver) = queue_runtime();
-        let expected = if closed {
-            runtime.app.queue.disconnect();
-            QueueRefusal::Closed
-        } else {
-            runtime
-                .control(
-                    |reply| {
-                        SessionCommand::Queue(QueueRequest::Pause {
-                            paused: true,
-                            reply,
-                        })
-                    },
-                    &ctx,
-                )
-                .unwrap();
-            runtime.handles.queue.resume();
-            QueueRefusal::Held
-        };
+        runtime.app.queue.disconnect();
         let run_id = runtime.app.run_id;
 
         assert_eq!(
@@ -6899,11 +6918,98 @@ mod tests {
                 .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
                 .unwrap()
                 .outcome,
-            QueueOutcome::Refused(expected)
+            QueueOutcome::Refused(QueueRefusal::Closed)
         );
         assert_eq!(runtime.app.run_id, run_id);
-        assert!(receiver.claim_idle(run_id).is_empty());
+        assert!(receiver.claim_idle(generation(&runtime)).is_empty());
         assert!(runtime.app.queue.is_empty());
+        runtime.handles.cancel();
+    }
+
+    fn pause_queue(runtime: &mut SessionRuntime, paused: bool, ctx: &SpawnCtx) {
+        runtime
+            .control(
+                |reply| SessionCommand::Queue(QueueRequest::Pause { paused, reply }),
+                ctx,
+            )
+            .unwrap();
+    }
+
+    /// A controller's prompt waits behind a held queue, where the composer's is refused, even
+    /// when the session is idle, and runs once the hold lifts.
+    #[test]
+    fn a_controller_prompt_waits_behind_a_held_queue() {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        runtime.app.status = Status::Idle;
+        pause_queue(&mut runtime, true, &ctx);
+
+        let outcome = runtime
+            .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+            .unwrap()
+            .outcome;
+
+        assert!(matches!(outcome, QueueOutcome::Queued(_)), "{outcome:?}");
+        assert_eq!(runtime.app.status, Status::Idle);
+        assert!(receiver.claim_idle(generation(&runtime)).is_empty());
+        pause_queue(&mut runtime, false, &ctx);
+        assert_eq!(receiver.claim_idle(generation(&runtime)).len(), 1);
+        runtime.handles.cancel();
+    }
+
+    /// A controller's prompt queues while a person chooses how a plan submission runs, and the
+    /// session's next turn waits for the choice.
+    #[test]
+    fn a_controller_prompt_waits_behind_an_open_plan_choice() {
+        let (mut runtime, ctx, _receiver) = queue_runtime();
+        runtime
+            .app
+            .execution_mode
+            .as_ref()
+            .unwrap()
+            .store(Arc::new(AgentMode::Build));
+        runtime.app.enter_plan();
+        runtime.app.input_box.set_input(LOCAL_PROMPT.into());
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx);
+        assert!(runtime.app.plan_choice_pending());
+        runtime.app.status = Status::Idle;
+
+        let outcome = runtime
+            .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+            .unwrap()
+            .outcome;
+
+        assert!(matches!(outcome, QueueOutcome::Queued(_)), "{outcome:?}");
+        assert!(!runtime.next_turn_ready());
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Esc)), &ctx);
+        assert!(!runtime.app.plan_choice_pending());
+        assert!(runtime.next_turn_ready());
+        runtime.handles.cancel();
+    }
+
+    /// A controller's prompt that plans while the session builds queues, as the Queue choice
+    /// queues one, where the composer's asks a person to choose.
+    #[test]
+    fn a_controller_plan_prompt_queues_without_a_choice() {
+        let (mut runtime, ctx, _receiver) = queue_runtime();
+        runtime
+            .app
+            .execution_mode
+            .as_ref()
+            .unwrap()
+            .store(Arc::new(AgentMode::Build));
+        runtime.app.enter_plan();
+
+        let outcome = runtime
+            .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+            .unwrap()
+            .outcome;
+
+        assert!(matches!(outcome, QueueOutcome::Queued(_)), "{outcome:?}");
+        assert!(!runtime.app.plan_choice_pending());
+        let prompts = runtime.app.queue.pending_prompts();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].admission, PromptAdmission::Queue);
+        assert_eq!(prompts[0].mode, Some(StoredMode::Plan));
         runtime.handles.cancel();
     }
 
@@ -6928,24 +7034,11 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    #[test_case(false; "plan_choice")]
-    #[test_case(true; "cancellation_pending")]
-    fn queue_admission_refuses_plan_conflicts_and_unsettled_cancellation(cancelling: bool) {
+    #[test]
+    fn queue_admission_refuses_unsettled_cancellation() {
         let (mut runtime, ctx, receiver) = queue_runtime();
-        let expected = if cancelling {
-            runtime.app.status = Status::Idle;
-            runtime.app.cancelling_run = Some(runtime.app.run_id);
-            QueueRefusal::Busy
-        } else {
-            runtime
-                .app
-                .execution_mode
-                .as_ref()
-                .unwrap()
-                .store(Arc::new(AgentMode::Build));
-            runtime.app.enter_plan();
-            QueueRefusal::PlanChoice
-        };
+        runtime.app.status = Status::Idle;
+        runtime.app.cancelling_run = Some(runtime.app.run_id);
         let run_id = runtime.app.run_id;
 
         assert_eq!(
@@ -6953,10 +7046,10 @@ mod tests {
                 .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
                 .unwrap()
                 .outcome,
-            QueueOutcome::Refused(expected)
+            QueueOutcome::Refused(QueueRefusal::Busy)
         );
         assert_eq!(runtime.app.run_id, run_id);
-        assert!(receiver.claim_idle(run_id).is_empty());
+        assert!(receiver.claim_idle(generation(&runtime)).is_empty());
         runtime.handles.cancel();
     }
 
@@ -7024,7 +7117,7 @@ mod tests {
                 assert_eq!(entry.admission, Some(PromptAdmission::Interrupt));
             }
         }
-        let claimed = receiver.claim_idle(runtime.app.run_id);
+        let claimed = receiver.claim_idle(generation(&runtime));
         assert!(
             matches!(claimed.as_slice(), [(_, QueueItem::Message { controller: Some(controller), .. })] if controller.label == EARLIER_TITLE)
         );
@@ -7105,7 +7198,7 @@ mod tests {
             runtime.app.queue.delivery(),
             QueueDelivery::TogetherNextTurn
         );
-        assert_eq!(receiver.claim_idle(runtime.app.run_id).len(), 2);
+        assert_eq!(receiver.claim_idle(generation(&runtime)).len(), 2);
         assert_eq!(runtime.app.queue.delivery(), QueueDelivery::Separate);
         runtime.handles.cancel();
     }
@@ -7482,7 +7575,7 @@ mod tests {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (queue, receiver) = shared_queue::queue();
         runtime.handles.queue = queue;
-        let run_id = runtime.app.run_id;
+        let generation = generation(&runtime);
         let mut input = runtime.app.build_agent_input(&QueuedMessage {
             text: INPUT_TEXT.into(),
             images: Vec::new(),
@@ -7509,7 +7602,7 @@ mod tests {
             .control(|reply| SessionCommand::Compact { reply }, &ctx)
             .unwrap();
 
-        let first = receiver.claim_idle(run_id);
+        let first = receiver.claim_idle(generation);
         let [
             (
                 _,
@@ -7526,7 +7619,7 @@ mod tests {
             panic!("prepared input did not enter the queue");
         };
         assert_eq!(input.message, INPUT_TEXT);
-        assert_eq!(*queued_run, run_id);
+        assert_eq!(*queued_run, generation);
         assert_eq!(*admission, PromptAdmission::Queue);
         assert!(*displayed);
         assert_eq!(
@@ -7538,11 +7631,11 @@ mod tests {
             [Some(SHELL_RESULT), Some(INPUT_PREAMBLE)]
         );
         assert!(runtime.app.shell.drain_results().is_empty());
-        let second = receiver.claim_idle(run_id);
+        let second = receiver.claim_idle(generation);
         assert!(
-            matches!(second.as_slice(), [(_, QueueItem::Compact { run_id: queued, .. })] if *queued == run_id)
+            matches!(second.as_slice(), [(_, QueueItem::Compact { run_id: queued, .. })] if *queued == generation)
         );
-        assert!(runtime.handles.queue.is_empty());
+        assert!(runtime.handles.queue.sender().is_empty());
         runtime.handles.cancel();
     }
 

@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering;
 use caudra_agent::autopilot::ActionName;
 use caudra_agent::headless::SubmissionRefusal;
 use caudra_agent::session::control::{
-    BEING_REMOVED, Controller, EMPTY_PROMPT_ERR, PLAN_TARGET_ERR, QueueControl, QueueEntrySnapshot,
-    QueueLane, QueueReceipt, QueueRemoval,
+    BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, PLAN_TARGET_ERR, QueueControl,
+    QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use caudra_agent::{AgentEvent, AgentInput, AgentMode};
@@ -21,6 +21,8 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{StoredMode, StoredPromptAdmission};
 
 use super::{Action, App, Status};
+
+use caudra_agent::session::session_queue::SessionQueue;
 
 use crate::agent::shared_queue::{PendingPrompt, QueueItem, QueuePanel, QueueSender};
 use crate::chat::format_with_images;
@@ -51,6 +53,8 @@ pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
 pub(super) const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
 const REMOTE_PROMPT: &str = "Prompt received";
+/// The run an item names before the session queue tags it with the generation it waits under.
+pub(crate) const UNTAGGED_RUN: u64 = 0;
 
 pub(crate) enum SubmitOutcome {
     Started(Vec<SubmissionEffect>),
@@ -104,18 +108,26 @@ enum PlanSubmissionSource {
 }
 
 impl PromptSubmission {
-    fn into_queue_item(self, run_id: u64, admission: PromptAdmission) -> QueueItem {
+    fn into_queue_item(self, admission: PromptAdmission) -> QueueItem {
         QueueItem::Message {
             image_count: self.input.images.len(),
             text: self.text,
             paste_ranges: self.paste_ranges,
             input: self.input,
-            run_id,
+            run_id: UNTAGGED_RUN,
             admission,
             displayed: false,
             prepared: self.prepared,
             controller: self.controller,
         }
+    }
+}
+
+/// Why the session queue refused an item.
+fn queue_refusal(error: ControlError) -> &'static str {
+    match error {
+        ControlError::BeingRemoved => BEING_REMOVED,
+        _ => NO_QUEUE_ERR,
     }
 }
 
@@ -141,7 +153,7 @@ struct HeldPrompt {
 
 #[derive(Default)]
 pub(crate) struct MessageQueue {
-    shared: Option<QueueSender>,
+    shared: Option<SessionQueue>,
     /// Shown after the live lanes and never dispatched on their own, so the
     /// live queue's emptiness, which gates every automatic run, ignores them.
     held: Vec<HeldPrompt>,
@@ -155,13 +167,11 @@ pub(crate) struct MessageQueue {
 impl MessageQueue {
     /// Whether a controller paused the shared queue.
     pub(super) fn controller_paused(&self) -> bool {
-        self.shared
-            .as_ref()
-            .is_some_and(QueueSender::controller_paused)
+        self.sender().is_some_and(QueueSender::controller_paused)
     }
 
     fn held_changed(&self) {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.sender() {
             shared.revision().advance();
         }
     }
@@ -230,16 +240,35 @@ impl MessageQueue {
 
     /// What will run without the user sending it: every lane but the held one.
     pub(crate) fn live_entries(&self) -> Vec<QueueEntry<'static>> {
-        self.shared.as_ref().map_or(vec![], |s| s.panel_entries())
+        self.sender().map_or(vec![], |s| s.panel_entries())
     }
 
     pub(super) fn wake_dispatch(&self) {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.sender() {
             shared.wake_dispatch();
         }
     }
-    pub(crate) fn set_shared(&mut self, shared: QueueSender) {
+    pub(crate) fn set_shared(&mut self, shared: SessionQueue) {
         self.shared = Some(shared);
+    }
+
+    pub(crate) fn sender(&self) -> Option<&QueueSender> {
+        self.shared.as_ref().map(SessionQueue::sender)
+    }
+
+    /// The generation the session queue tags what is queued now with.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.shared
+            .as_ref()
+            .map_or(UNTAGGED_RUN, |shared| shared.generations().current())
+    }
+
+    /// Has what is queued from now on wait for the run after the running one.
+    pub(super) fn move_past_running(&self) {
+        if let Some(shared) = &self.shared {
+            shared.move_past_running();
+        }
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -247,16 +276,16 @@ impl MessageQueue {
     }
 
     pub(crate) fn is_processing(&self) -> bool {
-        self.shared.as_ref().is_some_and(QueueSender::is_processing)
+        self.sender().is_some_and(QueueSender::is_processing)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.shared.as_ref().is_none_or(|s| s.is_empty())
+        self.sender().is_none_or(|s| s.is_empty())
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.shared.as_ref().map_or(0, |s| s.len())
+        self.sender().map_or(0, |s| s.len())
     }
 
     pub(crate) fn remove_id(&mut self, id: QueueItemId) -> Option<QueueRemoval> {
@@ -308,7 +337,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn take_id(&mut self, id: QueueItemId) -> Option<QueueItem> {
-        let removed = self.shared.as_ref().and_then(|shared| shared.remove_id(id));
+        let removed = self.sender().and_then(|shared| shared.remove_id(id));
         if removed.is_some() {
             self.clamp_focus();
         }
@@ -316,7 +345,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn clear(&mut self) {
-        if let Some(ref shared) = self.shared {
+        if let Some(shared) = self.sender() {
             shared.clear();
         }
         self.selected = None;
@@ -324,7 +353,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn resume(&self) {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.sender() {
             shared.resume();
         }
     }
@@ -353,8 +382,7 @@ impl MessageQueue {
 
     pub(crate) fn snapshot_entries(&self) -> Vec<QueueEntrySnapshot> {
         let mut entries = self
-            .shared
-            .as_ref()
+            .sender()
             .map_or_else(Vec::new, QueueSender::snapshot_entries);
         entries.extend(self.held.iter().map(|held| QueueEntrySnapshot {
             id: held.id,
@@ -369,13 +397,11 @@ impl MessageQueue {
 
     #[cfg(test)]
     pub(crate) fn text_messages(&self) -> Vec<String> {
-        self.shared.as_ref().map_or(vec![], |s| s.text_messages())
+        self.sender().map_or(vec![], |s| s.text_messages())
     }
 
     pub(crate) fn pending_prompts(&self) -> Vec<crate::agent::shared_queue::PendingPrompt> {
-        self.shared
-            .as_ref()
-            .map_or(vec![], QueueSender::pending_prompts)
+        self.sender().map_or(vec![], QueueSender::pending_prompts)
     }
 
     pub(crate) fn begin_edit(&mut self, id: QueueItemId) -> Option<InputState> {
@@ -394,7 +420,7 @@ impl MessageQueue {
             self.held_changed();
             return Some(input);
         }
-        self.shared.as_ref()?.begin_edit(id).map(Into::into)
+        self.sender()?.begin_edit(id).map(Into::into)
     }
 
     pub(crate) fn edit_prepared(&mut self, id: QueueItemId, replacement: Box<AgentInput>) -> bool {
@@ -412,8 +438,7 @@ impl MessageQueue {
             self.held_changed();
             return true;
         }
-        self.shared
-            .as_ref()
+        self.sender()
             .is_some_and(|shared| shared.edit_prepared(id, *replacement))
     }
 
@@ -435,8 +460,7 @@ impl MessageQueue {
             self.held_changed();
             return true;
         }
-        self.shared
-            .as_ref()
+        self.sender()
             .is_some_and(|shared| shared.finish_edit(id, message))
     }
 
@@ -448,19 +472,16 @@ impl MessageQueue {
             }
             return true;
         }
-        self.shared
-            .as_ref()
-            .is_some_and(|shared| shared.cancel_edit(id))
+        self.sender().is_some_and(|shared| shared.cancel_edit(id))
     }
 
     pub(crate) fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
-        self.shared
-            .as_ref()
+        self.sender()
             .is_some_and(|shared| shared.set_admission(id, admission))
     }
 
     pub(crate) fn move_item(&mut self, id: QueueItemId, up: bool) -> bool {
-        let moved = self.shared.as_ref().is_some_and(|shared| {
+        let moved = self.sender().is_some_and(|shared| {
             if up {
                 shared.move_up(id)
             } else {
@@ -474,20 +495,18 @@ impl MessageQueue {
     }
 
     pub(crate) fn delivery(&self) -> QueueDelivery {
-        self.shared
-            .as_ref()
+        self.sender()
             .map_or(QueueDelivery::Separate, QueueSender::delivery)
     }
 
     pub(crate) fn set_delivery(&self, delivery: QueueDelivery) {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.sender() {
             shared.set_delivery(delivery);
         }
     }
 
     pub(crate) fn toggle_delivery(&self) -> QueueDelivery {
-        self.shared
-            .as_ref()
+        self.sender()
             .map_or(QueueDelivery::Separate, |shared| shared.toggle_delivery())
     }
 
@@ -617,7 +636,7 @@ impl App {
     }
 
     pub(super) fn cancel_main_run(&mut self) -> u64 {
-        let shared = self.queue.shared.clone();
+        let shared = self.queue.sender().cloned();
         let _dispatch = shared.as_ref().map(QueueSender::lock_dispatch);
         self.stop_background_work();
         self.begin_main_cancel(
@@ -1078,8 +1097,7 @@ impl App {
         }
         if self
             .queue
-            .shared
-            .as_ref()
+            .sender()
             .and_then(|queue| queue.input_mode(id))
             .is_some_and(|mode| self.plan_mode_conflicts(&mode))
         {
@@ -1124,7 +1142,12 @@ impl App {
             controller,
         };
         if let Some(error) = self.submission_error(&submission) {
-            self.queue_submission(submission, admission);
+            if let Err(refusal) = self.queue_submission(submission, admission) {
+                tracing::warn!(
+                    refusal,
+                    "a refused replacement could not go back in the queue"
+                );
+            }
             self.flash(error.into());
             return Vec::new();
         }
@@ -1457,12 +1480,26 @@ impl App {
         })
     }
 
+    /// Whether a plan choice waits on a person, which holds the session's next turn.
+    pub(crate) fn plan_choice_pending(&self) -> bool {
+        self.pending_plan_submission.is_some()
+    }
+
+    /// Whether `submission` comes from a controller while the queue is held or a plan choice
+    /// waits: it queues behind the hold, where the composer's would be refused.
+    fn held_controller_submission(&self, submission: &PromptSubmission) -> bool {
+        submission.controller.is_some()
+            && (self.queue.controller_paused() || self.plan_choice_pending())
+    }
+
     fn submission_error(&self, submission: &PromptSubmission) -> Option<&'static str> {
-        if self.queue.controller_paused() {
-            return Some(HELD_QUEUE_ERR);
-        }
-        if self.pending_plan_submission.is_some() {
-            return Some(MODE_DECISION_PENDING);
+        if submission.controller.is_none() {
+            if self.queue.controller_paused() {
+                return Some(HELD_QUEUE_ERR);
+            }
+            if self.plan_choice_pending() {
+                return Some(MODE_DECISION_PENDING);
+            }
         }
         if let Some(error) = self.background_delivery.fence.admission_error() {
             return Some(error);
@@ -1487,13 +1524,16 @@ impl App {
     fn admit_submission(
         &mut self,
         submission: PromptSubmission,
-        admission: PromptAdmission,
+        mut admission: PromptAdmission,
     ) -> SubmitOutcome {
         if let Some(error) = self.submission_error(&submission) {
             return SubmitOutcome::Rejected(error);
         }
         if self.plan_submission_conflicts(&submission.input) {
-            return SubmitOutcome::NeedsModeDecision(Box::new(submission));
+            if submission.controller.is_none() {
+                return SubmitOutcome::NeedsModeDecision(Box::new(submission));
+            }
+            admission = PromptAdmission::Queue;
         }
         let controller = submission
             .controller
@@ -1531,7 +1571,7 @@ impl App {
         if let Some(error) = self.submission_error(&submission) {
             return SubmitOutcome::Rejected(error);
         }
-        let deferred = self.prompt_defers();
+        let deferred = self.prompt_defers() || self.held_controller_submission(&submission);
         if deferred && !self.queue.is_connected() {
             return SubmitOutcome::Rejected(NO_QUEUE_ERR);
         }
@@ -1582,10 +1622,9 @@ impl App {
             if admission == PromptAdmission::Interrupt {
                 return self.replace_submission(submission);
             }
-            if let Some(receipt) = self.queue_submission(submission, admission) {
-                SubmitOutcome::Queued(Some(receipt))
-            } else {
-                SubmitOutcome::Rejected(NO_QUEUE_ERR)
+            match self.queue_submission(submission, admission) {
+                Ok(receipt) => SubmitOutcome::Queued(Some(receipt)),
+                Err(error) => SubmitOutcome::Rejected(error),
             }
         } else {
             let display = if submission.input.resume {
@@ -1766,36 +1805,40 @@ impl App {
         admission: PromptAdmission,
     ) -> bool {
         let submission = self.prepare_submission(msg);
-        self.queue_submission(submission, admission).is_some()
+        self.queue_submission(submission, admission).is_ok()
     }
 
     fn queue_submission(
         &mut self,
         submission: PromptSubmission,
         admission: PromptAdmission,
-    ) -> Option<QueueReceipt> {
-        let shared = self.queue.shared.clone()?;
+    ) -> Result<QueueReceipt, &'static str> {
+        let shared = self.queue.shared.clone().ok_or(NO_QUEUE_ERR)?;
         if self.automatic_wakes_suppressed {
             self.rearm_background();
         }
         self.human_input();
-        let _dispatch = shared.lock_dispatch();
-        let id = shared.push(submission.into_queue_item(self.run_id, admission));
+        let _dispatch = shared.sender().lock_dispatch();
+        let id = shared
+            .push(submission.into_queue_item(admission))
+            .map_err(queue_refusal)?;
         let position = shared
+            .sender()
             .panel_entries()
             .iter()
-            .position(|entry| entry.id == id)?
+            .position(|entry| entry.id == id)
+            .ok_or(NO_QUEUE_ERR)?
             + 1;
-        Some(QueueReceipt { id, position })
+        Ok(QueueReceipt { id, position })
     }
 
     fn replace_submission(&mut self, submission: PromptSubmission) -> SubmitOutcome {
         let Some(shared) = self.queue.shared.clone() else {
             return SubmitOutcome::Rejected(NO_QUEUE_ERR);
         };
-        let mut replacement = submission.into_queue_item(self.run_id, PromptAdmission::Interrupt);
+        let mut replacement = submission.into_queue_item(PromptAdmission::Interrupt);
         if self.replacement_item.is_some() {
-            match shared.update_pending_replacement(self.run_id, replacement) {
+            match shared.update_interrupt(replacement) {
                 Ok(id) => {
                     self.replacement_item = Some(id);
                     return SubmitOutcome::Replacing {
@@ -1816,7 +1859,10 @@ impl App {
         let cancelled_run = self.run_id;
         let replacement_run = cancelled_run + 1;
         self.stop_background_work();
-        let (id, active) = shared.replace(cancelled_run, replacement_run, replacement);
+        let (id, active) = match shared.replace_running(replacement) {
+            Ok(replaced) => replaced,
+            Err(error) => return SubmitOutcome::Rejected(queue_refusal(error)),
+        };
         let cancelled_run = self.begin_main_cancel(true, active);
         debug_assert_eq!(self.run_id, replacement_run);
         self.replacement_item = Some(id);
@@ -1831,7 +1877,7 @@ impl App {
     /// Stops the current run for a goal that replaces it. The goal's first run
     /// is owed, not queued, so it starts once the stop has settled.
     fn replace_run_with_goal_kickoff(&mut self) -> Vec<SubmissionEffect> {
-        let shared = self.queue.shared.clone();
+        let shared = self.queue.sender().cloned();
         let _dispatch = shared.as_ref().map(QueueSender::lock_dispatch);
         self.stop_background_work();
         let await_terminal = self.status == Status::Streaming && self.queue.is_processing();
@@ -1896,8 +1942,7 @@ impl App {
             .into_iter()
             .map(|prompt| {
                 let admission = prompt.admission;
-                self.restored_submission(prompt)
-                    .into_queue_item(self.run_id, admission)
+                self.restored_submission(prompt).into_queue_item(admission)
             })
             .collect();
         if !entries.is_empty() && self.automatic_wakes_suppressed {
@@ -1911,7 +1956,7 @@ impl App {
         if ready && !entries.is_empty() {
             self.status = Status::Streaming;
         }
-        shared.restore_pending(&mut entries.into_iter(), delivery, ready);
+        shared.restore_pending(entries, delivery, ready);
     }
 
     /// A saved prompt as a submission against the session as it is now, in
@@ -1967,10 +2012,12 @@ impl App {
     }
 
     pub(super) fn queue_compact(&mut self) {
-        let Some(ref shared) = self.queue.shared else {
+        let Some(shared) = &self.queue.shared else {
             return;
         };
-        shared.push(QueueItem::compact(self.run_id));
+        if let Err(error) = shared.compact(None, None) {
+            self.flash(queue_refusal(error).into());
+        }
     }
 
     /// Agent reached a deferred message: time to draw the bubble. Restored
@@ -2402,7 +2449,7 @@ mod tests {
         });
         let expected = replacement.clone();
         assert!(app.queue.edit_prepared(receipt.id, Box::new(replacement)));
-        assert!(receiver.claim_idle(app.run_id).is_empty());
+        assert!(receiver.claim_idle(app.queue.generation()).is_empty());
         let held = &app.queue.held[0];
         assert_eq!(held.id, receipt.id);
         assert_eq!(held.prompt.controller.as_ref(), Some(&controller));
@@ -2465,7 +2512,7 @@ mod tests {
         }
         app.send_held_queue_item(receipt.id);
         assert!(app.queue.held_prompts().next().is_none());
-        let claimed = receiver.claim_idle(app.run_id);
+        let claimed = receiver.claim_idle(app.queue.generation());
         let [
             (
                 _,

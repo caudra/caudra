@@ -81,8 +81,8 @@ use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
     AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
-    Controller, EMPTY_PROMPT_ERR, RunController, SessionCommand, SessionController, SessionRequest,
-    TaskSwitched, TransitionReceipt,
+    Controller, EMPTY_PROMPT_ERR, QueueControl, RunController, SessionCommand, SessionController,
+    SessionRequest, TaskSwitched, TransitionReceipt,
 };
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
@@ -584,8 +584,7 @@ fn test_state_dir() -> StateDir {
 pub(crate) fn test_app() -> App {
     let dir = test_state_dir();
     let mut app = build_app(dir.clone(), Arc::new(test_writer(dir)));
-    let (shared_queue, _rx) = shared_queue::queue();
-    app.queue.set_shared(shared_queue);
+    app.queue.set_shared(shared_queue::unclaimed_queue());
     app
 }
 
@@ -1717,7 +1716,10 @@ mod background_runtime {
             assert_eq!(self.app.status, Status::Idle);
             let actions = self.app.execute_command(super::cmd(COMPACT_COMMAND), 0);
             assert!(matches!(actions.as_slice(), [Action::Compact]));
-            self.handles.queue.push(QueueItem::compact(self.app.run_id));
+            self.handles
+                .queue
+                .sender()
+                .push(QueueItem::compact(self.app.run_id));
             self.requests.recv_async().await.unwrap()
         }
 
@@ -1810,7 +1812,7 @@ mod background_runtime {
             let Action::SendMessage(input) = action.into() else {
                 panic!("expected parent run");
             };
-            handles.queue.push(QueueItem::Message {
+            handles.queue.sender().push(QueueItem::Message {
                 text: input.message.clone(),
                 image_count: input.images.len(),
                 paste_ranges: Vec::new(),
@@ -2936,7 +2938,7 @@ mod background_runtime {
     }
 
     async fn adopted(handles: &AgentHandles) {
-        while handles.queue.adoption_pending() {
+        while handles.queue.sender().adoption_pending() {
             futures_lite::future::yield_now().await;
         }
     }
@@ -2949,7 +2951,7 @@ mod background_runtime {
             app.toggle_mode();
             let selection = app.unapplied_selection().expect("the toggle is pending");
 
-            handles.queue.request_adoption(selection);
+            handles.queue.sender().request_adoption(selection);
             adopted(&handles).await;
             app.sync_execution_mode();
 
@@ -2981,6 +2983,7 @@ mod background_runtime {
             app.toggle_mode();
             handles
                 .queue
+                .sender()
                 .request_adoption(app.unapplied_selection().expect("the toggle is pending"));
             app.toggle_mode();
             let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
@@ -3180,7 +3183,7 @@ mod background_runtime {
     /// it on. Returns the run it streamed in.
     async fn answer(app: &mut App, handles: &AgentHandles, request: Request, text: &str) -> u64 {
         // The run before this one has finished, so a finish waiting now is never that run's.
-        let _ = handles.queue.run_finished().try_recv();
+        let _ = handles.queue.sender().run_finished().try_recv();
         request
             .events
             .send(ProviderEvent::TextDelta { text: text.into() })
@@ -3216,8 +3219,8 @@ mod background_runtime {
     /// loop says it again on `Wake::RunFinished`: the queue refuses it while that run still
     /// processes.
     async fn let_next_turn_go(handles: &AgentHandles) {
-        if handles.queue.is_processing() {
-            let _ = handles.queue.run_finished().recv_async().await;
+        if handles.queue.sender().is_processing() {
+            let _ = handles.queue.sender().run_finished().recv_async().await;
         }
         handles.allow_next_turn(true);
     }
@@ -4188,7 +4191,7 @@ mod background_runtime {
                     .unwrap();
             }
             finish(&mut app, &handles, cancelled).await;
-            let queue_left = !handles.queue.is_empty();
+            let queue_left = !handles.queue.sender().is_empty();
             submit(&mut app, &handles, AFTER_CANCEL);
             let next = requests.recv_async().await.unwrap();
             let (asked, kept) = (
@@ -4254,6 +4257,28 @@ mod background_runtime {
             assert!(!raced_shown, "{RACED_SHOWN}");
             assert!(after >= receipt.boundary_run_id, "{AFTER_BOUNDARY_HIDDEN}");
             assert!(shown(&mut app, AFTER_BOUNDARY), "{AFTER_BOUNDARY_HIDDEN}");
+        }));
+    }
+
+    /// A steer typed after a boundary waits under the generation after the run the boundary
+    /// ends, so that run never takes it.
+    #[test]
+    fn a_steer_typed_after_a_boundary_waits_for_the_next_run() {
+        smol::block_on(bounded(async {
+            let (mut app, mut handles, _history, requests, _tab) = live_app(true);
+            submit(&mut app, &handles, PARENT);
+            let _running = requests.recv_async().await.unwrap();
+            let running = handles.queue.generations().current();
+            handles.allow_next_turn(false);
+
+            handles.transition(Swap::Profile(None), &mut app).unwrap();
+            let outcome = app.submit_prompt_with_admission(message(CHILD), PromptAdmission::Steer);
+
+            assert!(matches!(outcome, SubmitOutcome::Queued(Some(_))));
+            assert_eq!(
+                handles.queue.sender().entries(|_, item, _| item.run_id()),
+                [running + 1]
+            );
         }));
     }
 
@@ -4960,7 +4985,7 @@ mod background_runtime {
             assert!(restated, "{ENVIRONMENT_RESTATED}");
             assert_eq!(fixture.app.status, Status::Idle);
             assert!(fixture.requests.is_empty());
-            assert!(fixture.handles.queue.is_empty());
+            assert!(fixture.handles.queue.sender().is_empty());
             assert!(background.has_pending());
             fixture.app.flush_background_delivery(true).await.unwrap();
             let saved =
@@ -5096,7 +5121,7 @@ mod background_runtime {
                     SubmitOutcome::Queued(_)
                 ));
             }
-            assert_eq!(fixture.handles.queue.len(), 1);
+            assert_eq!(fixture.handles.queue.sender().len(), 1);
             assert!(fixture.requests.is_empty());
             if guide {
                 assert!(matches!(
@@ -5115,7 +5140,7 @@ mod background_runtime {
                 request.reply.send(final_response()).unwrap();
                 fixture.drain_response().await;
                 assert_eq!(background.active_count(), 1);
-                assert_eq!(fixture.handles.queue.len(), 1);
+                assert_eq!(fixture.handles.queue.sender().len(), 1);
             }
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
@@ -5139,7 +5164,7 @@ mod background_runtime {
                     .iter()
                     .any(|message| message.first_text_content() == Some(NEXT))
             );
-            assert_eq!(fixture.handles.queue.len(), 1);
+            assert_eq!(fixture.handles.queue.sender().len(), 1);
             request.reply.send(final_response()).unwrap();
             fixture.drain_response().await;
             let _ = fixture.app.reconcile_tasks();
@@ -7096,9 +7121,9 @@ fn the_steer_chord_steers_the_active_run() {
 fn the_interrupt_chord_replaces_active_run_and_preserves_pending_queue() {
     let mut app = test_app();
     type_and_submit(&mut app, "first");
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
-    receiver.set_active_run(1);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     app.queue_and_notify(queued_msg("still needed"));
     app.input_box.set_input("replace now".into());
 
@@ -7135,6 +7160,37 @@ fn the_interrupt_chord_replaces_active_run_and_preserves_pending_queue() {
     assert_eq!(app.cancelling_run, None);
     assert_eq!(app.status, Status::Streaming);
 }
+
+/// A steer typed while a cancelled run drains waits for the next run, never reaching the
+/// run the cancel stops.
+#[test]
+fn a_steer_typed_after_a_cancel_waits_for_the_next_run() {
+    let mut app = test_app();
+    let (shared, receiver) = shared_queue::queue();
+    let generations = Arc::clone(shared.generations());
+    app.queue.set_shared(shared);
+    receiver.set_active_run(generations.run_started());
+    app.queue
+        .sender()
+        .unwrap()
+        .set_execution_mode(app.agent_mode());
+    app.status = Status::Streaming;
+    app.cancel_main_run();
+
+    assert!(matches!(
+        app.submit_prompt_with_admission(
+            queued_msg(STEER_AFTER_CANCEL),
+            caudra_agent::PromptAdmission::Steer
+        ),
+        SubmitOutcome::Queued(Some(_))
+    ));
+
+    assert!(receiver.claim_steers().is_empty());
+    receiver.clear_active_run();
+    assert_eq!(receiver.claim_idle(generations.current()).len(), 1);
+}
+
+const STEER_AFTER_CANCEL: &str = "and keep the tests";
 
 const ADMISSION_WHILE_TASKS_RUN: &str = "fold in the audit finding";
 
@@ -7220,11 +7276,11 @@ fn the_steer_chord_is_no_chord_when_nothing_runs() {
 #[test]
 fn newest_pending_replacement_wins() {
     let mut app = test_app();
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
     app.status = Status::Streaming;
     app.run_id = 1;
-    receiver.set_active_run(1);
+    receiver.set_active_run(app.queue.generation());
     assert!(matches!(
         app.submit_prompt_with_admission(
             queued_msg("first replacement"),
@@ -7255,11 +7311,11 @@ fn newest_pending_replacement_wins() {
 #[test]
 fn replacement_claimed_before_ui_consumption_is_cancelled_by_newer_replacement() {
     let mut app = test_app();
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
     app.status = Status::Streaming;
     app.run_id = 1;
-    receiver.set_active_run(1);
+    receiver.set_active_run(app.queue.generation());
     assert!(matches!(
         app.submit_prompt_with_admission(
             queued_msg("first replacement"),
@@ -7385,11 +7441,11 @@ fn a_queued_prompt_keeps_its_pictures_when_the_agent_picks_it_up() {
 #[test]
 fn deleting_replacement_still_resumes_a_late_superseded_error() {
     let mut app = test_app();
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
     app.status = Status::Streaming;
     app.run_id = 1;
-    receiver.set_active_run(1);
+    receiver.set_active_run(app.queue.generation());
     let outcome = app.submit_prompt_with_admission(
         queued_msg("replacement"),
         caudra_agent::PromptAdmission::Interrupt,
@@ -7521,9 +7577,9 @@ fn streaming_app_without_queue() -> App {
 }
 
 fn attach_processing_queue(app: &mut App) -> QueueReceiver {
-    let (sender, receiver) = shared_queue::queue();
-    receiver.set_active_run(app.run_id);
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     receiver
 }
 
@@ -15011,9 +15067,9 @@ fn clicking_streaming_admission_submits_with_selected_delivery(
 fn clicking_replace_admission_cancels_active_run() {
     let mut app = test_app();
     type_and_submit(&mut app, "first");
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
-    receiver.set_active_run(app.run_id);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     app.input_box.set_input("replace by mouse".into());
 
     let actions = click_admission(&mut app, caudra_agent::PromptAdmission::Interrupt);
@@ -15756,8 +15812,8 @@ fn queue_boundary_clamps() {
 #[test]
 fn shift_arrows_reorder_main_lane_and_preserve_selection_and_delivery_order() {
     let mut app = test_app();
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
     app.status = Status::Streaming;
     app.run_id = 1;
     assert!(app.queue_with_admission(
@@ -16112,9 +16168,9 @@ fn menu_moves_a_prompt_between_lanes(
 fn menu_replace_takes_the_prompt_out_of_the_queue_and_cancels_the_run() {
     let mut app = test_app();
     type_and_submit(&mut app, "first");
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
-    receiver.set_active_run(1);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     app.queue_and_notify(queued_msg(REPLACEMENT_PROMPT));
     click_queue_action(&mut app, QueueAction::Select);
 
@@ -16162,9 +16218,9 @@ fn rejected_menu_replace_returns_the_prompt_to_its_lane() {
 fn r_replaces_the_focused_queue_item() {
     let mut app = test_app();
     type_and_submit(&mut app, "first");
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
-    receiver.set_active_run(1);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     app.queue_and_notify(queued_msg(REPLACEMENT_PROMPT));
     app.queue.set_focus_at(0);
 
@@ -33360,8 +33416,7 @@ fn the_pan_chord_reaches_an_open_modal() {
 /// single global file, so these tests need their own.
 fn stash_app() -> (TempDir, App) {
     let (tmp, _dir, _writer, mut app) = tempdir_app();
-    let (shared_queue, _rx) = shared_queue::queue();
-    app.queue.set_shared(shared_queue);
+    app.queue.set_shared(shared_queue::unclaimed_queue());
     (tmp, app)
 }
 

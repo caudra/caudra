@@ -162,7 +162,7 @@ impl Recorded {
             commits: Vec::new(),
             paste_ranges: Vec::new(),
         };
-        runtime.handles.queue.push(QueueItem::Message {
+        runtime.handles.queue.sender().push(QueueItem::Message {
             text: QUEUED.into(),
             prepared: false,
             image_count: 0,
@@ -177,6 +177,7 @@ impl Recorded {
         runtime
             .handles
             .queue
+            .sender()
             .run_finished()
             .recv_timeout(RUN_DEADLINE)
             .expect(RUN_NOT_FINISHED);

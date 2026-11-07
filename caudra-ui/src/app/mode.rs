@@ -1118,10 +1118,10 @@ mod tests {
     #[test_case(Mode::Plan, false; "plan_results_still_processing")]
     fn processing_results_count_as_conflicting_build_work(execution: Mode, conflict: bool) {
         let mut app = app_in_mode(execution);
-        let (sender, receiver) = shared_queue::queue();
-        app.queue.set_shared(sender);
+        let (shared, receiver) = shared_queue::queue();
+        app.queue.set_shared(shared);
         assert!(app.queue_and_notify(queued_message(NEXT_PROMPT)));
-        assert_eq!(receiver.claim_idle(RUN_ID).len(), 1);
+        assert_eq!(receiver.claim_idle(app.queue.generation()).len(), 1);
         assert!(app.queue.is_processing());
         app.status = Status::Idle;
         app.state.mode = Mode::Plan;
@@ -1208,10 +1208,10 @@ mod tests {
     #[test_case(false; "startup_not_claimed")]
     fn stop_replaces_work_without_dropping_the_next_queue(active: bool) {
         let mut app = app_in_mode(Mode::Build);
-        let (sender, receiver) = shared_queue::queue();
-        app.queue.set_shared(sender);
+        let (shared, receiver) = shared_queue::queue();
+        app.queue.set_shared(shared);
         if active {
-            receiver.set_active_run(RUN_ID);
+            receiver.set_active_run(app.queue.generation());
         }
         assert!(app.queue_and_notify(queued_message(NEXT_PROMPT)));
         let next_id = app.queue.panel_entries()[0].id;
@@ -1349,10 +1349,10 @@ mod tests {
     #[test_case(false; "startup_not_claimed")]
     fn stopping_work_for_a_goal_cancels_the_run_and_queues_nothing(active: bool) {
         let mut app = app_in_mode(Mode::Build);
-        let (sender, receiver) = shared_queue::queue();
-        app.queue.set_shared(sender);
+        let (shared, receiver) = shared_queue::queue();
+        app.queue.set_shared(shared);
         if active {
-            receiver.set_active_run(RUN_ID);
+            receiver.set_active_run(app.queue.generation());
         }
         app.toggle_mode();
         app.submit_goal(PROPOSED_GOAL);

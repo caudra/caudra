@@ -696,11 +696,12 @@ mod tests {
             app.state.applied_mode = Mode::Build;
             app.state.plan =
                 PlanState::Drafting(PathBuf::from(&app.state.session.cwd).join(PLAN_FILE));
-            let (sender, receiver) = shared_queue::queue();
+            let (shared, receiver) = shared_queue::queue();
+            let sender = shared.sender().clone();
             let fence = Arc::clone(&app.background_delivery.fence);
             let dispatch = Arc::clone(&fence);
             sender.set_dispatch_guard(Arc::new(move || dispatch.dispatch_allowed()));
-            app.queue.set_shared(sender.clone());
+            app.queue.set_shared(shared);
             if processing {
                 sender.push(item(&app));
                 assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
@@ -786,9 +787,10 @@ mod tests {
             app.status = Status::Streaming;
             app.state.mode = Mode::Build;
             app.state.applied_mode = Mode::Build;
-            let (sender, receiver) = shared_queue::queue();
+            let (shared, receiver) = shared_queue::queue();
+            let sender = shared.sender().clone();
             sender.push(item(&app));
-            app.queue.set_shared(sender);
+            app.queue.set_shared(shared);
             if processing {
                 assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
             }
@@ -826,9 +828,10 @@ mod tests {
             let mut app = test_app();
             app.run_id = ORIGINAL_RUN;
             app.status = Status::Streaming;
-            let (sender, receiver) = shared_queue::queue();
+            let (shared, receiver) = shared_queue::queue();
+            let sender = shared.sender().clone();
             sender.push(item(&app));
-            app.queue.set_shared(sender);
+            app.queue.set_shared(shared);
             assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
             receiver.hold_next_turn();
             let (events, incoming) = flume::unbounded();
@@ -868,10 +871,11 @@ mod tests {
             let mut app = test_app();
             app.run_id = ORIGINAL_RUN;
             app.status = Status::Streaming;
-            let (sender, receiver) = shared_queue::queue();
+            let (shared, receiver) = shared_queue::queue();
+            let sender = shared.sender().clone();
             let fence = Arc::clone(&app.background_delivery.fence);
             sender.push(item(&app));
-            app.queue.set_shared(sender.clone());
+            app.queue.set_shared(shared);
             assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
             receiver.hold_next_turn();
             let dispatch = Arc::clone(&fence);

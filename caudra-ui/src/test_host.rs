@@ -143,7 +143,7 @@ impl Tab {
                 open_on_restore_error: true,
                 task_host: true,
                 peer_checkpoint: true,
-                queue_tags: Duty::Client,
+                queue_tags: Duty::Runtime,
                 persistence: self.persistence,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),

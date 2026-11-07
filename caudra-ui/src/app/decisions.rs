@@ -483,8 +483,7 @@ mod tests {
     /// Isolate the canonical database from other apps on this test thread.
     fn isolated_app() -> (TempDir, App) {
         let (tmp, _dir, _writer, mut app) = tempdir_app();
-        let (queue, _receiver) = shared_queue::queue();
-        app.queue.set_shared(queue);
+        app.queue.set_shared(shared_queue::unclaimed_queue());
         (tmp, app)
     }
 

@@ -56,7 +56,7 @@ use crate::app::App;
 use crate::app::automation::AutomationLink;
 use crate::app::background_delivery::DeliveryFence;
 
-pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
+pub(crate) use self::shared_queue::QueuedMessage;
 #[cfg(test)]
 pub(crate) use self::turn_tests::tools_preview_source;
 pub(crate) use caudra_agent::session::control::SessionSettings as Settings;
@@ -91,7 +91,6 @@ pub(crate) struct AgentHandles {
     /// The session the tab attached, which stops once closed or dropped.
     session: Mutex<Option<AttachedSession>>,
     shares: SessionShares,
-    session_queue: SessionQueue,
     /// The controller the tab holds the session's next turn as, until the app is ready for it.
     turn_gate: CaudraId,
     runtimes: SessionRuntimes,
@@ -120,7 +119,7 @@ pub(crate) struct AgentHandles {
     pub(crate) execution_mode: SharedMode,
     pub(crate) mcp_handle: Option<McpHandle>,
     pub(crate) mcp_config_errors: McpConfigErrors,
-    pub(crate) queue: QueueSender,
+    pub(crate) queue: SessionQueue,
     pub(crate) goal: caudra_agent::GoalHandle,
     autopilot: Option<AutopilotHandle>,
     /// Why the app refuses what a person submits, as it last handed it over, which the session
@@ -244,7 +243,7 @@ impl AgentHandles {
         } = smol::block_on(opener(open, tab))?;
         let NativeReads {
             events,
-            queue: session_queue,
+            queue,
             cancels,
             subagent_cancels,
             answers,
@@ -265,7 +264,7 @@ impl AgentHandles {
             .session_id
             .ok_or("the host attached no session")?;
         let turn_gate = CaudraId::generate();
-        session_queue.allow_next_turn(turn_gate, true);
+        queue.allow_next_turn(turn_gate, true);
         let (session_control, control_rx) =
             SessionController::channel(ControlCapabilities::matching(|capability| {
                 *capability != UnsupportedControl::ClientState
@@ -274,7 +273,6 @@ impl AgentHandles {
         let handles = Self {
             control,
             session: Mutex::new(session),
-            session_queue: session_queue.clone(),
             turn_gate,
             runtimes,
             session_control,
@@ -297,7 +295,7 @@ impl AgentHandles {
             execution_mode: Arc::clone(&shares.execution_mode),
             mcp_handle,
             mcp_config_errors,
-            queue: session_queue.sender().clone(),
+            queue,
             goal,
             autopilot,
             submission_refusal,
@@ -352,7 +350,7 @@ impl AgentHandles {
 
     /// Lets the session's next turn go once `ready`, or holds it.
     pub(crate) fn allow_next_turn(&self, ready: bool) {
-        self.session_queue.allow_next_turn(self.turn_gate, ready);
+        self.queue.allow_next_turn(self.turn_gate, ready);
     }
 
     /// Lets the session's runs nobody prompted go once `app` may take one in, as of the last
@@ -367,7 +365,7 @@ impl AgentHandles {
         if self.client_mode.load().as_deref() != Some(&mode) {
             self.client_mode.store(Some(Arc::new(mode)));
         }
-        self.session_queue.allow_automatic_runs(
+        self.queue.allow_automatic_runs(
             self.turn_gate,
             app.automatic_runs_ready(Instant::now()),
             app.last_run_start,
@@ -388,17 +386,17 @@ impl AgentHandles {
     /// Holds the runs the session starts on its own account while a removal decides whether
     /// the tab leaves.
     pub(crate) fn begin_vacate(&self) {
-        self.session_queue.begin_vacate();
+        self.queue.begin_vacate();
     }
 
     /// Lets the runs [`Self::begin_vacate`] held go, the tab staying.
     pub(crate) fn end_vacate(&self) {
-        self.session_queue.end_vacate();
+        self.queue.end_vacate();
     }
 
     #[cfg(test)]
     pub(crate) fn vacating(&self) -> bool {
-        self.session_queue.vacating()
+        self.queue.vacating()
     }
 
     /// The session's registration with its peers, which its runtime keeps.
@@ -545,7 +543,7 @@ impl AgentHandles {
             .and_then(|binding| binding.sandbox_record());
         let gate = app.sandbox_live.network_gate.clone();
         let fence = Arc::clone(&self.delivery_fence);
-        self.queue.set_dispatch_guard(Arc::new(move || {
+        self.queue.sender().set_dispatch_guard(Arc::new(move || {
             !crate::sandbox::transfer::active()
                 && fence.dispatch_allowed()
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
@@ -577,6 +575,7 @@ impl AgentHandles {
         }
         app.execution_mode = Some(Arc::clone(&self.execution_mode));
         self.queue
+            .sender()
             .set_execution_mode(AgentMode::clone(&self.execution_mode.load()));
         app.effective_model_slot = Some(Arc::clone(&self.effective_model_slot));
         app.main_control = Some(self.cancels.control().clone());
@@ -727,6 +726,7 @@ impl AgentHandles {
 
     /// Has the app follow the boundary `receipt` names at once.
     pub(crate) fn follow_boundary(&self, receipt: &TransitionReceipt, app: &mut App) {
+        self.queue.move_past_running();
         app.execution_mode = Some(Arc::clone(&self.execution_mode));
         self.apply_to_app(app);
         app.refresh_workflow_cards();
@@ -1224,7 +1224,7 @@ mod tests {
         runs: &mut u64,
         plan: Option<PlanTarget>,
     ) -> Request {
-        handles.queue.push(QueueItem::Message {
+        handles.queue.sender().push(QueueItem::Message {
             text: PROBE_TEXT.into(),
             prepared: false,
             image_count: 0,
@@ -1302,8 +1302,11 @@ mod tests {
         let expected = smol::block_on(caudra_agent::mcp::prompt_preamble(None, &prompt, false))
             .unwrap_err()
             .user_message();
-        handles.queue.set_paused(true);
-        handles.queue.set_delivery(QueueDelivery::TogetherNextTurn);
+        handles.queue.sender().set_paused(true);
+        handles
+            .queue
+            .sender()
+            .set_delivery(QueueDelivery::TogetherNextTurn);
         for is_last in [false, true] {
             let message = QueuedMessage {
                 text: PROBE_TEXT.into(),
@@ -1315,7 +1318,7 @@ mod tests {
             let mut input = app.build_agent_input(&message);
             input.mode = AgentMode::Build;
             input.prompt = (is_last == last).then(|| Box::new(prompt.clone()));
-            handles.queue.push(QueueItem::Message {
+            handles.queue.sender().push(QueueItem::Message {
                 text: message.text,
                 input: Box::new(input),
                 image_count: 0,
@@ -1328,7 +1331,7 @@ mod tests {
             });
         }
         handles.allow_next_turn(true);
-        handles.queue.set_paused(false);
+        handles.queue.sender().set_paused(false);
         loop {
             match handles
                 .agent_rx
@@ -1415,7 +1418,7 @@ mod tests {
                     mcp: None,
                 });
                 let message_id = CaudraId::generate();
-                let id = handles.queue.push(QueueItem::Compact {
+                let id = handles.queue.sender().push(QueueItem::Compact {
                     run_id: FIRST_RUN,
                     message_id: Some(message_id),
                     controller: Some(Controller {
@@ -1511,7 +1514,10 @@ mod tests {
             mcp: None,
         });
         let mut runs = FIRST_RUN;
-        handles.queue.push(QueueItem::compact(next_run(&mut runs)));
+        handles
+            .queue
+            .sender()
+            .push(QueueItem::compact(next_run(&mut runs)));
         let events = finished_events(&handles);
         received.recv_timeout(LONG_TIMEOUT).expect(NO_REQUEST);
         assert!(received.is_empty());
@@ -1714,6 +1720,7 @@ mod tests {
         }));
         handles
             .queue
+            .sender()
             .push(QueueItem::compact(next_run(&mut app.run_id)));
         let events = finished_events(&handles);
         received.recv_timeout(LONG_TIMEOUT).expect(NO_REQUEST);
@@ -2333,7 +2340,7 @@ mod tests {
         let [Action::SendMessage(input)] = actions.as_slice() else {
             panic!("{CONTINUE_STARTED_NO_RUN}");
         };
-        handles.queue.push(QueueItem::Message {
+        handles.queue.sender().push(QueueItem::Message {
             text: String::new(),
             prepared: false,
             image_count: 0,
@@ -2383,7 +2390,7 @@ mod tests {
             .unwrap();
             assert!(matches!(response, WorkflowResponse::Started(_)));
         } else {
-            handles.queue.push(QueueItem::Message {
+            handles.queue.sender().push(QueueItem::Message {
                 text: PROBE_TEXT.into(),
                 prepared: false,
                 image_count: 0,

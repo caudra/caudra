@@ -5275,6 +5275,7 @@ impl App {
         let cancelled_run = self.run_id;
         self.run_id += 1;
         self.run_id_issued = true;
+        self.queue.move_past_running();
         self.cancelling_run = await_terminal.then_some(cancelled_run);
         self.close_all_overlays();
         self.pending_input = PendingInput::None;

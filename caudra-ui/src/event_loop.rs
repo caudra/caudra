@@ -880,8 +880,8 @@ impl SessionRuntime {
     }
 
     fn work_quiescent(&self) -> bool {
-        self.handles.queue.is_empty()
-            && !self.handles.queue.adoption_pending()
+        self.handles.queue.sender().is_empty()
+            && !self.handles.queue.sender().adoption_pending()
             && self.running_quiescent()
     }
 
@@ -900,7 +900,7 @@ impl SessionRuntime {
             return;
         }
         self.requested_adoption = Some(key);
-        self.handles.queue.request_adoption(input);
+        self.handles.queue.sender().request_adoption(input);
     }
 
     /// The agent loop reports nothing when it adopts, so the applied state is
@@ -953,7 +953,8 @@ impl SessionRuntime {
     }
 
     fn delivery_idle(&self) -> bool {
-        !self.handles.queue.has_priority_input() && !self.handles.queue.is_processing()
+        !self.handles.queue.sender().has_priority_input()
+            && !self.handles.queue.sender().is_processing()
     }
 
     fn parent_ready(&self) -> bool {
@@ -969,7 +970,7 @@ impl SessionRuntime {
             awaiting_input: self.app.awaiting_input(),
             holds_recovery: self.app.holds_recovery_text(),
             admission_blocked: self.app.sandbox_network_dispatch_blocker().is_some(),
-            paused: self.handles.queue.controller_paused(),
+            paused: self.handles.queue.sender().controller_paused(),
             suppressed: self.app.automatic_wakes_suppressed,
             retry_pending: self.app.background_delivery.retry_pending(Instant::now()),
             tasks_running: self.handles.active_background_tasks() > 0,
@@ -988,6 +989,7 @@ impl SessionRuntime {
             && !self.app.has_session_work()
             && !self.app.automatic_wakes_suppressed
             && !self.app.holds_recovery_text()
+            && !self.app.plan_choice_pending()
             && self.app.shell.active_ids().is_empty()
             && self.app.sandbox_network_dispatch_blocker().is_none()
             && !crate::sandbox::transfer::active()
@@ -1003,7 +1005,7 @@ impl SessionRuntime {
             (status == SessionStatus::Working || !self.running_quiescent())
                 .then_some(SettleBlocker::Busy),
             input.map(|wait| SettleBlocker::NeedsInput(wait.input)),
-            (!self.handles.queue.is_empty()).then_some(SettleBlocker::PromptQueued),
+            (!self.handles.queue.sender().is_empty()).then_some(SettleBlocker::PromptQueued),
             self.peer_work_pending()
                 .then_some(SettleBlocker::PeerMessages),
             self.handles
@@ -1059,8 +1061,8 @@ impl SessionRuntime {
             status,
             runtime_busy(
                 self.app.has_session_work(),
-                agent_stopped || self.handles.queue.is_empty(),
-                !agent_stopped && self.handles.queue.is_processing(),
+                agent_stopped || self.handles.queue.sender().is_empty(),
+                !agent_stopped && self.handles.queue.sender().is_processing(),
                 self.handles.active_background_tasks(),
                 self.app.shell.active_ids().len(),
             ) || self
@@ -1720,7 +1722,7 @@ impl SpawnCtx {
                 open_on_restore_error: true,
                 task_host: true,
                 peer_checkpoint: true,
-                queue_tags: Duty::Client,
+                queue_tags: Duty::Runtime,
                 persistence: self.persistence,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
@@ -3193,7 +3195,7 @@ impl<'t> EventLoop<'t> {
             if let Some(wake) = rt.handles.background_wake() {
                 sel = sel.recv(wake, |_| Some(Wake::Background));
             }
-            let run_finished = rt.handles.queue.run_finished();
+            let run_finished = rt.handles.queue.sender().run_finished();
             if !run_finished.is_disconnected() {
                 sel = sel.recv(run_finished, |_| Some(Wake::RunFinished));
             }
@@ -3394,7 +3396,7 @@ impl<'t> EventLoop<'t> {
         for (runtime, previous) in self.sessions.iter_mut().zip(blocked) {
             let current = runtime.app.sandbox_network_dispatch_blocker();
             if previous.is_some() && current.is_none() {
-                runtime.handles.queue.wake_dispatch();
+                runtime.handles.queue.sender().wake_dispatch();
             }
             if current == Some(NETWORK_RECOVERY) && previous != current {
                 runtime.app.flash(NETWORK_RECOVERY.into());
@@ -3535,7 +3537,7 @@ impl<'t> EventLoop<'t> {
                 let queues: Vec<_> = self
                     .sessions
                     .iter()
-                    .map(|runtime| runtime.handles.queue.clone())
+                    .map(|runtime| runtime.handles.queue.sender().clone())
                     .collect();
                 let _claims: Vec<_> = queues.iter().map(|queue| queue.lock_dispatch()).collect();
                 let admitted = admitted.and_then(|reservations| {
@@ -3682,7 +3684,7 @@ impl<'t> EventLoop<'t> {
             )
         {
             for runtime in &self.sessions {
-                runtime.handles.queue.wake_dispatch();
+                runtime.handles.queue.sender().wake_dispatch();
             }
         }
     }
@@ -4046,7 +4048,7 @@ impl<'t> EventLoop<'t> {
                 rt.notifications.reconcile(
                     rt.app.attention(),
                     rt.last_status,
-                    rt.handles.queue.is_empty(),
+                    rt.handles.queue.sender().is_empty(),
                     self.terminal_focused,
                 )
             } else {
@@ -8534,7 +8536,7 @@ mod tests {
 
         runtime.request_settled_adoption();
         smol::block_on(async {
-            while runtime.handles.queue.adoption_pending() {
+            while runtime.handles.queue.sender().adoption_pending() {
                 futures_lite::future::yield_now().await;
             }
         });

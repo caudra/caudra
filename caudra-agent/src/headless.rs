@@ -8593,7 +8593,9 @@ async fn spawn_prepared_session(
                             TransitionRequest::Swap(swap) => {
                                 let boundary = swap.boundary;
                                 Box::pin(live.take_up(*swap)).await;
-                                queue_rx.carry_over(boundary);
+                                if queue_tags == Duty::Client {
+                                    queue_rx.carry_over(boundary);
+                                }
                                 continue;
                             }
                         };

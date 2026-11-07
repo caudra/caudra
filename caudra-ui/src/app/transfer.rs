@@ -1110,7 +1110,8 @@ mod tests {
             scope: Box::new(scope),
         });
         ready.recv_timeout(TIMEOUT).unwrap();
-        let (queued, dispatch) = queue();
+        let (shared, dispatch) = queue();
+        let queued = shared.sender().clone();
         queued.push(QueueItem::compact(1));
         assert!(dispatch.claim_idle(0).is_empty());
         assert_eq!(queued.len(), 1);
