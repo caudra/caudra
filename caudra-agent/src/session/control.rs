@@ -785,7 +785,7 @@ pub enum SessionCommand {
     },
     SetMode {
         mode: StoredMode,
-        reply: ControlReply<AgentMode>,
+        reply: ControlReply<ModeSelected>,
     },
     SetThinking {
         thinking: String,
@@ -1028,6 +1028,13 @@ pub struct SessionModel {
     pub model: Model,
     pub thinking: ThinkingConfig,
     pub fast: bool,
+}
+
+/// What a mode switch leaves the session on: the mode, and the model, level and speed the
+/// next run starts with.
+pub struct ModeSelected {
+    pub mode: AgentMode,
+    pub model: SessionModel,
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -138,11 +138,12 @@ use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
     ControlError, ControlReply, Departed, ForkDraft, ForkInto, ForkedSession, GoalRequest,
-    LearnerControl, Leave, LiveCommand, LiveControl, RemoteDirectoryChange, RestoreMode,
-    RestoreOutcome, RestoreRefusal, RunControl, SessionCommand, SessionControl, SessionModel,
-    SessionRequest, SessionSettings, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
-    TaskOperation, TaskSwitched, TaskTarget, Transition, TransitionReceipt, UnsupportedControl,
-    VacateHook, VacateRequest, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    LearnerControl, Leave, LiveCommand, LiveControl, ModeSelected, RemoteDirectoryChange,
+    RestoreMode, RestoreOutcome, RestoreRefusal, RunControl, SessionCommand, SessionControl,
+    SessionModel, SessionRequest, SessionSettings, TaskControl, TaskFuture, TaskGuideReceipt,
+    TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition, TransitionReceipt,
+    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
 };
 use crate::session::control::{
     EMPTY_PROMPT_ERR, GoalAdmission, PLAN_TARGET_ERR, QueueAdmission, QueueControl, QueueItem,
@@ -4843,8 +4844,17 @@ impl InteractiveHandle {
             }
             SessionCommand::SetMode { mode, reply } => {
                 let selecting = self.select_mode(mode, None);
+                let choices = self.choices.clone();
                 smol::spawn(async move {
-                    reply.send(selecting.await.map_err(ControlError::Failed));
+                    reply.send(
+                        selecting
+                            .await
+                            .map(|mode| ModeSelected {
+                                mode,
+                                model: choices.selected().session_model(),
+                            })
+                            .map_err(ControlError::Failed),
+                    );
                 })
                 .detach();
             }
@@ -18311,12 +18321,13 @@ return { report: first.output };
             )
             .unwrap();
             let handle = session.spawn(false).await;
-            let planned = command(&handle, |reply| SessionCommand::SetMode {
-                mode: StoredMode::Plan,
-                reply,
-            })
-            .await
-            .unwrap();
+            let ModeSelected { mode: planned, .. } =
+                command(&handle, |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    reply,
+                })
+                .await
+                .unwrap();
             let AgentMode::Plan(plan) = planned else {
                 panic!("{FORK_LIKE_THE_TUI}");
             };
@@ -18974,10 +18985,11 @@ return { report: first.output };
             .unwrap();
             let handle = session.spawn(false).await;
             let select = |mode| {
-                command(&handle, move |reply| SessionCommand::SetMode {
+                let selecting = command(&handle, move |reply| SessionCommand::SetMode {
                     mode,
                     reply,
-                })
+                });
+                async move { selecting.await.map(|selected| selected.mode) }
             };
 
             let planned = select(StoredMode::Plan).await.unwrap();

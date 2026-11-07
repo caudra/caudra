@@ -19,7 +19,7 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, CancelOutcome, CancelTarget, ControlReply, QueueRequest,
-    SessionCommand, SessionControl,
+    SessionCommand, SessionControl, SessionModel,
 };
 use caudra_agent::session::restore_guard::TurnHold;
 use caudra_agent::session::session_queue::SessionQueue;
@@ -235,6 +235,20 @@ impl SessionState {
         } else {
             methods::MODE_BUILD
         }
+    }
+
+    /// Takes the model, level and speed the session's owner settled on.
+    pub(crate) fn adopt_model(
+        &mut self,
+        SessionModel {
+            model,
+            thinking,
+            fast,
+        }: SessionModel,
+    ) {
+        self.model = model;
+        self.thinking = thinking;
+        self.fast = fast;
     }
 
     pub(crate) fn config_options(&self, model_specs: &[String]) -> Vec<SessionConfigOption> {

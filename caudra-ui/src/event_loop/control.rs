@@ -5,8 +5,8 @@ use std::sync::Arc;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutopilotReceipt, AutopilotRequest, CancelOutcome,
     CancelTarget, ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
-    QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome, QueuePrompt,
-    QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal, RemoteDirectoryChange,
+    ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome,
+    QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal, RemoteDirectoryChange,
     RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
     TaskSwitched, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
     WorkspaceRebindTarget,
@@ -484,16 +484,20 @@ impl SessionRuntime {
         }
     }
 
+    fn session_model(&self) -> SessionModel {
+        SessionModel {
+            model: self.app.state.model.clone(),
+            thinking: self.app.state.thinking.clone(),
+            fast: self.app.state.fast,
+        }
+    }
+
     fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
         match command {
             SessionCommand::SetModel { spec, reply } => {
                 reply.send(
                     self.change_model_with(&spec, App::select_model, ctx)
-                        .map(|()| SessionModel {
-                            model: self.app.state.model.clone(),
-                            thinking: self.app.state.thinking.clone(),
-                            fast: self.app.state.fast,
-                        })
+                        .map(|()| self.session_model())
                         .map_err(ControlError::Failed),
                 );
             }
@@ -504,7 +508,10 @@ impl SessionRuntime {
                     {
                         self.app.flash(error);
                     }
-                    self.app.agent_mode()
+                    ModeSelected {
+                        mode: self.app.agent_mode(),
+                        model: self.session_model(),
+                    }
                 });
                 reply.send(result.map_err(ControlError::Failed));
             }
@@ -1462,11 +1469,12 @@ mod tests {
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
         ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
-        LiveCommand, QueueAdmission, QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt,
-        QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage, RemoteDirectoryChange,
-        RestoreMode, RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionRequest,
-        TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
-        Transition, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+        LiveCommand, ModeSelected, QueueAdmission, QueueControl, QueueItem, QueueLane,
+        QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
+        RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand,
+        SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
+        TaskOperation, TaskTarget, Transition, WorkflowControl, WorkflowFuture,
+        WorkspaceRebindTarget,
     };
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
@@ -1995,7 +2003,7 @@ mod tests {
         runtime.app.status = Status::Streaming;
         let run = runtime.app.run_id;
         let execution = runtime.app.execution_agent_mode();
-        let mode = runtime
+        let ModeSelected { mode, .. } = runtime
             .control(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
@@ -2012,7 +2020,7 @@ mod tests {
         assert!(runtime.app.cancelling_run.is_none());
         assert_eq!(runtime.app.status, Status::Streaming);
         let plan = runtime.app.state.plan.target();
-        let build = runtime
+        let ModeSelected { mode: build, .. } = runtime
             .control(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Build,
@@ -2023,7 +2031,7 @@ mod tests {
             .unwrap();
         assert_eq!(build, AgentMode::Build);
         assert_eq!(runtime.app.state.plan.target(), plan);
-        let again = runtime
+        let ModeSelected { mode: again, .. } = runtime
             .control(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,

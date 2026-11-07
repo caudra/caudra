@@ -13,9 +13,9 @@ use agent_client_protocol_schema::v1::{
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse,
 };
-use caudra_agent::session::control::{QueueRequest, SessionCommand, SessionModel};
+use caudra_agent::History;
+use caudra_agent::session::control::{ModeSelected, QueueRequest, SessionCommand, SessionModel};
 use caudra_agent::types::Answerer;
-use caudra_agent::{AgentMode, History};
 use caudra_providers::ThinkingConfig;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{StoredMode, mark_opened};
@@ -156,7 +156,7 @@ enum ReplaySnapshot {
 
 enum SelectedSetting {
     Model(Box<SessionModel>),
-    Mode(AgentMode),
+    Mode(Box<ModeSelected>),
     Thinking(ThinkingConfig),
     Fast(bool),
     Permissions,
@@ -1093,12 +1093,10 @@ impl Server {
             Some(SessionSlot::Active(state)) if state.outbound.same_as(&outbound) => {
                 result.map(|setting| {
                     match setting {
-                        SelectedSetting::Model(selected) => {
-                            state.model = selected.model;
-                            state.thinking = selected.thinking;
-                            state.fast = selected.fast;
-                        }
-                        SelectedSetting::Mode(mode) => {
+                        SelectedSetting::Model(selected) => state.adopt_model(*selected),
+                        SelectedSetting::Mode(selected) => {
+                            let ModeSelected { mode, model } = *selected;
+                            state.adopt_model(model);
                             state.plan = mode.plan_target();
                             state.current_mode.set(mode);
                             state.outbound.session_update(
@@ -1490,7 +1488,7 @@ fn session_setting(
             Box::pin(async move {
                 selecting
                     .await
-                    .map(SelectedSetting::Mode)
+                    .map(|selected| SelectedSetting::Mode(Box::new(selected)))
                     .map_err(control_error)
             })
         }
