@@ -2413,11 +2413,6 @@ pub struct TabRuntime {
     /// Every run waits for its saved history before it commits peer messages, also when the
     /// front end registers the session's peer itself.
     pub peer_checkpoint: bool,
-    /// Who tags what waits in the session's queue. With [`Duty::Client`], the client tags each
-    /// item with the run id it runs under or steers: a run carries the items waiting under an
-    /// earlier run over to its own id as it starts, and its steers reach it under that id.
-    /// Strangler step: QT1 ("TUI submits through SessionQueue generations") deletes it.
-    pub queue_tags: Duty,
     /// Who writes the session's record and ledgers. With [`Duty::Client`], the session
     /// writes neither, and its automations ask the client for a save, which signals `Saved`
     /// once the record is written. Strangler step: RT5-10 deletes it, once the runtime is the
@@ -6830,9 +6825,9 @@ async fn spawn_prepared_session(
             );
         })
     });
-    // A client that tags the queue restores the saved queue into its own held lane. Strangler
-    // step: QT1 deletes the check with [`TabRuntime::queue_tags`].
-    if params.tab.queue_tags == Duty::Runtime {
+    // A client that writes the session's record saves the queue in it and restores it into its
+    // own held lane. Strangler step: RT5-10 deletes the check with [`TabRuntime::persistence`].
+    if params.tab.persistence == Duty::Runtime {
         session_queue.restore(&store.session.meta);
     }
     store.queue = Some(session_queue.clone());
@@ -7518,7 +7513,7 @@ async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
-            let (queue_tags, persistence) = (params.tab.queue_tags, params.tab.persistence);
+            let persistence = params.tab.persistence;
             let stop_latch = StopLatch::default();
             let run_gate = params.tab.run_gate.clone();
             let client_plan = params.tab.client_plan.clone();
@@ -8036,19 +8031,9 @@ async fn spawn_prepared_session(
                         cancels.arm_as(run_id, next.is_automatic())
                     })
                 });
-                let mut queued_run = next.starts_run().then(|| {
-                    QueuedRun::start(
-                        &queue_rx,
-                        &next,
-                        match queue_tags {
-                            Duty::Runtime => generations.run_started(),
-                            Duty::Client => {
-                                queue_rx.carry_over(run_id);
-                                run_id
-                            }
-                        },
-                    )
-                });
+                let mut queued_run = next
+                    .starts_run()
+                    .then(|| QueuedRun::start(&queue_rx, &next, generations.run_started()));
                 let _pass = match &run_gate {
                     Some(gate)
                         if next.starts_run() && !matches!(next, NextInput::Compact { .. }) =>
@@ -8591,11 +8576,7 @@ async fn spawn_prepared_session(
                             }
                             TransitionRequest::Apply { transition, reply } => (transition, reply),
                             TransitionRequest::Swap(swap) => {
-                                let boundary = swap.boundary;
                                 Box::pin(live.take_up(*swap)).await;
-                                if queue_tags == Duty::Client {
-                                    queue_rx.carry_over(boundary);
-                                }
                                 continue;
                             }
                         };
@@ -10700,7 +10681,6 @@ mod tests {
     fn mcp_commands_follow_the_servers_a_handed_local_swap_names() {
         smol::block_on(async {
             let session = tab_session(TabRuntime {
-                queue_tags: Duty::Client,
                 shares_mcp: true,
                 ..TabRuntime::default()
             });
@@ -15819,12 +15799,12 @@ return { report: first.output };
         });
     }
 
-    /// A client that tags the queue restores the saved queue itself, so the session holds none
-    /// of it.
-    #[test_case(Duty::Runtime, &[PROMPT] ; "the_runtime_tags_hold_it")]
-    #[test_case(Duty::Client, &[] ; "a_client_that_tags_it_restores_it_itself")]
-    fn a_saved_queue_comes_back_only_while_the_runtime_tags_the_queue(
-        queue_tags: Duty,
+    /// A client that writes the session's record restores the saved queue itself, so the session
+    /// holds none of it.
+    #[test_case(Duty::Runtime, &[PROMPT] ; "the_runtime_writer_holds_it")]
+    #[test_case(Duty::Client, &[] ; "a_client_writer_restores_it_itself")]
+    fn a_saved_queue_comes_back_only_while_the_runtime_writes_the_record(
+        persistence: Duty,
         expected: &[&str],
     ) {
         smol::block_on(async {
@@ -15834,7 +15814,7 @@ return { report: first.output };
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             shutdown_interactive(handle).await;
 
-            session.tab.queue_tags = queue_tags;
+            session.tab.persistence = persistence;
             let handle = session.spawn(false).await;
             let listing = handle.queue.listing();
             shutdown_interactive(handle).await;
@@ -22296,8 +22276,7 @@ return { report: first.output };
         "a run takes the id the runtime gives it, not the one it was queued under";
     const RECORD_KEPT: &str = "a session writes its record only when its client does not";
     const WAKES_LEFT: &str = "a mailbox wake starts one automatic run";
-    const QUEUED_UNDER_FINISHED: &str =
-        "what a client queues under the id of a finished run must still run";
+    const QUEUED_AFTER_RUN: &str = "what a client queues after a run must still run";
 
     #[test]
     fn a_run_takes_the_id_the_runtime_gives_it() {
@@ -22317,26 +22296,20 @@ return { report: first.output };
         });
     }
 
-    /// The TUI queues a `/compact` and a prompt typed while a run streams under the id of the
-    /// run they follow, and waits for each to drain.
+    /// The TUI queues a `/compact` and a prompt typed after a run, and waits for each to drain.
     #[test]
-    fn what_a_client_queues_under_a_finished_run_still_runs() {
+    fn what_a_client_queues_after_a_run_still_runs() {
         smol::block_on(async {
             let session = tab_session(TabRuntime {
-                queue_tags: Duty::Client,
                 announce_drain: true,
                 ..TabRuntime::default()
             });
             let handle = session.spawn(false).await;
-            let queue = handle.queue.sender();
-            let queued = |message| {
-                QueueItem::prepared(prompt(message), CLIENT_RUN, PromptAdmission::Queue, None)
-            };
-            queue.push(queued(PROMPT));
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
-            queue.push(QueueItem::compact(CLIENT_RUN));
-            let compacted = within(QUEUED_UNDER_FINISHED, run_ended(&handle.event_rx)).await;
-            within(QUEUED_UNDER_FINISHED, async {
+            handle.queue.compact(None, None).unwrap();
+            let compacted = within(QUEUED_AFTER_RUN, run_ended(&handle.event_rx)).await;
+            within(QUEUED_AFTER_RUN, async {
                 while !matches!(
                     handle
                         .event_rx
@@ -22348,11 +22321,11 @@ return { report: first.output };
                 ) {}
             })
             .await;
-            queue.push(queued(SECOND_PROMPT));
-            within(QUEUED_UNDER_FINISHED, turn_run_id(&handle.event_rx)).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            within(QUEUED_AFTER_RUN, turn_run_id(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
-            assert_eq!(compacted, DoneReason::EndTurn, "{QUEUED_UNDER_FINISHED}");
+            assert_eq!(compacted, DoneReason::EndTurn, "{QUEUED_AFTER_RUN}");
         });
     }
 
@@ -23283,10 +23256,7 @@ return { report: first.output };
     #[test_case(Swapped::Remote ; "remote")]
     fn a_client_swap_is_taken_up_before_the_runs_behind_its_boundary(swapped: Swapped) {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                queue_tags: Duty::Client,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let other = session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();
             std::fs::write(other.join("AGENTS.md"), SWAPPED_INSTRUCTIONS).unwrap();
@@ -23320,7 +23290,6 @@ return { report: first.output };
                 Swapped::Remote => nested(handle.remote_workspace_session().unwrap()).await,
             };
             let shares = handle.shares();
-            let queued_before = handle.cancels.min_run_id();
             let boundary = handle.cancels.open_boundary();
             let installed = Arc::new(AtomicBool::new(false));
             shares
@@ -23339,12 +23308,7 @@ return { report: first.output };
                     }),
                 })
                 .unwrap();
-            handle.queue.sender().push(QueueItem::prepared(
-                prompt(PROMPT),
-                queued_before,
-                PromptAdmission::Queue,
-                None,
-            ));
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
             let run = within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
             let cwd = handle.events.snapshot().cwd;
             shutdown_interactive(handle).await;
@@ -23550,10 +23514,7 @@ return { report: first.output };
     #[test]
     fn readers_follow_background_tasks_a_boundary_recovered_and_keep_them_afterward() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                queue_tags: Duty::Client,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let refused = Refuse::next(Refusable::Background);
             let handle = session.spawn_session(false, None, true).await;
             drop(refused);
@@ -23615,10 +23576,7 @@ return { report: first.output };
     #[test]
     fn a_handed_local_swap_restarts_the_workflow_runtime_where_the_session_moved() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                queue_tags: Duty::Client,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let other = session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();
             let handle = session.spawn(true).await;
@@ -23669,7 +23627,7 @@ return { report: first.output };
                 WorkflowStartAt::Enabled => {
                     session.session.features = FeatureFlags::all().without(Feature::Workflows);
                 }
-                WorkflowStartAt::HandedLocalSwap => session.session.tab.queue_tags = Duty::Client,
+                WorkflowStartAt::HandedLocalSwap => {}
             }
             let other = session.session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();

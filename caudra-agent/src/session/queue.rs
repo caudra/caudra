@@ -1029,13 +1029,6 @@ impl QueueReceiver {
     pub async fn recv_notify(&self) -> Result<(), flume::RecvError> {
         self.queue.recv_notify().await
     }
-
-    /// Carries every prompt waiting under a run before `boundary` over to
-    /// it, so a transition keeps the queue instead of dropping it on claim.
-    pub fn carry_over(&self, boundary: u64) {
-        self.queue
-            .update_unlisted(|item| item.carry_over_to(boundary));
-    }
 }
 
 impl InterruptSource for QueueReceiver {
