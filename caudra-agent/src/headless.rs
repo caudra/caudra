@@ -562,11 +562,11 @@ impl SessionStore {
         if let Some(queue) = &self.queue {
             queue.save(meta);
         }
-        if let Some(client) = &self.client {
-            client.apply(meta);
-        }
         if let Some(live) = &self.live {
             live.keep(meta);
+        }
+        if let Some(client) = &self.client {
+            client.apply(meta);
         }
         let database = self.database()?;
         database
@@ -18353,6 +18353,7 @@ return { report: first.output };
         const TASK: &str = "task-1";
         const STEER: &str = "look at the tests first";
         const RECOVERED: &str = "a prompt the runtime let go of";
+        const HELD: &str = "a prompt the client holds back";
         const TITLE: &str = "saved again after the client state";
         smol::block_on(async {
             let session = WorkflowSession::new(false);
@@ -18381,8 +18382,21 @@ return { report: first.output };
                     admissions: vec![StoredPromptAdmission::Steer],
                     together: true,
                 }),
+                mode: Some(StoredMode::Plan),
+                held: vec![StoredQueuedPrompt {
+                    text: HELD.into(),
+                    mode: None,
+                    images: Vec::new(),
+                    paste_ranges: Vec::new(),
+                }],
             };
 
+            command(&handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Build,
+                reply,
+            })
+            .await
+            .unwrap();
             command(&handle, |reply| SessionCommand::SaveClientState {
                 state: Box::new(state.clone()),
                 reply,
@@ -18410,6 +18424,11 @@ return { report: first.output };
             );
             assert_eq!(
                 meta.queued_messages[0].text, RECOVERED,
+                "{CLIENT_STATE_KEPT}"
+            );
+            assert_eq!(meta.mode, Some(StoredMode::Plan), "{CLIENT_STATE_KEPT}");
+            assert_eq!(
+                meta.held_queued_messages[0].text, HELD,
                 "{CLIENT_STATE_KEPT}"
             );
         });

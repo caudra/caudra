@@ -939,6 +939,8 @@ pub struct ClientState {
     pub draft_pastes: Vec<StoredPasteRange>,
     pub unsent_steers: HashMap<String, Vec<StoredQueuedDraft>>,
     pub recovered_queue: Option<RecoveredQueue>,
+    pub mode: Option<StoredMode>,
+    pub held: Vec<StoredQueuedPrompt>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -961,6 +963,12 @@ impl ClientState {
             meta.queued_message_admissions
                 .clone_from(&recovered.admissions);
             meta.queued_messages_together = recovered.together;
+        }
+        if !self.held.is_empty() {
+            meta.held_queued_messages.clone_from(&self.held);
+        }
+        if let Some(mode) = self.mode {
+            meta.mode = Some(mode);
         }
     }
 }

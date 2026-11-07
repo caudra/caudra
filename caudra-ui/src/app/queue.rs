@@ -2318,7 +2318,12 @@ fn update_pending(
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::session::control::Controller;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use caudra_agent::session::control::{
+        ControlCapabilities, Controller, SessionCommand, SessionController, SessionRequest,
+    };
     use caudra_agent::{AgentMode, McpPromptRef, PromptAdmission};
     use caudra_providers::{DocumentSource, Message};
     use caudra_storage::id::CaudraId;
@@ -2327,6 +2332,7 @@ mod tests {
 
     use super::{PendingPrompt, QueueItem, QueuedMessage, SubmitOutcome};
     use crate::agent::shared_queue;
+    use crate::app::session::ClientStateSink;
     use crate::app::tests::test_app;
     use crate::app::{Mode, Status};
     use crate::components::DisplayRole;
@@ -2369,6 +2375,50 @@ mod tests {
             .filter(|message| message.role == DisplayRole::Notice && message.text == expected)
             .count();
         assert_eq!(notices, usize::from(!rejected));
+    }
+
+    #[test]
+    fn a_runtime_keeping_client_state_gets_the_picked_mode_and_held_prompts() {
+        const KEPT: &str =
+            "the runtime writing a tab's record must get the mode it picked and what it holds";
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
+        let mut app = test_app();
+        app.client_state_sink = Some(ClientStateSink::new(Arc::new(control)));
+        app.queue.hold(vec![PendingPrompt {
+            text: TEXT.into(),
+            images: Vec::new(),
+            paste_ranges: Vec::new(),
+            admission: PromptAdmission::Queue,
+            mode: None,
+            controller: None,
+        }]);
+        let picked = match app.state.applied_mode {
+            Mode::Build => Mode::Plan,
+            Mode::Plan => Mode::Build,
+        };
+        app.select_mode(picked).unwrap();
+        app.checkpoint_with(Duration::ZERO);
+
+        let state = requests
+            .try_iter()
+            .filter_map(|request| match request {
+                SessionRequest::Command(SessionCommand::SaveClientState { state, .. }) => {
+                    Some(*state)
+                }
+                _ => None,
+            })
+            .last()
+            .expect(KEPT);
+        assert_eq!(state.mode, Some(StoredMode::from(picked)), "{KEPT}");
+        assert_eq!(
+            state
+                .held
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            [TEXT],
+            "{KEPT}"
+        );
     }
 
     #[test]
