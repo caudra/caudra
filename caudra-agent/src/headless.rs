@@ -144,7 +144,7 @@ use crate::session::control::{
     QueueReceipt, QueueRefusal, QueueRemoval, QueueRequest, QueuedMessage, TASK_UNAVAILABLE,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
-use crate::session::peer_steward::{PeerHold, PeerSteward};
+use crate::session::peer_steward::{PeerHold, PeerRegistrar, PeerSlot};
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, WarmingWrite,
     acknowledged, answered, tool_calls, turn_usage,
@@ -2502,8 +2502,6 @@ pub struct InteractiveHandle {
     persistence: Duty,
     /// See [`TabRuntime::run_gate`].
     run_gate: Option<Arc<dyn RunGate>>,
-    /// The session's registration with its peers, while it messages them.
-    pub peer: Option<PeerSession>,
     /// See [`TabRuntime::submission_refusal`].
     submission_refusal: Option<SubmissionRefusal>,
     mode_route: Arc<InteractiveModeRoute>,
@@ -4101,6 +4099,8 @@ pub struct SessionShares {
     /// for one and it could be built.
     pub task_host: Option<Arc<WorkflowHostContext>>,
     pub swaps: SessionSwaps,
+    /// The session's registration with its peers, which follows it as it moves.
+    pub peer: PeerSlot,
     /// Settings the next run adopts.
     settings: LiveSettings,
     /// Stopped by a model change, which leaves the warmed prefix behind.
@@ -4797,6 +4797,7 @@ impl InteractiveHandle {
                 requests: transition_tx.clone(),
                 mcp: mcp.clone(),
             },
+            peer: PeerSlot::default(),
             settings: LiveSettings::default(),
             cache_warmer: WarmerRef::default(),
         };
@@ -4873,7 +4874,6 @@ impl InteractiveHandle {
             writer: Weak::new(),
             persistence: Duty::default(),
             run_gate: None,
-            peer: None,
             submission_refusal: None,
             mode_route: Arc::default(),
             transition_tx,
@@ -4933,6 +4933,11 @@ impl InteractiveHandle {
 
     pub fn shares(&self) -> SessionShares {
         self.shares.clone()
+    }
+
+    /// The session's registration with its peers, which follows it as it moves.
+    pub fn peer(&self) -> &PeerSlot {
+        &self.shares.peer
     }
 
     /// Where the session's context snapshots are published, its own under
@@ -5171,7 +5176,12 @@ impl InteractiveHandle {
     /// prompted run is dropped with it, as the TUI drops it; a run the
     /// session started on its own goes alone, and the prompts wait on.
     pub fn cancel_run(&self, target: CancelTarget) -> CancelOutcome {
-        let outcome = cancel_session_run(&self.cancels, &self.queue, self.peer.as_ref(), target);
+        let outcome = cancel_session_run(
+            &self.cancels,
+            &self.queue,
+            self.shares.peer.current().as_ref(),
+            target,
+        );
         if outcome == CancelOutcome::Idle {
             let _ = self.stop_work();
         }
@@ -6984,52 +6994,49 @@ async fn spawn_prepared_session(
         _ => None,
     };
     let host_events_feed = automations.as_ref().map(|_| host_feed);
-    let peer_host = params.peer_host.take();
-    let peer = match (&peer_host, store.lock().await.as_ref()) {
-        (Some(host), Some(stored)) => register_peer(
-            host,
-            PeerDescriptor {
-                session_id,
-                name: peer_name(&stored.session.title),
-                cwd: params.initial_wd.clone(),
-                mode: AgentMode::clone(&assembler.shared_mode().load()),
-                permission_mode: permissions.mode(),
-                inbound: params.config.messaging.inbound.clone(),
-                blocked: held_wakes.suppressed(),
-                busy: false,
-            },
-            &params.config.messaging,
-            stored.session.meta.peer_controls.clone(),
-        ),
-        _ => None,
-    };
-    if let (Some(peer), Some(automations)) = (&peer, &automations) {
-        automations.attach_peer(peer);
-    }
-    let steward = peer.as_ref().map(|peer| {
-        PeerSteward::new(
-            peer.clone(),
-            params.tab.peer_hold.clone(),
-            held_wakes.suppressed(),
-            assembler.shared_mode(),
-            Arc::clone(&permissions),
-        )
-    });
-    let peer_watch = steward.as_ref().map(|steward| {
-        let (cancels, queue, peer) = (
-            Arc::clone(&cancels),
-            session_queue.clone(),
-            steward.peer().clone(),
-        );
-        steward.watch(move || {
-            cancel_session_run(&cancels, &queue, Some(&peer), CancelTarget::Current);
-        })
-    });
     let live_automations = Live::from(
         automations
             .as_ref()
             .map(|automations| automations.handle().clone()),
     );
+    let messaging = messaging_eligible(&params);
+    let peer = match (params.peer_host.take(), store.lock().await.as_ref()) {
+        (Some(host), Some(stored))
+            if messaging
+                && stored
+                    .session
+                    .workspace_binding()
+                    .is_none_or(StoredWorkspaceBinding::is_local) =>
+        {
+            let (cancels, queue) = (Arc::clone(&cancels), session_queue.clone());
+            PeerSlot::start(
+                PeerRegistrar {
+                    host,
+                    messaging: params.config.messaging.clone(),
+                    hold: params.tab.peer_hold.clone(),
+                    mode: assembler.shared_mode(),
+                    permissions: Arc::clone(&permissions),
+                    automations: live_automations.clone(),
+                    stop: Arc::new(move |peer: &PeerSession| {
+                        cancel_session_run(&cancels, &queue, Some(peer), CancelTarget::Current);
+                    }),
+                },
+                PeerDescriptor {
+                    session_id,
+                    name: peer_name(&stored.session.title),
+                    cwd: params.initial_wd.clone(),
+                    mode: AgentMode::clone(&assembler.shared_mode().load()),
+                    permission_mode: permissions.mode(),
+                    inbound: params.config.messaging.inbound.clone(),
+                    blocked: held_wakes.suppressed(),
+                    busy: false,
+                },
+                stored.session.meta.peer_controls.clone(),
+                held_wakes.suppressed(),
+            )
+        }
+        _ => PeerSlot::default(),
+    };
     let live_mcp = Live::from(params.mcp_handle.clone());
     let (automation_wake_tx, automation_wake_rx) = flume::bounded::<()>(1);
     if background_enabled
@@ -7165,6 +7172,7 @@ async fn spawn_prepared_session(
             requests: transition_tx.clone(),
             mcp: live_mcp.clone(),
         },
+        peer: peer.clone(),
         settings,
         cache_warmer: sidecars.warmer_ref(),
     };
@@ -7200,7 +7208,6 @@ async fn spawn_prepared_session(
     {
         check.spawn();
     }
-    let handle_peer = peer.clone();
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
         let queue_tx = session_queue.sender().clone();
@@ -7243,9 +7250,7 @@ async fn spawn_prepared_session(
                 let run_end = Arc::clone(&run_end);
                 let work = work.clone();
                 // A client that runs the scheduler takes the work reports to its automations itself.
-                let reporting_peer = peer
-                    .clone()
-                    .filter(|_| params.tab.scheduler == Duty::Runtime);
+                let reporting_peer = (params.tab.scheduler == Duty::Runtime).then(|| peer.clone());
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
@@ -7271,7 +7276,7 @@ async fn spawn_prepared_session(
                         // Before the deferral wakes the settle watch, so it sees the run's end.
                         if let Some(automations) = work.automations() {
                             // What became of the run's group work lands in its busy period.
-                            if let Some(peer) = &reporting_peer
+                            if let Some(peer) = reporting_peer.as_ref().and_then(PeerSlot::current)
                                 && envelope.subagent.is_none()
                                 && envelope.task.is_none()
                                 && run_outcome(&envelope.event).is_some()
@@ -7464,13 +7469,11 @@ async fn spawn_prepared_session(
                     held_resume.as_ref().is_some_and(|held| held.resume)
                         && admitted(AutomaticInput::Resume)
                 };
-                let peer_pending = || peer.as_ref().is_some_and(PeerSession::has_pending);
+                let peer_pending = || peer.current().is_some_and(|peer| peer.has_pending());
                 let peer_due = || {
-                    peer_pending()
-                        && steward
-                            .as_ref()
-                            .is_some_and(|steward| steward.takes_turns())
-                        && admitted(AutomaticInput::Peer)
+                    peer.steward().is_some_and(|steward| {
+                        steward.peer().has_pending() && steward.takes_turns()
+                    }) && admitted(AutomaticInput::Peer)
                 };
                 // What keeps the session from settling, as its automations see it. Completions
                 // keep the session busy and wait ahead of them only once a continuation lets a
@@ -7577,10 +7580,12 @@ async fn spawn_prepared_session(
                     }
                 };
                 let peer_wake = async {
-                    let Some(steward) = &steward else {
-                        return futures_lite::future::pending().await;
-                    };
                     loop {
+                        let moved = peer.changed();
+                        let Some(steward) = peer.steward() else {
+                            moved.await;
+                            continue;
+                        };
                         let changed = steward.peer().notified();
                         let held = steward.changed();
                         steward.sync();
@@ -7596,7 +7601,10 @@ async fn spawn_prepared_session(
                             }
                         };
                         futures_lite::future::or(
-                            futures_lite::future::or(changed, held),
+                            futures_lite::future::or(
+                                moved,
+                                futures_lite::future::or(changed, held),
+                            ),
                             futures_lite::future::or(
                                 polled,
                                 until_due(
@@ -7959,7 +7967,7 @@ async fn spawn_prepared_session(
                         stop_latch
                             .stop(background.as_ref(), workflow.as_ref())
                             .await;
-                        if let Some(steward) = &steward {
+                        if let Some(steward) = peer.steward() {
                             steward.rest(&session_title(&store).await, true);
                         }
                         continue;
@@ -7987,7 +7995,7 @@ async fn spawn_prepared_session(
                                 settle_saved_delivery(
                                     background.as_ref(),
                                     workflow.as_ref(),
-                                    peer.as_ref(),
+                                    peer.current().as_ref(),
                                     &history,
                                     &owed_workflow,
                                     &mut retry,
@@ -8237,7 +8245,12 @@ async fn spawn_prepared_session(
                                         params.initial_wd.clone_from(cwd);
                                         // What the boundary starts works where the session moves.
                                         assembler.rebind_local(cwd, None);
+                                        peer.relocate(cwd);
                                         true
+                                    }
+                                    Swap::Remote(_) => {
+                                        peer.close();
+                                        false
                                     }
                                     _ => false,
                                 };
@@ -8256,7 +8269,7 @@ async fn spawn_prepared_session(
                             .await;
                             owed.restart_automations(
                                 &mut automations,
-                                peer.as_ref(),
+                                peer.current().as_ref(),
                                 params.initial_wd.clone(),
                             )
                             .await;
@@ -8446,16 +8459,25 @@ async fn spawn_prepared_session(
                                         // Boxed: inline, these futures grow the session loop's future
                                         // past an ACP session thread's stack.
                                         let moved = Box::pin(async {
-                                            let _background = prepare_background_transition(background.as_ref())
-                                                .await
-                                                .map_err(ControlError::Failed)?;
+                                            let _background =
+                                                prepare_background_transition(background.as_ref())
+                                                    .await
+                                                    .map_err(ControlError::Failed)?;
                                             let moved = match &mut *store.lock().await {
-                                                Some(store) if store.session.meta.pending_revert.is_some() => {
+                                                Some(store)
+                                                    if store
+                                                        .session
+                                                        .meta
+                                                        .pending_revert
+                                                        .is_some() =>
+                                                {
                                                     Err(LOCAL_CD_REVERT_PENDING.to_owned())
                                                 }
                                                 Some(store) => {
                                                     let previous = store.session.clone();
-                                                    store.session.set_cwd(cwd.to_string_lossy().into_owned());
+                                                    store.session.set_cwd(
+                                                        cwd.to_string_lossy().into_owned(),
+                                                    );
                                                     let moved = SessionChanges::open(
                                                         &mut store.session,
                                                         None,
@@ -8466,25 +8488,24 @@ async fn spawn_prepared_session(
                                                         Ok(()) => Ok(moved),
                                                         Err(error) => {
                                                             store.session = previous;
-                                                            Err(format!("{PERSIST_FAILED}: {error}"))
+                                                            Err(format!(
+                                                                "{PERSIST_FAILED}: {error}"
+                                                            ))
                                                         }
                                                     }
                                                 }
-                                                None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
+                                                None => {
+                                                    Err(SESSION_DATABASE_UNAVAILABLE.to_owned())
+                                                }
                                             }
                                             .map_err(ControlError::Failed)?;
                                             changes.release_preview().await;
                                             changes = moved;
                                             permissions.set_project_with_config(&cwd, config);
                                             params.initial_wd.clone_from(&cwd);
-                                            if let Some(peer) = &peer {
-                                                let mut descriptor = peer.descriptor();
-                                                descriptor.cwd.clone_from(&cwd);
-                                                if let Err(error) = peer.update(descriptor) {
-                                                    warn!(%error, session = %peer.session_id(), "peer session update failed");
-                                                }
-                                            }
-                                            live.assembler.base_mut().changes = changes.recorder.clone();
+                                            peer.relocate(&cwd);
+                                            live.assembler.base_mut().changes =
+                                                changes.recorder.clone();
                                             let mcp = match &params.mcp_start {
                                                 Some(start) => Some(start(cwd.clone()).await),
                                                 None => None,
@@ -8497,15 +8518,27 @@ async fn spawn_prepared_session(
                                                 .await;
                                             if let Some(mcp) = mcp {
                                                 live_mcp.replace(mcp.clone());
-                                                if let Some(previous) = std::mem::replace(&mut params.mcp_handle, mcp)
+                                                if let Some(previous) =
+                                                    std::mem::replace(&mut params.mcp_handle, mcp)
                                                     && !params.tab.shares_mcp
                                                 {
                                                     previous.shutdown().await;
                                                 }
                                             }
-                                            owed.start(live.assembler, &mut background, &mut workflow, cwd.clone(), true)
-                                                .await;
-                                            owed.restart_automations(&mut automations, peer.as_ref(), cwd).await;
+                                            owed.start(
+                                                live.assembler,
+                                                &mut background,
+                                                &mut workflow,
+                                                cwd.clone(),
+                                                true,
+                                            )
+                                            .await;
+                                            owed.restart_automations(
+                                                &mut automations,
+                                                peer.current().as_ref(),
+                                                cwd,
+                                            )
+                                            .await;
                                             Ok(receipt)
                                         })
                                         .await;
@@ -8805,7 +8838,7 @@ async fn spawn_prepared_session(
                 };
                 session_queue.hold_automatic_runs(run_id);
                 run_starts.publish(&started_run);
-                if let Some(steward) = &steward {
+                if let Some(steward) = peer.steward() {
                     steward.started(run_kind == RunKind::PeerWake, held_wakes.suppressed());
                 }
                 if background_enabled {
@@ -8885,7 +8918,7 @@ async fn spawn_prepared_session(
                     autopilot: autopilot.clone(),
                     retry_now: Some(cancels.control().retry_now.clone()),
                     live: Some(cancels.control().live.clone()),
-                    peer_checkpoint: params.tab.peer_checkpoint || peer.is_some(),
+                    peer_checkpoint: params.tab.peer_checkpoint || peer.current().is_some(),
                 };
 
                 sidecars.before_turn(&assembler, &turn).await;
@@ -8983,7 +9016,7 @@ async fn spawn_prepared_session(
                         settle_saved_delivery(
                             background.as_ref(),
                             workflow.as_ref(),
-                            peer.as_ref(),
+                            peer.current().as_ref(),
                             &history,
                             &claimed,
                             &mut retry,
@@ -9029,7 +9062,7 @@ async fn spawn_prepared_session(
                 {
                     let _ = workflow_wake_tx.try_send(());
                 }
-                if let Some(steward) = &steward {
+                if let Some(steward) = peer.steward() {
                     steward.rest(&session_title(&store).await, held_wakes.suppressed());
                 }
                 run_id += 1;
@@ -9060,8 +9093,8 @@ async fn spawn_prepared_session(
                     held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
                     held_wakes.save(&mut store.session.meta);
                 }
-                if let Some(peer) = &peer {
-                    store.session.meta.peer_controls = Some(peer.controls());
+                if let Some(controls) = peer.controls() {
+                    store.session.meta.peer_controls = Some(controls);
                 }
                 if let Err(error) = store.barrier().acked().await {
                     let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
@@ -9070,11 +9103,7 @@ async fn spawn_prepared_session(
                 }
             }
 
-            drop(peer_watch);
-            if let Some(peer) = peer {
-                peer.set_observer(None);
-                peer.close();
-            }
+            peer.shut();
             if let Some(handle) = params.mcp_handle.filter(|_| !params.tab.shares_mcp) {
                 handle.shutdown().await;
             }
@@ -9126,7 +9155,6 @@ async fn spawn_prepared_session(
         writer: host_writer,
         persistence: host_persistence,
         run_gate: host_run_gate,
-        peer: handle_peer,
         submission_refusal: host_submission_refusal,
         mode_route,
         transition_tx,
@@ -9136,29 +9164,6 @@ async fn spawn_prepared_session(
         pick_hold: host_pick_hold,
         task,
     })
-}
-
-/// Registers the session with the process's messaging under its saved controls, so its peers
-/// reach it. A failure leaves the session without peers, which the log says.
-fn register_peer(
-    host: &PeerHost,
-    descriptor: PeerDescriptor,
-    messaging: &MessagingConfig,
-    controls: Option<StoredPeerControls>,
-) -> Option<PeerSession> {
-    let session_id = descriptor.session_id;
-    match host.register_with_controls(descriptor, messaging, controls) {
-        Ok(session) => {
-            if let Err(error) = session.claim_handle() {
-                warn!(%error, session = %session_id, "cross-session messaging name unavailable");
-            }
-            Some(session)
-        }
-        Err(error) => {
-            warn!(%error, session = %session_id, "cross-session messaging registration unavailable");
-            None
-        }
-    }
 }
 
 pub(crate) fn peer_name(title: &str) -> String {
@@ -14068,16 +14073,61 @@ return { report: first.output };
         });
     }
 
+    const MOVED_PEER: &str = "a local cd must register the session's peer again where it moved";
+    const SWAP_MESSAGE: &str =
+        "a message sent across a move must be refused with its reason or reach the session";
+    const LEFT_PEER: &str = "a move onto a remote workspace must leave no registration";
+    const BACK_PEER: &str = "a move back to this machine must register the session's peer again";
+    const BEFORE_MOVE: &str = "before-move";
+    const AFTER_MOVE: &str = "after-move";
+
+    /// A messaging host in a private directory, with the directory.
+    #[cfg(unix)]
+    fn messaging_host() -> (tempfile::TempDir, Arc<PeerHost>, PathBuf) {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
+            .tempdir()
+            .unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
+        (directory, host, cwd)
+    }
+
+    /// A peer of the session's on `host`, working in `cwd`.
+    #[cfg(unix)]
+    fn sender(host: &PeerHost, cwd: PathBuf) -> PeerSession {
+        host.register(PeerDescriptor {
+            session_id: CaudraId::generate(),
+            name: PEER_REQUEST.into(),
+            cwd,
+            mode: AgentMode::Build,
+            permission_mode: PermissionMode::Ask,
+            inbound: caudra_config::InboundPolicy::Auto,
+            blocked: false,
+            busy: false,
+        })
+        .unwrap()
+    }
+
+    /// The address `sender` reaches `handle`'s session at, as discovery lists it now.
+    #[cfg(unix)]
+    async fn session_target(sender: &PeerSession, handle: &InteractiveHandle) -> String {
+        let session = handle.peer().current().unwrap().session_id();
+        sender
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|peer| peer.session_id == session)
+            .unwrap()
+            .target
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_local_cd_moves_the_sessions_peer_entry() {
         smol::block_on(async {
-            let directory = tempfile::Builder::new()
-                .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
-                .tempdir()
-                .unwrap();
-            let cwd = directory.path().canonicalize().unwrap();
-            let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
+            let (_directory, host, cwd) = messaging_host();
             let session = WorkflowSession {
                 peer_host: Some(Arc::clone(&host)),
                 ..WorkflowSession::new(false)
@@ -14085,18 +14135,7 @@ return { report: first.output };
             let other = session.project.with_file_name("other");
             std::fs::create_dir_all(&other).unwrap();
             let handle = session.spawn(false).await;
-            let sender = host
-                .register(PeerDescriptor {
-                    session_id: CaudraId::generate(),
-                    name: PEER_REQUEST.into(),
-                    cwd,
-                    mode: AgentMode::Build,
-                    permission_mode: PermissionMode::Ask,
-                    inbound: caudra_config::InboundPolicy::Auto,
-                    blocked: false,
-                    busy: false,
-                })
-                .unwrap();
+            let sender = sender(&host, cwd);
 
             transition(
                 &handle,
@@ -14118,6 +14157,122 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert_eq!(listed, [other]);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_cd_registers_the_sessions_peer_again_where_it_moved() {
+        smol::block_on(async {
+            let (_directory, host, cwd) = messaging_host();
+            let session = WorkflowSession {
+                peer_host: Some(Arc::clone(&host)),
+                ..WorkflowSession::new(false)
+            };
+            let other = session.project.with_file_name(SWAPPED_ROOT);
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn(false).await;
+            let sender = sender(&host, cwd);
+            let before = session_target(&sender, &handle).await;
+
+            transition(
+                &handle,
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: other.clone(),
+                    permissions: PermissionsConfig::default(),
+                })),
+            )
+            .await
+            .unwrap();
+            let moved = handle.peer().current().map(|peer| peer.descriptor().cwd);
+            let stale = sender
+                .send(&before, PEER_REQUEST, None, BEFORE_MOVE)
+                .await
+                .unwrap();
+            let after = session_target(&sender, &handle).await;
+            let reached = sender
+                .send(&after, PEER_REQUEST, None, AFTER_MOVE)
+                .await
+                .unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(moved, Some(other), "{MOVED_PEER}");
+            assert_eq!(
+                (stale.status.as_str(), stale.reason.as_deref()),
+                (
+                    crate::peers::STATUS_REFUSED,
+                    Some(crate::peers::STALE_TARGET)
+                ),
+                "{SWAP_MESSAGE}"
+            );
+            assert_ne!(
+                reached.status,
+                crate::peers::STATUS_REFUSED,
+                "{SWAP_MESSAGE}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_onto_a_remote_workspace_closes_the_sessions_peer_until_it_moves_back() {
+        smol::block_on(async {
+            let (_directory, host, _cwd) = messaging_host();
+            let session = WorkflowSession {
+                peer_host: Some(Arc::clone(&host)),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn(false).await;
+            let id = handle.peer().current().unwrap().session_id();
+            let (workspace, _) = crate::stored_session::tests::remote_workspace(NESTED, "");
+
+            hand_over(&handle, nested(workspace).await).await;
+            let left = handle.peer().current().is_none() && PeerSession::lookup(id).is_none();
+            hand_over(
+                &handle,
+                Swap::Local {
+                    cwd: session.project.clone(),
+                    mcp: None,
+                },
+            )
+            .await;
+            let back = handle.peer().current().map(|peer| peer.descriptor().cwd);
+            shutdown_interactive(handle).await;
+
+            assert!(left, "{LEFT_PEER}");
+            assert_eq!(back, Some(session.project.clone()), "{BACK_PEER}");
+        });
+    }
+
+    const UNMESSAGED_PEER: &str = "a session that cannot message must register no peer";
+
+    #[derive(Clone, Copy)]
+    enum Unmessaged {
+        Off,
+        Sandboxed,
+    }
+
+    #[cfg(unix)]
+    #[test_case(Unmessaged::Off ; "with_the_experiment_off")]
+    #[test_case(Unmessaged::Sandboxed ; "in_a_sandbox")]
+    fn a_session_that_cannot_message_registers_no_peer(unmessaged: Unmessaged) {
+        smol::block_on(async {
+            let (_directory, host, _cwd) = messaging_host();
+            let mut session = WorkflowSession {
+                peer_host: Some(Arc::clone(&host)),
+                ..WorkflowSession::new(false)
+            };
+            match unmessaged {
+                Unmessaged::Off => {
+                    session.features = session.features.without(Feature::CrossSessionMessaging);
+                }
+                Unmessaged::Sandboxed => session.host_cwd = Some(session.project.clone()),
+            }
+            let handle = session.spawn(false).await;
+            let registered = handle.peer().current().is_some();
+            shutdown_interactive(handle).await;
+
+            assert!(!registered, "{UNMESSAGED_PEER}");
         });
     }
 
@@ -22522,7 +22677,7 @@ return { report: first.output };
             let source = crate::peers::WorkSource::new().await;
             let session = group_member(&source, true);
             let handle = session.spawn(false).await;
-            let peer = handle.peer.clone().expect(BUSY_TOLD);
+            let peer = handle.peer().current().expect(BUSY_TOLD);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let busy = peer.descriptor().busy;
@@ -22543,7 +22698,7 @@ return { report: first.output };
             let mut session = group_member(&source, false);
             session.tab.peer_hold = Some(hold.clone());
             let handle = session.spawn(false).await;
-            let peer = handle.peer.clone().expect(HOLD_TOLD);
+            let peer = handle.peer().current().expect(HOLD_TOLD);
             for blocked in [true, false] {
                 hold.set(blocked, false);
                 within(

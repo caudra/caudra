@@ -135,7 +135,8 @@ const RETRY_FULL: &str = "Live retry identity capacity reached; try again once o
 const POLICY_FLOOR: &str = "Cannot weaken the project's configured inbound policy";
 const INVALID_TARGET: &str = "Invalid peer target; use an address returned by discovery";
 #[cfg(unix)]
-const STALE_TARGET: &str = "Peer target is closed or belongs to an obsolete registration";
+pub(crate) const STALE_TARGET: &str =
+    "Peer target is closed or belongs to an obsolete registration";
 const UNKNOWN_TARGET: &str =
     "Unknown peer address; use a target from peer discovery or an incoming peer message";
 const UNKNOWN_REPLY: &str =

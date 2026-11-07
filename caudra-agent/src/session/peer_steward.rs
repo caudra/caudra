@@ -1,18 +1,23 @@
 //! Keeps a session's peer registration in step with its runtime: what the session tells its
-//! peers, the consumer-group work it takes or gives back, and the turn a lost item stops.
+//! peers, the consumer-group work it takes or gives back, the turn a lost item stops, and the
+//! registration itself as the session moves.
 
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
+use caudra_config::MessagingConfig;
+use caudra_storage::sessions::StoredPeerControls;
 use event_listener::{Event, EventListener};
 use futures_lite::future;
 use smol::Task;
 use tracing::warn;
 
 use crate::AgentMode;
-use crate::headless::peer_name;
-use crate::peers::PeerSession;
+use crate::automation::handle::AutomationHandle;
+use crate::headless::{Live, peer_name};
+use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
 use crate::permissions::PermissionManager;
 
 /// What only a session's front end knows of whether its peer may take messages and work. The
@@ -159,7 +164,7 @@ impl PeerSteward {
 
     /// While the session runs, keeps its peers told of a changed hold and calls `stop` when the
     /// history takes back the item a turn works on.
-    pub(crate) fn watch(self: &Arc<Self>, stop: impl Fn() + Send + 'static) -> Task<()> {
+    fn watch(self: &Arc<Self>, stop: impl Fn() + Send + 'static) -> Task<()> {
         let steward = Arc::clone(self);
         smol::spawn(async move {
             loop {
@@ -172,6 +177,231 @@ impl PeerSteward {
                 future::or(changed, held).await;
             }
         })
+    }
+
+    fn suppressed(&self) -> bool {
+        self.suppressed.load(Ordering::Acquire)
+    }
+}
+
+/// Stops the run working on an item the history took back from `peer`.
+pub(crate) type PeerStop = Arc<dyn Fn(&PeerSession) + Send + Sync>;
+
+/// What the session registers its peer with, each time it does.
+pub(crate) struct PeerRegistrar {
+    pub(crate) host: Arc<PeerHost>,
+    pub(crate) messaging: MessagingConfig,
+    pub(crate) hold: Option<PeerHold>,
+    pub(crate) mode: Arc<ArcSwap<AgentMode>>,
+    pub(crate) permissions: Arc<PermissionManager>,
+    pub(crate) automations: Live<AutomationHandle>,
+    pub(crate) stop: PeerStop,
+}
+
+impl PeerRegistrar {
+    /// Registers `descriptor` under `controls`, so its peers reach the session. A failure leaves
+    /// the session without peers, which the log says.
+    fn register(
+        &self,
+        descriptor: PeerDescriptor,
+        controls: Option<StoredPeerControls>,
+        suppressed: bool,
+    ) -> Option<LivePeer> {
+        let session_id = descriptor.session_id;
+        let peer = self
+            .host
+            .register_with_controls(descriptor, &self.messaging, controls)
+            .inspect_err(|error| {
+                warn!(%error, session = %session_id, "cross-session messaging registration unavailable");
+            })
+            .ok()?;
+        if let Err(error) = peer.claim_handle() {
+            warn!(%error, session = %session_id, "cross-session messaging name unavailable");
+        }
+        if let Some(automations) = self.automations.current() {
+            automations.attach_messaging(Some(peer.clone()));
+            peer.set_observer(Some(automations.message_observer()));
+        }
+        let steward = PeerSteward::new(
+            peer.clone(),
+            self.hold.clone(),
+            suppressed,
+            Arc::clone(&self.mode),
+            Arc::clone(&self.permissions),
+        );
+        let stop = Arc::clone(&self.stop);
+        let watch = steward.watch(move || stop(&peer));
+        Some(LivePeer {
+            steward,
+            _watch: watch,
+        })
+    }
+}
+
+struct LivePeer {
+    steward: Arc<PeerSteward>,
+    _watch: Task<()>,
+}
+
+/// What a closed registration leaves for the next one.
+struct ClosedPeer {
+    descriptor: PeerDescriptor,
+    controls: StoredPeerControls,
+    suppressed: bool,
+    wakes_suppressed: bool,
+}
+
+#[derive(Default)]
+struct SlotState {
+    registrar: Option<PeerRegistrar>,
+    live: Option<LivePeer>,
+    closed: Option<ClosedPeer>,
+}
+
+/// The session's live peer registration, which follows the session as it moves: a local move
+/// registers it again where the session works, and a move onto a remote workspace closes it.
+/// A session that never messages has an empty slot.
+#[derive(Clone, Default)]
+pub struct PeerSlot(Arc<SlotInner>);
+
+#[derive(Default)]
+struct SlotInner {
+    state: Mutex<SlotState>,
+    changed: Event,
+}
+
+impl PeerSlot {
+    /// Registers the session's peer through `registrar`, which every later registration uses.
+    pub(crate) fn start(
+        registrar: PeerRegistrar,
+        descriptor: PeerDescriptor,
+        controls: Option<StoredPeerControls>,
+        suppressed: bool,
+    ) -> Self {
+        let live = registrar.register(descriptor, controls, suppressed);
+        Self(Arc::new(SlotInner {
+            state: Mutex::new(SlotState {
+                registrar: Some(registrar),
+                live,
+                closed: None,
+            }),
+            changed: Event::new(),
+        }))
+    }
+
+    /// The registration the session has now.
+    pub fn current(&self) -> Option<PeerSession> {
+        self.state()
+            .live
+            .as_ref()
+            .map(|live| live.steward.peer().clone())
+    }
+
+    /// The controls the session's registration has, or had when it closed.
+    pub fn controls(&self) -> Option<StoredPeerControls> {
+        let state = self.state();
+        match (&state.live, &state.closed) {
+            (Some(live), _) => Some(live.steward.peer().controls()),
+            (None, closed) => closed.as_ref().map(|closed| closed.controls.clone()),
+        }
+    }
+
+    pub(crate) fn steward(&self) -> Option<Arc<PeerSteward>> {
+        self.state()
+            .live
+            .as_ref()
+            .map(|live| Arc::clone(&live.steward))
+    }
+
+    /// Resolves once the session registers or closes its peer.
+    pub(crate) fn changed(&self) -> EventListener {
+        self.0.changed.listen()
+    }
+
+    /// Closes the registration, so no peer reaches the session until [`Self::open`]. What waits
+    /// for it is dropped and its senders told so. Returns the registration it closed.
+    pub fn close(&self) -> Option<PeerSession> {
+        let mut state = self.state();
+        let live = state.live.take()?;
+        let peer = live.steward.peer().clone();
+        let mut descriptor = peer.descriptor();
+        descriptor.blocked = true;
+        if let Err(error) = peer.update(descriptor.clone()) {
+            warn!(%error, session = %peer.session_id(), "peer session update failed");
+        }
+        state.closed = Some(ClosedPeer {
+            descriptor,
+            controls: peer.controls(),
+            suppressed: live.steward.suppressed(),
+            wakes_suppressed: peer.wakes_suppressed(),
+        });
+        if let Some(automations) = state
+            .registrar
+            .as_ref()
+            .and_then(|registrar| registrar.automations.current())
+        {
+            automations.attach_messaging(None);
+        }
+        peer.set_observer(None);
+        peer.close();
+        drop(state);
+        self.0.changed.notify(usize::MAX);
+        Some(peer)
+    }
+
+    /// Registers the session again where [`Self::close`] left it, with the controls it had.
+    pub fn open(&self) {
+        self.reopen(None);
+    }
+
+    /// Registers the session again at `cwd`, closing the registration it has.
+    pub(crate) fn relocate(&self, cwd: &Path) {
+        self.close();
+        self.reopen(Some(cwd));
+    }
+
+    fn reopen(&self, cwd: Option<&Path>) {
+        let mut state = self.state();
+        let SlotState {
+            registrar: Some(registrar),
+            live: live @ None,
+            closed: Some(closed),
+        } = &mut *state
+        else {
+            return;
+        };
+        if let Some(cwd) = cwd {
+            closed.descriptor.cwd = cwd.to_path_buf();
+        }
+        let Some(registered) = registrar.register(
+            closed.descriptor.clone(),
+            Some(closed.controls.clone()),
+            closed.suppressed,
+        ) else {
+            return;
+        };
+        if closed.wakes_suppressed {
+            registered.steward.peer().suppress_wakes();
+        }
+        *live = Some(registered);
+        state.closed = None;
+        drop(state);
+        self.0.changed.notify(usize::MAX);
+    }
+
+    /// Closes the registration for good, as the session ends.
+    pub(crate) fn shut(&self) {
+        let mut state = self.state();
+        state.registrar = None;
+        if let Some(live) = state.live.take() {
+            let peer = live.steward.peer();
+            peer.set_observer(None);
+            peer.close();
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, SlotState> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
