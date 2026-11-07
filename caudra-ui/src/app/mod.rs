@@ -206,7 +206,8 @@ use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPoli
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::{
-    ControlError, ControlReply, GoalRequest, RunControl, SessionCommand, SessionControl,
+    ClientSpend, ControlError, ControlReply, GoalRequest, RunControl, SessionCommand,
+    SessionControl, UnsupportedControl,
 };
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
@@ -6106,7 +6107,8 @@ impl App {
                     billing,
                 };
                 self.record_model_usage(spend);
-                let side = purpose == LedgerPurpose::Btw && envelope.run_id == HOST_EVENT_RUN_ID;
+                let side = matches!(purpose, LedgerPurpose::Btw | LedgerPurpose::Extract)
+                    && envelope.run_id == HOST_EVENT_RUN_ID;
                 if side && !self.runtime_records_events {
                     self.record_external_spend(usage, cost, billing, purpose);
                 }
@@ -8239,27 +8241,38 @@ impl App {
 
     /// A side request the tab makes itself (`/extract`) spends real tokens
     /// outside any turn, so it settles into the same ledger as compaction and
-    /// the goal evaluator. Its runtime never sees it, so the tab ledgers it
-    /// whoever writes the session. It deliberately leaves `context_size`
-    /// alone: the request never enters history.
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn settle_side_spend(
-        &mut self,
-        provider: &str,
-        account: Option<&str>,
-        model: &str,
-        purpose: LedgerPurpose,
-        usage: TokenUsage,
-        cost: Option<f64>,
-        billing: Billing,
-    ) {
+    /// the goal evaluator. A runtime that takes the tab's spend records, ledgers and counts it
+    /// as the session's own and announces it back, which the tab then shows. It deliberately
+    /// leaves `context_size` alone: the request never enters history.
+    pub(super) fn settle_side_spend(&mut self, spend: ClientSpend) {
+        if let Some(runtime) = self.session_runtime.as_ref().filter(|runtime| {
+            runtime
+                .capabilities()
+                .supports(&UnsupportedControl::ClientState)
+        }) {
+            match runtime.request(SessionCommand::ClientSpend(Box::new(spend.clone())).into()) {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "the session runtime refused the tab's side spend");
+                }
+            }
+        }
+        let ClientSpend {
+            provider,
+            account,
+            model,
+            purpose,
+            usage,
+            cost,
+            billing,
+        } = spend;
         self.state.token_usage += usage;
         self.add_session_spend(cost, billing);
         add_chat_spend(self.main_chat(), cost, billing);
         let spend = Spend {
-            provider,
-            account,
-            model,
+            provider: &provider,
+            account: account.as_deref(),
+            model: &model,
             purpose,
             usage,
             cost,

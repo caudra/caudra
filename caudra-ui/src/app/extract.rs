@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use caudra_agent::agent::requirements::{self, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput};
 use caudra_agent::agent::side_model::{self, SideModel};
+use caudra_agent::session::control::ClientSpend;
 use caudra_agent::{AgentEvent, CancelToken, CancelTrigger, DoneReason};
 use caudra_providers::{AgentError, ModelPurpose, ProviderEvent, Timeouts};
 use caudra_storage::id::CaudraId;
@@ -232,15 +233,15 @@ impl App {
                     account,
                 } => {
                     extraction.window.record_request(usage, cost, billing);
-                    self.settle_side_spend(
-                        &provider,
-                        account.as_deref(),
-                        &model,
+                    self.settle_side_spend(ClientSpend {
+                        provider,
+                        account,
+                        model,
                         purpose,
                         usage,
                         cost,
                         billing,
-                    );
+                    });
                 }
                 AgentEvent::MessageStarted {
                     id,

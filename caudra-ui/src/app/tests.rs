@@ -2190,6 +2190,7 @@ mod background_runtime {
         };
         use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
         use caudra_agent::headless::Duty;
+        use caudra_agent::session::control::ClientSpend;
         use caudra_agent::session::persist::AutopilotWrite;
         use caudra_agent::tools::registry::{
             ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult,
@@ -2539,9 +2540,11 @@ mod background_runtime {
         impl Change {
             fn announced(self) -> Vec<AgentEvent> {
                 match self {
-                    Self::Decided => vec![AgentEvent::Autopilot(AutopilotEvent::Decided(
-                        Box::new(decision()),
-                    ))],
+                    Self::Decided | Self::PlanAnswered => {
+                        vec![AgentEvent::Autopilot(AutopilotEvent::Decided(Box::new(
+                            decision(),
+                        )))]
+                    }
                     Self::ContinuationBudgetSpent => {
                         vec![AgentEvent::Autopilot(AutopilotEvent::Ended {
                             reason: AutopilotEnd::Budget {
@@ -2581,12 +2584,15 @@ mod background_runtime {
                             ..AutopilotConfig::default()
                         });
                         app.engage_autopilot(false);
-                        app.record_external_spend(
-                            LEDGER_USAGE,
-                            Some(LEDGER_COST),
-                            Billing::Api,
-                            LedgerPurpose::Btw,
-                        );
+                        app.settle_side_spend(ClientSpend {
+                            provider: LEDGER_PROVIDER.into(),
+                            account: None,
+                            model: LEDGER_MODEL.into(),
+                            purpose: LedgerPurpose::Extract,
+                            usage: LEDGER_USAGE,
+                            cost: Some(LEDGER_COST),
+                            billing: Billing::Api,
+                        });
                     }
                     Self::PlanAnswered => {
                         app.engage_autopilot(false);
@@ -2594,6 +2600,23 @@ mod background_runtime {
                         app.answer_plan_escalation(ActionName::Implement);
                     }
                 }
+            }
+
+            /// Whether the runtime announces `event` for this change once the tab asked it to
+            /// make it, which a change the run's stream announced never waits on.
+            fn announced_on_request(self, event: &AutopilotEvent) -> bool {
+                match self {
+                    Self::Decided | Self::ContinuationBudgetSpent => false,
+                    Self::EngagedWithAGoal => matches!(event, AutopilotEvent::Engaged { .. }),
+                    Self::StoppedByTheUser | Self::CostBudgetSpent => {
+                        matches!(event, AutopilotEvent::Ended { .. })
+                    }
+                    Self::PlanAnswered => matches!(event, AutopilotEvent::Settled { .. }),
+                }
+            }
+
+            fn requested(self) -> bool {
+                !matches!(self, Self::Decided | Self::ContinuationBudgetSpent)
             }
 
             /// Whether `write` logs this change.
@@ -2661,13 +2684,25 @@ mod background_runtime {
         #[test_case(Change::PlanAnswered; "plan_answered")]
         fn a_runtime_tab_logs_each_autopilot_change_once(change: Change) {
             smol::block_on(bounded(async {
-                let (mut app, _handles, _tab, _held) =
+                let (mut app, handles, _tab, _held) =
                     announced_run(Duty::Runtime, change.announced(), |app| {
                         change.prepare(app);
                         app.storage_writer.pause()
                     })
                     .await;
                 change.act(&mut app);
+                // The runtime records what it announces before the tab hears it.
+                while change.requested() {
+                    let envelope = handles.agent_rx.recv_async().await.unwrap();
+                    let heard = matches!(
+                        &envelope.event,
+                        AgentEvent::Autopilot(event) if change.announced_on_request(event)
+                    );
+                    app.update(Msg::Agent(Box::new(envelope)));
+                    if heard {
+                        break;
+                    }
+                }
                 SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
 
                 let session_id = app.state.session.id;
@@ -2836,7 +2871,12 @@ mod background_runtime {
             let (mut app, handles, _tab) = autopilot_tab(false);
             for (request, row) in [
                 (AutopilotRequest::Engage { goal: None }, ENGAGED_ROW),
-                (AutopilotRequest::Stop, ENDED_ROW),
+                (
+                    AutopilotRequest::Stop {
+                        by: caudra_storage::autopilot::AutopilotStopper::Command,
+                    },
+                    ENDED_ROW,
+                ),
             ] {
                 let (reply, answer) = ControlReply::channel();
                 app.session_runtime

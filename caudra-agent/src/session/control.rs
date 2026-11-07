@@ -11,12 +11,14 @@ use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
 };
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
-use caudra_providers::{HistoryItem, Model, ThinkingConfig};
+use caudra_providers::{Billing, HistoryItem, Model, ThinkingConfig, TokenUsage};
+use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
     SessionLease, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission,
     StoredQueuedDraft, StoredQueuedPrompt, StoredSubagentTaskSpec,
 };
+use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
@@ -35,9 +37,9 @@ use crate::session_fork::BeforePrompt;
 use crate::types::Answerer;
 use crate::workflow::WorkflowHandle;
 use crate::{
-    AgentConfig, AgentInput, AgentMode, CommitRef, ConversationControl, ImageSource, McpCommand,
-    McpHandle, Mention, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, StoredSession,
-    TaskCard,
+    AgentConfig, AgentEvent, AgentInput, AgentMode, CommitRef, ConversationControl, ImageSource,
+    McpCommand, McpHandle, Mention, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange,
+    StoredSession, TaskCard,
 };
 
 /// Why a session whose worktree a removal holds takes no new prompt.
@@ -482,8 +484,19 @@ impl GoalRequest {
 }
 
 pub enum AutopilotRequest {
-    Engage { goal: Option<String> },
-    Stop,
+    Engage {
+        goal: Option<String>,
+    },
+    /// Engages owning the goal the session pursues now, which its client set for autopilot.
+    EngageOwningGoal,
+    Stop {
+        by: AutopilotStopper,
+    },
+    /// Settles decision `seq` as a controller answered the card autopilot left to it.
+    Settle {
+        seq: u32,
+        outcome: DecisionOutcome,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -882,11 +895,43 @@ pub enum SessionCommand {
         state: Box<ClientState>,
         reply: ControlReply<()>,
     },
+    /// Takes what a controller spent for the session outside its runs as the session's own
+    /// side spend.
+    ClientSpend(Box<ClientSpend>),
+}
+
+/// What a controller spent for its session outside the session's runs, such as `/extract`,
+/// which the session records, ledgers and counts toward its goal and an engaged autopilot as
+/// it does a side question's spend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientSpend {
+    pub provider: String,
+    pub account: Option<String>,
+    pub model: String,
+    pub purpose: LedgerPurpose,
+    pub usage: TokenUsage,
+    pub cost: Option<f64>,
+    pub billing: Billing,
+}
+
+impl From<ClientSpend> for AgentEvent {
+    fn from(spend: ClientSpend) -> Self {
+        Self::ModelUsage {
+            usage: spend.usage,
+            cost: spend.cost,
+            billing: spend.billing,
+            provider: spend.provider,
+            model: spend.model,
+            purpose: spend.purpose,
+            account: spend.account,
+        }
+    }
 }
 
 /// What a controller keeps that its session's runtime does not: the composer's draft, the
-/// guidance it has not sent a task yet, and the prompts it recovered from a runtime that let
-/// them go, which the record queues in place of the runtime's own while there are any.
+/// guidance it has not sent a task yet, a mode it picked that no run has taken yet, and the
+/// prompts it recovered from a runtime that let them go or holds back itself, which the record
+/// keeps in place of the runtime's own while there are any.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientState {
     pub draft: Option<String>,
@@ -1069,7 +1114,7 @@ impl SessionCommand {
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
             Self::Vacate { .. } => UnsupportedControl::Vacate,
-            Self::SaveClientState { .. } => UnsupportedControl::ClientState,
+            Self::SaveClientState { .. } | Self::ClientSpend(_) => UnsupportedControl::ClientState,
         }
     }
 
@@ -1104,6 +1149,7 @@ impl SessionCommand {
             | Self::Vacate { reply, .. }
             | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
             Self::Answer { reply, .. } | Self::RunLearner { reply } => reply.send(Err(error)),
+            Self::ClientSpend(_) => {}
         }
     }
 }

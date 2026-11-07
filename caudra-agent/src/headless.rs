@@ -3411,9 +3411,9 @@ fn record_subagent_autopilot_spend(
     }
 }
 
-/// What a side question or the session's title spent, which the goal and an engaged autopilot
-/// count as spend outside the agent's turns. A tab whose client writes the session counts it
-/// there instead.
+/// What a side question, a controller's extraction or the session's title spent, which the
+/// goal and an engaged autopilot count as spend outside the agent's turns. A tab whose client
+/// writes the session counts it there instead.
 fn record_aside_spend(
     goal: &GoalHandle,
     autopilot: Option<&AutopilotHandle>,
@@ -3425,7 +3425,7 @@ fn record_aside_spend(
             usage,
             cost,
             billing,
-            purpose: LedgerPurpose::Btw,
+            purpose: LedgerPurpose::Btw | LedgerPurpose::Extract,
             ..
         } if envelope.run_id == HOST_EVENT_RUN_ID => (usage, cost, billing),
         AgentEvent::SessionTitle {
@@ -4481,8 +4481,16 @@ impl InteractiveHandle {
                         self.engage_autopilot(false);
                         None
                     }
-                    AutopilotRequest::Stop => {
-                        self.end_autopilot(AutopilotStopper::Command);
+                    AutopilotRequest::EngageOwningGoal => {
+                        self.engage_autopilot(true);
+                        None
+                    }
+                    AutopilotRequest::Stop { by } => {
+                        self.end_autopilot(by);
+                        None
+                    }
+                    AutopilotRequest::Settle { seq, outcome } => {
+                        announce_host(&self.host_events, autopilot.settle(seq, outcome));
                         None
                     }
                 };
@@ -4661,6 +4669,9 @@ impl InteractiveHandle {
                     reply.send(saving.await);
                 })
                 .detach();
+            }
+            SessionCommand::ClientSpend(spend) => {
+                announce_host(&self.host_events, AgentEvent::from(*spend));
             }
         }
     }
@@ -10300,7 +10311,12 @@ mod tests {
         );
         assert!(!handle.autopilot.as_ref().unwrap().owns_goal());
         for (request, engaged) in [
-            (AutopilotRequest::Stop, false),
+            (
+                AutopilotRequest::Stop {
+                    by: AutopilotStopper::Command,
+                },
+                false,
+            ),
             (AutopilotRequest::Engage { goal: None }, true),
         ] {
             let (reply, response) = ControlReply::channel();

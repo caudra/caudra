@@ -5,6 +5,7 @@ use caudra_agent::session::control::{
 };
 use caudra_automation::request::AutomationRequest;
 use caudra_automation::snapshot::{ArmOrigin, PauseSource};
+use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::CaudraId;
 use caudra_workflow::{LaunchRequest, WorkflowRequest};
 use serde::Deserialize;
@@ -293,7 +294,9 @@ fn operation(owner: &Owner, method: &str, raw: &Value) -> Result<OwnerFuture<Val
         AUTOPILOT_CONTROL => {
             let request = match parse_params::<Request<AutopilotAction>>(raw)?.request {
                 AutopilotAction::Engage { goal } => AutopilotRequest::Engage { goal },
-                AutopilotAction::Stop => AutopilotRequest::Stop,
+                AutopilotAction::Stop => AutopilotRequest::Stop {
+                    by: AutopilotStopper::Command,
+                },
             };
             project(
                 owner.command(|reply| SessionCommand::Autopilot { request, reply }),

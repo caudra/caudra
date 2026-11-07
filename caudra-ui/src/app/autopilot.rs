@@ -314,19 +314,19 @@ impl App {
             self.flash(NOT_ENGAGED_MSG.into());
             return;
         }
-        if !self.forward_autopilot(AutopilotRequest::Stop) {
-            self.end_autopilot(AutopilotEnd::Stopped {
-                by: AutopilotStopper::Command,
-            });
+        self.stop_autopilot(AutopilotStopper::Command);
+    }
+
+    /// Ends the engagement through the session's runtime, which tells every controller.
+    fn stop_autopilot(&mut self, by: AutopilotStopper) {
+        if !self.forward_autopilot(AutopilotRequest::Stop { by }) {
+            self.end_autopilot(AutopilotEnd::Stopped { by });
         }
     }
 
-    /// Engages with a fresh budget and no goal of its own, through the session's runtime, which
-    /// tells every controller and checks what the engagement runs without.
+    /// Engages with a fresh budget and no goal of its own.
     pub(crate) fn engage_autopilot_alone(&mut self) {
-        if !self.forward_autopilot(AutopilotRequest::Engage { goal: None }) {
-            self.engage_autopilot(false);
-        }
+        self.engage_autopilot(false);
     }
 
     /// Hands `request` to the session's runtime, `false` when none that holds autopilot runs
@@ -585,8 +585,18 @@ impl App {
     }
 
     /// Engages with a fresh budget, owning the active goal when autopilot set
-    /// it. Already engaged, it only takes ownership of such a goal.
+    /// it. Already engaged, it only takes ownership of such a goal. The session's runtime
+    /// engages when it holds autopilot, telling every controller and checking what the
+    /// engagement runs without.
     pub(crate) fn engage_autopilot(&mut self, owns_goal: bool) {
+        let request = if owns_goal {
+            AutopilotRequest::EngageOwningGoal
+        } else {
+            AutopilotRequest::Engage { goal: None }
+        };
+        if self.forward_autopilot(request) {
+            return;
+        }
         let goal = self
             .state
             .goal
@@ -618,7 +628,7 @@ impl App {
     /// user stopped the run, so automations hold and autopilot disengages.
     pub(super) fn user_stopped(&mut self, by: AutopilotStopper) {
         self.pause_automations();
-        self.end_autopilot(AutopilotEnd::Stopped { by });
+        self.stop_autopilot(by);
     }
 
     /// Spend outside the main agent's own turns, which the goal and an
@@ -750,12 +760,21 @@ impl App {
         let Some(seq) = self.autopilot_plan_escalation.take() else {
             return;
         };
-        let answer = action.name().to_owned();
-        let settled = self
-            .state
-            .autopilot
-            .settle(seq, DecisionOutcome::Answered { answer });
-        self.note_autopilot_event(settled);
+        let outcome = DecisionOutcome::Answered {
+            answer: action.name().to_owned(),
+        };
+        self.settle_autopilot_decision(seq, outcome);
+    }
+
+    /// Settles decision `seq` through the session's runtime when it holds autopilot.
+    pub(crate) fn settle_autopilot_decision(&mut self, seq: u32, outcome: DecisionOutcome) {
+        if !self.forward_autopilot(AutopilotRequest::Settle {
+            seq,
+            outcome: outcome.clone(),
+        }) {
+            let settled = self.state.autopilot.settle(seq, outcome);
+            self.note_autopilot_event(settled);
+        }
     }
 
     /// A decision autopilot gave up before it answered: its card stays with

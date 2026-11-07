@@ -479,8 +479,16 @@ impl SessionRuntime {
                         self.app.engage_autopilot_alone();
                         None
                     }
-                    AutopilotRequest::Stop => {
+                    AutopilotRequest::EngageOwningGoal => {
+                        self.app.engage_autopilot(true);
+                        None
+                    }
+                    AutopilotRequest::Stop { .. } => {
                         self.app.stop_autopilot_by_command();
+                        None
+                    }
+                    AutopilotRequest::Settle { seq, outcome } => {
+                        self.app.settle_autopilot_decision(seq, outcome);
                         None
                     }
                 };
@@ -582,7 +590,9 @@ impl SessionRuntime {
                 self.handles
                     .forward(SessionCommand::ReloadSettings { settings, reply });
             }
-            command @ (SessionCommand::Answer { .. } | SessionCommand::Mcp { .. }) => {
+            command @ (SessionCommand::Answer { .. }
+            | SessionCommand::Mcp { .. }
+            | SessionCommand::ClientSpend(_)) => {
                 self.handles.forward(command);
             }
             SessionCommand::Vacate {
@@ -3565,7 +3575,9 @@ mod tests {
         assert!(matches!(
             runtime.control(
                 |reply| SessionCommand::Autopilot {
-                    request: AutopilotRequest::Stop,
+                    request: AutopilotRequest::Stop {
+                        by: caudra_storage::autopilot::AutopilotStopper::Command,
+                    },
                     reply
                 },
                 &ctx
