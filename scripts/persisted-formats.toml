@@ -35,6 +35,13 @@ const = "WIRE_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "native-protocol"
+path = "caudra-agent/src/native/frame.rs"
+const = "NATIVE_PROTOCOL_VERSION"
+# Exact match only: a peer on another version is refused, unknown optional events are skipped.
+kind = "protocol"
+
+[[tracked]]
 name = "session-database"
 path = "caudra-storage/src/sessions/database.rs"
 const = "SCHEMA_VERSION"

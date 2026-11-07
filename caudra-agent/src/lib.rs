@@ -36,6 +36,7 @@ pub use mcp::{
 pub mod commits;
 pub use commits::CommitRef;
 pub mod mentions;
+pub mod native;
 pub use mentions::Mention;
 pub(crate) mod sigil;
 pub(crate) mod task_set;

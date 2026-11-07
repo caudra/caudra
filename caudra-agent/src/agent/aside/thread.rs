@@ -56,6 +56,12 @@ impl ConversationMark {
     pub fn kept(len: usize) -> Self {
         Self { epoch: None, len }
     }
+
+    /// The conversation's epoch, `None` once it no longer changes, and how
+    /// many messages it held.
+    pub fn parts(self) -> (Option<u64>, usize) {
+        (self.epoch, self.len)
+    }
 }
 
 /// The text of a message, without its reasoning or tool calls.
