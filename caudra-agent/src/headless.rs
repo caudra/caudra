@@ -2428,8 +2428,8 @@ pub struct TabRuntime {
     /// deletes it with the tab's delivery fence, once the runtime stops the tab's work.
     pub run_gate: Option<Arc<dyn RunGate>>,
     /// The plan the session plans in as the client holds it, which a run nobody prompted names
-    /// while the client writes the record: the client names the plan in every input it sends,
-    /// and sends none for such a run. Strangler step: RT5-10 deletes it with
+    /// instead of the plan the record binds: the client names the plan in every input it
+    /// sends, and sends none for such a run. Strangler step: RT5-10 deletes it with
     /// [`Self::persistence`].
     pub client_plan: Option<Arc<ArcSwapOption<PlanTarget>>>,
     /// The mode the client's goal runs in as it holds it: a goal's kickoff and its check-ins
@@ -3950,12 +3950,17 @@ impl SdkAutomations {
 
 /// The session's answer to its runtime's `SaveSession`: the record exists before the runtime
 /// starts, so a save request only writes it again. A failure reaches the host as a run error.
+/// It holds the store weakly: a client holding the runtimes past the session's close must not
+/// keep its lease.
 fn session_save(store: &Arc<Mutex<Option<SessionStore>>>, errors: EnvelopeSender) -> SessionSave {
-    let store = Arc::clone(store);
+    let store = Arc::downgrade(store);
     Arc::new(move |run_id| {
-        let store = Arc::clone(&store);
+        let store = store.clone();
         let errors = errors.clone();
         Box::pin(async move {
+            let Some(store) = store.upgrade() else {
+                return false;
+            };
             let Some(barrier) = store.lock().await.as_mut().map(SessionStore::barrier) else {
                 return false;
             };
@@ -8891,20 +8896,24 @@ async fn spawn_prepared_session(
                     input.thinking.clone_from(&selected.reasoning.thinking);
                     input.fast = selected.reasoning.fast;
                 }
-                // A client that writes the record names the plan in every input it sends, and
-                // publishes it for the runs it sends none for.
+                // A client that holds the plan names it in every input it sends, and publishes
+                // it for the runs it sends none for.
                 if input.plan.is_none() {
-                    if persistence == Duty::Runtime {
-                        if let Some(store) = &*store.lock().await {
-                            input.plan = store
-                                .session
-                                .meta
-                                .plan_target
-                                .as_ref()
-                                .map(PlanTarget::from);
+                    match &client_plan {
+                        Some(plan) if automatic => {
+                            input.plan = plan.load_full().map(|plan| (*plan).clone());
                         }
-                    } else if automatic && let Some(plan) = &client_plan {
-                        input.plan = plan.load_full().map(|plan| (*plan).clone());
+                        Some(_) => {}
+                        None => {
+                            if let Some(store) = &*store.lock().await {
+                                input.plan = store
+                                    .session
+                                    .meta
+                                    .plan_target
+                                    .as_ref()
+                                    .map(PlanTarget::from);
+                            }
+                        }
                     }
                 }
                 if !automatic {

@@ -1266,11 +1266,13 @@ mod tests {
 
     /// Once a Clear-and-Implement hands the plan to another session, the tab's next prompt
     /// names none, and its run must not take the one an earlier run worked in.
-    #[test]
-    fn a_plan_the_tab_handed_off_stays_out_of_its_next_run() {
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_plan_the_tab_handed_off_stays_out_of_its_next_run(persistence: Duty) {
         crate::components::register_native_tools();
         let (requests, received) = flume::unbounded();
-        let (app, tab) = tab_on(Arc::new(PrefixRecorder(requests)));
+        let (app, mut tab) = tab_on(Arc::new(PrefixRecorder(requests)));
+        tab.persistence = persistence;
         let handles = open_elsewhere(&tab, &app, &[]);
         let plan = PathBuf::from(&app.state.session.cwd).join(PLAN_PATH);
         let mut runs = FIRST_RUN;
@@ -1849,11 +1851,13 @@ mod tests {
         handles.close();
     }
 
-    #[test]
-    fn agent_task_holds_the_session_lease_until_termination() {
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn agent_task_holds_the_session_lease_until_termination(persistence: Duty) {
         let temp = tempfile::TempDir::new().unwrap();
         let state_dir = caudra_storage::StateDir::from_path(temp.path().to_path_buf());
-        let (_tab, mut handles, id, lease) = leased_session(&state_dir);
+        let (_tab, mut handles, id, lease) =
+            leased_session_with(&state_dir, |tab| tab.persistence = persistence);
         drop(lease);
 
         assert!(matches!(
@@ -1896,8 +1900,18 @@ mod tests {
 
     /// A tab over `state_dir`, a session it opened there, and the test's share of its lease.
     fn leased_session(state_dir: &StateDir) -> (Tab, AgentHandles, CaudraId, Arc<SessionLease>) {
+        leased_session_with(state_dir, |_| {})
+    }
+
+    /// [`leased_session`] on a tab `tab` sets up.
+    fn leased_session_with(
+        state_dir: &StateDir,
+        tab: impl FnOnce(&mut Tab),
+    ) -> (Tab, AgentHandles, CaudraId, Arc<SessionLease>) {
         let app = test_app();
-        let tab = Tab::new(state_dir, &app, Arc::new(StubProvider(None)));
+        let mut opening = Tab::new(state_dir, &app, Arc::new(StubProvider(None)));
+        tab(&mut opening);
+        let tab = opening;
         let session = AppSession::new(&app.state.session.model, &app.state.session.cwd);
         let id = session.id;
         let lease = Arc::new(SessionLease::acquire(state_dir, id).unwrap());
