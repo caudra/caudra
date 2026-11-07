@@ -9,11 +9,12 @@ mod tui_stack;
 
 use std::env;
 use std::fs::{self, DirBuilder, Permissions};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ use caudra_serve::{
     Projects, Server, StatusFeed, pair_hub,
 };
 use caudra_storage::StateDir;
+use caudra_storage::log;
 use caudra_storage::sessions::OpenSession;
 use clap::Parser;
 use flume::{Receiver, Sender};
@@ -50,6 +52,7 @@ use tokio::time;
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{WebSocketStream, client_async};
+use tracing::Level;
 
 use super::node_parts;
 use crate::cli::Cli;
@@ -136,6 +139,56 @@ const NEVER_ANSWERED: &str = "the socket never answered in time";
 const NEVER_ASKED: &str = "the agent never asked the model";
 const NEVER_TYPED: &str = "the terminal never wrote what was typed";
 const ASKED_AGAIN: &str = "the node's agent ran a prompt again after the link came back";
+/// How much of the hub's log a request it failed shows.
+const SERVER_LOG_LINES: usize = 20;
+const SERVER_LOG_FLUSH: Duration = Duration::from_secs(5);
+
+/// What the hub logged in a process that installs no logging of its own.
+static SERVER_LOG: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+
+struct KeptServerLog;
+
+impl Write for KeptServerLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        SERVER_LOG
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Keeps the warnings and errors the hub logs in a process that installs
+/// no logging of its own, so a request it fails says why.
+fn keep_server_log() {
+    SERVER_LOG.get_or_init(Mutex::default);
+    let _ = tracing_subscriber::fmt()
+        .with_writer(|| KeptServerLog)
+        .with_ansi(false)
+        .with_max_level(Level::WARN)
+        .try_init();
+}
+
+/// The last lines the hub logged: those [`keep_server_log`] kept, else
+/// this process's log file once its sink has drained.
+fn server_log() -> String {
+    let logged = match SERVER_LOG.get() {
+        Some(kept) => String::from_utf8_lossy(&kept.lock().unwrap()).into_owned(),
+        None => {
+            log::flush_blocking(SERVER_LOG_FLUSH);
+            log::tail_dir()
+                .and_then(|dir| fs::read_to_string(log::file_path(&dir, 0)).ok())
+                .unwrap_or_default()
+        }
+    };
+    let lines: Vec<&str> = logged.lines().collect();
+    lines[lines.len().saturating_sub(SERVER_LOG_LINES)..].join("\n")
+}
 
 /// Runs `scenario` in a child copy of this test binary, so nothing it stores
 /// reaches the machine's own directories.
@@ -399,6 +452,9 @@ impl Hub {
 
     fn json(&self, method: Method, path: &str, body: Option<Value>) -> Value {
         let (status, body) = self.send(method, path, body);
+        if status.is_server_error() {
+            panic!("{status}: {body}\nthe hub's log:\n{}", server_log());
+        }
         assert!(status.is_success(), "{status}: {body}");
         serde_json::from_str(&body).unwrap()
     }

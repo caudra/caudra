@@ -476,6 +476,7 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     let (second_config, second_cwd) = configure(home.path(), "second", &browser, &provider, false);
     let hub_root = private_dir();
     let hub_state = StateDir::from_path(hub_root.path().to_owned());
+    super::keep_server_log();
     let mut hub = Hub::start(&hub_state, super::ANY_PORT);
     hub.http = HttpClient::builder()
         .proxy(None)

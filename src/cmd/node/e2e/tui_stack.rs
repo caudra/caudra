@@ -145,6 +145,7 @@ fn a_linked_tui_starts_and_exits_within_a_one_mebibyte_stack() {
     }
     configure(&home.path().join("config"));
     let hub_root = private_dir();
+    super::keep_server_log();
     let mut hub = Hub::start(
         &StateDir::from_path(hub_root.path().to_owned()),
         super::ANY_PORT,
