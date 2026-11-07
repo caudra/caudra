@@ -6,21 +6,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::peers::{
     AssignedWork, ChannelPage, ChannelSummary, HistoryVersion, MAX_HISTORY_PAGE, ManagedWork,
     PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerReviewToken, PeerSession,
     PeerStatus, PeerSummary, PolicyHold, RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, ReleaseRequest,
-    ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, bound_label,
-    handle_address, literal,
+    ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, handle_address,
+    literal,
 };
 use caudra_agent::session::control::{
     ControlError, ControlReply, Departed, Leave, Verdict, WorkspaceRebindTarget,
 };
+use caudra_agent::session::peer_steward::PeerNotice;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_agent::worktree::counterpart;
-use caudra_automation::event::StartedBy;
 use caudra_config::{Feature, InboundPolicy};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -34,7 +33,6 @@ use super::{
     remove_tab,
 };
 use crate::AppSession;
-use crate::app::background_delivery::DeliveryFailure;
 use crate::app::{App, ResetReservation};
 use crate::components::automation_inspector::REREAD_EVERY;
 use crate::components::command::SourceValue;
@@ -117,9 +115,8 @@ pub(super) struct PeerRegistration {
     online: OnlineSessions,
     catch_up: Option<Task<()>>,
     group_command: Option<Load<(), String>>,
-    /// What the history said to the pauses a cancellation asked for, when it
-    /// refused one or could not confirm it.
-    pause_refusals: (flume::Sender<String>, Receiver<String>),
+    /// The descriptor as the tab last saw it, so a change of its controls voids the reviews.
+    seen: PeerDescriptor,
 }
 
 /// One answer a worker owes the open manager, keyed by the opening and the
@@ -185,6 +182,7 @@ struct OnlineSessions {
 impl PeerRegistration {
     fn new(session: PeerSession) -> Self {
         let mut registration = Self {
+            seen: session.descriptor(),
             session,
             reviewed: HashMap::new(),
             held_count: 0,
@@ -194,7 +192,6 @@ impl PeerRegistration {
             online: OnlineSessions::default(),
             catch_up: None,
             group_command: None,
-            pause_refusals: flume::unbounded(),
         };
         registration.catch_up();
         registration
@@ -395,12 +392,6 @@ fn poll_due(polled: Option<(u64, Instant)>, generation: u64, now: Instant) -> bo
     })
 }
 
-impl Drop for PeerRegistration {
-    fn drop(&mut self) {
-        self.session.close();
-    }
-}
-
 fn same_controls(left: &PeerDescriptor, right: &PeerDescriptor) -> bool {
     left.session_id == right.session_id
         && left.cwd == right.cwd
@@ -408,17 +399,6 @@ fn same_controls(left: &PeerDescriptor, right: &PeerDescriptor) -> bool {
         && left.permission_mode == right.permission_mode
         && left.inbound == right.inbound
         && left.blocked == right.blocked
-}
-
-fn peer_eligible(app: &App) -> bool {
-    app.features.enabled(Feature::CrossSessionMessaging)
-        && app.workspace_session.is_none()
-        && app
-            .state
-            .session
-            .workspace_binding()
-            .is_none_or(|binding| binding.is_local())
-        && app.sandbox_live.name.is_none()
 }
 
 /// Whether the session lists what it does, by its own workspace binding. One
@@ -540,62 +520,30 @@ impl SessionRuntime {
         peer_blocked(&self.app) || !self.restore_transitions.is_empty()
     }
 
-    fn peer_descriptor(&self, inbound: InboundPolicy) -> PeerDescriptor {
-        let mut name = self.app.state.session.title.clone();
-        bound_label(&mut name);
-        PeerDescriptor {
-            session_id: self.id(),
-            name,
-            cwd: self.app.state.session.cwd.clone().into(),
-            mode: self.app.execution_agent_mode(),
-            permission_mode: self.app.permissions.mode(),
-            inbound,
-            blocked: self.peer_blocked(),
-            busy: self.app.status == Status::Streaming || self.handles.queue.is_processing(),
-        }
+    /// Tells the session's runtime what only the tab knows of whether its peer may take
+    /// messages and work: blocked while the app or a `transition` holds it, `paused` by the
+    /// loop, a dialog, or the tab's own scheduler.
+    fn publish_peer_hold(&self, transition: bool, paused: bool) {
+        self.app.peer_hold.set(
+            self.peer_blocked() || transition,
+            paused || self.app.has_modal_overlay() || !self.admits(AutomaticInput::Peer),
+        );
     }
 
-    pub(super) fn install_peer(&mut self, ctx: &SpawnCtx) {
-        if self.peer.is_some()
-            || !ctx.config.features.enabled(Feature::CrossSessionMessaging)
-            || !peer_eligible(&self.app)
-        {
-            return;
-        }
-        let Some(host) = &ctx.peer_host else {
-            return;
-        };
-        match host.register_with_controls(
-            self.peer_descriptor(ctx.config.messaging.inbound.clone()),
-            &ctx.config.messaging,
-            self.app.state.session.meta.peer_controls.clone(),
-        ) {
-            Ok(session) => {
-                if let Err(error) = session.claim_handle() {
-                    self.peer_notice(error);
-                }
-                if let Some(automations) = AutomationHandle::lookup(self.id()) {
-                    automations.attach_messaging(Some(session.clone()));
-                    session.set_observer(Some(automations.message_observer()));
-                }
-                self.peer = Some(PeerRegistration::new(session));
-            }
-            Err(error) => self.app.flash(format!("{UNAVAILABLE}: {error}")),
-        }
+    /// Registers the session's peer again where its runtime closed it, and follows it.
+    pub(super) fn install_peer(&mut self) {
+        self.handles.peer().open();
+        self.follow_peer();
     }
 
+    /// Closes the session's peer, keeping its controls in the session's record.
     pub(super) fn close_peer(&mut self) {
-        if let Some(peer) = &self.peer
-            && peer.session.session_id() == self.id()
+        if let Some(peer) = self.handles.peer().close()
+            && peer.session_id() == self.id()
         {
-            self.app.automatic_wakes_suppressed |= peer.session.wakes_suppressed();
-            let mut descriptor = peer.session.descriptor();
-            descriptor.blocked = true;
-            if let Err(error) = peer.session.update(descriptor) {
-                self.app.flash(format!("{UNAVAILABLE}: {error}"));
-            }
+            self.app.automatic_wakes_suppressed |= peer.wakes_suppressed();
             let mut meta = self.app.state.session.meta.clone();
-            meta.peer_controls = Some(peer.session.controls());
+            meta.peer_controls = Some(peer.controls());
             AppSession::checkpoint(
                 &mut self.app.state.session,
                 None,
@@ -604,41 +552,46 @@ impl SessionRuntime {
             );
             self.app.checkpoint_now();
         }
-        if let Some(peer) = self.peer.take() {
-            peer.session.set_observer(None);
-            if let Some(automations) = AutomationHandle::lookup(peer.session.session_id()) {
-                automations.attach_messaging(None);
-            }
-        }
+        self.peer = None;
         self.app.peer_manager.close();
     }
 
-    fn sync_peer(&mut self, transition: bool) -> Dirty {
-        let Some(peer) = &self.peer else {
-            return Dirty::NO;
+    /// Follows the registration the session's runtime keeps: a new one starts the tab's view
+    /// of it afresh, and what went wrong registering it shows.
+    fn follow_peer(&mut self) {
+        let current = self.handles.peer().current();
+        let followed = match (&self.peer, &current) {
+            (Some(peer), Some(current)) => peer.session.is(current),
+            (None, None) => true,
+            _ => false,
         };
-        let previous = peer.session.descriptor();
-        let mut descriptor = self.peer_descriptor(previous.inbound.clone());
-        descriptor.blocked |= transition;
-        if previous.session_id != descriptor.session_id || previous.cwd != descriptor.cwd {
-            self.close_peer();
-            return Dirty::NO;
+        if !followed {
+            if self.peer.is_some() {
+                self.app.peer_manager.close();
+            }
+            self.peer = current.map(PeerRegistration::new);
         }
-        let controls_changed = !same_controls(&previous, &descriptor);
-        let changed = controls_changed
-            || previous.name != descriptor.name
-            || previous.busy != descriptor.busy;
+        for notice in self.handles.peer().take_notices() {
+            match notice {
+                PeerNotice::Unregistered(error) => {
+                    self.app.flash(format!("{UNAVAILABLE}: {error}"))
+                }
+                PeerNotice::Unnamed(error) => self.peer_notice(error),
+            }
+        }
+    }
+
+    fn sync_peer(&mut self, transition: bool, paused: bool) -> Dirty {
+        self.publish_peer_hold(transition, paused);
+        self.follow_peer();
         let Some(peer) = &mut self.peer else {
             return Dirty::NO;
         };
-        if controls_changed {
+        let descriptor = peer.session.descriptor();
+        if !same_controls(&peer.seen, &descriptor) {
             peer.reviewed.clear();
         }
-        if changed && let Err(error) = peer.session.update(descriptor) {
-            self.close_peer();
-            self.app.flash(format!("{UNAVAILABLE}: {error}"));
-            return Dirty::YES;
-        }
+        peer.seen = descriptor;
         let dirty = peer.sync_manager(&mut self.app);
         let held_count = peer.session.held_count();
         if held_count == peer.held_count {
@@ -655,45 +608,6 @@ impl SessionRuntime {
             ));
         }
         Dirty::YES
-    }
-
-    fn peer_wake_ready(&self) -> bool {
-        self.peer_idle() && self.peer_work_pending()
-    }
-
-    /// Whether a peer message or consumer-group work may start a turn here.
-    fn peer_idle(&self) -> bool {
-        !self.peer_blocked() && !self.app.has_modal_overlay() && self.admits(AutomaticInput::Peer)
-    }
-
-    /// Records that the item a cancelled turn worked on pauses, before the
-    /// cancellation reaches that turn, so no other member takes it over.
-    pub(super) fn pause_peer_work(&mut self) {
-        let Some(peer) = &self.peer else {
-            return;
-        };
-        let pause = peer.session.request_pause();
-        let refused = peer.pause_refusals.0.clone();
-        smol::spawn(async move {
-            if let Err(error) = pause.await {
-                let _ = refused.send(error);
-            }
-        })
-        .detach();
-    }
-
-    /// Tells the user about each pause [`Self::pause_peer_work`] asked for
-    /// that the history refused or could not confirm.
-    fn note_pause_refusals(&mut self) -> Dirty {
-        let Some(peer) = &self.peer else {
-            return Dirty::NO;
-        };
-        let refusals: Vec<String> = peer.pause_refusals.1.try_iter().collect();
-        let dirty = Dirty::from(!refusals.is_empty());
-        for error in refusals {
-            self.peer_notice(error);
-        }
-        dirty
     }
 
     /// Offers the slash palette what this session's registration holds for
@@ -788,11 +702,10 @@ impl EventLoop<'_> {
                 .sessions
                 .iter()
                 .any(|runtime| !runtime.restore_transitions.is_empty());
+        let paused = self.peer_runs_paused();
         let mut dirty = Dirty::NO;
         for runtime in &mut self.sessions {
-            dirty |= runtime.note_pause_refusals()
-                | runtime.sync_peer(transition)
-                | runtime.offer_peer_completions();
+            dirty |= runtime.sync_peer(transition, paused) | runtime.offer_peer_completions();
         }
         dirty
     }
@@ -811,52 +724,15 @@ impl EventLoop<'_> {
             || crate::sandbox::transfer::active()
     }
 
-    pub(super) fn start_peer_runs(&mut self) -> Dirty {
-        if self.ctx.peer_host.is_none() || self.peer_runs_paused() {
-            return Dirty::NO;
-        }
-        let mut dirty = Dirty::NO;
-        for index in 0..self.sessions.len() {
-            if !self.sessions[index].peer_wake_ready() {
-                continue;
-            }
-            // Admission owns the claim; a failed start must leave the inbox untouched.
-            let actions = self.sessions[index]
-                .app
-                .start_mailbox_run(Vec::new(), StartedBy::Mailbox);
-            if actions.is_empty() {
-                self.sessions[index].app.delivery_failed(
-                    super::DELIVERY_SITE_PEER_RUN,
-                    DeliveryFailure::Save(super::WAKE_RUN_NOT_STARTED.into()),
-                    Instant::now(),
-                );
-            }
-            self.dispatch(index, actions);
-            dirty = Dirty::YES;
-        }
-        dirty
-    }
-
-    /// Shows what became of each session's consumer-group work and its
-    /// `/groups` commands, stops a turn whose item another member may now
-    /// take, and lets an idle session look for more work. A session that
-    /// cannot start a turn returns the item it was offered to the queue.
-    /// The outcomes reach its automations before the tick's settle, so a
-    /// run's outcomes land in the `idle` of its own busy period.
+    /// Shows what became of each session's consumer-group work and its `/groups` commands.
+    /// The outcomes reach its automations before the tick's settle, so a run's outcomes land
+    /// in the `idle` of its own busy period.
     pub(super) fn sync_peer_work(&mut self) -> Dirty {
-        let paused = self.peer_runs_paused();
         let mut dirty = Dirty::NO;
-        for index in 0..self.sessions.len() {
-            let runtime = &mut self.sessions[index];
-            let idle = !paused && runtime.peer_idle();
+        for runtime in &mut self.sessions {
             let Some(peer) = &mut runtime.peer else {
                 continue;
             };
-            if !idle {
-                peer.session.release_offered_work();
-            } else if !peer.session.has_pending() {
-                peer.session.poll_work();
-            }
             let answer = poll_load(&mut peer.group_command, Some(&()));
             let notices = peer.session.take_work_notices();
             let reports = peer.session.take_work_reports();
@@ -871,20 +747,9 @@ impl EventLoop<'_> {
                 }
                 dirty = Dirty::YES;
             }
-            if notices.is_empty() {
-                continue;
-            }
-            dirty = Dirty::YES;
-            let stop = notices.iter().any(|notice| notice.stop);
+            dirty |= Dirty::from(!notices.is_empty());
             for notice in notices {
                 runtime.peer_notice(notice.text);
-            }
-            if stop
-                && (runtime.app.status == Status::Streaming
-                    || runtime.handles.queue.is_processing())
-            {
-                let actions = runtime.app.handle_cancel();
-                self.dispatch(index, actions);
             }
         }
         dirty
@@ -1519,12 +1384,11 @@ impl SessionRuntime {
                     saving,
                     transition,
                     only_tab,
-                    ctx,
                     now,
                 );
             }
             Stage::Replacing(replacing) => {
-                return self.finish_replacement(release.request, replacing, transition, ctx, now);
+                return self.finish_replacement(release.request, replacing, transition, now);
             }
             Stage::Asked => {}
         }
@@ -1599,7 +1463,6 @@ impl SessionRuntime {
         saving: ReleaseSave,
         transition: Option<&'static str>,
         only_tab: bool,
-        ctx: &SpawnCtx,
         now: SystemTime,
     ) -> ReleaseProgress {
         let stored = match saving.done.try_recv() {
@@ -1613,13 +1476,13 @@ impl SessionRuntime {
                 );
             }
             Err(TryRecvError::Empty) => {
-                self.install_peer(ctx);
+                self.install_peer();
                 return self.given_up(request);
             }
             Err(TryRecvError::Disconnected) => Err(RELEASE_WRITER_GONE.to_owned()),
             Ok(stored) => stored.map_err(|error| error.to_string()),
         };
-        let request = match self.may_close(request, &saving.saved, stored, transition, ctx, now) {
+        let request = match self.may_close(request, &saving.saved, stored, transition, now) {
             ReleaseProgress::Close(request, _) => request,
             stays => return stays,
         };
@@ -1639,7 +1502,7 @@ impl SessionRuntime {
                 Vec::new(),
             ),
             Err(error) => {
-                self.install_peer(ctx);
+                self.install_peer();
                 self.app.flash(error.clone());
                 request.refuse(error);
                 ReleaseProgress::Ended
@@ -1655,7 +1518,6 @@ impl SessionRuntime {
         request: ReleaseRequest,
         replacing: Replacing,
         transition: Option<&'static str>,
-        ctx: &SpawnCtx,
         now: SystemTime,
     ) -> ReleaseProgress {
         let reserved = match replacing.reservation.lease.try_take() {
@@ -1675,7 +1537,7 @@ impl SessionRuntime {
             Ok(reserved) => reserved,
         };
         let waited = reserved.as_ref().map(|_| ()).map_err(String::clone);
-        match self.may_close(request, &replacing.saved, waited, transition, ctx, now) {
+        match self.may_close(request, &replacing.saved, waited, transition, now) {
             ReleaseProgress::Close(request, _) => ReleaseProgress::Close(
                 request,
                 reserved.ok().map(|lease| Replacement {
@@ -1705,7 +1567,6 @@ impl SessionRuntime {
         saved: &Arc<AppSession>,
         waited: Result<(), String>,
         transition: Option<&'static str>,
-        ctx: &SpawnCtx,
         now: SystemTime,
     ) -> ReleaseProgress {
         let stays = if request.abandoned_at(now) {
@@ -1726,7 +1587,7 @@ impl SessionRuntime {
             }
             ReleaseProgress::Pending(Release::new(request), Vec::new())
         };
-        self.install_peer(ctx);
+        self.install_peer();
         stays
     }
 
@@ -1821,7 +1682,7 @@ impl SessionRuntime {
                     return None;
                 }
                 Verdict::Stay => {
-                    self.stay(ctx);
+                    self.stay();
                     return None;
                 }
                 Verdict::Go(gone) => {
@@ -1859,7 +1720,7 @@ impl SessionRuntime {
         match stored {
             Ok(()) => self.depart_once_saved(vacating, alone, ctx),
             Err(error) => {
-                self.refuse_vacate(vacating.stage, error, ctx);
+                self.refuse_vacate(vacating.stage, error);
                 None
             }
         }
@@ -1879,7 +1740,7 @@ impl SessionRuntime {
         ctx: &SpawnCtx,
     ) -> Option<Departing> {
         if alone && self.moving_to(&root, destination.as_deref()).is_none() {
-            self.refuse_vacate(stage, VACATE_ONLY_TAB.to_owned(), ctx);
+            self.refuse_vacate(stage, VACATE_ONLY_TAB.to_owned());
             return None;
         }
         self.app.checkpoint_now();
@@ -1914,8 +1775,8 @@ impl SessionRuntime {
     }
 
     /// Stays after all, `refusal` saying why to the removal and here.
-    fn refuse_vacate(&mut self, stage: VacateStage, refusal: String, ctx: &SpawnCtx) {
-        self.stay(ctx);
+    fn refuse_vacate(&mut self, stage: VacateStage, refusal: String) {
+        self.stay();
         self.app.flash(refusal.clone());
         let refused = ControlError::Failed(refusal);
         match stage {
@@ -1953,7 +1814,7 @@ impl SessionRuntime {
             &reserved,
             ctx,
         )?;
-        self.stay(ctx);
+        self.stay();
         self.app.main_chat().push(DisplayMessage::new(
             DisplayRole::Notice,
             format!("{MOVED_OUT} {}", cwd.display()),
@@ -1974,9 +1835,9 @@ impl SessionRuntime {
 
     /// Takes prompts again, the removal it agreed to leave for not going
     /// ahead.
-    fn stay(&mut self, ctx: &SpawnCtx) {
+    fn stay(&mut self) {
         self.app.being_removed = false;
-        self.install_peer(ctx);
+        self.install_peer();
     }
 }
 
@@ -2023,7 +1884,7 @@ impl EventLoop<'_> {
                     match self.let_go(index, replacement) {
                         Ok(()) => answer_once_stored(request, &self.ctx),
                         Err(error) => {
-                            self.sessions[index].install_peer(&self.ctx);
+                            self.sessions[index].install_peer();
                             self.sessions[index].app.flash(error.clone());
                             request.refuse(error);
                         }
@@ -2111,7 +1972,7 @@ pub(super) fn vacate_tabs(
                 }
                 Err(error) if sessions.len() == 1 => {
                     let stage = VacateStage::Going(gone);
-                    sessions[index].refuse_vacate(stage, error.to_string(), ctx);
+                    sessions[index].refuse_vacate(stage, error.to_string());
                     continue;
                 }
                 Err(error) => warn!(
@@ -2201,7 +2062,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use caudra_config::{Feature, FeatureFlags, InboundPolicy, sandbox::SandboxName};
+    use caudra_config::{InboundPolicy, sandbox::SandboxName};
     use flume::Sender;
     use test_case::test_case;
 
@@ -2214,7 +2075,7 @@ mod tests {
         NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_COHORT,
         SKIPPED_SCRIPTS, SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, departure,
         ensure_load, groups_overview, joined_notice, lists_status, managed_line, peer_blocked,
-        peer_eligible, poll_due, poll_load, subscription_request, subscriptions_summary,
+        poll_due, poll_load, subscription_request, subscriptions_summary,
     };
     use crate::AppSession;
     use crate::app::App;
@@ -2398,25 +2259,6 @@ mod tests {
         }
         app.sandbox_live.name = sandboxed.then(|| SandboxName::parse(SANDBOX).unwrap());
         assert_eq!(lists_status(&app), expected);
-    }
-
-    #[test_case(false, false, false; "disabled_local")]
-    #[test_case(false, true, false; "disabled_sandbox")]
-    #[test_case(true, false, true; "enabled_local")]
-    #[test_case(true, true, false; "enabled_sandbox")]
-    fn registration_requires_an_enabled_local_runtime(
-        enabled: bool,
-        sandbox: bool,
-        expected: bool,
-    ) {
-        let mut app = test_app();
-        app.features = if enabled {
-            FeatureFlags::NONE.with(Feature::CrossSessionMessaging)
-        } else {
-            FeatureFlags::NONE
-        };
-        app.sandbox_live.name = sandbox.then(|| SandboxName::parse("test").unwrap());
-        assert_eq!(peer_eligible(&app), expected);
     }
 
     #[test_case(|app| app.automatic_wakes_suppressed = true; "cancelled")]
@@ -3659,112 +3501,6 @@ mod tests {
                     .all(|event| !matches!(event, SessionEvent::Boundary(_)))
             );
             stop(sessions);
-        }
-    }
-
-    mod pause {
-        use std::fs::Permissions;
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicUsize;
-        use std::thread;
-        use std::time::Duration;
-
-        use caudra_agent::AgentMode;
-        use caudra_agent::peers::{PeerDescriptor, PeerHost, PeerSession, history_retention};
-        use caudra_config::{InboundPolicy, MessagingConfig};
-        use caudra_providers::PeerAudience;
-        use caudra_storage::StateDir;
-        use caudra_storage::id::CaudraId;
-        use caudra_storage::messages::{GroupPolicy, MessageLog};
-        use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
-        use jiff::Timestamp;
-        use tempfile::{Builder, TempDir};
-
-        use super::super::super::tests::idle_runtime;
-        use super::super::PeerRegistration;
-
-        const GROUP: &str = "ci-triage";
-        const TOPIC: &str = "ci.failures";
-        const PATTERN: &str = "ci.*";
-        const TEXT: &str = "The nightly build failed";
-        const REQUEST_ID: &str = "nightly-failure";
-        const PEER_HISTORY: &str = "history";
-        const PAUSING: &str = "pausing";
-        const PRIVATE: u32 = 0o700;
-        const PAUSE_DEADLINE: Duration = Duration::from_secs(5);
-        const PAUSE_STALLED: &str =
-            "cancelling a turn held up the loop until the history recorded its pause";
-
-        /// A member of [`GROUP`] that took the one item published on [`TOPIC`]
-        /// into a turn, on a host whose history lives in a directory of its own.
-        fn taken_work() -> (TempDir, PeerHost, PeerSession, PeerSession) {
-            let directory = Builder::new()
-                .permissions(Permissions::from_mode(PRIVATE))
-                .tempdir()
-                .unwrap();
-            let cwd = directory.path().canonicalize().unwrap();
-            let host = PeerHost::start_in(cwd.clone(), Arc::new(AtomicUsize::new(0))).unwrap();
-            let messaging = MessagingConfig::default();
-            let now = Timestamp::now().as_millisecond().unsigned_abs();
-            MessageLog::open(
-                &StateDir::from_path(cwd.join(PEER_HISTORY)),
-                &history_retention(&messaging),
-                now,
-            )
-            .unwrap()
-            .create_group(GROUP, &[PATTERN.to_owned()], &GroupPolicy::default(), now)
-            .unwrap();
-            let register = |controls| {
-                let descriptor = PeerDescriptor {
-                    session_id: CaudraId::generate(),
-                    name: GROUP.into(),
-                    cwd: cwd.clone(),
-                    mode: AgentMode::Build,
-                    permission_mode: PermissionMode::Ask,
-                    inbound: InboundPolicy::Accept,
-                    blocked: false,
-                    busy: false,
-                };
-                host.register_with_controls(descriptor, &messaging, Some(controls))
-                    .unwrap()
-            };
-            let worker = register(StoredPeerControls {
-                groups: vec![GROUP.into()],
-                ..StoredPeerControls::default()
-            });
-            let publisher = register(StoredPeerControls::default());
-            smol::block_on(async {
-                let audience = PeerAudience::Topic {
-                    topic: TOPIC.into(),
-                };
-                publisher.publish(audience, TEXT, REQUEST_ID).await.unwrap();
-                assert!(worker.acquire_work().await.unwrap());
-            });
-            worker.claim_wake().unwrap().commit();
-            (directory, host, publisher, worker)
-        }
-
-        #[test]
-        fn cancelling_a_turn_never_waits_for_its_work_to_pause() {
-            let (_directory, _host, _publisher, worker) = taken_work();
-            let mut runtime = idle_runtime();
-            runtime.peer = Some(PeerRegistration::new(worker.clone()));
-            let held = worker.hold_history();
-            let (paused, done) = flume::bounded(1);
-            let watchdog = thread::spawn(move || {
-                let stalled = done.recv_timeout(PAUSE_DEADLINE).is_err();
-                drop(held);
-                stalled
-            });
-
-            runtime.pause_peer_work();
-            let _ = paused.send(());
-
-            assert!(!watchdog.join().unwrap(), "{PAUSE_STALLED}");
-            let owned = smol::block_on(worker.owned_work()).unwrap();
-            assert_eq!(owned[0].state, PAUSING);
-            runtime.handles.cancel();
         }
     }
 }

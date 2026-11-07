@@ -197,7 +197,6 @@ const DELIVERY_SITE_MAILBOX: &str = "mailbox_persist";
 const DELIVERY_SITE_WORKFLOW_CLAIM: &str = "workflow_claim";
 const DELIVERY_SITE_BACKGROUND_CLAIM: &str = "background_claim";
 const DELIVERY_SITE_MAILBOX_RUN: &str = "mailbox_run";
-const DELIVERY_SITE_PEER_RUN: &str = "peer_run";
 const WAKE_RUN_NOT_STARTED: &str = "the woken run could not start";
 const NO_GLOBAL_CONFIG: &str = "No global config directory to save the decision feature in";
 /// Messages from other sessions wait for the user to let them in.
@@ -854,7 +853,7 @@ impl SessionRuntime {
             if let Err(error) = self.restore(history, rewrite_generation, None, ctx) {
                 warn!(%error, "the session that stays did not restart its work");
             }
-            self.install_peer(ctx);
+            self.install_peer();
         })
     }
 
@@ -1701,9 +1700,9 @@ impl SpawnCtx {
     }
 
     /// What the tab showing `app` asks of the session it opens on the host: the tab keeps its
-    /// permissions, model, file locks, change recorder and MCP servers, and still numbers,
-    /// schedules and registers the session as a peer itself. Who saves it is the context's
-    /// [`Self::persistence`].
+    /// permissions, model, file locks, change recorder and MCP servers, and still numbers and
+    /// schedules the session itself, but for its peer wakes. The session's runtime registers
+    /// its peer. Who saves it is the context's [`Self::persistence`].
     fn tab_params(
         &self,
         app: &App,
@@ -1727,7 +1726,8 @@ impl SpawnCtx {
                 queue_tags: Duty::Client,
                 persistence: self.persistence,
                 scheduler: Duty::Client,
-                peer: Duty::Client,
+                runtime_starts: &[AutomaticInput::Peer],
+                peer_hold: Some(app.peer_hold.clone()),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
                 ..TabRuntime::default()
@@ -2844,7 +2844,7 @@ impl<'t> EventLoop<'t> {
             app.flash(w);
         }
         for runtime in &mut runtimes {
-            runtime.install_peer(&ctx);
+            runtime.install_peer();
         }
         if joined_groups {
             runtimes[focused].warn_joined_groups();
@@ -3807,7 +3807,6 @@ impl<'t> EventLoop<'t> {
             dirty |= Dirty::from(runtime.app.observe_terminal_saves());
             runtime.commit_selection();
         }
-        dirty |= self.start_peer_runs();
         for runtime in &self.sessions {
             runtime.handles.allow_next_turn(runtime.next_turn_ready());
             runtime.handles.allow_automatic_runs(&runtime.app);
@@ -4677,7 +4676,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
-        rt.install_peer(&self.ctx);
+        rt.install_peer();
         rt.sync_link(&self.ctx, self.linked.as_ref());
         self.sessions.push(rt);
         self.refresh_link_status();
@@ -5445,7 +5444,7 @@ impl<'t> EventLoop<'t> {
         }
         if let Err(error) = std::env::set_current_dir(&cwd) {
             for &index in &moving {
-                self.sessions[index].install_peer(&self.ctx);
+                self.sessions[index].install_peer();
             }
             self.sessions[idx].app.flash(format!("cd: {error}"));
             return false;

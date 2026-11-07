@@ -59,6 +59,7 @@ use caudra_agent::session::choice;
 #[cfg(test)]
 pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORTED_MSG;
 pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
+use caudra_agent::session::peer_steward::PeerHold;
 use caudra_agent::session::persist::{SessionWriter, Spend, WarmingWrite, tool_calls};
 use caudra_agent::session::scheduler;
 use caudra_agent::session::{SessionSelection, SessionStateChange};
@@ -657,6 +658,8 @@ pub struct App {
     task_picker_inputs: Option<tasks::PickerInputs>,
     pub(super) shell_modal: ShellModal,
     pub(crate) peer_manager: PeerManager,
+    /// What the tab tells the session's runtime of whether its peer may take messages and work.
+    pub(crate) peer_hold: PeerHold,
     pub(super) workflow_inspector: WorkflowInspector,
     /// The run a transcript was opened from, so reopening the inspector
     /// returns to it rather than to whichever run is newest.
@@ -1093,6 +1096,7 @@ impl App {
             task_picker_inputs: None,
             shell_modal: ShellModal::new(),
             peer_manager: PeerManager::new(),
+            peer_hold: PeerHold::default(),
             workflow_inspector: WorkflowInspector::new(),
             workflow_return: None,
             workflow_catalog_picker: WorkflowCatalogPicker::new(),

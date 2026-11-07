@@ -64,8 +64,8 @@ use caudra_storage::permission_state::mutation::{
 };
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
-    SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredPeerControls, StoredPlanTarget,
-    StoredSubagent, StoredSubagentOutcome, normalize_title,
+    SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSubagent,
+    StoredSubagentOutcome, normalize_title,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -2365,9 +2365,6 @@ pub struct TabRuntime {
     pub without_background: bool,
     /// Whether a move into plan mode stops the session's background tasks and workflow runs.
     pub plan_entry: PlanEntry,
-    /// Who registers the session's peer for cross-session messaging. With [`Duty::Client`],
-    /// the session registers none, and keeps the peer tools for the peer its client registers.
-    pub peer: Duty,
     /// What only the front end knows of whether the session's peer may take messages and work.
     pub peer_hold: Option<PeerHold>,
     /// The hold a test arms to act between the session picking its next run and arming it.
@@ -6100,15 +6097,11 @@ pub async fn prepare_interactive(
             .validate_bindings(params.registry.iter().iter().map(|entry| entry.name()))
             .map_err(InteractiveStartError)?;
     }
-    match params.tab.peer {
-        Duty::Client => params.peer_host = None,
-        Duty::Runtime if !messaging_eligible(&params) => {
-            params.peer_host = None;
-            params
-                .excluded_tools
-                .extend_from_slice(crate::tools::native::peers::TOOL_NAMES);
-        }
-        Duty::Runtime => {}
+    if !messaging_eligible(&params) {
+        params.peer_host = None;
+        params
+            .excluded_tools
+            .extend_from_slice(crate::tools::native::peers::TOOL_NAMES);
     }
     if params.remote_environment.is_some() != params.workspace_session.is_some() {
         return Err(InteractiveStartError(
@@ -9638,8 +9631,8 @@ mod tests {
     };
     use caudra_storage::plans::PlanFile;
     use caudra_storage::sessions::{
-        RecordCoverage, RuntimeRetry, StoredPasteRange, StoredPromptAdmission, StoredQueuedDraft,
-        StoredQueuedPrompt, generate_title,
+        RecordCoverage, RuntimeRetry, StoredPasteRange, StoredPeerControls, StoredPromptAdmission,
+        StoredQueuedDraft, StoredQueuedPrompt, generate_title,
     };
     use caudra_storage::usage_ledger::UsageLedger;
     use caudra_storage::workflow::WorkflowRunStatus;
@@ -14011,8 +14004,9 @@ return { report: first.output };
     /// A peer message to an idle session starts one run, which reaches the model once, and
     /// the next prompt's run carries it as history alone.
     #[cfg(unix)]
-    #[test]
-    fn a_peer_message_wakes_an_idle_session_once() {
+    #[test_case(Duty::Runtime ; "its_runtime_scheduling_every_run")]
+    #[test_case(Duty::Client ; "a_tab_whose_runtime_starts_only_its_peer_runs")]
+    fn a_peer_message_wakes_an_idle_session_once(scheduler: Duty) {
         smol::block_on(async {
             let directory = tempfile::Builder::new()
                 .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
@@ -14021,6 +14015,11 @@ return { report: first.output };
             let cwd = directory.path().canonicalize().unwrap();
             let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
             let session = WorkflowSession {
+                tab: TabRuntime {
+                    scheduler,
+                    runtime_starts: &[AutomaticInput::Peer],
+                    ..TabRuntime::default()
+                },
                 peer_host: Some(Arc::clone(&host)),
                 messaging: MessagingConfig {
                     inbound: caudra_config::InboundPolicy::Accept,
@@ -14053,9 +14052,9 @@ return { report: first.output };
                 .send_named(&target, PEERED, None, PEER_REQUEST)
                 .await
                 .unwrap();
-            wait_for_turn(&handle.event_rx).await;
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
-            wait_for_turn(&handle.event_rx).await;
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
             shutdown_interactive(handle).await;
 
@@ -22430,12 +22429,9 @@ return { report: first.output };
     const HANDED_STORAGE: &str =
         "an attached session must keep its record where its front end keeps it";
     #[cfg(unix)]
-    const CLIENT_PEER_TOOLS: &str =
-        "a session whose client registers its peer must keep the peer tools";
+    const HANDED_PEER_TOOLS: &str = "a session handed a peer host must keep the peer tools";
     #[cfg(unix)]
-    const OWN_PEER: &str = "a session must register a peer of its own only when the runtime does";
-    #[cfg(unix)]
-    const CLIENT_PEER: &str = "client-peer";
+    const OWN_PEER: &str = "a session handed a peer host must register one peer of its own";
 
     #[test_case(true ; "a_tab_without_them")]
     #[test_case(false ; "the_hosts_default")]
@@ -22535,16 +22531,9 @@ return { report: first.output };
         });
     }
 
-    /// The process holds one live registration per session, so the client's, made once the
-    /// session has started, succeeds only where the runtime registered none.
     #[cfg(unix)]
-    #[test_case(Duty::Runtime, true ; "the_runtime_registers_it")]
-    #[test_case(Duty::Client, true ; "its_client_registers_it_beside_a_handed_host")]
-    #[test_case(Duty::Client, false ; "its_client_registers_it")]
-    fn a_session_whose_client_registers_its_peer_keeps_the_peer_tools_and_registers_none(
-        peer: Duty,
-        hands_host: bool,
-    ) {
+    #[test]
+    fn a_session_handed_a_peer_host_registers_its_peer_and_keeps_the_peer_tools() {
         smol::block_on(async {
             let directory = tempfile::Builder::new()
                 .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
@@ -22560,12 +22549,8 @@ return { report: first.output };
             .unwrap();
             let session = WorkflowSession {
                 registry: Arc::new(registry),
-                peer_host: hands_host.then(|| Arc::clone(&host)),
+                peer_host: Some(Arc::clone(&host)),
                 handed: true,
-                tab: TabRuntime {
-                    peer,
-                    ..TabRuntime::default()
-                },
                 ..WorkflowSession::new(false)
             };
             let descriptor = |session_id, name: &str, cwd: PathBuf| PeerDescriptor {
@@ -22579,13 +22564,6 @@ return { report: first.output };
                 busy: false,
             };
             let handle = session.spawn(false).await;
-            let client_peer = (peer == Duty::Client).then(|| {
-                host.register(descriptor(
-                    session_id(),
-                    CLIENT_PEER,
-                    session.project.clone(),
-                ))
-            });
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let observer = host
@@ -22606,8 +22584,7 @@ return { report: first.output };
                 .into_iter()
                 .flatten()
                 .any(|tool| tool["name"] == crate::tools::native::peers::LIST_NAME);
-            assert!(offered, "{CLIENT_PEER_TOOLS}");
-            assert!(client_peer.as_ref().is_none_or(Result::is_ok), "{OWN_PEER}");
+            assert!(offered, "{HANDED_PEER_TOOLS}");
             assert_eq!(listed, 1, "{OWN_PEER}");
         });
     }

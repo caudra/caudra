@@ -22,6 +22,7 @@ use caudra_agent::session::control::{
     SessionRequest, TaskControl, TaskFuture, TaskOperation, TaskTarget, Transition,
     TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
+use caudra_agent::session::peer_steward::PeerSlot;
 use caudra_agent::session::session_queue::SessionQueue;
 pub(crate) use caudra_agent::session::sidecars::task_context;
 use caudra_agent::session::transition::{BoundarySwap, Swap};
@@ -334,6 +335,11 @@ impl AgentHandles {
             app.automatic_runs_ready(Instant::now()),
             app.last_run_start,
         );
+    }
+
+    /// The session's registration with its peers, which its runtime keeps.
+    pub(crate) fn peer(&self) -> &PeerSlot {
+        &self.shares.peer
     }
 
     /// Settings the session's next turn starts with.

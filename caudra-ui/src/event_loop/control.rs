@@ -194,7 +194,7 @@ impl SessionControls<'_> {
         self.sessions[index].restore_transitions = transitions;
         for runtime in self.sessions.iter_mut() {
             runtime.close_peer();
-            runtime.install_peer(self.ctx);
+            runtime.install_peer();
         }
         Ok(())
     }
@@ -946,7 +946,6 @@ impl SessionRuntime {
 
     pub(super) fn cancel_run(&mut self, run_id: u64) {
         self.notifications.reset();
-        self.pause_peer_work();
         let run_id = self.latest_run(run_id);
         self.issue_app_runs();
         let _ = self.handles.run_command(AgentCommand::Cancel { run_id });
@@ -1326,7 +1325,7 @@ impl SessionRuntime {
         let receipt = self
             .handles
             .open_session(&ctx.opener, open, tab, &mut self.app);
-        self.install_peer(ctx);
+        self.install_peer();
         self.withdraw_link();
         receipt
     }

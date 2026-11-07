@@ -2,6 +2,7 @@
 //! peers, the consumer-group work it takes or gives back, the turn a lost item stops, and the
 //! registration itself as the session moves.
 
+use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -200,12 +201,13 @@ pub(crate) struct PeerRegistrar {
 
 impl PeerRegistrar {
     /// Registers `descriptor` under `controls`, so its peers reach the session. A failure leaves
-    /// the session without peers, which the log says.
+    /// the session without peers, which the log and `notices` say.
     fn register(
         &self,
         descriptor: PeerDescriptor,
         controls: Option<StoredPeerControls>,
         suppressed: bool,
+        notices: &mut Vec<PeerNotice>,
     ) -> Option<LivePeer> {
         let session_id = descriptor.session_id;
         let peer = self
@@ -213,10 +215,12 @@ impl PeerRegistrar {
             .register_with_controls(descriptor, &self.messaging, controls)
             .inspect_err(|error| {
                 warn!(%error, session = %session_id, "cross-session messaging registration unavailable");
+                notices.push(PeerNotice::Unregistered(error.clone()));
             })
             .ok()?;
         if let Err(error) = peer.claim_handle() {
             warn!(%error, session = %session_id, "cross-session messaging name unavailable");
+            notices.push(PeerNotice::Unnamed(error));
         }
         if let Some(automations) = self.automations.current() {
             automations.attach_messaging(Some(peer.clone()));
@@ -243,6 +247,15 @@ struct LivePeer {
     _watch: Task<()>,
 }
 
+/// What went wrong as the session registered its peer, for its front end to show.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeerNotice {
+    /// The session has no peer: why its registration failed.
+    Unregistered(String),
+    /// The session's peer took no messaging name, or another than its own: why.
+    Unnamed(String),
+}
+
 /// What a closed registration leaves for the next one.
 struct ClosedPeer {
     descriptor: PeerDescriptor,
@@ -256,6 +269,7 @@ struct SlotState {
     registrar: Option<PeerRegistrar>,
     live: Option<LivePeer>,
     closed: Option<ClosedPeer>,
+    notices: Vec<PeerNotice>,
 }
 
 /// The session's live peer registration, which follows the session as it moves: a local move
@@ -278,12 +292,14 @@ impl PeerSlot {
         controls: Option<StoredPeerControls>,
         suppressed: bool,
     ) -> Self {
-        let live = registrar.register(descriptor, controls, suppressed);
+        let mut notices = Vec::new();
+        let live = registrar.register(descriptor, controls, suppressed, &mut notices);
         Self(Arc::new(SlotInner {
             state: Mutex::new(SlotState {
                 registrar: Some(registrar),
                 live,
                 closed: None,
+                notices,
             }),
             changed: Event::new(),
         }))
@@ -311,6 +327,11 @@ impl PeerSlot {
             .live
             .as_ref()
             .map(|live| Arc::clone(&live.steward))
+    }
+
+    /// What went wrong as the session registered its peer since the last call.
+    pub fn take_notices(&self) -> Vec<PeerNotice> {
+        mem::take(&mut self.state().notices)
     }
 
     /// Resolves once the session registers or closes its peer.
@@ -366,6 +387,7 @@ impl PeerSlot {
             registrar: Some(registrar),
             live: live @ None,
             closed: Some(closed),
+            notices,
         } = &mut *state
         else {
             return;
@@ -377,6 +399,7 @@ impl PeerSlot {
             closed.descriptor.clone(),
             Some(closed.controls.clone()),
             closed.suppressed,
+            notices,
         ) else {
             return;
         };

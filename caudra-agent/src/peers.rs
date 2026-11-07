@@ -1931,6 +1931,11 @@ impl PeerSession {
         self.0.route.session
     }
 
+    /// Whether `other` is this very registration rather than another of the same session.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Resolves once anything of the host this session registered with changes, as
     /// [`PeerHost::notified`] does.
     pub fn notified(&self) -> impl Future<Output = ()> + Send + 'static {

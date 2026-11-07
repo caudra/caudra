@@ -80,8 +80,8 @@ pub(crate) struct Tab {
     pub(crate) automations: TabAutomations,
     /// Who writes the tab's sessions, the tab as a running TUI does unless a test says so.
     pub(crate) persistence: Duty,
-    /// The runs nobody prompted that the tab's sessions start themselves, none as a running TUI
-    /// starts them unless a test says so.
+    /// The runs nobody prompted that the tab's sessions start themselves, the peer wakes as a
+    /// running TUI starts them unless a test says so.
     pub(crate) runtime_starts: &'static [AutomaticInput],
     /// The hold a test arms to act between the tab's session picking its next run and arming it.
     pub(crate) pick_hold: Option<Arc<PickHold>>,
@@ -107,7 +107,7 @@ impl Tab {
                 user_config_dir: None,
             },
             persistence: Duty::Client,
-            runtime_starts: &[],
+            runtime_starts: &[AutomaticInput::Peer],
             pick_hold: None,
         }
     }
@@ -136,7 +136,7 @@ impl Tab {
                 persistence: self.persistence,
                 scheduler: Duty::Client,
                 runtime_starts: self.runtime_starts,
-                peer: Duty::Client,
+                peer_hold: Some(app.peer_hold.clone()),
                 without_background: self.without_background,
                 plan_entry: PlanEntry::Keep,
                 pick_hold: self.pick_hold.clone(),
