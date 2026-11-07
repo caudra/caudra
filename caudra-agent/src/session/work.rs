@@ -9,6 +9,7 @@
 //! runtime deps, [`SaveResponder`] answers a `SaveSession`, and [`PlanEntry`] says whether a
 //! move into plan mode stops the session's work.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::add_cost;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workflow::{RunStatus, WorkflowError, WorkflowRequest, WorkflowResponse};
+use event_listener::{Event, EventListener};
 use flume::Receiver;
 use futures_lite::future::{self, Boxed};
 use smol::{Task, Timer};
@@ -93,6 +95,34 @@ pub struct ObservedSession {
     pub wait: Option<InputWait>,
     /// What keeps the session from settling; empty once it has.
     pub blockers: Vec<SettleBlocker>,
+}
+
+/// The client that shows a session and observes what its automations see itself: the session
+/// leaves the observing to it, holds the automation events for it, and starts a `next` delivery's
+/// turn only while it says the session may take one. Strangler step: RT6 projects it.
+#[derive(Default)]
+pub struct ClientAutomations {
+    ready: AtomicBool,
+    changed: Event,
+}
+
+impl ClientAutomations {
+    /// Whether a delivery's turn may start, as the client last said.
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Says whether a delivery's turn may start: the session took its turn in as far as the
+    /// client knows, and the client heard it settle.
+    pub fn set_ready(&self, ready: bool) {
+        if self.ready.swap(ready, Ordering::AcqRel) != ready {
+            self.changed.notify(usize::MAX);
+        }
+    }
+
+    pub fn listen(&self) -> EventListener {
+        self.changed.listen()
+    }
 }
 
 /// The session's workflow and automation runtimes, its background tasks' binding, and the

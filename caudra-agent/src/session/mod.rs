@@ -42,6 +42,6 @@ pub use turn::{
     ToolSurface, TurnAssembler, TurnRoute, TurnSession, TurnWiring,
 };
 pub use work::{
-    HeldAutomationEvents, ObservedSession, PlanEntry, SaveResponder, SessionAutomations,
-    SessionRuntimes, SessionSave, WorkStart, WorkflowStart,
+    ClientAutomations, HeldAutomationEvents, ObservedSession, PlanEntry, SaveResponder,
+    SessionAutomations, SessionRuntimes, SessionSave, WorkStart, WorkflowStart,
 };

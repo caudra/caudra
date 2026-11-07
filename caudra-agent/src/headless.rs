@@ -164,10 +164,10 @@ use crate::session::turn::{
 };
 use crate::session::work::drain_work;
 use crate::session::{
-    ArmedRun, Compaction, HeldAutomationEvents, LiveSettings, ObservedSession, PlanEntry,
-    PrefixPublisher, RunCancels, SaveResponder, Selection, SessionAutomations, SessionRuntimes,
-    SessionSave, SessionSidecars, SharedBtwPrompt, SidecarDeps, ToolsPreviewSource, WorkStart,
-    WorkflowStart, compact_between_runs,
+    ArmedRun, ClientAutomations, Compaction, HeldAutomationEvents, LiveSettings, ObservedSession,
+    PlanEntry, PrefixPublisher, RunCancels, SaveResponder, Selection, SessionAutomations,
+    SessionRuntimes, SessionSave, SessionSidecars, SharedBtwPrompt, SidecarDeps,
+    ToolsPreviewSource, WorkStart, WorkflowStart, compact_between_runs,
 };
 use crate::session_fork::{
     BeforePrompt, ForkStart, ForkTarget, ForkedPlan, PLAN_COPY_FAILED, ReachableTasks,
@@ -2373,6 +2373,9 @@ pub struct TabRuntime {
     /// waits for before it implements: the client checks and captures the plan, and leaves plan
     /// mode as the run starts. Strangler step: RT5-10 deletes it with [`Self::client_plan`].
     pub client_implement: Option<Arc<ArcSwapOption<ClientImplement>>>,
+    /// The client that observes what the session's automations see itself, and says when a
+    /// `next` delivery may take a turn.
+    pub client_automations: Option<Arc<ClientAutomations>>,
     /// Why the front end refuses what a person submits now, such as a choice it still waits on
     /// or a network change its sandbox is making. A goal set meanwhile is refused with it.
     pub submission_refusal: Option<SubmissionRefusal>,
@@ -7019,10 +7022,12 @@ async fn spawn_prepared_session(
     };
     let work = SessionRuntimes::new(session_id, params.tab.plan_entry, save);
     let host_feed = work.subscribe();
-    let automation_feed = match params.tab.scheduler {
-        Duty::Client => work.subscribe_held(),
-        Duty::Runtime => HeldAutomationEvents::default(),
-    };
+    let automation_feed =
+        if params.tab.scheduler == Duty::Client || params.tab.client_automations.is_some() {
+            work.subscribe_held()
+        } else {
+            HeldAutomationEvents::default()
+        };
     if let Err(error) = work
         .start(WorkStart {
             workflow: workflow_start,
@@ -7305,8 +7310,10 @@ async fn spawn_prepared_session(
                 let goal_deferral = Arc::clone(&goal_deferral);
                 let run_end = Arc::clone(&run_end);
                 let work = work.clone();
-                // A client that runs the scheduler takes the work reports to its automations itself.
-                let reporting_peer = (params.tab.scheduler == Duty::Runtime).then(|| peer.clone());
+                // A client that observes the automations takes the work reports to them itself.
+                let reporting_peer = (params.tab.scheduler == Duty::Runtime
+                    && params.tab.client_automations.is_none())
+                .then(|| peer.clone());
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
@@ -7406,6 +7413,7 @@ async fn spawn_prepared_session(
             let client_plan = params.tab.client_plan.clone();
             let client_mode = params.tab.client_mode.clone();
             let client_implement = params.tab.client_implement.clone();
+            let client_automations = params.tab.client_automations.clone();
             let client_goal_mode = || {
                 client_mode
                     .as_ref()
@@ -7587,7 +7595,9 @@ async fn spawn_prepared_session(
                         .collect(),
                     )
                 };
-                if let Some(automations) = &automations {
+                if let Some(automations) = &automations
+                    && client_automations.is_none()
+                {
                     let title = session_title(&store).await;
                     automations.observe(&title, &goal, settle_blockers(&automations.shared));
                 }
@@ -7735,6 +7745,22 @@ async fn spawn_prepared_session(
                     else {
                         return futures_lite::future::pending().await;
                     };
+                    if let Some(client) = &client_automations {
+                        // The client observes the session, so its word and runtime news say
+                        // when an item may take its turn.
+                        loop {
+                            let changed = client.listen();
+                            if client.ready() && queue_rx.is_empty() && automations.shared.due() {
+                                return NextInput::Automation;
+                            }
+                            futures_lite::future::or(changed, async {
+                                if automation_wake_rx.recv_async().await.is_err() {
+                                    futures_lite::future::pending::<()>().await;
+                                }
+                            })
+                            .await;
+                        }
+                    }
                     // Runtime news, or blockers the runtime has not heard.
                     futures_lite::future::or(
                         async {
@@ -8323,7 +8349,12 @@ async fn spawn_prepared_session(
                         let Some(automations) = &automations else {
                             continue;
                         };
-                        if !queue_rx.is_empty() || !automations.shared.due() {
+                        if !queue_rx.is_empty()
+                            || !automations.shared.due()
+                            || client_automations
+                                .as_ref()
+                                .is_some_and(|client| !client.ready())
+                        {
                             continue;
                         }
                         match &continuation {
@@ -8944,9 +8975,19 @@ async fn spawn_prepared_session(
                 if background_enabled {
                     let _ = run_tx.send(started_run);
                 }
-                if let Some(automations) = &automations {
-                    let title = session_title(&store).await;
-                    automations.run_started(run_id, started_by, &title, &goal);
+                match (&automations, &client_automations) {
+                    (Some(automations), Some(_)) => {
+                        automations.shared.run_started(
+                            run_id,
+                            started_by,
+                            automations.shared.cost(),
+                        );
+                    }
+                    (Some(automations), None) => {
+                        let title = session_title(&store).await;
+                        automations.run_started(run_id, started_by, &title, &goal);
+                    }
+                    (None, _) => {}
                 }
                 let input_mode = input.mode.clone();
                 let input_reasoning = (input.thinking.clone(), input.fast);
@@ -19882,15 +19923,22 @@ return { report: first.output };
 
     /// A client that schedules the session's runs reads the automations the session started
     /// itself, and takes once every event they announced since, also one announced before it
-    /// looked. Under the runtime's own scheduler nothing is held for a client.
-    #[test_case(Duty::Client; "a_client_scheduler")]
-    #[test_case(Duty::Runtime; "the_runtime_scheduler")]
-    fn a_scheduling_client_reads_the_automations_the_session_started(scheduler: Duty) {
+    /// looked. A client that observes the automations takes them the same way. Under the
+    /// runtime's own scheduler nothing is held for any other client.
+    #[test_case(Duty::Client, false; "a_client_scheduler")]
+    #[test_case(Duty::Runtime, true; "a_client_that_observes_them")]
+    #[test_case(Duty::Runtime, false; "the_runtime_scheduler")]
+    fn a_scheduling_client_reads_the_automations_the_session_started(
+        scheduler: Duty,
+        observing: bool,
+    ) {
         const FED_SINCE_START: &str =
             "a scheduling client must take every automation event since the start, once";
         smol::block_on(async {
             let mut session = AutomatedSession::new();
             session.session.tab.scheduler = scheduler;
+            session.session.tab.client_automations =
+                observing.then(|| Arc::new(ClientAutomations::default()));
             session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
             let handle = session.spawn(AutomationsConfig::default()).await;
 
@@ -19907,7 +19955,7 @@ return { report: first.output };
             let served = handle.runtimes().automations().is_some();
             eof(handle).await;
 
-            let fed = (scheduler == Duty::Client).then_some(fired.fire_id);
+            let fed = (scheduler == Duty::Client || observing).then_some(fired.fire_id);
             assert_eq!(heard, fed, "{FED_SINCE_START}");
             assert!(!taken_again, "{FED_SINCE_START}");
             assert!(served, "{NO_AUTOMATIONS}");
@@ -20224,6 +20272,47 @@ return { report: first.output };
                 (vec![COURIER.to_owned()], Vec::new()),
                 "{COMPLETION_CARRIED}"
             );
+        });
+    }
+
+    /// A client that observes the session's automations itself says when a `next` delivery may
+    /// take its turn: until it does, the item waits, and a prompt runs ahead of it.
+    #[test]
+    fn a_delivery_waits_for_the_client_that_observes_the_automations() {
+        const DELIVERY_HELD: &str =
+            "a delivery must wait for the client that observes the automations to let it go";
+        smol::block_on(async {
+            let mut session = AutomatedSession::new();
+            let client = Arc::new(ClientAutomations::default());
+            session.session.tab.client_automations = Some(Arc::clone(&client));
+            session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+
+            automations.request(arm(COURIER)).await.unwrap();
+            firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
+            barrier(&automations).await;
+            let held = automations.state().outbox.len();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let prompted = handle.run_rx.recv_async().await.unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            client.set_ready(true);
+            let delivered = handle.run_rx.recv_async().await.unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            eof(handle).await;
+
+            assert_eq!(held, 1, "{DELIVERY_HELD}");
+            assert_eq!(
+                prompted.started_by,
+                Some(StartedBy::User),
+                "{DELIVERY_HELD}"
+            );
+            let claimed: Vec<_> = delivered
+                .automation_events
+                .iter()
+                .map(|origin| origin.automation.as_str())
+                .collect();
+            assert_eq!(claimed, [COURIER], "{DELIVERY_HELD}");
         });
     }
 
