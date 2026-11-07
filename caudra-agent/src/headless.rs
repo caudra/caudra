@@ -94,7 +94,8 @@ use crate::agent::{self, History};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::automation::frontend::{
-    autopilot_view, launch_armings, mode_name, saved_controls, set_claimed_goal, wake_origin,
+    autopilot_view, launch_armings, mode_name, run_end as run_outcome, saved_controls,
+    set_claimed_goal, wake_origin,
 };
 use crate::automation::handle::AutomationHandle;
 use crate::automation::http::HttpClient;
@@ -115,7 +116,7 @@ use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::transport::BoxFuture;
 use crate::memory::compactor::Ledger;
 use crate::mentions;
-use crate::peers::{PeerDescriptor, PeerHost, PeerSession, bound_label};
+use crate::peers::{PeerDescriptor, PeerHost, PeerSession, WORK_POLL, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
@@ -143,6 +144,7 @@ use crate::session::control::{
     QueueReceipt, QueueRefusal, QueueRemoval, QueueRequest, QueuedMessage, TASK_UNAVAILABLE,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
+use crate::session::peer_steward::{PeerHold, PeerSteward};
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, WarmingWrite,
     acknowledged, answered, tool_calls, turn_usage,
@@ -2366,6 +2368,8 @@ pub struct TabRuntime {
     /// Who registers the session's peer for cross-session messaging. With [`Duty::Client`],
     /// the session registers none, and keeps the peer tools for the peer its client registers.
     pub peer: Duty,
+    /// What only the front end knows of whether the session's peer may take messages and work.
+    pub peer_hold: Option<PeerHold>,
     /// The hold a test arms to act between the session picking its next run and arming it.
     #[cfg(any(test, feature = "test-support"))]
     pub pick_hold: Option<Arc<PickHold>>,
@@ -2498,6 +2502,8 @@ pub struct InteractiveHandle {
     persistence: Duty,
     /// See [`TabRuntime::run_gate`].
     run_gate: Option<Arc<dyn RunGate>>,
+    /// The session's registration with its peers, while it messages them.
+    pub peer: Option<PeerSession>,
     /// See [`TabRuntime::submission_refusal`].
     submission_refusal: Option<SubmissionRefusal>,
     mode_route: Arc<InteractiveModeRoute>,
@@ -4867,6 +4873,7 @@ impl InteractiveHandle {
             writer: Weak::new(),
             persistence: Duty::default(),
             run_gate: None,
+            peer: None,
             submission_refusal: None,
             mode_route: Arc::default(),
             transition_tx,
@@ -5164,18 +5171,7 @@ impl InteractiveHandle {
     /// prompted run is dropped with it, as the TUI drops it; a run the
     /// session started on its own goes alone, and the prompts wait on.
     pub fn cancel_run(&self, target: CancelTarget) -> CancelOutcome {
-        // Called off before the cancel lands, so the loop never claims what
-        // waited behind the run in the moment between the two.
-        if self.cancels.current().is_some_and(|running| {
-            !self.cancels.automatic(running)
-                && match target {
-                    CancelTarget::Current => true,
-                    CancelTarget::Run(run_id) => run_id == running,
-                }
-        }) {
-            self.queue.call_off();
-        }
-        let outcome = self.cancels.cancel(target);
+        let outcome = cancel_session_run(&self.cancels, &self.queue, self.peer.as_ref(), target);
         if outcome == CancelOutcome::Idle {
             let _ = self.stop_work();
         }
@@ -6996,7 +6992,7 @@ async fn spawn_prepared_session(
                 session_id,
                 name: peer_name(&stored.session.title),
                 cwd: params.initial_wd.clone(),
-                mode: AgentMode::Build,
+                mode: AgentMode::clone(&assembler.shared_mode().load()),
                 permission_mode: permissions.mode(),
                 inbound: params.config.messaging.inbound.clone(),
                 blocked: held_wakes.suppressed(),
@@ -7010,6 +7006,25 @@ async fn spawn_prepared_session(
     if let (Some(peer), Some(automations)) = (&peer, &automations) {
         automations.attach_peer(peer);
     }
+    let steward = peer.as_ref().map(|peer| {
+        PeerSteward::new(
+            peer.clone(),
+            params.tab.peer_hold.clone(),
+            held_wakes.suppressed(),
+            assembler.shared_mode(),
+            Arc::clone(&permissions),
+        )
+    });
+    let peer_watch = steward.as_ref().map(|steward| {
+        let (cancels, queue, peer) = (
+            Arc::clone(&cancels),
+            session_queue.clone(),
+            steward.peer().clone(),
+        );
+        steward.watch(move || {
+            cancel_session_run(&cancels, &queue, Some(&peer), CancelTarget::Current);
+        })
+    });
     let live_automations = Live::from(
         automations
             .as_ref()
@@ -7185,6 +7200,7 @@ async fn spawn_prepared_session(
     {
         check.spawn();
     }
+    let handle_peer = peer.clone();
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
         let queue_tx = session_queue.sender().clone();
@@ -7226,6 +7242,10 @@ async fn spawn_prepared_session(
                 let goal_deferral = Arc::clone(&goal_deferral);
                 let run_end = Arc::clone(&run_end);
                 let work = work.clone();
+                // A client that runs the scheduler takes the work reports to its automations itself.
+                let reporting_peer = peer
+                    .clone()
+                    .filter(|_| params.tab.scheduler == Duty::Runtime);
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
@@ -7250,6 +7270,16 @@ async fn spawn_prepared_session(
                         }
                         // Before the deferral wakes the settle watch, so it sees the run's end.
                         if let Some(automations) = work.automations() {
+                            // What became of the run's group work lands in its busy period.
+                            if let Some(peer) = &reporting_peer
+                                && envelope.subagent.is_none()
+                                && envelope.task.is_none()
+                                && run_outcome(&envelope.event).is_some()
+                            {
+                                for report in peer.take_work_reports() {
+                                    automations.work_reported(report);
+                                }
+                            }
                             automations.forwarded(&envelope, &goal);
                         }
                         goal_deferral.observe(&envelope);
@@ -7435,7 +7465,13 @@ async fn spawn_prepared_session(
                         && admitted(AutomaticInput::Resume)
                 };
                 let peer_pending = || peer.as_ref().is_some_and(PeerSession::has_pending);
-                let peer_due = || peer_pending() && admitted(AutomaticInput::Peer);
+                let peer_due = || {
+                    peer_pending()
+                        && steward
+                            .as_ref()
+                            .is_some_and(|steward| steward.takes_turns())
+                        && admitted(AutomaticInput::Peer)
+                };
                 // What keeps the session from settling, as its automations see it. Completions
                 // keep the session busy and wait ahead of them only once a continuation lets a
                 // wake deliver them; until then the next run carries them, whoever starts it.
@@ -7541,22 +7577,35 @@ async fn spawn_prepared_session(
                     }
                 };
                 let peer_wake = async {
-                    let Some(host) = peer.as_ref().and(peer_host.as_ref()) else {
+                    let Some(steward) = &steward else {
                         return futures_lite::future::pending().await;
                     };
                     loop {
-                        let changed = host.notified();
+                        let changed = steward.peer().notified();
+                        let held = steward.changed();
+                        steward.sync();
+                        steward.offer_work(admitted(AutomaticInput::Peer));
                         if peer_due() {
                             break NextInput::Peer;
                         }
+                        let polled = async {
+                            if steward.peer().in_groups() {
+                                Timer::after(WORK_POLL).await;
+                            } else {
+                                futures_lite::future::pending().await
+                            }
+                        };
                         futures_lite::future::or(
-                            changed,
-                            until_due(
-                                peer_due,
-                                &goal_deferral,
-                                &goal,
-                                background.as_ref(),
-                                &subagent_cancels,
+                            futures_lite::future::or(changed, held),
+                            futures_lite::future::or(
+                                polled,
+                                until_due(
+                                    peer_due,
+                                    &goal_deferral,
+                                    &goal,
+                                    background.as_ref(),
+                                    &subagent_cancels,
+                                ),
                             ),
                         )
                         .await;
@@ -7910,8 +7959,8 @@ async fn spawn_prepared_session(
                         stop_latch
                             .stop(background.as_ref(), workflow.as_ref())
                             .await;
-                        if let Some(peer) = &peer {
-                            rest_peer(peer, &session_title(&store).await, true);
+                        if let Some(steward) = &steward {
+                            steward.rest(&session_title(&store).await, true);
                         }
                         continue;
                     }
@@ -8756,6 +8805,9 @@ async fn spawn_prepared_session(
                 };
                 session_queue.hold_automatic_runs(run_id);
                 run_starts.publish(&started_run);
+                if let Some(steward) = &steward {
+                    steward.started(run_kind == RunKind::PeerWake, held_wakes.suppressed());
+                }
                 if background_enabled {
                     let _ = run_tx.send(started_run);
                 }
@@ -8977,8 +9029,8 @@ async fn spawn_prepared_session(
                 {
                     let _ = workflow_wake_tx.try_send(());
                 }
-                if let Some(peer) = &peer {
-                    rest_peer(peer, &session_title(&store).await, held_wakes.suppressed());
+                if let Some(steward) = &steward {
+                    steward.rest(&session_title(&store).await, held_wakes.suppressed());
                 }
                 run_id += 1;
             }
@@ -9018,6 +9070,7 @@ async fn spawn_prepared_session(
                 }
             }
 
+            drop(peer_watch);
             if let Some(peer) = peer {
                 peer.set_observer(None);
                 peer.close();
@@ -9073,6 +9126,7 @@ async fn spawn_prepared_session(
         writer: host_writer,
         persistence: host_persistence,
         run_gate: host_run_gate,
+        peer: handle_peer,
         submission_refusal: host_submission_refusal,
         mode_route,
         transition_tx,
@@ -9107,21 +9161,33 @@ fn register_peer(
     }
 }
 
-fn peer_name(title: &str) -> String {
+pub(crate) fn peer_name(title: &str) -> String {
     let mut name = title.to_owned();
     bound_label(&mut name);
     name
 }
 
-/// Tells the session's peers it rests under `title`, its wakes held while `blocked`.
-fn rest_peer(peer: &PeerSession, title: &str, blocked: bool) {
-    let mut descriptor = peer.descriptor();
-    descriptor.name = peer_name(title);
-    descriptor.busy = false;
-    descriptor.blocked = blocked;
-    if let Err(error) = peer.update(descriptor) {
-        warn!(%error, session = %peer.session_id(), "peer session update failed");
+/// Cancels the run `target` names. The group work that run took in pauses before the cancel
+/// lands, so no other member takes it over. What was queued behind a prompted run is called off
+/// before the cancel lands too, so the loop never claims it in the moment between the two.
+fn cancel_session_run(
+    cancels: &RunCancels,
+    queue: &SessionQueue,
+    peer: Option<&PeerSession>,
+    target: CancelTarget,
+) -> CancelOutcome {
+    if let Some(running) = cancels.current().filter(|running| match target {
+        CancelTarget::Current => true,
+        CancelTarget::Run(run_id) => run_id == *running,
+    }) {
+        if let Some(peer) = peer {
+            peer.pause_for_cancel();
+        }
+        if !cancels.automatic(running) {
+            queue.call_off();
+        }
     }
+    cancels.cancel(target)
 }
 
 async fn session_title(store: &Mutex<Option<SessionStore>>) -> String {
@@ -22388,6 +22454,122 @@ return { report: first.output };
             assert!(offered, "{CLIENT_PEER_TOOLS}");
             assert!(client_peer.as_ref().is_none_or(Result::is_ok), "{OWN_PEER}");
             assert_eq!(listed, 1, "{OWN_PEER}");
+        });
+    }
+
+    const GROUP_WORK_TAKEN: &str = "a session in a consumer group must take its work";
+    const BUSY_TOLD: &str = "a session must tell its peers it is busy only while it runs";
+    const HOLD_TOLD: &str = "a front end's hold must reach the session's peer";
+    const CANCEL_PAUSES: &str = "cancelling the run working on an item must pause it at once";
+    const LEASED: &str = "leased";
+    const PAUSING: &str = "pausing";
+
+    /// A session that registers its own peer with `source`'s host and joins its group.
+    #[cfg(unix)]
+    fn group_member(source: &crate::peers::WorkSource, hang: bool) -> WorkflowSession {
+        WorkflowSession {
+            peer_host: Some(Arc::clone(&source.host)),
+            messaging: MessagingConfig {
+                inbound: caudra_config::InboundPolicy::Accept,
+                ..MessagingConfig::default()
+            },
+            seed_store: Some(|store| {
+                store.session.meta.peer_controls = Some(StoredPeerControls {
+                    groups: vec![crate::peers::TEST_GROUP.into()],
+                    ..StoredPeerControls::default()
+                });
+            }),
+            ..WorkflowSession::new(hang)
+        }
+    }
+
+    /// Resolves once `peer`'s descriptor says what `told` asks.
+    async fn told(peer: &PeerSession, told: impl Fn(&PeerDescriptor) -> bool) {
+        loop {
+            let changed = peer.notified();
+            if told(&peer.descriptor()) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_takes_the_work_of_its_consumer_groups() {
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let session = group_member(&source, false);
+            let handle = session.spawn(false).await;
+            source.publish().await;
+            within(GROUP_WORK_TAKEN, session.started.recv_async())
+                .await
+                .unwrap();
+            shutdown_interactive(handle).await;
+
+            let requests = session.provider.requests.lock().unwrap();
+            assert!(
+                format!("{:?}", requests[0]).contains(crate::peers::TEST_WORK_TEXT),
+                "{GROUP_WORK_TAKEN}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_tells_its_peers_it_is_busy_while_it_runs() {
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let session = group_member(&source, true);
+            let handle = session.spawn(false).await;
+            let peer = handle.peer.clone().expect(BUSY_TOLD);
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            let busy = peer.descriptor().busy;
+            handle.cancel_run(CancelTarget::Current);
+            within(BUSY_TOLD, told(&peer, |descriptor| !descriptor.busy)).await;
+            shutdown_interactive(handle).await;
+
+            assert!(busy, "{BUSY_TOLD}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_front_end_hold_reaches_the_sessions_peer() {
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let hold = PeerHold::default();
+            let mut session = group_member(&source, false);
+            session.tab.peer_hold = Some(hold.clone());
+            let handle = session.spawn(false).await;
+            let peer = handle.peer.clone().expect(HOLD_TOLD);
+            for blocked in [true, false] {
+                hold.set(blocked, false);
+                within(
+                    HOLD_TOLD,
+                    told(&peer, |descriptor| descriptor.blocked == blocked),
+                )
+                .await;
+            }
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test_case(CancelTarget::Current, PAUSING ; "the_run_working_on_it")]
+    #[test_case(CancelTarget::Run(FIRST_RUN + 1), LEASED ; "another_run")]
+    fn cancelling_a_run_pauses_the_work_it_took_in(target: CancelTarget, state: &str) {
+        smol::block_on(async {
+            let held = crate::peers::held_work().await;
+            let cancels = Arc::new(RunCancels::default());
+            let _run = cancels.arm(FIRST_RUN);
+            let (queue, _receiver) = detached_queue();
+
+            cancel_session_run(&cancels, &queue, Some(&held.worker), target);
+
+            let owned = held.worker.owned_work().await.unwrap();
+            assert_eq!(owned[0].state, state, "{CANCEL_PAUSES}");
         });
     }
 }

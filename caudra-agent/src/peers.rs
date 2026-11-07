@@ -51,11 +51,13 @@ pub use release::{
 };
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]
-pub(crate) use work::unix_tests::held_work;
+pub(crate) use work::unix_tests::{
+    GROUP as TEST_GROUP, TEXT as TEST_WORK_TEXT, WorkSource, held_work,
+};
 pub use work::{
     AssignedWork, COMPLETION_REQUIRED, INVALID_GROUP, MAX_MEMBERSHIPS, MAX_OUTCOME_BYTES,
-    ManagedWork, NOT_MEMBER, PAUSED_BY_CANCEL, SkippedWork, TOO_MANY_MEMBERSHIPS, WorkAction,
-    WorkNotice, parse_group,
+    ManagedWork, NOT_MEMBER, PAUSED_BY_CANCEL, SkippedWork, TOO_MANY_MEMBERSHIPS, WORK_POLL,
+    WorkAction, WorkNotice, parse_group,
 };
 use work::{Assignments, check_memberships};
 
@@ -1926,6 +1928,12 @@ impl PeerSession {
 
     pub fn session_id(&self) -> CaudraId {
         self.0.route.session
+    }
+
+    /// Resolves once anything of the host this session registered with changes, as
+    /// [`PeerHost::notified`] does.
+    pub fn notified(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.0.host.changed.listen()
     }
 
     /// Holds the message history writer this session shares with its host

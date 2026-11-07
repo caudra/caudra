@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::convert::Infallible;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ pub const MAX_OUTCOME_BYTES: usize = 4 * 1024;
 /// How often an owner renews its lease, well inside the lease itself.
 const HEARTBEAT: Duration = Duration::from_secs(20);
 /// How often an idle member looks for work it may take.
-const WORK_POLL: Duration = Duration::from_secs(3);
+pub const WORK_POLL: Duration = Duration::from_secs(3);
 const MAX_OWNED: usize = 16;
 const MAX_NOTICES: usize = 16;
 /// Outcomes kept for a runtime that takes them; older ones give way.
@@ -76,6 +77,8 @@ pub(super) struct Assignments {
     owned: Option<OwnedWork>,
     notices: VecDeque<WorkNotice>,
     reports: VecDeque<WorkReported>,
+    /// A notice asked the turn working on the item to stop, and the runtime has not stopped it.
+    stop: bool,
     acquiring: bool,
     polled: Option<Instant>,
     /// Disconnects once the history answers the pause a cancellation asked
@@ -248,6 +251,7 @@ impl Assignments {
             self.notices.pop_front();
         }
         self.notices.push_back(WorkNotice { text, stop });
+        self.stop |= stop;
     }
 
     fn record(&mut self, report: WorkReported) {
@@ -417,6 +421,11 @@ impl PeerSession {
     /// The consumer groups this session takes work from.
     pub fn groups(&self) -> Vec<String> {
         lock(&self.0.state).groups.clone()
+    }
+
+    /// Whether this session takes work from any consumer group.
+    pub fn in_groups(&self) -> bool {
+        !lock(&self.0.state).groups.is_empty()
     }
 
     /// Joins the existing consumer group `name`, under the policy its creator
@@ -825,6 +834,26 @@ impl PeerSession {
             .collect())
     }
 
+    /// Whether a notice since the last call asked the turn working on this session's work to
+    /// stop. The notices stay for whoever shows them.
+    pub fn take_stop(&self) -> bool {
+        mem::take(&mut lock(&self.0.state).work.stop)
+    }
+
+    /// [`Self::request_pause`] for a cancellation that does not wait on it: a pause the
+    /// history refuses or cannot confirm becomes a notice.
+    pub fn pause_for_cancel(&self) {
+        let pause = self.request_pause();
+        let session = self.clone();
+        smol::spawn(async move {
+            if let Err(error) = pause.await {
+                lock(&session.0.state).work.notify(error, false);
+                session.0.host.changed.notify(usize::MAX);
+            }
+        })
+        .detach();
+    }
+
     pub fn take_work_notices(&self) -> Vec<WorkNotice> {
         lock(&self.0.state).work.notices.drain(..).collect()
     }
@@ -958,6 +987,9 @@ mod tests {
 #[cfg(all(test, unix))]
 pub(crate) mod unix_tests {
     use std::path::Path;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
 
     use caudra_automation::event::WorkOutcome as ReportedOutcome;
     use caudra_config::{InboundPolicy, MessagingConfig};
@@ -983,12 +1015,12 @@ pub(crate) mod unix_tests {
     };
     use crate::{AgentMode, DoneReason};
 
-    const GROUP: &str = "ci-triage";
+    pub(crate) const GROUP: &str = "ci-triage";
     const OTHER_GROUP: &str = "deploy-watch";
     const MISSING_GROUP: &str = "no-such-group";
     const PATTERN: &str = "ci.*";
     const TOPIC: &str = "ci.failures";
-    const TEXT: &str = "The nightly build failed";
+    pub(crate) const TEXT: &str = "The nightly build failed";
     const REQUEST_ID: &str = "nightly-failure";
     const SUMMARY: &str = "Fixed the flaky linker step";
     const FAILURE: &str = "The runner ran out of disk";
@@ -1002,6 +1034,9 @@ pub(crate) mod unix_tests {
     const SINGLE: usize = 1;
     const SINGLE_BACKLOG: u32 = 1;
     const BOTH_GROUPS: [&str; 2] = [GROUP, OTHER_GROUP];
+    const STOPPED_ONCE: &str = "a lost item must ask once for the turn working on it to stop";
+    const PAUSE_STALLED: &str = "a pause for a cancel must never wait on the history";
+    const PAUSE_DEADLINE: Duration = Duration::from_secs(5);
 
     async fn grouped() -> (TempDir, PeerHost, PeerSession) {
         let directory = directory();
@@ -1072,6 +1107,68 @@ pub(crate) mod unix_tests {
         _publisher: PeerSession,
         pub(crate) worker: PeerSession,
         pub(crate) work: String,
+    }
+
+    impl HeldWork {
+        /// Lets the item's lease lapse to another member, which the worker hears as it renews.
+        pub(crate) async fn lose(&self) {
+            let token = lock(&self.worker.0.state)
+                .work
+                .owned
+                .as_ref()
+                .unwrap()
+                .token
+                .clone();
+            let lapsed = wall_ms() + 2 * LEASE_MS;
+            let recovery = Worker {
+                session: RECOVERY.into(),
+                route: RECOVERY.into(),
+                name: None,
+                handle: None,
+            };
+            self.worker
+                .0
+                .host
+                .history
+                .query(move |log| log.claim_work(&recovery, &[], lapsed, |_| false))
+                .await
+                .unwrap();
+            assert!(!self.worker.renew_work(&token).await);
+        }
+    }
+
+    /// A peer host whose group [`GROUP`] takes what its publisher publishes, for a session
+    /// that joins the group to work.
+    pub(crate) struct WorkSource {
+        directory: TempDir,
+        pub(crate) host: Arc<PeerHost>,
+        publisher: PeerSession,
+    }
+
+    impl WorkSource {
+        pub(crate) async fn new() -> Self {
+            let directory = directory();
+            let host = Arc::new(host(directory.path()));
+            let publisher = host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            create_group(&publisher, GROUP, GroupPolicy::default()).await;
+            Self {
+                directory,
+                host,
+                publisher,
+            }
+        }
+
+        /// Registers another member of the group.
+        pub(crate) fn member(&self) -> PeerSession {
+            member(&self.host, self.directory.path(), InboundPolicy::Auto)
+        }
+
+        /// Publishes [`TEXT`] for the group and names the item it queued.
+        pub(crate) async fn publish(&self) -> String {
+            publish(&self.publisher).await
+        }
     }
 
     pub(crate) async fn held_work() -> HeldWork {
@@ -1202,6 +1299,29 @@ pub(crate) mod unix_tests {
                 WorkState::Pausing
             );
             pause.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_pause_for_a_cancel_never_waits_on_the_history() {
+        smol::block_on(async {
+            let held = held_work().await;
+            let history = held.worker.hold_history();
+            let (paused, done) = flume::bounded(1);
+            let watchdog = thread::spawn(move || {
+                let stalled = done.recv_timeout(PAUSE_DEADLINE).is_err();
+                drop(history);
+                stalled
+            });
+
+            held.worker.pause_for_cancel();
+            let _ = paused.send(());
+
+            assert!(!watchdog.join().unwrap(), "{PAUSE_STALLED}");
+            assert_eq!(
+                item(&held.worker, &held.work).await.state,
+                WorkState::Pausing
+            );
         });
     }
 
@@ -1427,6 +1547,7 @@ pub(crate) mod unix_tests {
                 notices.len() == 1 && notices[0].stop && notices[0].text.starts_with(LOST),
                 "{notices:?}"
             );
+            assert!(worker.take_stop() && !worker.take_stop(), "{STOPPED_ONCE}");
             assert!(
                 worker
                     .report_work(&work, WorkOutcome::Completed(None))
