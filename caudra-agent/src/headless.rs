@@ -9857,6 +9857,8 @@ mod tests {
     use caudra_config::CODE_TOOL_NAME;
     use caudra_config::CacheWarmingMode;
     use caudra_config::decisions::FeatureMode;
+    #[cfg(unix)]
+    use caudra_providers::PeerAudience;
     use caudra_providers::{
         AgentError, HistoryItemKind, ModelPricing, ProviderEvent, RequestOptions,
         StandingReminderKind, StopReason, StreamResponse, TaskEventOrigin, expand_message,
@@ -9867,6 +9869,8 @@ mod tests {
     };
     use caudra_storage::engine_decisions::StoredDecisionAnchor;
     use caudra_storage::goal_log::{GoalEnd, GoalEvaluationOutcome};
+    #[cfg(unix)]
+    use caudra_storage::messages::{GroupPolicy, MessageLog};
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::permission_state::mutation::{
         PermissionMutation, PermissionRecordIdentity, prepare_mutation,
@@ -9881,6 +9885,8 @@ mod tests {
     use caudra_workflow::{RunStatus, WorkflowError, WorkflowEvent};
     use caudra_workspace::{PlanRef, UNREVEALED_ROOT, WorkspaceChangeService};
     use futures_lite::future;
+    #[cfg(unix)]
+    use jiff::Timestamp;
     #[cfg(unix)]
     use serde_json::Map;
     use smol::Timer;
@@ -9916,6 +9922,8 @@ mod tests {
     use crate::learning::LearnerStep;
     use crate::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
     use crate::mcp::start_with_config;
+    #[cfg(unix)]
+    use crate::peers::{WorkAction, history_retention};
     use crate::permissions::{
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
@@ -20784,6 +20792,84 @@ return { report: first.output };
                 .filter(|firing| firing.automation == WATCHER)
                 .count();
             assert_eq!(idles, 1, "{IDLE_ONCE}");
+        });
+    }
+
+    #[cfg(unix)]
+    const WORK_GROUP: &str = "ci-triage";
+    #[cfg(unix)]
+    const WORK_PATTERN: &str = "ci.*";
+    #[cfg(unix)]
+    const WORK_TOPIC: &str = "ci.failures";
+    #[cfg(unix)]
+    const WORK_REQUEST: &str = "nightly-failure";
+    /// Where [`PeerHost::start_in`] keeps the history its sessions share.
+    #[cfg(unix)]
+    const PEER_HISTORY: &str = "history";
+    #[cfg(unix)]
+    const IDLE_CARRIES_WORK: &str = "a session no client observes must take its group work reports into the idle that ends the busy period";
+
+    /// Group work the session paused reaches the idle that ends its busy period, the runtime
+    /// taking the session's work reports since no client observes its automations.
+    #[cfg(unix)]
+    #[test]
+    fn idle_carries_the_work_reported_in_its_busy_period() {
+        smol::block_on(async {
+            let (_directory, host, cwd) = messaging_host();
+            let messaging = MessagingConfig::default();
+            let now = Timestamp::now().as_millisecond().unsigned_abs();
+            MessageLog::open(
+                &StateDir::from_path(cwd.join(PEER_HISTORY)),
+                &history_retention(&messaging),
+                now,
+            )
+            .unwrap()
+            .create_group(
+                WORK_GROUP,
+                &[WORK_PATTERN.to_owned()],
+                &GroupPolicy::default(),
+                now,
+            )
+            .unwrap();
+            let topic = PeerAudience::Topic {
+                topic: WORK_TOPIC.into(),
+            };
+            let receipt = sender(&host, cwd)
+                .publish(topic, PEERED, WORK_REQUEST)
+                .await
+                .unwrap();
+            let work = receipt.queued[0].work.clone();
+            let session = AutomatedSession {
+                session: WorkflowSession {
+                    peer_host: Some(Arc::clone(&host)),
+                    ..WorkflowSession::new(false)
+                },
+                ..AutomatedSession::new()
+            };
+            session.script(WATCHER, &[IDLE_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            handle
+                .peer()
+                .current()
+                .expect(IDLE_CARRIES_WORK)
+                .manage_work(&work, WorkAction::Pause)
+                .await
+                .unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+
+            let idle = firing(&handle.automation_events, WATCHER, FiringStatus::Completed).await;
+            let EventDetail::Idle(detail) = fired_on(&automations, &idle.fire_id).await else {
+                panic!("{IDLE_CARRIES_WORK}");
+            };
+            eof(handle).await;
+
+            let reported: Vec<_> = detail
+                .work
+                .iter()
+                .map(|report| report.work.as_str())
+                .collect();
+            assert_eq!(reported, [work.as_str()], "{IDLE_CARRIES_WORK}");
         });
     }
 
