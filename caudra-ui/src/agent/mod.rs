@@ -384,9 +384,10 @@ impl AgentHandles {
     }
 
     /// Holds the runs the session starts on its own account while a removal decides whether
-    /// the tab leaves.
-    pub(crate) fn begin_vacate(&self) {
-        self.queue.begin_vacate();
+    /// the tab leaves, and says whether the session already had a run current or picked that
+    /// the tab may not have heard of yet, or is picking one. It never waits for the runtime.
+    pub(crate) fn begin_vacate(&self) -> bool {
+        self.queue.begin_vacate()
     }
 
     /// Lets the runs [`Self::begin_vacate`] held go, the tab staying.

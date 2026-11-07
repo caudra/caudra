@@ -270,9 +270,19 @@ impl SessionQueue {
 
     /// Holds every run the session would start on its own account (wakes, automation
     /// deliveries, goal check-ins and kickoffs) while a removal decides whether the session
-    /// leaves, until [`Self::end_vacate`].
-    pub fn begin_vacate(&self) {
+    /// leaves, until [`Self::end_vacate`]. Says whether the session already had a run current
+    /// or picked, which came before the hold and still runs. It never waits for a pick under
+    /// way: it holds nothing then, and says the session has a run.
+    pub fn begin_vacate(&self) -> bool {
+        self.sender
+            .try_lock_dispatch()
+            .is_none_or(|_dispatch| self.begin_vacate_locked())
+    }
+
+    /// [`Self::begin_vacate`] under the dispatch lock its caller holds.
+    pub fn begin_vacate_locked(&self) -> bool {
         self.step_vacate(false);
+        self.sender.is_processing()
     }
 
     /// Lets the runs [`Self::begin_vacate`] held go, the session staying, and wakes the runtime

@@ -8,7 +8,7 @@
 //! set it.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use caudra_storage::sessions::{
     StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission, StoredQueuedPrompt,
@@ -720,6 +720,16 @@ impl QueueSender {
 
     pub fn lock_dispatch(&self) -> MutexGuard<'_, ()> {
         lock(&self.claim_gate)
+    }
+
+    /// [`Self::lock_dispatch`] for a caller that must not wait on the runtime, as a tab's own
+    /// thread: none while the runtime holds it to pick a run.
+    pub fn try_lock_dispatch(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.claim_gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     #[cfg(test)]

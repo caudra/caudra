@@ -4675,10 +4675,9 @@ impl InteractiveHandle {
             return;
         }
         let dispatch = self.queue.sender().lock_dispatch();
-        self.queue.begin_vacate();
-        let busy = self.cancels.current().is_some()
+        let busy = self.queue.begin_vacate_locked()
+            || self.cancels.current().is_some()
             || !self.queue.sender().is_empty()
-            || self.queue.sender().is_processing()
             || self
                 .background
                 .as_ref()

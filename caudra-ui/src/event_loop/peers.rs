@@ -1648,8 +1648,28 @@ impl SessionRuntime {
                 session_id: self.id(),
             }));
         }
+        self.hold_for_vacate(root, destination, deadline, leave, reply, ctx);
+    }
+
+    /// Holds the runs the session starts on its own account and saves it for [`Self::vacate`],
+    /// once the tab found it idle. A run the session picked since still runs, so the removal
+    /// is refused as busy.
+    fn hold_for_vacate(
+        &mut self,
+        root: PathBuf,
+        destination: Option<PathBuf>,
+        deadline: Instant,
+        leave: Leave,
+        reply: ControlReply<()>,
+        ctx: &SpawnCtx,
+    ) {
+        if self.handles.begin_vacate() {
+            self.handles.end_vacate();
+            return reply.send(Err(ControlError::Busy {
+                session_id: self.id(),
+            }));
+        }
         self.app.being_removed = true;
-        self.handles.begin_vacate();
         let saving = self.save_for_vacate(&ctx.storage_writer, deadline);
         self.vacating = Some(Vacating {
             root,
@@ -3170,17 +3190,20 @@ mod tests {
     mod vacate {
         use std::iter;
         use std::path::PathBuf;
+        use std::sync::Arc;
         use std::time::{Duration, Instant};
 
+        use caudra_agent::PromptAdmission;
         use caudra_agent::session::SessionEvent;
         use caudra_agent::session::control::{
-            ControlError, ControlReply, Departed, Leave, LeaveOrder,
+            ControlError, ControlReply, Departed, Leave, LeaveOrder, QueueItem, QueuedMessage,
         };
         use caudra_agent::worktree::CLOSING_WITHIN;
         use caudra_storage::sessions::{SessionDatabase, SessionLease};
         use flume::{Receiver, Sender};
         use futures_lite::future;
         use smol::Timer;
+        use test_case::test_case;
 
         use super::super::super::tests::{
             NO_BACKGROUND, TRANSITION_NOT_HELD, idle_runtime_with_background,
@@ -3191,6 +3214,9 @@ mod tests {
             MOVED_OUT, VACATE_ONLY_TAB, VACATE_SAVE_TIMED_OUT, VACATED, vacate_tabs,
         };
         use super::release::pause;
+        use crate::agent::ModelSlot;
+        use crate::app::mode::Mode;
+        use crate::app::tests::{btw_reply, gated_provider};
 
         const ROOT: &str = "/projects/removed";
         const WAIT: Duration = Duration::from_secs(5);
@@ -3203,11 +3229,23 @@ mod tests {
         const AGREED_EARLY: &str = "a tab leaving its worktree agreed before its save landed";
         const RUNTIME_STARTS_NOT_HELD: &str = "a tab's runtime must hold the runs it starts on its own while the tab may leave, and let them go once it stays";
         const RESERVATION_KEPT: &str = "a tab that moved out still holds its background tasks";
+        const PICKED: &str = "picked before the hold";
+        const NOT_PICKED: &str = "the session never started the run it picked";
+        const PICKED_RUN_NOT_REFUSED: &str = "a tab whose session picked a run it has not heard of yet must refuse the removal as busy and keep taking runs";
+        const PICKED_RUN_NOT_FINISHED: &str =
+            "a run picked before the hold must finish in the session that refused the removal";
         /// About as long as a commit took under disk load, past the two
         /// seconds tabs leaving a worktree once allowed.
         const SLOW_SAVE: Duration = Duration::from_secs(4);
 
         type Agreed = Receiver<Result<(), ControlError>>;
+
+        /// Where the session's run stands as the tab holds its runs.
+        enum Pick {
+            Picked,
+            /// The runtime holds the dispatch lock to pick it.
+            UnderWay,
+        }
 
         /// The tabs `ctx` runs, the first asked to leave `ROOT` for a removal
         /// with the second focused, once the first's save has landed.
@@ -3312,6 +3350,81 @@ mod tests {
             assert!(!runtime.app.being_removed);
             assert!(!runtime.handles.vacating(), "{RUNTIME_STARTS_NOT_HELD}");
             resume.send(()).unwrap();
+            runtime.handles.cancel();
+        }
+
+        /// A run the session picks after the tab found it idle and before the hold, or is picking
+        /// as the tab holds its runs, refuses the removal as busy without holding them, and the
+        /// session goes on to finish it.
+        #[test_case(Pick::Picked; "a_run_picked_before_the_hold")]
+        #[test_case(Pick::UnderWay; "a_pick_under_way_as_the_tab_holds")]
+        fn a_run_picked_since_the_tab_found_its_session_idle_refuses_the_removal(pick: Pick) {
+            let (mut runtime, mut ctx) = idle_runtime_with_context();
+            let (provider, script) = gated_provider();
+            runtime.handles.model_slot.store(Arc::new(ModelSlot {
+                model: runtime.app.state.model.clone(),
+                provider,
+                home: None,
+            }));
+            runtime.app.state.mode = Mode::Build;
+            runtime.app.state.applied_mode = Mode::Build;
+            ctx.config.generate_titles = false;
+            runtime.open_session(&ctx).unwrap();
+            let input = runtime.app.build_agent_input(&QueuedMessage {
+                text: PICKED.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            });
+            let (queue, run_id) = (runtime.handles.queue.clone(), runtime.app.run_id);
+            let start = || {
+                queue
+                    .push(QueueItem::prepared(
+                        input.clone(),
+                        run_id,
+                        PromptAdmission::Queue,
+                        None,
+                    ))
+                    .unwrap();
+                script.requests.recv_timeout(WAIT).expect(NOT_PICKED);
+            };
+            let under_way = match pick {
+                Pick::Picked => {
+                    start();
+                    None
+                }
+                Pick::UnderWay => Some(queue.sender().lock_dispatch()),
+            };
+            let (_order, leave) = Leave::pair();
+            let (reply, answered) = ControlReply::channel();
+
+            runtime.hold_for_vacate(
+                PathBuf::from(ROOT),
+                None,
+                Instant::now() + CLOSING_WITHIN,
+                leave,
+                reply,
+                &ctx,
+            );
+            let refused = answered.try_recv();
+            let held = runtime.handles.vacating();
+            if let Some(dispatch) = under_way {
+                drop(dispatch);
+                start();
+            }
+            script.responses.send(btw_reply(PICKED)).unwrap();
+
+            assert!(
+                matches!(refused, Ok(Err(ControlError::Busy { .. }))),
+                "{PICKED_RUN_NOT_REFUSED}: {refused:?}"
+            );
+            assert!(runtime.vacating.is_none(), "{PICKED_RUN_NOT_REFUSED}");
+            assert!(!held, "{RUNTIME_STARTS_NOT_HELD}");
+            assert!(
+                queue.sender().run_finished().recv_timeout(WAIT).is_ok(),
+                "{PICKED_RUN_NOT_FINISHED}"
+            );
             runtime.handles.cancel();
         }
 
