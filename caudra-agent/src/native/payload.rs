@@ -36,8 +36,8 @@ use crate::session::{SelectedMode, SessionGoal, SessionSelection, SessionStateCh
 use crate::tools::native::plan::PlanWriteResult;
 use crate::types::{
     ActivityChild, AutopilotEvent, BatchToolStatus, BufferSnapshot, CallStage, CompactOutcome,
-    Delegation, DoneReason, GuidanceOrigin, SharedBuf, SnapshotLine, SnapshotSpan,
-    SubagentActivity, SubagentEnd, SubagentProgress,
+    Delegation, DoneReason, GuidanceOrigin, SnapshotLine, SnapshotSpan, SubagentActivity,
+    SubagentEnd, SubagentProgress,
 };
 
 wire_unit_enum!(WireDoneReason from DoneReason {
@@ -760,19 +760,3 @@ wire_struct!(WireSnapshotLine from SnapshotLine {
 wire_struct!(WireBufferSnapshot from BufferSnapshot {
     lines: Vec<WireSnapshotLine>,
 });
-
-/// A live tool buffer as it stands when the event is projected.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WireBuffer {
-    pub lines: Vec<WireSnapshotLine>,
-}
-
-impl Project for SharedBuf {
-    type Wire = WireBuffer;
-
-    fn project(&self) -> WireBuffer {
-        WireBuffer {
-            lines: self.read().project(),
-        }
-    }
-}

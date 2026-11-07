@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::mem;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -3706,9 +3706,10 @@ pub struct QueueConsumedItem {
 /// Append-only buffer for streaming tool output to the UI. Writers append
 /// under a Mutex, readers get a cheap Arc clone via `read_if_dirty()`.
 pub struct SharedBuf {
-    committed: Mutex<Arc<Vec<SnapshotLine>>>,
+    id: u64,
+    committed: Mutex<BufferState>,
     dirty: AtomicBool,
-    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    observers: Mutex<Vec<(ObserverId, Observer)>>,
     /// Opaque click handler owned by the Lua layer. It lives on the buffer
     /// itself, not on any one handle, so every handle wrapping this buf,
     /// even a foreign wrapper in another task, reaches the same handler.
@@ -3719,9 +3720,10 @@ pub struct SharedBuf {
 impl SharedBuf {
     pub fn new() -> Self {
         Self {
-            committed: Mutex::new(Arc::new(Vec::new())),
+            id: NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed),
+            committed: Mutex::new(BufferState::default()),
             dirty: AtomicBool::new(false),
-            on_change: Mutex::new(None),
+            observers: Mutex::new(Vec::new()),
             click: Mutex::new(None),
             notifying: AtomicBool::new(false),
         }
@@ -3739,38 +3741,68 @@ impl SharedBuf {
         *self.click.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Fires synchronously after every `append`/`set_lines`, on the
-    /// mutating thread. The callback must not mutate this buffer; recursive
-    /// notifications are silently dropped. One slot only: a second call
-    /// replaces the previous watcher.
+    /// The buffer's id, unique in this process, which a remote front end
+    /// addresses it by.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Adds a watcher that fires synchronously after every
+    /// `append`/`set_lines`, on the mutating thread, beside every other
+    /// watcher. A watcher must not mutate this buffer; recursive
+    /// notifications are silently dropped. It keeps everything it captured
+    /// alive until [`Self::unobserve`] removes it.
+    pub fn observe(&self, f: impl Fn() + Send + Sync + 'static) -> ObserverId {
+        let id = ObserverId(NEXT_OBSERVER_ID.fetch_add(1, Ordering::Relaxed));
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Arc::new(f)));
+        id
+    }
+
+    /// The Lua `change` slot: one watcher among the observers, which a
+    /// second call replaces.
     pub fn set_on_change(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+        let mut observers = self.observers.lock().unwrap_or_else(|e| e.into_inner());
+        observers.retain(|(observer, _)| *observer != ObserverId::ON_CHANGE);
+        observers.push((ObserverId::ON_CHANGE, Arc::new(f)));
     }
 
     /// A watcher keeps everything it captured alive for as long as it is
     /// installed, so owners must clear it once the watching task retires.
     pub fn clear_on_change(&self) {
-        *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.unobserve(ObserverId::ON_CHANGE);
+    }
+
+    pub fn unobserve(&self, id: ObserverId) {
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(observer, _)| *observer != id);
     }
 
     fn notify_change(&self) {
         if self.notifying.swap(true, Ordering::AcqRel) {
             return;
         }
-        let cb = self
-            .on_change
+        let observers: Vec<Observer> = self
+            .observers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = cb {
-            cb();
+            .iter()
+            .map(|(_, observer)| Arc::clone(observer))
+            .collect();
+        for observer in observers {
+            observer();
         }
         self.notifying.store(false, Ordering::Release);
     }
 
     pub fn append(&self, line: SnapshotLine) {
         let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::make_mut(&mut guard).push(line);
+        Arc::make_mut(&mut guard.lines).push(line);
+        guard.revision += 1;
         drop(guard);
         self.dirty.store(true, Ordering::Release);
         self.notify_change();
@@ -3778,7 +3810,9 @@ impl SharedBuf {
 
     pub fn set_lines(&self, lines: Vec<SnapshotLine>) {
         let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Arc::new(lines);
+        guard.lines = Arc::new(lines);
+        guard.revision += 1;
+        guard.replacements += 1;
         drop(guard);
         self.dirty.store(true, Ordering::Release);
         self.notify_change();
@@ -3788,6 +3822,7 @@ impl SharedBuf {
         self.committed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .lines
             .len()
     }
 
@@ -3797,15 +3832,23 @@ impl SharedBuf {
 
     pub fn read(&self) -> Arc<Vec<SnapshotLine>> {
         let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(&guard)
+        Arc::clone(&guard.lines)
+    }
+
+    /// The lines with the revision they stand at, read together. Leaves the
+    /// dirty flag alone, like [`Self::take`].
+    pub fn state(&self) -> BufferState {
+        self.committed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn read_if_dirty(&self) -> Option<Arc<Vec<SnapshotLine>>> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Some(Arc::clone(&guard))
+        Some(self.read())
     }
 
     /// A copy for a tool reply. Leaves the dirty flag alone: only the UI
@@ -3813,10 +3856,32 @@ impl SharedBuf {
     /// events are stale), which would strand the last repaint a tool made
     /// on its way out. Re-reading the same lines once costs nothing.
     pub fn take(&self) -> BufferSnapshot {
-        let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        BufferSnapshot::from_arc(Arc::clone(&guard))
+        BufferSnapshot::from_arc(self.read())
     }
 }
+
+/// A [`SharedBuf`]'s lines and how far it has moved: `revision` counts every
+/// change, `replacements` the ones that replaced the lines rather than
+/// appending to them.
+#[derive(Debug, Clone, Default)]
+pub struct BufferState {
+    pub lines: Arc<Vec<SnapshotLine>>,
+    pub revision: u64,
+    pub replacements: u64,
+}
+
+/// One watcher of a [`SharedBuf`], for [`SharedBuf::unobserve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObserverId(u64);
+
+impl ObserverId {
+    const ON_CHANGE: Self = Self(0);
+}
+
+type Observer = Arc<dyn Fn() + Send + Sync>;
+
+static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Default for SharedBuf {
     fn default() -> Self {
@@ -4530,6 +4595,7 @@ mod tests {
     use caudra_storage::id::SessionRef;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_workspace::PlanRef;
+    use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -5789,9 +5855,40 @@ mod tests {
         assert_eq!(DoneReason::from(stop), DoneReason::EndTurn);
     }
 
+    fn counting_observer(buf: &SharedBuf) -> (ObserverId, Arc<AtomicUsize>) {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fired);
+        let id = buf.observe(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        (id, fired)
+    }
+
+    #[test]
+    fn every_observer_sees_every_change() {
+        let buf = SharedBuf::new();
+        let (_, first) = counting_observer(&buf);
+        let (_, second) = counting_observer(&buf);
+        buf.append(SnapshotLine { spans: vec![] });
+        buf.set_lines(Vec::new());
+        assert_eq!(first.load(Ordering::SeqCst), 2);
+        assert_eq!(second.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn unobserve_stops_only_that_observer() {
+        let buf = SharedBuf::new();
+        let (stopped, removed) = counting_observer(&buf);
+        let (_, kept) = counting_observer(&buf);
+        buf.append(SnapshotLine { spans: vec![] });
+        buf.unobserve(stopped);
+        buf.append(SnapshotLine { spans: vec![] });
+        assert_eq!(removed.load(Ordering::SeqCst), 1);
+        assert_eq!(kept.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn clear_on_change_stops_notifications() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let buf = SharedBuf::new();
         let fired = Arc::new(AtomicUsize::new(0));
         let f = Arc::clone(&fired);
@@ -5803,6 +5900,33 @@ mod tests {
         buf.clear_on_change();
         buf.append(SnapshotLine { spans: vec![] });
         assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn set_on_change_replaces_only_the_change_slot() {
+        let buf = SharedBuf::new();
+        let (_, observer) = counting_observer(&buf);
+        let replaced = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&replaced);
+        buf.set_on_change(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        buf.set_on_change(|| {});
+        buf.append(SnapshotLine { spans: vec![] });
+        assert_eq!(replaced.load(Ordering::SeqCst), 0);
+        assert_eq!(observer.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_buffer_counts_its_changes_and_replacements() {
+        let buf = SharedBuf::new();
+        buf.append(SnapshotLine { spans: vec![] });
+        buf.append(SnapshotLine { spans: vec![] });
+        buf.set_lines(Vec::new());
+        let state = buf.state();
+        assert_eq!((state.revision, state.replacements), (3, 1));
+        assert!(state.lines.is_empty());
+        assert_ne!(buf.id(), SharedBuf::new().id());
     }
 
     #[test]

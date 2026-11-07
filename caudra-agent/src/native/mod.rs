@@ -67,6 +67,7 @@ macro_rules! wire_unit_enum {
     };
 }
 
+mod buffer;
 mod card;
 mod event;
 mod frame;
@@ -74,6 +75,7 @@ mod message;
 mod payload;
 pub mod project;
 
+pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
 pub use card::{
     WireAnswer, WireAnswerSheet, WireBatchProgress, WireBatchToolEntry, WireCodeCall,
     WireCodeOutput, WireCodeProgress, WireHostedResult, WireMcpOutput, WireToolAccounting,
@@ -85,7 +87,7 @@ pub use message::{WireContentBlock, WireMessage};
 pub use payload::{
     WireActionName, WireActivityChild, WireAsideChange, WireAsideDelta, WireAsideEnd,
     WireAsideEvent, WireAsideOutcome, WireAsideStep, WireAsideStepKind, WireAsideToolStatus,
-    WireAutopilotCaveat, WireAutopilotDecision, WireAutopilotEvent, WireBoundary, WireBuffer,
+    WireAutopilotCaveat, WireAutopilotDecision, WireAutopilotEvent, WireBoundary,
     WireBufferSnapshot, WireCacheWarmEpisode, WireCalibration, WireCallStage, WireCompactOutcome,
     WireController, WireConversationMark, WireDecisionFeature, WireDecisionKind, WireDecisionNote,
     WireDelegation, WireDoneReason, WireEngagementSpend, WireEpisodeKind, WireEpisodeOutcome,
@@ -96,3 +98,6 @@ pub use payload::{
     WireSubagentProgress,
 };
 pub use project::Project;
+
+#[cfg(test)]
+pub(crate) use event::tests::wire_json;

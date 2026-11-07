@@ -15,16 +15,16 @@ use caudra_workflow::WorkflowEvent;
 use serde::{Deserialize, Serialize};
 use strum::VariantNames;
 
+use super::buffer::WireBuffer;
 use super::card::{
     WireBatchProgress, WireBatchToolEntry, WireCodeProgress, WireToolDone, WireToolStart,
 };
 use super::message::WireMessage;
 use super::payload::{
-    WireAsideEvent, WireAsideStep, WireAutopilotEvent, WireBuffer, WireBufferSnapshot,
-    WireCacheWarmEpisode, WireCalibration, WireCompactOutcome, WireDecisionNote, WireDelegation,
-    WireDoneReason, WireGoalResult, WireGuidanceOrigin, WireHitSamples, WireLearnerActivity,
-    WireLedgerPurpose, WirePendingDecision, WireSessionStateChange, WireSubagentEnd,
-    WireSubagentProgress,
+    WireAsideEvent, WireAsideStep, WireAutopilotEvent, WireBufferSnapshot, WireCacheWarmEpisode,
+    WireCalibration, WireCompactOutcome, WireDecisionNote, WireDelegation, WireDoneReason,
+    WireGoalResult, WireGuidanceOrigin, WireHitSamples, WireLearnerActivity, WireLedgerPurpose,
+    WirePendingDecision, WireSessionStateChange, WireSubagentEnd, WireSubagentProgress,
 };
 use super::project::Project;
 use crate::agent::GoalVerdict;
@@ -901,7 +901,7 @@ impl Project for AgentEvent {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
     use std::sync::Arc;
@@ -1711,6 +1711,51 @@ pub(super) mod tests {
         let nested = &sent["envelope"]["event"]["body"]["step"]["Event"];
         assert_eq!(nested["type"], "task_guidance_queued");
         assert_eq!(nested["body"]["origin"], "agent");
+    }
+
+    #[test]
+    fn a_side_step_carries_a_live_buffer_as_a_wire_buffer() {
+        let buffer = live_buffer();
+        let sent = wire_json(&envelope(aside_step(AsideStepKind::Event(Box::new(
+            AgentEvent::LiveToolBuf {
+                id: TOOL_ID.to_owned(),
+                body: Arc::clone(&buffer),
+            },
+        )))));
+        let nested = &sent["envelope"]["event"]["body"]["step"]["Event"];
+        assert_eq!(nested["type"], "live_tool_buf");
+        assert_eq!(nested["body"]["buffer"]["buffer_id"], buffer.id());
+        assert_eq!(
+            nested["body"]["buffer"]["revision"],
+            buffer.state().revision
+        );
+        assert_eq!(
+            nested["body"]["buffer"]["lines"][0]["spans"][0]["text"],
+            TEXT
+        );
+    }
+
+    /// A withdrawn side-question approval resolves twice, and the wire keeps
+    /// both: the withdrawal's own pair (`aside/session.rs` `withdraw`) names
+    /// the request as its source, and the broker's release
+    /// (`PendingRegistration::drop`) names none.
+    #[test]
+    fn a_withdrawn_approval_resolves_twice_on_the_wire() {
+        let withdrawn = [
+            resolved(REQUEST_ID),
+            aside_step(AsideStepKind::Event(Box::new(resolved(REQUEST_ID)))),
+            resolved(""),
+        ];
+        let sources: Vec<Value> = withdrawn
+            .into_iter()
+            .map(|event| wire_json(&envelope(event))["envelope"]["event"].clone())
+            .filter(|event| event["type"] == "permission_request_resolved")
+            .map(|event| {
+                assert_eq!(event["body"]["request_id"], REQUEST_ID);
+                event["body"]["source_request_id"].clone()
+            })
+            .collect();
+        assert_eq!(sources, [json!(REQUEST_ID), json!("")]);
     }
 
     #[test]
