@@ -60,7 +60,6 @@ use crate::sandbox::{
     LiveOperation, NETWORK_RECOVERY, NetworkGate, SandboxAttachment, SandboxConnector,
     SandboxControl, SandboxReadiness,
 };
-use caudra_agent::automation::frontend::wake_origin;
 use caudra_agent::autopilot::autopilot_caveats;
 use caudra_agent::background::BackgroundTransition;
 use caudra_agent::code::runner as code_runner;
@@ -141,7 +140,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
-use crate::app::background_delivery::{DeliveryFailure, DeliveryReply};
+use crate::app::background_delivery::DeliveryReply;
 use crate::app::decisions::feature_saved;
 use crate::app::permission_editor::{ConversationPermissions, attach_session_permissions};
 use crate::app::prefs::{self, Prefs};
@@ -193,11 +192,6 @@ const DELIVERY_SITE_REPLY: &str = "delivery_reply";
 const DELIVERY_SITE_CHECKPOINT: &str = "checkpoint";
 const DELIVERY_SITE_QUEUE_DRAINED: &str = "queue_drained";
 const DELIVERY_SITE_TERMINAL: &str = "terminal_event";
-const DELIVERY_SITE_MAILBOX: &str = "mailbox_persist";
-const DELIVERY_SITE_WORKFLOW_CLAIM: &str = "workflow_claim";
-const DELIVERY_SITE_BACKGROUND_CLAIM: &str = "background_claim";
-const DELIVERY_SITE_MAILBOX_RUN: &str = "mailbox_run";
-const WAKE_RUN_NOT_STARTED: &str = "the woken run could not start";
 const NO_GLOBAL_CONFIG: &str = "No global config directory to save the decision feature in";
 /// Messages from other sessions wait for the user to let them in.
 const PEER_MESSAGES_BLOCKER: &str = "Peer messages await approval";
@@ -1737,7 +1731,7 @@ impl SpawnCtx {
                 queue_tags: Duty::Client,
                 persistence: self.persistence,
                 scheduler: Duty::Client,
-                runtime_starts: &[AutomaticInput::Peer],
+                runtime_starts: &[AutomaticInput::Peer, AutomaticInput::Wake],
                 peer_hold: Some(app.peer_hold.clone()),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
@@ -3813,7 +3807,6 @@ impl<'t> EventLoop<'t> {
         self.emit_focus_change();
         dirty |= self.sync_peers();
         dirty |= self.sync_peer_work();
-        dirty |= self.start_mailbox_runs();
         for runtime in &mut self.sessions {
             dirty |= Dirty::from(runtime.app.observe_terminal_saves());
             runtime.commit_selection();
@@ -4123,96 +4116,6 @@ impl<'t> EventLoop<'t> {
         self.ctx
             .lua_event_handle
             .fire_autocmd("SessionFocusChanged", data);
-    }
-
-    /// One turn per quiet session for everything that arrived while it was
-    /// busy: mailbox wakes and settled workflow runs share the preamble, so a
-    /// burst of either wakes the model once.
-    fn start_mailbox_runs(&mut self) -> Dirty {
-        if crate::sandbox::transfer::active() {
-            return Dirty::NO;
-        }
-        let now = Instant::now();
-        let ready: Vec<_> = self
-            .sessions
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, runtime)| {
-                if !runtime.admits(AutomaticInput::Wake) {
-                    return None;
-                }
-                if !runtime.app.persist_or_retry_background_delivery(
-                    true,
-                    DELIVERY_SITE_MAILBOX,
-                    now,
-                ) {
-                    return None;
-                }
-                if runtime.app.background_delivery.pending() {
-                    return None;
-                }
-                let mut preamble = runtime.handles.claim_mailbox_wake();
-                let woken = !preamble.is_empty();
-                match runtime.app.claim_workflow_completions() {
-                    Ok(messages) => preamble.extend(messages),
-                    Err(error) => {
-                        runtime.app.release_background_claims();
-                        runtime.app.delivery_failed(
-                            DELIVERY_SITE_WORKFLOW_CLAIM,
-                            DeliveryFailure::Save(error),
-                            now,
-                        );
-                        return None;
-                    }
-                }
-                let claimed_before_background = preamble.len();
-                if let Some(background) = &runtime.handles.background() {
-                    match background.claim_messages() {
-                        Ok(messages) => {
-                            runtime.app.background_claims = messages.clone();
-                            preamble.extend(messages);
-                        }
-                        Err(error) => {
-                            runtime.app.release_background_claims();
-                            let failure = if background.failure().is_some() {
-                                DeliveryFailure::Halted(error)
-                            } else {
-                                DeliveryFailure::Save(error)
-                            };
-                            runtime.app.delivery_failed(
-                                DELIVERY_SITE_BACKGROUND_CLAIM,
-                                failure,
-                                now,
-                            );
-                            return None;
-                        }
-                    }
-                }
-                let started_by = wake_origin(
-                    woken,
-                    claimed_before_background,
-                    preamble.len() - claimed_before_background,
-                );
-                (!preamble.is_empty()).then_some((index, preamble, started_by))
-            })
-            .collect();
-
-        let dirty = Dirty::from(!ready.is_empty());
-        for (index, preamble, started_by) in ready {
-            let actions = self.sessions[index]
-                .app
-                .start_mailbox_run(preamble, started_by);
-            if actions.is_empty() {
-                self.sessions[index].app.release_background_claims();
-                self.sessions[index].app.delivery_failed(
-                    DELIVERY_SITE_MAILBOX_RUN,
-                    DeliveryFailure::Save(WAKE_RUN_NOT_STARTED.into()),
-                    now,
-                );
-            }
-            self.dispatch(index, actions);
-        }
-        dirty
     }
 
     /// Lets each session's automations see this tick, and a settled session start the turn its

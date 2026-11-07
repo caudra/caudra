@@ -620,7 +620,7 @@ impl SessionRuntime {
         Ok(switched)
     }
 
-    fn send_prepared_input(
+    pub(super) fn send_prepared_input(
         &mut self,
         mut input: Box<AgentInput>,
         controller: Option<Controller>,

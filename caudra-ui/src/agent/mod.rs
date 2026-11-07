@@ -5,7 +5,7 @@ mod turn_tests;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, TabParams};
 #[cfg(test)]
 use caudra_agent::SubagentHistoryStore;
@@ -30,6 +30,7 @@ use caudra_agent::session::{
     BacklogLimits, EnvelopeSender, NativeSubscription, RunCancels, SessionAutomations,
     SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSnapshot, TAB_BACKLOG,
 };
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentMode, AnswerBroker, CancelMap, EventSender, History, McpConfigErrors, McpHandle,
@@ -37,9 +38,9 @@ use caudra_agent::{
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::AutomationEvent;
+use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 #[cfg(test)]
-use caudra_providers::project_messages;
-use caudra_providers::{HistoryItem, Message, Model, ThinkingConfig};
+use caudra_providers::{Message, project_messages};
 use caudra_storage::id::CaudraId;
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use futures_lite::future;
@@ -130,6 +131,8 @@ pub(crate) struct AgentHandles {
     pub(crate) restored: RestoredInterruption,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     delivery_fence: Arc<DeliveryFence>,
+    /// The plan the app plans in, as it last published it for the runs nobody prompted.
+    client_plan: Arc<ArcSwapOption<PlanTarget>>,
     session_id: CaudraId,
     background_wake: Option<BackgroundWake>,
     /// The close [`Self::begin_close`] started, which exit joins.
@@ -207,6 +210,8 @@ impl AgentHandles {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
         let delivery_fence = Arc::new(DeliveryFence::default());
         tab.runtime.run_gate = Some(Arc::clone(&delivery_fence) as _);
+        let client_plan = Arc::<ArcSwapOption<PlanTarget>>::default();
+        tab.runtime.client_plan = Some(Arc::clone(&client_plan));
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
         tab.runtime.submission_refusal = Some({
             let current = Arc::clone(&submission_refusal);
@@ -287,6 +292,7 @@ impl AgentHandles {
             task_host: shares.task_host.clone(),
             shares,
             delivery_fence,
+            client_plan,
             session_id,
             background_wake,
             closing: None,
@@ -332,8 +338,12 @@ impl AgentHandles {
     }
 
     /// Lets the session's runs nobody prompted go once `app` may take one in, as of the last
-    /// run it heard start, or holds them.
+    /// run it heard start, or holds them. Each names the plan `app` plans in as it said so.
     pub(crate) fn allow_automatic_runs(&self, app: &App) {
+        let plan = app.state.plan.target();
+        if self.client_plan.load().as_deref() != plan.as_ref() {
+            self.client_plan.store(plan.map(Arc::new));
+        }
         self.session_queue.allow_automatic_runs(
             self.turn_gate,
             app.automatic_runs_ready(Instant::now()),
@@ -551,14 +561,6 @@ impl AgentHandles {
     /// Cancels every run, and lets the session stop off the caller's thread.
     pub(crate) fn cancel(self) {
         let _ = self.run_command(AgentCommand::CancelAll);
-    }
-
-    pub(crate) fn claim_mailbox_wake(&self) -> Vec<Message> {
-        self.shares
-            .mailbox
-            .as_ref()
-            .map(SessionMailbox::claim_wake)
-            .unwrap_or_default()
     }
 
     /// Background subagents plus the workflow runs in progress: both keep

@@ -691,11 +691,7 @@ impl App {
             generation: self.background.as_ref().map(BackgroundTasks::generation),
             final_save,
             claims: workflow.claims.clone(),
-            pending: workflow
-                .pending
-                .iter()
-                .map(|(origin, _)| origin.clone())
-                .collect(),
+            pending: workflow.pending.clone(),
         };
         if !self.background_delivery.needs(&key) {
             return Ok(());

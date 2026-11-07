@@ -947,6 +947,13 @@ impl QueueReceiver {
         self.processing.store(true, Ordering::Release);
     }
 
+    /// Shows a run the session picked as processing from its pick on, under the dispatch lock
+    /// its caller holds, so a front end that reads the queue sees the session busy before
+    /// [`Self::begin_run`].
+    pub fn mark_picked_run_locked(&self) {
+        self.processing.store(true, Ordering::Release);
+    }
+
     pub fn clear_active_run(&self) {
         self.active.store(false, Ordering::Release);
         self.processing.store(false, Ordering::Release);

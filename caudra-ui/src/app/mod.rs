@@ -5876,6 +5876,9 @@ impl App {
         {
             self.suppress_background_wakes(site);
         }
+        if envelope.subagent.is_none() && envelope.task.is_none() {
+            self.observe_halted_claim(&envelope.event);
+        }
 
         match &envelope.event {
             AgentEvent::ToolStart(event) => self.fire_session_autocmd(

@@ -1517,6 +1517,12 @@ impl BackgroundTasks {
             .insert(record.invocation_id.clone(), record);
     }
 
+    /// Stops this runtime for good with `error`, as a failed save does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_for_test(&self, error: &str) {
+        self.lock().failure = Some(error.into());
+    }
+
     pub async fn workflow_admission(&self) -> Result<MutexGuardArc<()>, String> {
         let generation = self.lock().generation;
         let guard = self.0.gate.lock_arc().await;

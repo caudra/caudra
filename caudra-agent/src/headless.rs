@@ -2357,6 +2357,11 @@ pub struct TabRuntime {
     /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-9a
     /// deletes it, once the runtime delivers the tab's wakes and stops its work.
     pub run_gate: Option<Arc<dyn RunGate>>,
+    /// The plan the session plans in as the client holds it, which a run nobody prompted names
+    /// while the client writes the record: the client names the plan in every input it sends,
+    /// and sends none for such a run. Strangler step: RT5-10 deletes it with
+    /// [`Self::persistence`].
+    pub client_plan: Option<Arc<ArcSwapOption<PlanTarget>>>,
     /// Why the front end refuses what a person submits now, such as a choice it still waits on
     /// or a network change its sandbox is making. A goal set meanwhile is refused with it.
     pub submission_refusal: Option<SubmissionRefusal>,
@@ -3439,8 +3444,8 @@ async fn resting_continuation(
     )
 }
 
-/// A run nobody typed, under the mode, thinking and speed of the last prompt
-/// that was typed.
+/// A run nobody typed, under the mode of the last prompt that was typed. Like every run, it
+/// takes the thinking and speed selected as it starts.
 fn automatic_input(
     (mode, thinking, fast): &(AgentMode, ThinkingConfig, bool),
     preamble: Vec<Message>,
@@ -7375,6 +7380,7 @@ async fn spawn_prepared_session(
             };
             let stop_latch = StopLatch::default();
             let run_gate = params.tab.run_gate.clone();
+            let client_plan = params.tab.client_plan.clone();
             let run_refusal = || match run_gate.as_deref() {
                 Some(gate) => gate.admission_error(),
                 None => stop_latch.refusal(),
@@ -7760,6 +7766,7 @@ async fn spawn_prepared_session(
                         };
                         match polled {
                             Poll::Ready(next) if next.starts_run() => {
+                                queue_rx.mark_picked_run_locked();
                                 #[cfg(any(test, feature = "test-support"))]
                                 pick_hold.hold();
                                 let armed = cancels
@@ -8687,22 +8694,26 @@ async fn spawn_prepared_session(
                 if let Some(mode) = mode_route.mode.load_full() {
                     input.mode = (*mode).clone();
                 }
-                if !automatic {
+                {
                     let selected = lock_selected(&selected);
                     input.thinking.clone_from(&selected.reasoning.thinking);
                     input.fast = selected.reasoning.fast;
                 }
-                // A client that writes the record names the plan in every input it sends.
-                if input.plan.is_none()
-                    && persistence == Duty::Runtime
-                    && let Some(store) = &*store.lock().await
-                {
-                    input.plan = store
-                        .session
-                        .meta
-                        .plan_target
-                        .as_ref()
-                        .map(PlanTarget::from);
+                // A client that writes the record names the plan in every input it sends, and
+                // publishes it for the runs it sends none for.
+                if input.plan.is_none() {
+                    if persistence == Duty::Runtime {
+                        if let Some(store) = &*store.lock().await {
+                            input.plan = store
+                                .session
+                                .meta
+                                .plan_target
+                                .as_ref()
+                                .map(PlanTarget::from);
+                        }
+                    } else if automatic && let Some(plan) = &client_plan {
+                        input.plan = plan.load_full().map(|plan| (*plan).clone());
+                    }
                 }
                 if !automatic {
                     continuation = Some((input.mode.clone(), input.thinking.clone(), input.fast));
@@ -15043,6 +15054,26 @@ return { report: first.output };
         });
     }
 
+    const PICKED_SHOWS_PROCESSING: &str =
+        "a run the session picked shows as processing from its pick, before it begins";
+
+    #[test]
+    fn a_run_the_session_picks_shows_as_processing_from_its_pick() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let (held, release) = handle.pick_hold.arm();
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            held.recv_async().await.unwrap();
+            let processing = handle.queue.sender().is_processing();
+            release.send(()).unwrap();
+            turn_events(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert!(processing, "{PICKED_SHOWS_PROCESSING}");
+        });
+    }
+
     #[test]
     fn a_goal_set_while_a_cancel_waits_for_the_next_run_is_refused_as_busy() {
         smol::block_on(async {
@@ -17535,6 +17566,46 @@ return { report: first.output };
         });
     }
 
+    /// The thinking a client such as ACP selects after its last prompt reaches the run a wake
+    /// starts, as it reaches the client's next prompt.
+    #[test]
+    fn selected_thinking_reaches_the_next_run_nobody_prompted() {
+        const SELECTED: &str = "high";
+        const SELECTION_UNAPPLIED: &str = "a woken run thinks as the session last selected";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+
+            let thinking = command(&handle, |reply| SessionCommand::SetThinking {
+                thinking: SELECTED.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [false, true], "{SELECTION_UNAPPLIED}");
+            let systems = session.provider.systems.lock().unwrap().clone();
+            let asked: Vec<ThinkingConfig> = systems
+                .iter()
+                .zip(session.provider.thinking.lock().unwrap().iter())
+                .filter(|(system, _)| *system != crate::prompt::TITLE_SYSTEM)
+                .map(|(_, thinking)| thinking.clone())
+                .collect();
+            assert_eq!(
+                asked,
+                [ThinkingConfig::Off, thinking],
+                "{SELECTION_UNAPPLIED}"
+            );
+        });
+    }
+
     const PICKED_SPEC: &str = "anthropic/claude-picked";
     const RECENT_NEVER_KEPT: &str =
         "a model picked through the session must join the recent models";
@@ -19073,6 +19144,32 @@ return { report: first.output };
 
         assert!(block.ends_with(TRUNCATED_SUFFIX));
         assert!(block.len() < COMPLETION_TEXT_LIMIT + COMPLETION_HEADING.len() + 64);
+    }
+
+    #[test_case(
+        Some(serde_json::json!(["one", "two"])),
+        RunStatus::Completed
+        => "Workflow echo-2 (echo) finished with status completed.\nResult: [\"one\",\"two\"]";
+        "a_result_without_a_report_is_its_json"
+    )]
+    #[test_case(
+        Some(serde_json::json!({ "report": "x".repeat(COMPLETION_TEXT_LIMIT * 2) })),
+        RunStatus::Completed
+        => format!(
+            "Workflow echo-2 (echo) finished with status completed.\nReport: {}{TRUNCATED_SUFFIX}",
+            "x".repeat(COMPLETION_TEXT_LIMIT)
+        );
+        "a_long_report_is_bounded"
+    )]
+    #[test_case(None, RunStatus::Cancelled => "Workflow echo-2 (echo) finished with status cancelled."; "a_cancelled_run_is_its_status_alone")]
+    fn a_completion_block_as_the_agent_reads_it(
+        result: Option<Value>,
+        status: RunStatus,
+    ) -> String {
+        completion_block(&RunSnapshot {
+            status,
+            ..completed_run(result)
+        })
     }
 
     #[test]

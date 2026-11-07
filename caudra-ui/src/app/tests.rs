@@ -1325,8 +1325,10 @@ fn terminal_limits_suppress_background_continuation(reason: DoneReason) {
 mod background_runtime {
     use super::automation_runtime::LinkedAutomations;
     use super::{AUTH_REQUEST, pending_answer};
+    use std::fs::{self, Permissions};
     use std::io;
     use std::iter;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1348,6 +1350,7 @@ mod background_runtime {
     };
     use caudra_agent::tools::native::task::configure_background;
     use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID};
+    use caudra_agent::workflow::WorkflowHandle;
     use caudra_agent::{
         AgentConfig, AgentEvent, DoneReason, Envelope, PromptAdmission, SessionMailbox,
         SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
@@ -1360,8 +1363,8 @@ mod background_runtime {
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent,
-        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, TokenUsage,
-        project_messages,
+        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, ThinkingConfig,
+        ThinkingSupport, TokenUsage, project_messages,
     };
     use caudra_storage::StorageError;
     use caudra_storage::id::CaudraId;
@@ -1380,11 +1383,13 @@ mod background_runtime {
         subagent_info, test_app, tool_start,
     };
     use crate::AppSession;
+    use crate::agent::ModelSlot;
     use crate::agent::shared_queue::QueueItem;
     use crate::agent::{AgentHandles, QueuedMessage, reserve_background_transition};
     use crate::app::SubmitOutcome;
     use crate::app::autopilot::{ENDED_ROW, ENGAGED_ROW};
     use crate::app::background_delivery::DeliveryFailure;
+    use crate::app::mode::PlanState;
     use crate::app::queue::{MODE_DECISION_PENDING, SubmissionEffect};
     use crate::app::tasks::TaskActivity;
     use crate::chat::Chat;
@@ -1434,6 +1439,7 @@ mod background_runtime {
 
     struct Request {
         messages: Vec<Message>,
+        options: RequestOptions,
         events: flume::Sender<ProviderEvent>,
         reply: flume::Sender<Result<StreamResponse, AgentError>>,
     }
@@ -1448,7 +1454,7 @@ mod background_runtime {
             _: &'a str,
             _: &'a Value,
             events: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            options: RequestOptions,
             _: Option<&'a CacheKey>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
@@ -1457,6 +1463,7 @@ mod background_runtime {
                 self.0
                     .send_async(Request {
                         messages: messages.to_vec(),
+                        options,
                         events: event_tx,
                         reply,
                     })
@@ -2376,6 +2383,20 @@ mod background_runtime {
     const HELD_PROMPT_BLOCKED_WAKE: &str = "a prompt waiting for the tab to let its turn go runs after the wake that settles what holds it";
     const UNPROMPTED_COMPLETION_IGNORED: &str =
         "a completion that settles before anyone prompted the tab wakes its session";
+    const OLDER_SAVE_CLEARED_NEWER: &str =
+        "the tab saving an older revision of a run leaves the newer one owed to the next run";
+    const READ_COMPLETION_KEPT_SETTLING: &str =
+        "a completion the tab read before its session took it in leaves nothing settling";
+    const PLAN_UNREAD: &str = "a run the session starts on its own reads the plan the tab plans in";
+    const SELECTION_UNAPPLIED: &str =
+        "a run the session starts on its own thinks as the tab last selected";
+    const PLAN_TEXT: &str = "Ship the parser behind a feature flag.";
+    const REVISED_PLAN_TEXT: &str = "Ship the parser once the flag has soaked a week.";
+    const PLAN_READ_CALL: &str = "read-the-plan";
+    const PLAN_FILE: &str = "plan.md";
+    /// The plan tool reads only an owner-only plan file.
+    const PLAN_FILE_MODE: u32 = 0o600;
+    const SELECTED_THINKING: ThinkingConfig = ThinkingConfig::Budget(4_096);
     /// What the session tells its agent of a settled review run.
     const REVIEW_COMPLETION: &str = "finished with status";
     const TURN_START: &str = "TurnStart";
@@ -2674,6 +2695,97 @@ mod background_runtime {
         }));
     }
 
+    /// The revision `run_id` owes the session, if it owes one.
+    fn owed_revision(workflow: &WorkflowHandle, run_id: &str) -> Option<u64> {
+        workflow
+            .state()
+            .runs
+            .iter()
+            .find(|run| run.run_id == run_id && run.outbox_pending)
+            .map(|run| run.revision)
+    }
+
+    /// The pause owes the session one revision of the review, and the resume a newer one while
+    /// the run woken by the pause is still going.
+    #[test]
+    fn a_save_of_an_older_revision_leaves_the_newer_one_for_the_next_run() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
+                |_| {},
+            );
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            let workflow = handles.workflow_handle().unwrap();
+            let WorkflowResponse::Started(run) = workflow
+                .request(WorkflowRequest::Start(LaunchRequest {
+                    name: REVIEW_WORKFLOW.into(),
+                    args: json!({"scope": PARENT}),
+                    agent_budget: Some(WORKFLOW_BUDGET),
+                }))
+                .await
+                .unwrap()
+            else {
+                panic!("workflow was not started");
+            };
+            let run_id = run.run_id;
+            let held = requests.recv_async().await.unwrap();
+            workflow
+                .request(WorkflowRequest::Pause {
+                    run_id: run_id.clone(),
+                })
+                .await
+                .unwrap();
+            drop(held);
+            let first = requests.recv_async().await.unwrap();
+            let older = owed_revision(&workflow, &run_id).unwrap();
+            workflow
+                .request(WorkflowRequest::Resume {
+                    run_id: run_id.clone(),
+                    agent_budget: Some(WORKFLOW_BUDGET),
+                })
+                .await
+                .unwrap();
+            read_until(&mut app, &handles, |envelope| {
+                matches!(
+                    &envelope.event,
+                    AgentEvent::Workflow(event) if matches!(
+                        event.as_ref(),
+                        WorkflowEvent::Snapshot(run)
+                            if run.run_id == run_id && run.outbox_pending && run.revision > older
+                    )
+                )
+            })
+            .await;
+
+            let woken = answer(&mut app, &handles, first, WOKEN).await;
+            read_until_ended(&mut app, &handles, woken).await;
+            handles.allow_automatic_runs(&app);
+            app.flush_background_delivery(true).await.unwrap();
+            let left_owed = owed_revision(&workflow, &run_id);
+            handles.allow_automatic_runs(&app);
+            let second = requests.recv_async().await.unwrap();
+            let took_in = mentions(&second, REVIEW_COMPLETION);
+            let rewoken = answer(&mut app, &handles, second, WOKEN).await;
+            finish(&mut app, &handles, rewoken).await;
+            app.flush_background_delivery(true).await.unwrap();
+
+            assert!(
+                left_owed.is_some_and(|newer| newer > older),
+                "{OLDER_SAVE_CLEARED_NEWER}"
+            );
+            assert!(took_in, "{OLDER_SAVE_CLEARED_NEWER}");
+            assert_eq!(
+                owed_revision(&workflow, &run_id),
+                None,
+                "{OLDER_SAVE_CLEARED_NEWER}"
+            );
+        }));
+    }
+
     #[test]
     fn a_prompt_waiting_for_the_tab_to_let_its_turn_go_lets_the_wake_that_settles_it_run_first() {
         smol::block_on(bounded(async {
@@ -2744,6 +2856,134 @@ mod background_runtime {
                 0,
                 "{UNPROMPTED_COMPLETION_IGNORED}"
             );
+        }));
+    }
+
+    #[test]
+    fn a_completion_the_tab_read_before_its_session_took_it_in_leaves_nothing_settling() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app(false);
+            submit(&mut app, &handles, PARENT);
+            // The tab holds the runs nobody prompted while its own runs, and says nothing more
+            // until its save read the completion.
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            read_until_ended(&mut app, &handles, prompted).await;
+            let_next_turn_go(&handles).await;
+            let workflow = handles.workflow_handle().unwrap();
+            let review = settle_review(&handles, &requests).await;
+            read_until_owed(&mut app, &handles, &review).await;
+            // The tab's loop saves what it holds on every pass, so it reads the completion first.
+            app.flush_background_delivery(false).await.unwrap();
+            handles.allow_automatic_runs(&app);
+
+            let request = requests.recv_async().await.unwrap();
+            let took_in = mentions(&request, REVIEW_COMPLETION);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+            app.flush_background_delivery(true).await.unwrap();
+
+            assert!(took_in, "{READ_COMPLETION_KEPT_SETTLING}");
+            assert_eq!(
+                workflow.pending_completions(),
+                0,
+                "{READ_COMPLETION_KEPT_SETTLING}"
+            );
+            assert!(!app.has_session_work(), "{READ_COMPLETION_KEPT_SETTLING}");
+        }));
+    }
+
+    /// Reads the session's plan as `request`'s answer, and returns the request that carries
+    /// what the tool read.
+    async fn read_plan(request: Request, requests: &flume::Receiver<Request>) -> Request {
+        request
+            .reply
+            .send(response(
+                ContentBlock::ToolUse {
+                    id: PLAN_READ_CALL.into(),
+                    name: caudra_agent::tools::native::plan::NAME.into(),
+                    input: json!({"action": "read"}),
+                    thought_signature: None,
+                },
+                StopReason::ToolUse,
+            ))
+            .unwrap();
+        requests.recv_async().await.unwrap()
+    }
+
+    #[test]
+    fn prompted_and_automatic_runs_alike_read_the_plan_the_tab_plans_in() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    let path = Path::new(&app.state.session.cwd).join(PLAN_FILE);
+                    fs::write(&path, PLAN_TEXT).unwrap();
+                    fs::set_permissions(&path, Permissions::from_mode(PLAN_FILE_MODE)).unwrap();
+                    app.state.plan = PlanState::Drafting(path);
+                },
+            );
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let request = read_plan(request, &requests).await;
+            let prompted_read = mentions(&request, PLAN_TEXT);
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            // The woken run's transcript holds the first read, so only a fresh read says this.
+            fs::write(app.state.plan.path().unwrap(), REVISED_PLAN_TEXT).unwrap();
+
+            SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+            let request = requests.recv_async().await.unwrap();
+            let request = read_plan(request, &requests).await;
+            let woken_read = mentions(&request, REVISED_PLAN_TEXT);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+
+            assert!(prompted_read, "{PLAN_UNREAD}");
+            assert!(woken_read, "{PLAN_UNREAD}");
+        }));
+    }
+
+    #[test]
+    fn a_run_the_session_starts_on_its_own_thinks_as_the_tab_last_selected() {
+        smol::block_on(bounded(async {
+            let (mut app, mut handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| {
+                    let slot = tab.model_slot.load_full();
+                    tab.model_slot.store(Arc::new(ModelSlot {
+                        model: Model {
+                            thinking_override: Some(ThinkingSupport::Yes),
+                            ..slot.model.clone()
+                        },
+                        provider: Arc::clone(&slot.provider),
+                        home: None,
+                    }));
+                },
+                |_| {},
+            );
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted_thinking = request.options.thinking.clone();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            let model = handles.model_slot.load().model.clone();
+            handles.commit_selection(&model, &SELECTED_THINKING, false);
+
+            SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+            let request = requests.recv_async().await.unwrap();
+            let woken_thinking = request.options.thinking.clone();
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+
+            assert_eq!(
+                prompted_thinking,
+                ThinkingConfig::Off,
+                "{SELECTION_UNAPPLIED}"
+            );
+            assert_eq!(woken_thinking, SELECTED_THINKING, "{SELECTION_UNAPPLIED}");
         }));
     }
 

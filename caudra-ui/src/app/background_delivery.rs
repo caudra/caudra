@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use async_lock::{Mutex, MutexGuard};
-use caudra_agent::Nudge;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session::persist::SaveAcknowledgment;
@@ -12,6 +11,7 @@ use caudra_agent::session::scheduler::{
     DeliveryRetry, RunGate, RunPass, STOP_FAILED_REFUSAL, ScheduledRetry,
 };
 use caudra_agent::workflow::WorkflowHandle;
+use caudra_agent::{AgentEvent, Nudge};
 use caudra_providers::{Message, WorkflowEventOrigin};
 use caudra_storage::id::CaudraId;
 use caudra_workflow::{RunStatus, WorkflowRequest};
@@ -33,6 +33,7 @@ pub(crate) const DELIVERY_RECOVERED_NOTICE: &str =
 pub(crate) const DELIVERY_HALTED_NOTICE: &str = "Background tasks stopped";
 pub(crate) const DELIVERY_HALTED_RECOVERY: &str = "Restart Caudra to recover.";
 const SAVE_ACK_LOST: &str = "the session save ended without reporting its commit";
+const HALTED_CLAIM_SITE: &str = "background_claim";
 
 /// Why background results did not reach the session. A failed stop leaves
 /// work whose state is unknown, so it stays fail-closed until the user acts;
@@ -525,6 +526,25 @@ impl App {
         }
     }
 
+    /// A run fails with the background runtime's failure when that runtime stopped for good
+    /// before the run could take in its results, and delivery halts on it.
+    pub(crate) fn observe_halted_claim(&mut self, event: &AgentEvent) {
+        if let AgentEvent::Error { message } = event
+            && self
+                .background
+                .as_ref()
+                .and_then(BackgroundTasks::failure)
+                .as_ref()
+                == Some(message)
+        {
+            self.delivery_failed(
+                HALTED_CLAIM_SITE,
+                DeliveryFailure::Halted(message.clone()),
+                Instant::now(),
+            );
+        }
+    }
+
     /// A background runtime that stopped for good is reported once per
     /// generation and holds automatic wakes, since no retry can recover it.
     fn delivery_halted(&mut self, site: &'static str, error: String) {
@@ -626,7 +646,7 @@ mod tests {
     use crate::agent::QueuedMessage;
     use crate::agent::shared_queue::{self, QueueItem};
     use crate::app::queue::SubmitOutcome;
-    use crate::app::tests::test_app;
+    use crate::app::tests::{agent_msg, test_app};
     use crate::app::{Mode, Msg, PlanState};
     use crate::components::{Action, DisplayRole, Status};
 
@@ -1073,6 +1093,31 @@ mod tests {
             1
         );
         assert_eq!(notices(&mut app, DELIVERY_RETRY_NOTICE), 0);
+    }
+
+    #[test_case(SAVE_ERROR, true; "the_runtime_failure_halts_delivery")]
+    #[test_case(RUN_ERROR, false; "another_error_leaves_delivery_alone")]
+    fn a_run_the_halted_runtime_refused_reports_the_halt(error: &str, halted: bool) {
+        let mut app = test_app();
+        let background = smol::block_on(BackgroundTasks::spawn(
+            app.storage.clone(),
+            app.state.session.id,
+        ))
+        .unwrap();
+        background.fail_for_test(SAVE_ERROR);
+        app.background = Some(background);
+
+        app.update(agent_msg(AgentEvent::Error {
+            message: error.into(),
+        }));
+
+        assert_eq!(
+            notices(
+                &mut app,
+                &format!("{DELIVERY_HALTED_NOTICE}: {SAVE_ERROR}. {DELIVERY_HALTED_RECOVERY}")
+            ),
+            usize::from(halted)
+        );
     }
 
     #[test]
