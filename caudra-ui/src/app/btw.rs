@@ -15,7 +15,9 @@ use caudra_agent::agent::aside::{
 pub(super) use caudra_agent::agent::aside::{CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::context::{ContextKey, RequestPrefix};
-use caudra_agent::session::control::{AsideAdmission, AsidePrompt, AsideRequest, Controller};
+use caudra_agent::session::control::{
+    AsideAdmission, AsidePrompt, AsideRefusal, AsideRequest, Controller,
+};
 use caudra_agent::{
     AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender, HistorySnapshot,
 };
@@ -1208,10 +1210,10 @@ impl App {
                     return;
                 }
                 let started = match prompt {
-                    AsidePrompt::Question(question) => {
-                        self.start_btw_for(task_id, question, controller)
+                    AsidePrompt::Question(ask) => {
+                        self.start_btw_for(task_id, ask.question.text, controller)
                     }
-                    AsidePrompt::NewThread(_) => false,
+                    AsidePrompt::NewThread(_) | AsidePrompt::Clarify { .. } => false,
                     AsidePrompt::CatchUp(focus) => {
                         let (header, question) = catch_up_question(&focus);
                         self.open_btw(
@@ -1232,7 +1234,7 @@ impl App {
                             completion,
                         }
                     }
-                    None => AsideAdmission::Refused,
+                    None => AsideAdmission::Refused(AsideRefusal::NoConversation),
                 };
                 reply.send(Ok(admission));
             }
@@ -1243,6 +1245,7 @@ impl App {
                 }
                 reply.send(Ok(current));
             }
+            AsideRequest::Forget { reply, .. } => reply.send(Ok(false)),
         }
     }
 

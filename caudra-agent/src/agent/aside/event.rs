@@ -2,9 +2,10 @@
 //! run's start, the steps of its answer, and how it ended, under the run, the
 //! thread it asks in, the conversation it reads, and who asked.
 
+use caudra_providers::{Billing, TokenUsage};
 use serde::Serialize;
 
-use super::{AsideReply, final_answer};
+use super::{AsideReply, ConversationMark, final_answer};
 use crate::DoneReason;
 use crate::session::control::Controller;
 use crate::types::{AgentEvent, Envelope, HOST_EVENT_RUN_ID};
@@ -38,6 +39,40 @@ impl AsideEvent {
             task: None,
         }
     }
+}
+
+/// A side question's run as the session's own front ends draw it, beside the
+/// [`AsideEvent`] every client gets. It stays in this process: it is never
+/// serialized or saved.
+#[derive(Clone, Debug)]
+pub struct AsideStep {
+    pub aside_id: u64,
+    pub thread_id: u64,
+    pub task_id: Option<String>,
+    pub clarifying: bool,
+    pub step: AsideStepKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum AsideStepKind {
+    /// Where the thread the run asks in forks, sent right after the start.
+    /// `rebased` says the thread caught up with its conversation for it.
+    Opened {
+        mark: ConversationMark,
+        model: String,
+        rebased: bool,
+    },
+    /// One event of the run, moved rather than copied: the run's answer as
+    /// it streams, its tool calls, and the approvals it asks for, which go
+    /// out whether or not it is still the run answering.
+    Event(Box<AgentEvent>),
+    /// What one request cost, to show beside the answer. The session bills
+    /// it separately, so counting this would count it twice.
+    Spent {
+        usage: TokenUsage,
+        cost: Option<f64>,
+        billing: Billing,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

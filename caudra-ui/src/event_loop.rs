@@ -6185,7 +6185,7 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::Btw(question) => {
-                self.start_controlled_aside(idx, AsidePrompt::Question(question));
+                self.start_controlled_aside(idx, AsidePrompt::Question(question.into()));
             }
             Action::Catchup(focus) => {
                 self.start_controlled_aside(idx, AsidePrompt::CatchUp(focus));

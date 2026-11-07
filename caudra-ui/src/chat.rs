@@ -563,8 +563,10 @@ impl Chat {
                 }
                 self.stall_pending = false;
             }
-            AgentEvent::SubagentHistory { .. } | AgentEvent::Workflow(_) | AgentEvent::Aside(_) => {
-            }
+            AgentEvent::SubagentHistory { .. }
+            | AgentEvent::Workflow(_)
+            | AgentEvent::Aside(_)
+            | AgentEvent::AsideStep(_) => {}
             AgentEvent::LiveToolBuf { id, body } => {
                 self.messages_panel.register_live_buf(id, body);
             }

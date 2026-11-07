@@ -22729,7 +22729,7 @@ fn aside_control_refuses_busy_thread_without_replacing_its_completion() {
     };
     assert!(matches!(
         controlled_aside(&mut app, None, AsidePrompt::Question(BTW_FOLLOW_UP.into())),
-        AsideAdmission::Refused
+        AsideAdmission::Refused(_)
     ));
     assert_eq!(btw_input(&app), BTW_FOLLOW_UP);
     assert!(stop_controlled_aside(&mut app, run_id));

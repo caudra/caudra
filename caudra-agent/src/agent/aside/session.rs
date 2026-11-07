@@ -3,6 +3,7 @@
 //! Each run's start, steps and end go out on the session's event stream, with
 //! the approvals it asks for and the spend it bills.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -13,12 +14,14 @@ use tracing::warn;
 
 use super::{
     AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideReply,
-    AsideSource, AsideThread, ConversationMark,
+    AsideSource, AsideStep, AsideStepKind, AsideThread, ConversationMark,
 };
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::context::{ContextKey, ContextStore, RequestPrefix};
-use crate::session::control::{AsideAdmission, AsidePrompt, AsideRequest, Controller};
-use crate::types::{AgentEvent, Envelope};
+use crate::session::control::{
+    AsideAdmission, AsidePrompt, AsideRefusal, AsideRequest, Controller,
+};
+use crate::types::AgentEvent;
 use crate::{DoneReason, EventSender, HistorySnapshot, SubagentHistoryStore};
 
 /// The run id a side question's own events carry, which nothing else reads.
@@ -105,11 +108,18 @@ pub struct SessionAsides {
 
 #[derive(Default)]
 struct State {
-    /// By the task whose conversation each reads, `None` for the main one.
-    threads: HashMap<Option<String>, ThreadSlot>,
+    threads: HashMap<ThreadKey, ThreadSlot>,
     run: Option<Running>,
     runs: u64,
     threads_started: u64,
+}
+
+/// The conversation a thread reads, `None` for the main one, and whether it
+/// asks about the question form waiting there, which keeps a thread apart.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ThreadKey {
+    task_id: Option<String>,
+    clarifying: bool,
 }
 
 struct ThreadSlot {
@@ -119,10 +129,15 @@ struct ThreadSlot {
     thread: AsideThread,
 }
 
+/// The approvals a run asked for and that are not yet settled, shared by the
+/// run and the session, so a stop takes them off every client at once.
+type Approvals = Arc<Mutex<HashSet<String>>>;
+
 /// Dropping it stops the run, so a session that ends stops its side question.
 struct Running {
     origin: Origin,
     completion: Sender<AsideReply>,
+    asked: Approvals,
     _stop: CancelTrigger,
 }
 
@@ -131,7 +146,7 @@ struct Running {
 struct Origin {
     run_id: u64,
     thread_id: u64,
-    task_id: Option<String>,
+    key: ThreadKey,
     controller: Option<Controller>,
 }
 
@@ -140,11 +155,35 @@ impl Origin {
         AgentEvent::Aside(Box::new(AsideEvent {
             aside_id: self.run_id,
             thread_id: self.thread_id,
-            task_id: self.task_id.clone(),
+            task_id: self.key.task_id.clone(),
             controller: self.controller.clone(),
-            clarifying: false,
+            clarifying: self.key.clarifying,
             change,
         }))
+    }
+
+    fn step(&self, step: AsideStepKind) -> AgentEvent {
+        AgentEvent::AsideStep(AsideStep {
+            aside_id: self.run_id,
+            thread_id: self.thread_id,
+            task_id: self.key.task_id.clone(),
+            clarifying: self.key.clarifying,
+            step,
+        })
+    }
+
+    /// Takes the approvals in `asked` off every client.
+    fn withdraw(&self, source: &AsideSource, asked: &Approvals) {
+        let withdrawn: Vec<String> = locked(asked).drain().collect();
+        for request_id in withdrawn {
+            let resolved = || AgentEvent::PermissionRequestResolved {
+                source_request_id: request_id.clone(),
+                request_id: request_id.clone(),
+                by: None,
+            };
+            source.publish(resolved());
+            source.publish(self.step(AsideStepKind::Event(Box::new(resolved()))));
+        }
     }
 }
 
@@ -157,16 +196,18 @@ impl State {
 
     fn thread_of(&mut self, origin: &Origin) -> Option<&mut AsideThread> {
         self.threads
-            .get_mut(&origin.task_id)
+            .get_mut(&origin.key)
             .filter(|slot| slot.id == origin.thread_id)
             .map(|slot| &mut slot.thread)
     }
 
-    /// Ends the live run as stopped, now rather than when it unwinds.
+    /// Ends the live run as stopped, now rather than when it unwinds, and
+    /// takes the approvals it asked for off every client.
     fn stop(&mut self, source: &AsideSource) -> bool {
         let Some(run) = self.run.take() else {
             return false;
         };
+        run.origin.withdraw(source, &run.asked);
         source.publish(run.origin.event(AsideChange::Ended {
             end: AsideEnd::cancelled(),
         }));
@@ -180,7 +221,7 @@ impl State {
     }
 }
 
-fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
+fn locked<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -203,6 +244,21 @@ impl SessionAsides {
         &self.source
     }
 
+    /// Where the live run's events go, kept past its end, so a test can send
+    /// what the run would, live or after it was stopped.
+    #[cfg(test)]
+    pub(crate) fn relay(&self) -> Option<impl Fn(AgentEvent) + use<>> {
+        let state = locked(&self.state);
+        let run = state.run.as_ref()?;
+        let relay = Relay {
+            source: self.source.clone(),
+            state: Arc::downgrade(&self.state),
+            origin: run.origin.clone(),
+            asked: Arc::clone(&run.asked),
+        };
+        Some(move |event| relay.take(event))
+    }
+
     pub fn apply(&self, request: AsideRequest) {
         match request {
             AsideRequest::Start {
@@ -216,6 +272,21 @@ impl SessionAsides {
                 let stopped = state.current(run_id) && state.stop(&self.source);
                 reply.send(Ok(stopped));
             }
+            AsideRequest::Forget {
+                task_id,
+                clarifying,
+                reply,
+            } => {
+                let key = ThreadKey {
+                    task_id,
+                    clarifying,
+                };
+                let mut state = locked(&self.state);
+                if state.run.as_ref().is_some_and(|run| run.origin.key == key) {
+                    state.stop(&self.source);
+                }
+                reply.send(Ok(state.threads.remove(&key).is_some()));
+            }
         }
     }
 
@@ -227,6 +298,10 @@ impl SessionAsides {
         prompt: AsidePrompt,
         controller: Option<Controller>,
     ) -> AsideAdmission {
+        let clarifying = matches!(prompt, AsidePrompt::Clarify { .. });
+        if clarifying && controller.is_some() {
+            return AsideAdmission::Refused(AsideRefusal::FrontEndOnly);
+        }
         let mut state = locked(&self.state);
         if state.run.is_some() {
             if controller.is_some() {
@@ -236,68 +311,99 @@ impl SessionAsides {
         }
         let new_thread = matches!(prompt, AsidePrompt::NewThread(_));
         let catching_up = matches!(prompt, AsidePrompt::CatchUp(_));
-        let (header, question) = match prompt {
-            AsidePrompt::Question(question) | AsidePrompt::NewThread(question) => {
-                (question.clone(), question)
+        let (header, question, context) = match prompt {
+            AsidePrompt::Question(ask) | AsidePrompt::NewThread(ask) => {
+                (ask.header, ask.question, None)
             }
-            AsidePrompt::CatchUp(focus) => catch_up_question(&focus),
+            AsidePrompt::CatchUp(focus) => {
+                let (header, question) = catch_up_question(&focus);
+                (header, AsideQuestion::text(question), None)
+            }
+            AsidePrompt::Clarify { ask, context } => (ask.header, ask.question, Some(context)),
         };
-        let Some(prefix) = self.prefix(task_id.as_deref()) else {
+        let key = ThreadKey {
+            task_id,
+            clarifying,
+        };
+        let Some(prefix) = self.prefix(key.task_id.as_deref()) else {
             return AsideAdmission::Unready;
         };
-        let Some(read) = self.read(task_id.as_deref()) else {
-            return AsideAdmission::Refused;
+        let Some(read) = self.read(key.task_id.as_deref()) else {
+            return AsideAdmission::Refused(AsideRefusal::NoConversation);
         };
         let mark = read.mark();
         let kept = state
             .threads
-            .get(&task_id)
+            .get(&key)
             .filter(|_| !new_thread)
             .map(|slot| slot.thread.mark() == mark);
-        if kept != Some(true) {
-            let Some(messages) = messages_of(&read) else {
-                return AsideAdmission::Refused;
-            };
-            if catching_up && !reads_a_prompt(&messages) {
-                return AsideAdmission::Refused;
-            }
-            match state.threads.get_mut(&task_id).filter(|_| kept.is_some()) {
-                Some(slot) => slot.thread.rebase(prefix, messages, mark),
-                None => {
-                    state.threads_started += 1;
-                    let slot = ThreadSlot {
-                        id: state.threads_started,
-                        thread: AsideThread::new(prefix, messages, mark),
-                    };
-                    state.threads.insert(task_id.clone(), slot);
+        let State {
+            threads,
+            threads_started,
+            run: live,
+            runs,
+        } = &mut *state;
+        let slot = match threads.entry(key.clone()) {
+            Entry::Occupied(entry) if kept == Some(true) => entry.into_mut(),
+            entry => {
+                let messages = match read.messages() {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        warn!(%error, "a side question could not read its conversation");
+                        return AsideAdmission::Refused(AsideRefusal::Unreadable(error));
+                    }
+                };
+                if catching_up && !reads_a_prompt(&messages) {
+                    return AsideAdmission::Refused(AsideRefusal::NothingToCatchUp);
+                }
+                match entry {
+                    Entry::Occupied(entry) if kept.is_some() => {
+                        let slot = entry.into_mut();
+                        slot.thread.rebase(prefix, messages, mark);
+                        slot
+                    }
+                    entry => {
+                        *threads_started += 1;
+                        let slot = ThreadSlot {
+                            id: *threads_started,
+                            thread: AsideThread::new(prefix, messages, mark),
+                        };
+                        entry.insert_entry(slot).into_mut()
+                    }
                 }
             }
-        }
-        let Some(slot) = state.threads.get_mut(&task_id) else {
-            return AsideAdmission::Refused;
         };
         if catching_up && !reads_a_prompt(slot.thread.messages()) {
-            return AsideAdmission::Refused;
+            return AsideAdmission::Refused(AsideRefusal::NothingToCatchUp);
         }
-        slot.thread.ask(AsideQuestion::text(question));
+        match context {
+            Some(context) => slot.thread.ask_clarification(question, context),
+            None => slot.thread.ask(question),
+        }
         let asked = slot.thread.asked();
         let prefix = Arc::clone(slot.thread.prefix());
         let messages = slot.thread.messages().to_vec();
-        let thread_id = slot.id;
-        state.runs += 1;
+        *runs += 1;
         let origin = Origin {
-            run_id: state.runs,
-            thread_id,
-            task_id,
+            run_id: *runs,
+            thread_id: slot.id,
+            key,
             controller,
         };
         self.source
             .publish(origin.event(AsideChange::Started { question: header }));
+        self.source.publish(origin.step(AsideStepKind::Opened {
+            mark: slot.thread.mark(),
+            model: prefix.model.id.clone(),
+            rebased: kept == Some(false),
+        }));
         let (stop, cancel) = CancelToken::new();
         let (completion, completed) = flume::bounded(1);
-        state.run = Some(Running {
+        let approvals = Approvals::default();
+        *live = Some(Running {
             origin: origin.clone(),
             completion,
+            asked: Arc::clone(&approvals),
             _stop: stop,
         });
         let run = Run {
@@ -305,7 +411,7 @@ impl SessionAsides {
                 source: self.source.clone(),
                 state: Arc::downgrade(&self.state),
                 origin,
-                asked: HashSet::new(),
+                asked: approvals,
             },
             prefix,
             messages,
@@ -344,12 +450,6 @@ impl SessionAsides {
     }
 }
 
-fn messages_of(read: &Read) -> Option<Vec<Message>> {
-    read.messages()
-        .inspect_err(|error| warn!(%error, "a side question could not read its conversation"))
-        .ok()
-}
-
 /// One run, off the session's loop.
 struct Run {
     relay: Relay,
@@ -365,7 +465,7 @@ impl Run {
     /// told them already.
     async fn answer(self) {
         let Self {
-            mut relay,
+            relay,
             prefix,
             messages,
             cancel,
@@ -382,15 +482,15 @@ impl Run {
         );
         let reply = future::or(run, async {
             while let Ok(envelope) = events.recv_async().await {
-                relay.take(envelope);
+                relay.take(envelope.event);
             }
             future::pending().await
         })
         .await;
         while let Ok(envelope) = events.try_recv() {
-            relay.take(envelope);
+            relay.take(envelope.event);
         }
-        relay.withdraw();
+        relay.origin.withdraw(&relay.source, &relay.asked);
         relay.settle(reply);
     }
 }
@@ -400,8 +500,7 @@ struct Relay {
     source: AsideSource,
     state: Weak<Mutex<State>>,
     origin: Origin,
-    /// Approvals asked and not yet settled.
-    asked: HashSet<String>,
+    asked: Approvals,
 }
 
 impl Relay {
@@ -412,50 +511,48 @@ impl Relay {
     }
 
     /// The answer's steps go out while the run is the live one. Spend is
-    /// billed and approvals are asked whether or not it still is.
-    fn take(&mut self, envelope: Envelope) {
-        if let Some(delta) = AsideDelta::of(&envelope.event) {
-            if self.current() {
-                self.source
-                    .publish(self.origin.event(AsideChange::Update { delta }));
-            }
-            return;
-        }
-        match envelope.event {
+    /// billed from each request's turn, so the run's own spend event goes
+    /// nowhere, and approvals are asked whether or not the run is still live.
+    fn take(&self, event: AgentEvent) {
+        let current = self.current();
+        let approval = match &event {
+            AgentEvent::ModelUsage { .. } => return,
             AgentEvent::TurnComplete(turn) => {
-                if let Some(ledgering) = self.source.bill(&turn) {
+                if let Some(ledgering) = self.source.bill(turn) {
                     ledgering.detach();
                 }
+                if current {
+                    self.source.publish(self.origin.step(AsideStepKind::Spent {
+                        usage: turn.usage,
+                        cost: turn.cost,
+                        billing: turn.billing,
+                    }));
+                }
+                false
             }
             AgentEvent::PermissionRequest(request) => {
-                self.asked.insert(request.id.clone());
-                self.source.publish(AgentEvent::PermissionRequest(request));
+                locked(&self.asked).insert(request.id.clone());
+                true
             }
-            event @ AgentEvent::PermissionRequestUpdated(_) => self.source.publish(event),
-            AgentEvent::PermissionRequestResolved {
-                request_id,
-                source_request_id,
-                by,
-            } => {
-                self.asked.remove(&request_id);
-                self.source.publish(AgentEvent::PermissionRequestResolved {
-                    request_id,
-                    source_request_id,
-                    by,
-                });
+            AgentEvent::PermissionRequestUpdated(_) => true,
+            AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                locked(&self.asked).remove(request_id);
+                true
             }
-            _ => {}
+            event => {
+                if let Some(delta) = AsideDelta::of(event).filter(|_| current) {
+                    self.source
+                        .publish(self.origin.event(AsideChange::Update { delta }));
+                }
+                false
+            }
+        };
+        if approval {
+            self.source.publish(event.clone());
         }
-    }
-
-    /// Takes the approvals a stopped run left off every client.
-    fn withdraw(&mut self) {
-        for request_id in self.asked.drain() {
-            self.source.publish(AgentEvent::PermissionRequestResolved {
-                source_request_id: request_id.clone(),
-                request_id,
-                by: None,
-            });
+        if current || approval {
+            self.source
+                .publish(self.origin.step(AsideStepKind::Event(Box::new(event))));
         }
     }
 

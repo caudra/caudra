@@ -9646,7 +9646,10 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent, AsideOutcome, AsideReply};
+    use crate::agent::aside::{
+        AsideChange, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideReply, AsideStep,
+        AsideStepKind, ConversationMark,
+    };
     use crate::agent::change_recording::ChangeRecorder;
     use crate::agent::change_recording::fixture::FakeChanges;
     use crate::agent::subagent::TaskIdentity;
@@ -9681,8 +9684,9 @@ mod tests {
     use crate::session::changes::ChangeServiceFactory;
     use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL};
     use crate::session::control::{
-        AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LeaveOrder,
-        LiveCommand, QueueLane, QueueRequest, QueuedMessage, RestoreMode, TaskGuideState,
+        AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest, CancelTarget,
+        ControlReply, LeaveOrder, LiveCommand, QueueLane, QueueRequest, QueuedMessage, RestoreMode,
+        TaskGuideState,
     };
     use crate::session::control::{Controller, RecoveredQueue, SessionSettings};
     use crate::session::scheduler::RunPass;
@@ -16180,7 +16184,474 @@ return { report: first.output };
             assert_ne!(task.thread_id, main.thread_id);
             assert!(mentions(&asked, TASK_PROMPT) > 0);
             assert_eq!(mentions(&asked, PROMPT), 0);
-            assert!(matches!(unknown, AsideAdmission::Refused));
+            assert!(matches!(
+                unknown,
+                AsideAdmission::Refused(AsideRefusal::NoConversation)
+            ));
+        });
+    }
+
+    const ASIDE_HEADER: &str = "/explain the parser";
+    const ASIDE_IMAGE: &str = "aW1hZ2U=";
+    const ASIDE_FORM: &str = "Which parser should the rewrite keep?";
+    const ASIDE_LATE: &str = "a stopped run's late text";
+    const ASIDE_LIVE: &str = "the live run's text";
+    const ASIDE_APPROVAL: &str = "aside-approval";
+
+    fn forget_aside(handle: &InteractiveHandle, task_id: Option<&str>, clarifying: bool) -> bool {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Aside(AsideRequest::Forget {
+                    task_id: task_id.map(str::to_owned),
+                    clarifying,
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        response.try_recv().expect(NO_CONTROL_REPLY).unwrap()
+    }
+
+    /// Every side question event of both kinds, and the session's spend and
+    /// approvals beside them, through the end of run `aside_id`.
+    async fn aside_events_through(events: &NativeSubscription, aside_id: u64) -> Vec<AgentEvent> {
+        within(ASIDE_EVENT_MISSING, async {
+            let mut seen = Vec::new();
+            loop {
+                let event = events.recv_async().await.expect(EVENTS_CLOSED).event;
+                let ended = matches!(
+                    &event,
+                    AgentEvent::Aside(aside) if aside.aside_id == aside_id && aside_ended(&aside.change)
+                );
+                if matches!(
+                    event,
+                    AgentEvent::Aside(_)
+                        | AgentEvent::AsideStep(_)
+                        | AgentEvent::ModelUsage { .. }
+                        | AgentEvent::PermissionRequest(_)
+                        | AgentEvent::PermissionRequestResolved { .. }
+                ) {
+                    seen.push(event);
+                }
+                if ended {
+                    return seen;
+                }
+            }
+        })
+        .await
+    }
+
+    fn steps_of(events: &[AgentEvent], aside_id: u64) -> Vec<&AsideStep> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::AsideStep(step) if step.aside_id == aside_id => Some(step),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn started_of(events: &[AgentEvent], aside_id: u64) -> &AsideEvent {
+        events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::Aside(aside)
+                    if aside.aside_id == aside_id
+                        && matches!(aside.change, AsideChange::Started { .. }) =>
+                {
+                    Some(&**aside)
+                }
+                _ => None,
+            })
+            .expect(ASIDE_EVENT_MISSING)
+    }
+
+    fn opened_of(events: &[AgentEvent], aside_id: u64) -> (ConversationMark, String, bool) {
+        steps_of(events, aside_id)
+            .into_iter()
+            .find_map(|step| match &step.step {
+                AsideStepKind::Opened {
+                    mark,
+                    model,
+                    rebased,
+                } => Some((*mark, model.clone(), *rebased)),
+                _ => None,
+            })
+            .expect(ASIDE_EVENT_MISSING)
+    }
+
+    /// Holds every request the provider receives from now on, unanswered.
+    fn hold_requests(session: &WorkflowSession) -> flume::Sender<StreamResponse> {
+        let (unanswered, held) = flume::unbounded();
+        *session.provider.responses.lock().unwrap() = Some(held);
+        session.started.drain();
+        unanswered
+    }
+
+    async fn spawn_after_a_turn(session: &WorkflowSession) -> InteractiveHandle {
+        let handle = session.spawn(false).await;
+        handle.queue.prompt(prompt(PROMPT)).unwrap();
+        within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+        handle
+    }
+
+    /// The window's header and what goes to the model differ once a custom
+    /// command expands, and what the composer attached goes out with it.
+    #[test]
+    fn a_side_question_asks_apart_from_its_header_with_its_attachments() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let ask = AsideAsk {
+                header: ASIDE_HEADER.into(),
+                question: AsideQuestion {
+                    images: vec![ImageSource::new(
+                        ImageMediaType::Png,
+                        Arc::from(ASIDE_IMAGE),
+                    )],
+                    ..AsideQuestion::text(ASIDE_QUESTION)
+                },
+            };
+            let (run_id, _completion) =
+                aside_started(ask_aside(&handle, None, AsidePrompt::Question(ask), None));
+            let events = aside_events_through(&handle.event_rx, run_id).await;
+            let asked = last_request(&session);
+            shutdown_interactive(handle).await;
+
+            assert!(matches!(
+                &started_of(&events, run_id).change,
+                AsideChange::Started { question } if question == ASIDE_HEADER
+            ));
+            assert!(mentions(&asked, ASIDE_QUESTION) > 0);
+            assert_eq!(mentions(&asked, ASIDE_HEADER), 0);
+            assert!(
+                asked
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .any(|block| matches!(block, ContentBlock::Image { .. }))
+            );
+        });
+    }
+
+    /// A question about the waiting form asks in a thread of its own, with
+    /// the form, and only the session's own front end asks one.
+    #[test]
+    fn a_clarification_asks_in_a_thread_of_its_own() {
+        const CLARIFY: &str = "what does the second option change?";
+        let clarify = || AsidePrompt::Clarify {
+            ask: CLARIFY.into(),
+            context: ASIDE_FORM.into(),
+        };
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let controller = Controller {
+                id: CaudraId::generate(),
+                label: CONTROLLER_LABEL.into(),
+            };
+
+            let main =
+                answered_aside(&handle, None, AsidePrompt::Question(ASIDE_QUESTION.into())).await;
+            let remote = ask_aside(&handle, None, clarify(), Some(&controller));
+            let (run_id, _completion) = aside_started(ask_aside(&handle, None, clarify(), None));
+            let events = aside_events_through(&handle.event_rx, run_id).await;
+            let clarified = last_request(&session);
+            let back =
+                answered_aside(&handle, None, AsidePrompt::Question(ASIDE_FOLLOW_UP.into())).await;
+            shutdown_interactive(handle).await;
+
+            assert!(matches!(
+                remote,
+                AsideAdmission::Refused(AsideRefusal::FrontEndOnly)
+            ));
+            let started = started_of(&events, run_id);
+            assert!(started.clarifying);
+            assert_ne!(started.thread_id, main.thread_id);
+            assert!(steps_of(&events, run_id).iter().all(|step| step.clarifying));
+            assert!(mentions(&clarified, ASIDE_FORM) > 0);
+            assert!(mentions(&clarified, CLARIFY) > 0);
+            assert!(!back.clarifying);
+            assert_eq!(back.thread_id, main.thread_id);
+        });
+    }
+
+    #[test]
+    fn a_refused_side_question_says_why() {
+        const UNREADABLE_TASK: &str = "unreadable-task";
+        const SILENT_TASK: &str = "silent-task";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let mut duplicated = expand_message(&Message::user(PROMPT.into()), None);
+            duplicated.extend(duplicated.first().cloned());
+            let silent = expand_message(
+                &Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: ANSWER.into(),
+                    }],
+                    ..Default::default()
+                },
+                None,
+            );
+            let _mirrors =
+                [(UNREADABLE_TASK, duplicated), (SILENT_TASK, silent)].map(|(task_id, items)| {
+                    handle
+                        .context_store()
+                        .publisher(ContextKey::task(task_id))
+                        .track_history(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(items))))
+                });
+
+            let unreadable = ask_aside(
+                &handle,
+                Some(UNREADABLE_TASK),
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                None,
+            );
+            let silent = ask_aside(
+                &handle,
+                Some(SILENT_TASK),
+                AsidePrompt::CatchUp(String::new()),
+                None,
+            );
+            shutdown_interactive(handle).await;
+
+            assert!(matches!(
+                unreadable,
+                AsideAdmission::Refused(AsideRefusal::Unreadable(_))
+            ));
+            assert!(matches!(
+                silent,
+                AsideAdmission::Refused(AsideRefusal::NothingToCatchUp)
+            ));
+        });
+    }
+
+    /// The front end draws a thread's fork from where it opened, and redraws
+    /// it once the conversation moved on and the thread caught up.
+    #[test]
+    fn a_side_run_says_where_its_thread_forks() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let ask = |question: &str| {
+                ask_aside(&handle, None, AsidePrompt::Question(question.into()), None)
+            };
+
+            let (first, _first) = aside_started(ask(ASIDE_QUESTION));
+            let first_events = aside_events_through(&handle.event_rx, first).await;
+            let (kept, _kept) = aside_started(ask(ASIDE_FOLLOW_UP));
+            let kept_events = aside_events_through(&handle.event_rx, kept).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let (moved, _moved) = aside_started(ask(ASIDE_FOLLOW_UP));
+            let moved_events = aside_events_through(&handle.event_rx, moved).await;
+            let model = session.provider.models().pop().unwrap();
+            shutdown_interactive(handle).await;
+
+            let (first_mark, first_model, first_rebased) = opened_of(&first_events, first);
+            let (kept_mark, _, kept_rebased) = opened_of(&kept_events, kept);
+            let (moved_mark, _, moved_rebased) = opened_of(&moved_events, moved);
+            assert_eq!(first_model, model);
+            assert!(!first_rebased);
+            assert!(!kept_rebased);
+            assert_eq!(kept_mark, first_mark);
+            assert!(moved_rebased);
+            assert_ne!(moved_mark, first_mark);
+            assert_eq!(
+                started_of(&moved_events, moved).thread_id,
+                started_of(&first_events, first).thread_id
+            );
+        });
+    }
+
+    /// Only the run answering draws its steps, and what it spends is shown
+    /// beside the answer but billed once, by the session's spend event.
+    #[test]
+    fn only_the_live_side_run_draws_its_steps_and_its_spend_is_billed_once() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let asides = handle.aside.clone().unwrap();
+            let _held = hold_requests(&session);
+
+            let (stopped, _stopped) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                None,
+            ));
+            within(ASIDE_NEVER_ASKED, session.started.recv_async())
+                .await
+                .unwrap();
+            let late = asides.relay().unwrap();
+            late(AgentEvent::TextDelta {
+                text: ASIDE_LIVE.into(),
+            });
+            assert!(stop_aside(&handle, stopped));
+            late(AgentEvent::TextDelta {
+                text: ASIDE_LATE.into(),
+            });
+            *session.provider.responses.lock().unwrap() = None;
+            let (answered, _answered) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_FOLLOW_UP.into()),
+                None,
+            ));
+            let events = aside_events_through(&handle.event_rx, answered).await;
+            shutdown_interactive(handle).await;
+
+            let drawn = |aside_id| -> Vec<String> {
+                steps_of(&events, aside_id)
+                    .into_iter()
+                    .filter_map(|step| match &step.step {
+                        AsideStepKind::Event(event) => match &**event {
+                            AgentEvent::TextDelta { text } => Some(text.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let updates: Vec<&AsideChange> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::Aside(aside) if aside.aside_id == stopped => Some(&aside.change),
+                    _ => None,
+                })
+                .filter(|change| matches!(change, AsideChange::Update { .. }))
+                .collect();
+            assert_eq!(drawn(stopped), [ASIDE_LIVE]);
+            assert_eq!(updates.len(), 1);
+            let spent = steps_of(&events, answered)
+                .into_iter()
+                .filter(|step| matches!(step.step, AsideStepKind::Spent { .. }))
+                .count();
+            let billed = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        AgentEvent::ModelUsage {
+                            purpose: LedgerPurpose::Btw,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(spent, 1);
+            assert_eq!(billed, 1);
+            for event in events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::AsideStep(_)))
+            {
+                assert!(turn_usage(event, CWD, MODEL_SPEC).is_none());
+                assert!(serde_json::to_value(event).is_err());
+            }
+        });
+    }
+
+    /// Stopping a run takes the approvals it asked for off every client at
+    /// once, before its end goes out, and once.
+    #[test]
+    fn stopping_a_side_run_withdraws_its_approvals_at_once() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let asides = handle.aside.clone().unwrap();
+            let _held = hold_requests(&session);
+
+            let (stopped, _completion) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                None,
+            ));
+            within(ASIDE_NEVER_ASKED, session.started.recv_async())
+                .await
+                .unwrap();
+            asides.relay().unwrap()(AgentEvent::PermissionRequest(Box::new(
+                PermissionRequest::from_legacy(
+                    ASIDE_APPROVAL.into(),
+                    ToolKey::native(PERMISSION_TOOL),
+                    vec![PERMISSION_COMMAND.into()],
+                    serde_json::json!({"command": PERMISSION_COMMAND}),
+                    Path::new(CWD),
+                    false,
+                ),
+            )));
+            assert!(stop_aside(&handle, stopped));
+            let events = aside_events_through(&handle.event_rx, stopped).await;
+            shutdown_interactive(handle).await;
+
+            let resolved = |event: &AgentEvent| {
+                matches!(
+                    event,
+                    AgentEvent::PermissionRequestResolved { request_id, by: None, .. }
+                        if request_id == ASIDE_APPROVAL
+                )
+            };
+            let bare = events.iter().filter(|event| resolved(event)).count();
+            let native: Vec<&AsideStep> = steps_of(&events, stopped)
+                .into_iter()
+                .filter(|step| matches!(&step.step, AsideStepKind::Event(event) if resolved(event)))
+                .collect();
+            assert_eq!(bare, 1);
+            assert_eq!(native.len(), 1);
+            let withdrawn = events.iter().position(resolved);
+            let ended = events.iter().position(|event| {
+                matches!(event, AgentEvent::Aside(aside) if aside.aside_id == stopped && aside_ended(&aside.change))
+            });
+            assert!(withdrawn < ended);
+            assert!(steps_of(&events, stopped).iter().any(|step| matches!(
+                &step.step,
+                AsideStepKind::Event(event) if matches!(
+                    &**event,
+                    AgentEvent::PermissionRequest(request) if request.id == ASIDE_APPROVAL
+                )
+            )));
+        });
+    }
+
+    /// Forgetting a thread stops its run, and the next question starts a
+    /// thread that never saw the earlier exchanges.
+    #[test]
+    fn forgetting_a_side_thread_stops_it_and_starts_afresh() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+
+            let first =
+                answered_aside(&handle, None, AsidePrompt::Question(ASIDE_QUESTION.into())).await;
+            let no_clarification = forget_aside(&handle, None, true);
+            let forgot = forget_aside(&handle, None, false);
+            let again =
+                answered_aside(&handle, None, AsidePrompt::Question(ASIDE_FOLLOW_UP.into())).await;
+            let asked_again = last_request(&session);
+            let _held = hold_requests(&session);
+            let (_, live) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                None,
+            ));
+            within(ASIDE_NEVER_ASKED, session.started.recv_async())
+                .await
+                .unwrap();
+            let forgot_live = forget_aside(&handle, None, false);
+            let stopped = within(ASIDE_NEVER_ENDED, live.recv_async()).await.unwrap();
+            let forgot_twice = forget_aside(&handle, None, false);
+            shutdown_interactive(handle).await;
+
+            assert!(!no_clarification);
+            assert!(forgot);
+            assert_ne!(again.thread_id, first.thread_id);
+            assert_eq!(mentions(&asked_again, ASIDE_QUESTION), 0);
+            assert!(forgot_live);
+            assert_eq!(AsideEnd::of(&stopped).outcome, AsideOutcome::Cancelled);
+            assert!(!forgot_twice);
         });
     }
 

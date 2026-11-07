@@ -5473,7 +5473,7 @@ impl App {
             self.on_workflow_event(*event);
             return vec![];
         }
-        if let AgentEvent::Aside(_) = envelope.event {
+        if let AgentEvent::Aside(_) | AgentEvent::AsideStep(_) = envelope.event {
             return vec![];
         }
         // A workflow agent reports under the workflow's run id like the run

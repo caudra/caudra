@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 use strum::Display;
 
-use crate::agent::aside::AsideEvent;
+use crate::agent::aside::{AsideEvent, AsideStep};
 use crate::agent::{GoalResult, GoalVerdict};
 use crate::autopilot::{
     AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
@@ -3594,6 +3594,10 @@ pub enum AgentEvent {
     /// A side question's run started, took a step, or ended. It never enters
     /// the conversation.
     Aside(Box<AsideEvent>),
+    /// A side question's run as the session's own front ends draw it. It
+    /// never leaves the process, so serializing it fails.
+    #[serde(skip)]
+    AsideStep(AsideStep),
     /// A stall is being answered. The counts let one row report the budget
     /// draining instead of the same line arriving once per attempt.
     Nudge {

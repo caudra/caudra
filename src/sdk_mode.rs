@@ -3552,6 +3552,7 @@ impl EventPump {
             | AgentEvent::Automation(_)
             | AgentEvent::AuthRestored
             | AgentEvent::Aside(_)
+            | AgentEvent::AsideStep(_)
             | AgentEvent::SubagentProgress { .. }
             | AgentEvent::SubagentFinished { .. }
             | AgentEvent::SubagentHistory { .. }

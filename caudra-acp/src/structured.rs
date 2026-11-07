@@ -407,6 +407,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::ToolHeaderSnapshot { .. }
         | AgentEvent::LiveToolBuf { .. }
         | AgentEvent::Aside(_)
+        | AgentEvent::AsideStep(_)
         | AgentEvent::SessionState(_)
         | AgentEvent::Automation(_) => None,
     }

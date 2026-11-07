@@ -24,7 +24,7 @@ use flume::TryRecvError;
 use serde::Serialize;
 use strum::{EnumIter, IntoEnumIterator};
 
-use crate::agent::aside::AsideReply;
+use crate::agent::aside::{AsideQuestion, AsideReply};
 use crate::automation::handle::AutomationHandle;
 use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
@@ -488,12 +488,43 @@ pub struct AutopilotReceipt {
     pub goal: Option<GoalAdmission>,
 }
 
+/// What a side question asks, with what the composer attached, and the line
+/// the asker's window heads it with, which differs from the text asked once a
+/// custom command expands.
+#[derive(Debug)]
+pub struct AsideAsk {
+    pub header: String,
+    pub question: AsideQuestion,
+}
+
+impl From<String> for AsideAsk {
+    fn from(text: String) -> Self {
+        Self {
+            header: text.clone(),
+            question: AsideQuestion::text(text),
+        }
+    }
+}
+
+impl From<&str> for AsideAsk {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
 pub enum AsidePrompt {
-    Question(String),
+    Question(AsideAsk),
     /// A question that leaves the thread its conversation kept and starts
     /// another.
-    NewThread(String),
+    NewThread(AsideAsk),
     CatchUp(String),
+    /// A question about the question form waiting on an answer, asked in a
+    /// thread of its own with `context`, the form as it stands. Only the
+    /// session's own front end shows the form, so only it asks one.
+    Clarify {
+        ask: AsideAsk,
+        context: String,
+    },
 }
 
 #[derive(Debug)]
@@ -507,7 +538,19 @@ pub enum AsideAdmission {
     /// The session has sent no request since it opened, so it has no prefix
     /// to ask over yet.
     Unready,
-    Refused,
+    Refused(AsideRefusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsideRefusal {
+    /// No open or finished task has that id.
+    NoConversation,
+    /// The conversation could not be read, for the reason given.
+    Unreadable(String),
+    /// A catch-up over a conversation that holds no prompt yet.
+    NothingToCatchUp,
+    /// A controller asked what only the session's own front end asks.
+    FrontEndOnly,
 }
 
 pub enum AsideRequest {
@@ -522,13 +565,20 @@ pub enum AsideRequest {
         run_id: u64,
         reply: ControlReply<bool>,
     },
+    /// Drops the thread over `task_id`'s conversation, or its clarification
+    /// thread, stopping its run. True when there was one.
+    Forget {
+        task_id: Option<String>,
+        clarifying: bool,
+        reply: ControlReply<bool>,
+    },
 }
 
 impl AsideRequest {
     pub fn reject(self, error: ControlError) {
         match self {
             Self::Start { reply, .. } => reply.send(Err(error)),
-            Self::Stop { reply, .. } => reply.send(Err(error)),
+            Self::Stop { reply, .. } | Self::Forget { reply, .. } => reply.send(Err(error)),
         }
     }
 }

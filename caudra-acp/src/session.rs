@@ -1043,7 +1043,7 @@ impl EventPump {
                 }
                 continue;
             }
-            if let AgentEvent::SessionState(_) = &event {
+            if let AgentEvent::SessionState(_) | AgentEvent::AsideStep(_) = &event {
                 continue;
             }
             if matches!(source, PumpSource::Adopted { .. }) {

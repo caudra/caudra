@@ -176,8 +176,8 @@ impl Server {
             Owner::Spawned { .. } => state.outbound.controller(caller.connection),
         };
         let prompt = match ask.new_thread {
-            true => AsidePrompt::NewThread(ask.question),
-            false => AsidePrompt::Question(ask.question),
+            true => AsidePrompt::NewThread(ask.question.into()),
+            false => AsidePrompt::Question(ask.question.into()),
         };
         let starting = state.owner.command(|reply| {
             SessionCommand::Aside(AsideRequest::Start {
@@ -196,7 +196,7 @@ impl Server {
                 }
                 Ok(AsideAdmission::Busy) => Err(invalid_request(STILL_ANSWERING)),
                 Ok(AsideAdmission::Unready) => Err(invalid_request(SEND_A_PROMPT_FIRST)),
-                Ok(AsideAdmission::Refused) | Err(ControlError::Unsupported(_)) => {
+                Ok(AsideAdmission::Refused(_)) | Err(ControlError::Unsupported(_)) => {
                     Err(invalid_request(NO_ASIDES))
                 }
                 Err(error) => Err(control_error(error)),
@@ -244,7 +244,7 @@ impl Server {
 mod tests {
     use caudra_agent::agent::aside::{AsideDelta, AsideEnd, AsideOutcome, AsideToolStatus};
     use caudra_agent::session::SessionEvents;
-    use caudra_agent::session::control::SessionRequest;
+    use caudra_agent::session::control::{AsideRefusal, SessionRequest};
     use flume::Receiver;
     use test_case::test_case;
 
@@ -287,7 +287,10 @@ mod tests {
             panic!("expected native aside request")
         };
         assert_eq!(task_id.as_deref(), Some(TASK_ID));
-        assert!(matches!(prompt, AsidePrompt::Question(question) if question == QUESTION));
+        assert!(matches!(
+            prompt,
+            AsidePrompt::Question(ask) if ask.header == QUESTION && ask.question.text == QUESTION
+        ));
         assert_eq!(
             controller.map(|controller| controller.label),
             Some(format!("ACP {}", ConnectionId::TEST))
@@ -305,7 +308,10 @@ mod tests {
     }
 
     #[test_case(AsideAdmission::Busy, STILL_ANSWERING; "busy")]
-    #[test_case(AsideAdmission::Refused, NO_ASIDES; "refused")]
+    #[test_case(AsideAdmission::Refused(AsideRefusal::NoConversation), NO_ASIDES; "no_conversation")]
+    #[test_case(AsideAdmission::Refused(AsideRefusal::Unreadable(String::new())), NO_ASIDES; "unreadable")]
+    #[test_case(AsideAdmission::Refused(AsideRefusal::NothingToCatchUp), NO_ASIDES; "nothing_to_catch_up")]
+    #[test_case(AsideAdmission::Refused(AsideRefusal::FrontEndOnly), NO_ASIDES; "front_end_only")]
     fn an_adopted_refusal_says_why(admission: AsideAdmission, reason: &str) {
         let mut test = TestServer::with_session();
         let requests = test.adopt_session_control();
