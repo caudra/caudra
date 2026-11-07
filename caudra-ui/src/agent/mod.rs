@@ -959,6 +959,7 @@ mod tests {
         CONFIGURATION_CHANGED_MARKER, CONFIGURATION_RESTORED_PROMPT, ENVIRONMENT_MARKER,
         INSTRUCTIONS_CHANGED_MARKER, INSTRUCTIONS_RESTORED_PROMPT, MEMORY_UPDATED_MARKER,
     };
+    use caudra_agent::restart::{StopCause, nudge};
     use caudra_agent::session::SessionEvent;
     use caudra_agent::session::StartContextHold;
     use caudra_agent::session::control::Controller;
@@ -995,6 +996,7 @@ mod tests {
     use crate::AppSession;
     use crate::app::tests::test_app;
     use crate::app::{Mode, PlanState};
+    use crate::components::Action;
     use crate::test_host::{Tab, app_session, attaching, lease};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -1019,6 +1021,7 @@ mod tests {
     const COMMITTED_MODEL: &str = "committed-model";
     const SELECTED_MODEL: &str = "pending-model";
     const ROUTE_REQUEST_MISSING: &str = "runtime did not request the expected model route";
+    const CONTINUE_STARTED_NO_RUN: &str = "/continue started no run";
     const REVIEW_WORKFLOW: &str = "review-changes";
     const WORKFLOW_BUDGET: u32 = 1;
     const STARTER: &str = "starter";
@@ -2271,6 +2274,71 @@ mod tests {
         handles.close();
     }
 
+    /// Opens `tab` in `mode` on a committed model with another one selected but not yet in
+    /// force, and reads the model each request names.
+    fn open_with_pending_model(
+        app: &mut App,
+        tab: &Tab,
+        features: FeatureFlags,
+        mode: &AgentMode,
+    ) -> (AgentHandles, flume::Receiver<String>) {
+        let mut handles = tab.open_app(app, opening_config(features));
+        handles.apply_to_app(app);
+        handles.execution_mode.store(Arc::new(mode.clone()));
+        let (requests, received) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(StubProvider(Some(requests)));
+        let mut committed_model = crate::components::test_model();
+        committed_model.id = COMMITTED_MODEL.into();
+        handles.effective_model_slot.store(Arc::new(ModelSlot {
+            model: committed_model.clone(),
+            provider: Arc::clone(&provider),
+            home: None,
+        }));
+        let mut selected_model = committed_model;
+        selected_model.id = SELECTED_MODEL.into();
+        tab.model_slot.store(Arc::new(ModelSlot {
+            model: selected_model,
+            provider,
+            home: None,
+        }));
+        respawn(&mut handles, tab, app);
+        (handles, received)
+    }
+
+    #[test_case(AgentMode::Build; "build")]
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()); "plan")]
+    fn a_continue_resumes_the_cut_off_turn_in_its_route(mode: AgentMode) {
+        let (mut app, tab) = stub_tab();
+        let (mut handles, received) =
+            open_with_pending_model(&mut app, &tab, FeatureFlags::NONE, &mode);
+        let reminder = nudge(StopCause::Shutdown, false, &[PROBE_TEXT.into()], None).unwrap();
+
+        let actions = app.start_mailbox_run(vec![Message::synthetic(reminder)], StartedBy::Resume);
+        let [Action::SendMessage(input)] = actions.as_slice() else {
+            panic!("{CONTINUE_STARTED_NO_RUN}");
+        };
+        handles.queue.push(QueueItem::Message {
+            text: String::new(),
+            prepared: false,
+            image_count: 0,
+            paste_ranges: Vec::new(),
+            input: input.clone(),
+            run_id: app.run_id,
+            admission: PromptAdmission::Queue,
+            displayed: true,
+            controller: None,
+        });
+
+        assert_eq!(
+            received
+                .recv_timeout(LONG_TIMEOUT)
+                .expect(ROUTE_REQUEST_MISSING),
+            COMMITTED_MODEL
+        );
+        assert_eq!(app.execution_agent_mode(), mode);
+        handles.close();
+    }
+
     #[test_case(AgentMode::Build, false; "explicit_input_uses_selected_route")]
     #[test_case(AgentMode::Build, true; "workflow_keeps_committed_route")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()), true; "plan_workflow_keeps_committed_route")]
@@ -2286,30 +2354,9 @@ mod tests {
         } else {
             FeatureFlags::NONE
         };
-        let mut handles = tab.open_app(&app, opening_config(features));
-        let model_slot = &tab.model_slot;
-        let permissions = &tab.permissions;
-        handles.apply_to_app(&mut app);
-        handles.execution_mode.store(Arc::new(mode.clone()));
-        let (requests, received) = flume::unbounded();
-        let provider: Arc<dyn Provider> = Arc::new(StubProvider(Some(requests)));
-        let mut committed_model = crate::components::test_model();
-        committed_model.id = COMMITTED_MODEL.into();
-        handles.effective_model_slot.store(Arc::new(ModelSlot {
-            model: committed_model.clone(),
-            provider: Arc::clone(&provider),
-            home: None,
-        }));
-        let mut selected_model = committed_model;
-        selected_model.id = SELECTED_MODEL.into();
-        model_slot.store(Arc::new(ModelSlot {
-            model: selected_model,
-            provider,
-            home: None,
-        }));
-        respawn(&mut handles, &tab, &mut app);
+        let (mut handles, received) = open_with_pending_model(&mut app, &tab, features, &mode);
         if workflow {
-            permissions.set_session_mode(Some(PermissionMode::Yolo));
+            tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
             let response = smol::block_on(handles.workflow_handle().unwrap().request(
                 WorkflowRequest::Start(LaunchRequest {
                     name: REVIEW_WORKFLOW.into(),

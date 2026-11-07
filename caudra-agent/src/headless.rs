@@ -123,7 +123,7 @@ use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
 use crate::restart::{
     self, HeldNotice, HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState,
-    RestoredInterruption, RestoredWork,
+    RestoredInterruption, RestoredWork, is_resume_nudge,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::session::BtwPrompt;
@@ -6391,9 +6391,15 @@ impl NextInput {
     }
 
     /// Whether the run stays on the route already in force. Implementing a
-    /// plan leaves the planning route behind for a freshly selected one.
+    /// plan leaves the planning route behind for a freshly selected one, and
+    /// a front end's resume carries on in the cut-off turn's route as the
+    /// session's own does.
     fn keeps_route(&self) -> bool {
-        self.is_automatic() && !matches!(self, Self::Implement)
+        match self {
+            Self::Prompt(prompts) => prompts.resume_cut_off_work(),
+            Self::Implement => false,
+            _ => self.is_automatic(),
+        }
     }
 
     /// Whether this may become a run, under the next run id.
@@ -6477,6 +6483,18 @@ struct QueuedPrompts {
 }
 
 impl QueuedPrompts {
+    /// Whether every prompt carries the reminder of what a restart cut off, as a front end's
+    /// resume does.
+    fn resume_cut_off_work(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.iter().all(|input| {
+                input
+                    .preamble
+                    .iter()
+                    .any(|message| message.first_text_content().is_some_and(is_resume_nudge))
+            })
+    }
+
     /// Tells the session's hosts the run took these prompts.
     fn announce(self, event_tx: &EventSender) -> Vec<AgentInput> {
         if self.consumed.is_empty() {
