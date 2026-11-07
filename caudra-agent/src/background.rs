@@ -1509,6 +1509,14 @@ impl BackgroundTasks {
         self.lock().open = false;
     }
 
+    /// Lists `record` as resident without saving it, as if this runtime had run it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_record_for_test(&self, record: TaskRecord) {
+        self.lock()
+            .records
+            .insert(record.invocation_id.clone(), record);
+    }
+
     pub async fn workflow_admission(&self) -> Result<MutexGuardArc<()>, String> {
         let generation = self.lock().generation;
         let guard = self.0.gate.lock_arc().await;

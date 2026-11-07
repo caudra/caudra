@@ -280,6 +280,8 @@ pub struct SessionChanges {
     /// record left open belongs to a process that stopped.
     pub first: bool,
     preview: Option<Preview>,
+    /// Disconnects once the release [`Self::release_preview_detached`] started is done.
+    releasing: Option<flume::Receiver<()>>,
 }
 
 /// The applied records made after `boundary`, or every applied record when
@@ -803,6 +805,7 @@ impl SessionChanges {
             local,
             first: false,
             preview: None,
+            releasing: None,
         }
     }
 
@@ -857,6 +860,7 @@ impl SessionChanges {
         mode: RestoreMode,
         config: &SnapshotsConfig,
     ) -> FileRevert {
+        self.released().await;
         if let Some(preview) = self.preview.take() {
             let asked_again = preview.target_head == target.head && preview.mode == mode;
             let outrun = preview.runs != self.runs();
@@ -1189,8 +1193,30 @@ impl SessionChanges {
     }
 
     pub async fn release_preview(&mut self) {
+        self.released().await;
         if let Some(preview) = self.preview.take() {
             release(preview.service.as_ref(), &preview.prepared).await;
+        }
+    }
+
+    /// [`Self::release_preview`] without waiting for its service, which may be a remote host.
+    /// The next revert or release waits for it, so one session's calls keep their order.
+    pub fn release_preview_detached(&mut self) {
+        let Some(preview) = self.preview.take() else {
+            return;
+        };
+        let (done, released) = flume::bounded::<()>(0);
+        smol::spawn(async move {
+            release(preview.service.as_ref(), &preview.prepared).await;
+            drop(done);
+        })
+        .detach();
+        self.releasing = Some(released);
+    }
+
+    async fn released(&mut self) {
+        if let Some(releasing) = self.releasing.take() {
+            let _ = releasing.recv_async().await;
         }
     }
 }

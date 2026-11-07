@@ -9,8 +9,8 @@ use caudra_agent::session::control::{
     GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
     QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
     RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TaskOperation, TaskSwitched, TaskTarget, Transition,
-    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
+    SessionModel, SessionRequest, TaskSwitched, Transition, TransitionReceipt, UnsupportedControl,
+    WorkflowControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
 use caudra_agent::session::transition::Swap;
@@ -970,12 +970,7 @@ impl SessionRuntime {
         if let Some(background) = self.handles.background()
             && let Some(task) = background.resident_status(&task_id)
         {
-            if let Err(error) = smol::block_on(
-                self.app
-                    .task_operation(TaskTarget::from(&task), TaskOperation::Kill),
-            ) {
-                self.app.flash(error.to_string());
-            }
+            self.app.kill_task(&task);
             return;
         }
         let _ = self.handles.run_command(AgentCommand::CancelSubagent {
@@ -1251,7 +1246,7 @@ mod tests {
         TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
     };
     use caudra_agent::session::persist::SessionWriter;
-    use caudra_agent::session::{SessionEvent, SessionStateChange};
+    use caudra_agent::session::{SessionEvent, SessionReadResources, SessionStateChange};
     use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope, McpCommand,
@@ -1266,6 +1261,7 @@ mod tests {
         AgentError, CacheKey, ContentBlock, DocumentSource, HistoryItem, Message, Model, ModelInfo,
         ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
     };
+    use caudra_storage::background::TaskRecord;
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::sessions::{MAX_TITLE_BYTES, SessionLease, StoredMode};
@@ -1280,6 +1276,7 @@ mod tests {
     use crossterm::event::KeyCode;
     use flume::TryRecvError;
     use futures_lite::future;
+    use serde_json::Value;
     use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1327,6 +1324,10 @@ mod tests {
     const EDITED_PROMPT: &str = "edited queue prompt";
     const EXPECTED_QUEUED: &str = "prompt did not enter the visible queue";
     const NO_TASK_REPLY: &str = "task control did not reply";
+    const KILL_STALLED: &str = "a native kill must not wait on the task runtime's gate";
+    const KILL_REFUSAL_SHOWN: &str = "a kill the task runtime refused must still be flashed";
+    const SETTLED_STATE: &str = "succeeded";
+    const SETTLED_MODE: &str = "build";
     const NO_TITLE_ANNOUNCED: &str = "the session's runtime never announced the title";
     const GOAL_CONDITION: &str = "verify the migration";
     const PREVIOUS_GOAL: &str = "finish the current work";
@@ -3136,6 +3137,69 @@ mod tests {
             Err(ControlError::StaleTask)
         ));
         smol::block_on(tasks.shutdown()).unwrap();
+        runtime.handles.cancel();
+    }
+
+    /// A launch, an archive or a save holds the task runtime's gate, and a kill waits for it.
+    /// The task is of a newer generation, so the runtime refuses the kill once it takes it up.
+    #[test]
+    fn a_native_task_kill_never_waits_on_the_task_runtime() {
+        let (mut runtime, _ctx) = idle_runtime_with_context();
+        let tasks = smol::block_on(BackgroundTasks::spawn(
+            runtime.app.storage.clone(),
+            runtime.app.state.session.id,
+        ))
+        .unwrap();
+        tasks.insert_record_for_test(TaskRecord {
+            payload: Default::default(),
+            owner: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+            sequence: 1,
+            task_id: LIVE_TASK.into(),
+            invocation_id: LIVE_TASK.into(),
+            root_call_id: LIVE_TASK.into(),
+            generation: tasks.generation() + 1,
+            state: SETTLED_STATE.into(),
+            background: true,
+            receipt_accepted: false,
+            mode: SETTLED_MODE.into(),
+            request: Value::Null,
+            outcome: None,
+            output_ref: None,
+            spec: Value::Null,
+            events: Vec::new(),
+        });
+        let mut resources = SessionReadResources::clone(&runtime.handles.read_resources.load());
+        resources.background = Some(tasks.clone());
+        runtime.handles.read_resources.replace(Arc::new(resources));
+        runtime.app.background = Some(tasks.clone());
+        let gate = smol::block_on(tasks.workflow_admission()).unwrap();
+        let (returned, finished) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = finished.recv_timeout(REPLY_DEADLINE).is_err();
+            drop(gate);
+            stalled
+        });
+
+        runtime.cancel_task(LIVE_TASK.into());
+        let _ = returned.send(());
+
+        assert!(!watchdog.join().unwrap(), "{KILL_STALLED}");
+        smol::block_on(runtime.app.flush_task_controls());
+        let task = tasks.resident_status(LIVE_TASK).unwrap();
+        let refusal = smol::block_on(
+            runtime
+                .app
+                .task_operation(TaskTarget::from(&task), TaskOperation::Kill),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            runtime.app.status_bar.flash_text(),
+            Some(refusal.as_str()),
+            "{KILL_REFUSAL_SHOWN}"
+        );
         runtime.handles.cancel();
     }
 

@@ -194,7 +194,7 @@ impl App {
     }
 
     pub(crate) fn release_revert_confirmation(&mut self) {
-        smol::block_on(self.changes.release_preview());
+        self.changes.release_preview_detached();
     }
 }
 
@@ -203,6 +203,8 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::MutexGuard;
+    use std::thread;
+    use std::time::Duration;
 
     use arc_swap::ArcSwap;
     use async_trait::async_trait;
@@ -278,6 +280,10 @@ mod tests {
     const STORE: &str = "workspace-key";
     const NESTED: &str = "nested";
     const UNUSED: WorkspaceError = WorkspaceError::Unavailable;
+    /// How long letting a preview go may hold the screen's thread before it counts as waiting
+    /// on the store.
+    const STALL_DEADLINE: Duration = Duration::from_secs(5);
+    const RELEASE_STALLED: &str = "letting a preview go must not wait on the change store";
     const LIMITS: RecordLimits = RecordLimits {
         max_files: 1_000,
         max_file_bytes: 1024 * 1024,
@@ -308,6 +314,8 @@ mod tests {
     struct ScriptedChanges {
         script: Mutex<Script>,
         calls: Mutex<Vec<Call>>,
+        /// A release waits until this disconnects.
+        held_release: Mutex<Option<flume::Receiver<()>>>,
     }
 
     impl Default for ScriptedChanges {
@@ -321,6 +329,7 @@ mod tests {
                     lands_in: RevertState::Completed,
                 }),
                 calls: Mutex::default(),
+                held_release: Mutex::default(),
             }
         }
     }
@@ -542,6 +551,10 @@ mod tests {
             _prepared: &PreparedChangeOperation,
         ) -> Result<ReleaseResult, WorkspaceError> {
             self.call(Call::Release);
+            let held = self.held_release.lock().unwrap().clone();
+            if let Some(held) = held {
+                let _ = held.recv_async().await;
+            }
             Ok(ReleaseResult {
                 state: OperationPhase::Forgotten,
                 released: true,
@@ -1040,6 +1053,37 @@ mod tests {
                 Call::PrepareRevert(vec![2]),
                 Call::Release,
                 Call::PrepareRevert(seqs)
+            ]
+        );
+    }
+
+    /// A remote store answers a release over the network, and a local one opens its engine
+    /// first. The next revert still comes after it.
+    #[test]
+    fn letting_a_preview_go_never_waits_on_the_change_store() {
+        let turns = two_turns();
+        let (mut app, changes) = scripted_app(&turns);
+        app.revert_to(turns.second_prompt, RestoreMode::Files);
+        let (release, held) = flume::bounded::<()>(0);
+        *changes.held_release.lock().unwrap() = Some(held);
+        let (returned, finished) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = finished.recv_timeout(STALL_DEADLINE).is_err();
+            drop(release);
+            stalled
+        });
+
+        app.release_revert_confirmation();
+        let _ = returned.send(());
+
+        assert!(!watchdog.join().unwrap(), "{RELEASE_STALLED}");
+        app.revert_to(turns.second_prompt, RestoreMode::Files);
+        assert_eq!(
+            changes.calls(),
+            [
+                Call::PrepareRevert(vec![2]),
+                Call::Release,
+                Call::PrepareRevert(vec![2])
             ]
         );
     }

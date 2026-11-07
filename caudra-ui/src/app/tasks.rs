@@ -465,7 +465,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(super) async fn flush_task_controls(&mut self) {
+    pub(crate) async fn flush_task_controls(&mut self) {
         for job in std::mem::take(&mut self.task_controls.jobs) {
             job.await;
         }
@@ -525,9 +525,25 @@ impl App {
         }));
     }
 
+    /// Kills `task` without waiting on its runtime, whose gate a launch or an archive may hold.
+    /// A refusal is flashed on the tick that hears it.
+    pub(crate) fn kill_task(&mut self, task: &TaskCard) {
+        let future = self.task_operation(TaskTarget::from(task), TaskOperation::Kill);
+        let failed = self.task_controls.kill_failed.clone();
+        self.task_controls.jobs.push(smol::spawn(async move {
+            if let Err(error) = future.await {
+                let _ = failed.send(error.to_string());
+            }
+        }));
+    }
+
     pub(super) fn poll_task_controls(&mut self) -> Dirty {
         self.task_controls.jobs.retain(|job| !job.is_finished());
         let mut dirty = Dirty::NO;
+        while let Ok(error) = self.task_controls.kill_failures.try_recv() {
+            self.flash(error);
+            dirty = Dirty::YES;
+        }
         while let Ok(reply) = self.task_controls.replies.try_recv() {
             if self.state.session.id != reply.session
                 || self.background_delivery.fence.epoch() != reply.epoch
@@ -1069,15 +1085,20 @@ pub(super) struct TaskControls {
     jobs: Vec<smol::Task<()>>,
     sender: flume::Sender<TaskControlReply>,
     replies: flume::Receiver<TaskControlReply>,
+    kill_failed: flume::Sender<String>,
+    kill_failures: flume::Receiver<String>,
 }
 
 impl Default for TaskControls {
     fn default() -> Self {
         let (sender, replies) = flume::unbounded();
+        let (kill_failed, kill_failures) = flume::unbounded();
         Self {
             jobs: Vec::new(),
             sender,
             replies,
+            kill_failed,
+            kill_failures,
         }
     }
 }
