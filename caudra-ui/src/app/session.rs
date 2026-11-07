@@ -82,11 +82,11 @@ pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle be
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
 const REWIND_UNAVAILABLE: &str = "Selected turn is no longer available";
 
-/// The session runtime that keeps a tab's client state in the session's record, and what it
-/// was last given.
+/// The session runtime that keeps a tab's client state in the session's record, what it was
+/// last given, and when.
 pub(crate) struct ClientStateSink {
     runtime: Arc<dyn SessionControl>,
-    offered: Option<ClientState>,
+    offered: Option<(ClientState, Instant)>,
 }
 
 impl ClientStateSink {
@@ -97,8 +97,13 @@ impl ClientStateSink {
         }
     }
 
-    fn offer(&mut self, state: ClientState) {
-        if self.offered.as_ref() == Some(&state) {
+    /// Client state is UI state only, and each save of it costs the runtime a write and an
+    /// fsync, so a change reaches the runtime at most once per `soft_delay`, as the App's own
+    /// writes of it do.
+    fn offer(&mut self, state: ClientState, soft_delay: Duration) {
+        if let Some((offered, at)) = &self.offered
+            && (*offered == state || at.elapsed() < soft_delay)
+        {
             return;
         }
         let command = SessionCommand::SaveClientState {
@@ -108,7 +113,7 @@ impl ClientStateSink {
         if let Err(error) = self.runtime.request(command.into()) {
             tracing::warn!(%error, "the session runtime refused the tab's client state");
         }
-        self.offered = Some(state);
+        self.offered = Some((state, Instant::now()));
     }
 }
 
@@ -337,7 +342,7 @@ impl App {
             return;
         }
         self.send_record(soft_delay);
-        self.offer_client_state();
+        self.offer_client_state(soft_delay);
     }
 
     /// Brings the session's record up to date with live state, as headless
@@ -772,13 +777,13 @@ impl App {
 
     /// Hands the session's runtime this tab's client state once it changed, when the runtime
     /// keeps it in the session's record.
-    fn offer_client_state(&mut self) {
+    fn offer_client_state(&mut self, soft_delay: Duration) {
         if self.client_state_sink.is_none() {
             return;
         }
         let state = self.client_state();
         if let Some(sink) = &mut self.client_state_sink {
-            sink.offer(state);
+            sink.offer(state, soft_delay);
         }
     }
 

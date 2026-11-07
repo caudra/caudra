@@ -6979,6 +6979,41 @@ fn a_runtime_keeping_client_state_gets_what_the_record_saves_once_per_change() {
 }
 
 #[test]
+fn a_runtime_keeping_client_state_gets_draft_changes_once_per_soft_delay() {
+    const COALESCED: &str = "draft changes within the soft delay must reach the runtime once";
+    const SOFT_DELAY: Duration = Duration::from_secs(3600);
+    let (control, requests) = SessionController::channel(ControlCapabilities::all());
+    let mut app = test_app();
+    app.client_state_sink = Some(ClientStateSink::new(Arc::new(control)));
+    let offered_drafts = |app: &mut App, soft_delay: Duration| {
+        app.checkpoint_with(soft_delay);
+        requests
+            .try_iter()
+            .map(|request| match request {
+                SessionRequest::Command(SessionCommand::SaveClientState { state, .. }) => {
+                    state.draft
+                }
+                _ => panic!("{COALESCED}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    app.update(Msg::Paste("a".into()));
+    let first = offered_drafts(&mut app, SOFT_DELAY);
+    app.update(Msg::Paste("b".into()));
+    let within_delay = offered_drafts(&mut app, SOFT_DELAY);
+    let flushed = offered_drafts(&mut app, Duration::ZERO);
+
+    assert_eq!(first.len(), 1, "{COALESCED}");
+    assert!(within_delay.is_empty(), "{COALESCED}");
+    assert_eq!(
+        flushed,
+        [app.state.session.meta.input_draft.clone()],
+        "{COALESCED}"
+    );
+}
+
+#[test]
 fn shell_paste_expands_before_execution() {
     let mut app = test_app();
     app.update(Msg::Paste("! printf test\na\nb".into()));
