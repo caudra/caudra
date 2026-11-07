@@ -1163,7 +1163,6 @@ pub(super) mod tests {
         use smol::{Async, Timer};
 
         use super::{adopted, host, privacy_result};
-        use crate::app::tests::btw_ready_app;
         use crate::event_loop::tests::idle_runtime_with_context;
         use crate::event_loop::{SessionRuntime, SpawnCtx};
         use crate::loading_screen::LoadProgress;
@@ -1269,13 +1268,6 @@ pub(super) mod tests {
             }
         }
 
-        fn ready_for_side_questions(runtime: &mut SessionRuntime) {
-            let source = btw_ready_app();
-            runtime.app.task_host = source.task_host;
-            runtime.app.btw_prompt = source.btw_prompt;
-            runtime.app.shared_history = source.shared_history;
-        }
-
         /// A side question asked in a private tab reaches no hub client, not
         /// even one watching a shared tab of the same terminal, and no hub
         /// client can ask one there.
@@ -1309,7 +1301,6 @@ pub(super) mod tests {
                 assert!(refused.get("error").is_some(), "{refused}");
 
                 for runtime in [&mut private, &mut shared] {
-                    ready_for_side_questions(runtime);
                     runtime.app.start_btw(QUESTION.into());
                     assert!(runtime.app.btw.is_running());
                 }
@@ -1345,7 +1336,6 @@ pub(super) mod tests {
                 runtime.sync_link(&ctx, Some(&linked));
                 adopted(&mut runtime).await;
                 let mut client = HubClient::attached(&host, &mut runtime, &ctx).await;
-                ready_for_side_questions(&mut runtime);
                 // A client that controlled the tab holds its withdrawal until
                 // the tab answers, so the session's events still flow.
                 let ask = json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": runtime.id(), "question": QUESTION}});

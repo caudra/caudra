@@ -261,6 +261,7 @@ impl Watch {
 mod tests {
     use std::borrow::Cow;
     use std::collections::{HashSet, VecDeque};
+    use std::fs;
     use std::path::{Path, PathBuf};
     use std::slice;
     use std::sync::Mutex;
@@ -269,16 +270,19 @@ mod tests {
     use caudra_config::{AgentConfig, DefaultEffect, FeatureFlags, PermissionsConfig};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        CacheKey, ContentBlock, ImageMediaType, Message, ModelInfo, ProviderEvent, RequestOptions,
-        Role, StopReason, StreamResponse, TokenUsage,
+        CacheKey, ContentBlock, DOCUMENT_OMITTED_PREFIX, DocumentSource, ImageMediaType, Message,
+        ModelInfo, ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
     };
     use caudra_storage::StateDir;
+    use caudra_storage::media::MediaStore;
     use serde_json::{Map, Value, json};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::task_runner::WorkflowHostContext;
     use crate::agent::tool_dispatch::{MCP_NAME_SEPARATOR, MCP_THROUGH_CODE, TOOL_DISABLED_SUFFIX};
-    use crate::cancel::CancelToken;
+    use crate::cancel::{CancelMap, CancelToken};
     use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
     use crate::code::runner::{
         RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptRun,
@@ -342,6 +346,8 @@ mod tests {
     const DECISION_TOKENS: u32 = 12;
     const ONE_TURN: u32 = 1;
     const IMAGE_DATA: &str = "aGVsbG8=";
+    const PDF_URL: &str = "https://example.com/paper.pdf";
+    const PDF_DATA: &str = "JVBERi0xLjc=";
     const MOCKS: &[(&str, ToolEffect, bool)] = &[
         (FILE_READ_TOOL_NAME, ToolEffect::ReadOnly, false),
         (EXECUTION_ENVIRONMENT_TOOL_NAME, ToolEffect::Mutating, false),
@@ -799,6 +805,95 @@ mod tests {
                 .any(|text| text.contains(PROJECT_FILE) && text.contains(RAN)),
             "{sent:?}"
         );
+    }
+
+    /// A resumed session holds only a reference to a PDF. The run loads it
+    /// before it sends, so the PDF goes out attached while its file exists,
+    /// and as a note to fetch it again only once the file is gone.
+    #[test_case(true ; "stored_file_attaches")]
+    #[test_case(false ; "missing_file_becomes_a_note")]
+    fn a_restored_pdf_is_loaded_before_the_side_question_sends(file_exists: bool) {
+        let temp = TempDir::new().unwrap();
+        let store = MediaStore::new(&StateDir::from_path(temp.path().to_path_buf()));
+        let mut document = DocumentSource {
+            url: PDF_URL.into(),
+            filename: None,
+            page_count: 1,
+            stored: None,
+            data: Some(Arc::from(PDF_DATA)),
+        };
+        document.store_in(&store).unwrap();
+        document.data = None;
+        if !file_exists {
+            fs::remove_file(store.path(&document.stored.as_ref().unwrap().sha256)).unwrap();
+        }
+        let mut result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL_ID.into(),
+                content: ANSWER.into(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Default::default()
+        };
+        result
+            .tool_result_documents
+            .insert(CALL_ID.into(), vec![document]);
+        let messages = vec![
+            Message::user(BASE.into()),
+            assistant(vec![ContentBlock::tool_use(
+                CALL_ID,
+                FILE_READ_TOOL_NAME,
+                json!({}),
+            )]),
+            result,
+        ];
+        let mut fixture = Fixture::new(vec![answer()], PermissionMode::Ask);
+        fixture.prefix.model.supports_pdf = true;
+        let provider = Arc::clone(&fixture.ctx.provider);
+        let model = Arc::clone(&fixture.ctx.model);
+        let host = WorkflowHostContext::from_tool_context(
+            &fixture.ctx,
+            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+            Arc::new(|| AgentMode::Build),
+            Arc::new(CancelMap::new()),
+        );
+        let (events, _received) = flume::unbounded();
+
+        let (_, done) = smol::block_on(answer_aside(
+            &host,
+            &fixture.prefix,
+            messages,
+            &store,
+            EventSender::new(events, 0),
+            CancelToken::none(),
+            AsideQuestion::text(QUESTION),
+        ));
+
+        assert_eq!(done, Ok(DoneReason::EndTurn));
+        let requests = fixture.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("one request");
+        };
+        let attached: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(Message::result_documents)
+            .map(|document| document.data.as_deref())
+            .collect();
+        let noted = request.messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. }
+                    if content.contains(DOCUMENT_OMITTED_PREFIX))
+            })
+        });
+        if file_exists {
+            assert_eq!(attached, [Some(PDF_DATA)]);
+        } else {
+            assert!(attached.is_empty());
+        }
+        assert_eq!(noted, !file_exists);
     }
 
     #[test_case(FILE_READ_TOOL_NAME, json!({}), RAN ; "file_read")]

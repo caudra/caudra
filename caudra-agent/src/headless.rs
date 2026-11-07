@@ -16222,6 +16222,107 @@ return { report: first.output };
         });
     }
 
+    /// A controller's completion carries the run's answer, or how it failed,
+    /// and the thread goes on from the exchange only once it was answered.
+    #[test_case(true; "answered")]
+    #[test_case(false; "failed")]
+    fn a_controllers_completion_carries_its_answer_and_the_thread_keeps_it(answers: bool) {
+        const ASIDE_FAILURE: &str = "the side question's provider failed";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            if !answers {
+                session
+                    .provider
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push(AgentError::Config {
+                        message: ASIDE_FAILURE.into(),
+                    });
+            }
+            let controller = Controller {
+                id: CaudraId::generate(),
+                label: CONTROLLER_LABEL.into(),
+            };
+
+            let (_, completion) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                Some(&controller),
+            ));
+            let (messages, done) = within(ASIDE_NEVER_ENDED, completion.recv_async())
+                .await
+                .unwrap();
+            answered_aside(&handle, None, AsidePrompt::Question(ASIDE_FOLLOW_UP.into())).await;
+            let followed_up = last_request(&session);
+            shutdown_interactive(handle).await;
+
+            match answers {
+                true => {
+                    assert_eq!(done, Ok(DoneReason::EndTurn));
+                    assert_eq!(
+                        messages.last().and_then(Message::first_text_content),
+                        Some(ANSWER)
+                    );
+                }
+                false => assert!(done.is_err_and(|error| error.contains(ASIDE_FAILURE))),
+            }
+            assert_eq!(mentions(&followed_up, ASIDE_QUESTION) > 0, answers);
+        });
+    }
+
+    /// A run with an approval outstanding stops only by its own id, and only
+    /// once, and the controller's completion then says it was cancelled.
+    #[test]
+    fn a_side_run_stops_once_and_only_by_its_own_id() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let asides = handle.aside.clone().unwrap();
+            let _held = hold_requests(&session);
+            let controller = Controller {
+                id: CaudraId::generate(),
+                label: CONTROLLER_LABEL.into(),
+            };
+
+            let (run_id, completion) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                Some(&controller),
+            ));
+            within(ASIDE_NEVER_ASKED, session.started.recv_async())
+                .await
+                .unwrap();
+            asides.relay().unwrap()(AgentEvent::PermissionRequest(Box::new(
+                PermissionRequest::from_legacy(
+                    ASIDE_APPROVAL.into(),
+                    ToolKey::native(PERMISSION_TOOL),
+                    vec![PERMISSION_COMMAND.into()],
+                    serde_json::json!({"command": PERMISSION_COMMAND}),
+                    Path::new(CWD),
+                    false,
+                ),
+            )));
+            let unanswered = completion.is_empty();
+            let other_stop = stop_aside(&handle, run_id + 1);
+            let own_stop = stop_aside(&handle, run_id);
+            let stopped = within(ASIDE_NEVER_ENDED, completion.recv_async())
+                .await
+                .unwrap();
+            let stopped_again = stop_aside(&handle, run_id);
+            shutdown_interactive(handle).await;
+
+            assert!(unanswered);
+            assert!(!other_stop);
+            assert!(own_stop);
+            assert_eq!(AsideEnd::of(&stopped).outcome, AsideOutcome::Cancelled);
+            assert!(!stopped_again);
+        });
+    }
+
     /// What a controller's side question spends counts toward the session's goal and its
     /// engaged autopilot, as spend outside the agent's turns does.
     #[test]

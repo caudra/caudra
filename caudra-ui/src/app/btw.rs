@@ -20,8 +20,6 @@ use caudra_agent::session::control::{
     AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest, ControlError, Controller,
     SessionCommand,
 };
-#[cfg(test)]
-use caudra_providers::Role;
 use caudra_providers::{CacheKey, ImageSource, format_tokens};
 use caudra_storage::id::SessionRef;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
@@ -1644,31 +1642,11 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
-    use caudra_providers::{ContentBlock, DOCUMENT_OMITTED_PREFIX, DocumentSource, RequestOptions};
-    use caudra_storage::StateDir;
-    use serde_json::json;
-    use tempfile::TempDir;
     use test_case::test_case;
 
-    use caudra_agent::agent::aside::answer_aside;
-    use caudra_agent::{CancelToken, DoneReason, EventSender};
-    use caudra_providers::Message;
-    use caudra_storage::media::MediaStore;
-
     use super::*;
-    use crate::app::tests::{BtwScript, btw_host, btw_reply, gated_provider};
     use crate::components::test_model;
 
-    const Q: &str = "why sqlite?";
-    const ANSWER: &str = "it ships in the binary";
-    const BASE: &str = "let's pick a database";
-    const SYSTEM: &str = "system";
-    const TOOL: &str = "file_read";
-    const PDF_CALL: &str = "fetch-pdf";
-    const PDF_URL: &str = "https://example.com/paper.pdf";
-    const PDF_DATA: &str = "JVBERi0xLjc=";
     const CONTEXT_USED: u32 = 143_500;
     const CONTEXT_WINDOW: u32 = 372_000;
 
@@ -1712,103 +1690,5 @@ mod tests {
                 test_model().id
             )
         );
-    }
-
-    fn assistant(content: Vec<ContentBlock>) -> Message {
-        Message {
-            role: Role::Assistant,
-            content,
-            ..Default::default()
-        }
-    }
-
-    /// A resumed session holds only a reference to a PDF. The run loads it
-    /// before it sends, so the PDF goes out attached while its file exists,
-    /// and as a note to fetch it again only once the file is gone.
-    #[test_case(true ; "stored_file_attaches")]
-    #[test_case(false ; "missing_file_becomes_a_note")]
-    fn a_restored_pdf_is_loaded_before_the_side_question_sends(file_exists: bool) {
-        let temp = TempDir::new().unwrap();
-        let store = MediaStore::new(&StateDir::from_path(temp.path().to_path_buf()));
-        let mut document = DocumentSource {
-            url: PDF_URL.into(),
-            filename: None,
-            page_count: 1,
-            stored: None,
-            data: Some(Arc::from(PDF_DATA)),
-        };
-        document.store_in(&store).unwrap();
-        document.data = None;
-        if !file_exists {
-            fs::remove_file(store.path(&document.stored.as_ref().unwrap().sha256)).unwrap();
-        }
-        let mut result = Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_use_id: PDF_CALL.into(),
-                content: ANSWER.into(),
-                is_error: false,
-                output_ref: None,
-            }],
-            ..Default::default()
-        };
-        result
-            .tool_result_documents
-            .insert(PDF_CALL.into(), vec![document]);
-        let messages = vec![
-            Message::user(BASE.into()),
-            assistant(vec![ContentBlock::tool_use(PDF_CALL, TOOL, json!({}))]),
-            result,
-        ];
-        let (
-            provider,
-            BtwScript {
-                responses,
-                requests,
-            },
-        ) = gated_provider();
-        let mut model = test_model();
-        model.supports_pdf = true;
-        let prefix = Arc::new(RequestPrefix {
-            provider,
-            model,
-            system: SYSTEM.into(),
-            tools: json!([]),
-            opts: RequestOptions::default(),
-            cache_key: None,
-        });
-        responses.send(btw_reply(ANSWER)).unwrap();
-        let (events, _received) = flume::unbounded();
-        let (_stop, cancel) = CancelToken::new();
-
-        let (_, done) = smol::block_on(answer_aside(
-            &btw_host(),
-            &prefix,
-            messages,
-            &store,
-            EventSender::new(events, 0),
-            cancel,
-            AsideQuestion::text(Q),
-        ));
-
-        assert_eq!(done, Ok(DoneReason::EndTurn));
-        let sent = requests.try_recv().unwrap().messages;
-        let attached: Vec<_> = sent
-            .iter()
-            .flat_map(Message::result_documents)
-            .map(|document| document.data.as_deref())
-            .collect();
-        let noted = sent.iter().any(|message| {
-            message.content.iter().any(|block| {
-                matches!(block, ContentBlock::ToolResult { content, .. }
-                    if content.contains(DOCUMENT_OMITTED_PREFIX))
-            })
-        });
-        if file_exists {
-            assert_eq!(attached, [Some(PDF_DATA)]);
-        } else {
-            assert!(attached.is_empty());
-        }
-        assert_eq!(noted, !file_exists);
     }
 }
