@@ -2346,18 +2346,26 @@ impl SessionTransition {
     }
 
     fn reserve(handles: &AgentHandles) -> Result<Self, String> {
-        let background = handles
-            .background()
-            .as_ref()
-            .map(crate::agent::reserve_background_transition)
-            .transpose()?;
+        let background = Self::reserve_background(handles)?;
         let workflow = handles
             .workflow_handle()
             .map(|workflow| smol::block_on(workflow.suspend()).map_err(|error| error.to_string()))
             .transpose()?;
         Ok(Self {
-            _background: background,
             _workflow: workflow,
+            ..background
+        })
+    }
+
+    /// Holds only the session's background tasks still, for a tab that moves alone.
+    fn reserve_background(handles: &AgentHandles) -> Result<Self, String> {
+        Ok(Self {
+            _background: handles
+                .background()
+                .as_ref()
+                .map(crate::agent::reserve_background_transition)
+                .transpose()?,
+            _workflow: None,
         })
     }
 }
@@ -5424,7 +5432,7 @@ impl<'t> EventLoop<'t> {
             idx,
             &self.ctx.permissions.project_cwd(),
         );
-        let _transitions =
+        let transitions =
             match control::prepare_workspace_rebind(&mut self.sessions, &moving, &self.ctx) {
                 Ok(transitions) => transitions,
                 Err(error) => {
@@ -5451,12 +5459,13 @@ impl<'t> EventLoop<'t> {
             .set_project_with_config(&cwd, permissions.clone());
         self.config_reload.rewatch(&cwd);
         let mut rebind_error = None;
-        for &index in &moving {
+        for (&index, reserved) in moving.iter().zip(&transitions) {
             if let Err(error) = self.sessions[index].apply_prepared_workspace_rebind(
                 WorkspaceRebindTarget::Local {
                     cwd: cwd.clone(),
                     permissions: permissions.clone(),
                 },
+                reserved,
                 &self.ctx,
             ) {
                 rebind_error.get_or_insert(error);
@@ -6772,11 +6781,14 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::{DefaultTerminal, Terminal, TerminalOptions, Viewport};
     use serde_json::Value;
+    use std::env;
     use std::process;
     use std::thread::JoinHandle;
     use tempfile::TempDir;
     use test_case::test_case;
 
+    pub(super) const NO_BACKGROUND: &str = "the tab runs no background tasks";
+    pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
     const MISSING_PLAN_PROFILE: &str = "missing-plan-handoff-profile";
     const PLAN_TRANSACTION_BLOCKED: &str = "plan handoff did not fail at its admission boundary";
     const PLANNED_PROMPT: &str = "Plan the change.";
@@ -7227,6 +7239,54 @@ mod tests {
         if !shut_down {
             smol::block_on(tasks.shutdown()).unwrap();
         }
+    }
+
+    /// A local `/cd` holds each tab it moves still once and moves it, background tasks and
+    /// all.
+    #[test]
+    fn a_local_cd_moves_a_tab_running_background_tasks() {
+        let (runtime, ctx) = idle_runtime_with_background();
+        let destination = tempfile::tempdir().unwrap();
+        let cwd = canonical_cwd(destination.path()).unwrap();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        assert!(event_loop.change_working_directory(0, cwd.clone()));
+
+        let app = &event_loop.sessions[0].app;
+        let moved = format!("cd {}", cwd.display());
+        assert_eq!(app.status_bar.flash_text(), Some(moved.as_str()));
+        assert_eq!(app.state.session.cwd, cwd.to_string_lossy());
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// A local `/cd` refuses while another workspace transition holds the tab's background
+    /// tasks, and leaves the process and the tab where they were.
+    #[test]
+    fn a_local_cd_refuses_while_a_workspace_transition_holds_the_tab() {
+        let (runtime, ctx) = idle_runtime_with_background();
+        let background = runtime.handles.background().expect(NO_BACKGROUND);
+        let held = background.suspend().unwrap();
+        let refusal = background.suspend().err().expect(TRANSITION_NOT_HELD);
+        let process = env::current_dir().unwrap();
+        let tab = runtime.app.state.session.cwd.clone();
+        let destination = tempfile::tempdir().unwrap();
+        let reload = config_reload::tests::tab_roots_only(Path::new(&tab));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let moved =
+            event_loop.change_working_directory(0, canonical_cwd(destination.path()).unwrap());
+
+        let app = &event_loop.sessions[0].app;
+        assert!(!moved);
+        assert_eq!(app.status_bar.flash_text(), Some(refusal.as_str()));
+        assert_eq!(env::current_dir().unwrap(), process);
+        assert_eq!(app.state.session.cwd, tab);
+        drop(held);
+        event_loop.sessions.remove(0).handles.cancel();
     }
 
     const OBSERVATION: &str = "failed";
@@ -8294,10 +8354,24 @@ mod tests {
 
     /// [`idle_runtime_with_context`], its session saved by `persistence`.
     fn idle_runtime_saved_by(persistence: Duty) -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_configured(|ctx| ctx.persistence = persistence)
+    }
+
+    /// [`idle_runtime_with_context`] running background tasks, as a tab of an interactive
+    /// TUI does.
+    pub(super) fn idle_runtime_with_background() -> (SessionRuntime, SpawnCtx) {
+        let (runtime, ctx) = idle_runtime_configured(|ctx| ctx.background_enabled = true);
+        assert!(runtime.handles.background().is_some(), "{NO_BACKGROUND}");
+        (runtime, ctx)
+    }
+
+    fn idle_runtime_configured(
+        configure: impl FnOnce(&mut SpawnCtx),
+    ) -> (SessionRuntime, SpawnCtx) {
         estimate_tokens("");
         let mut source = plan_app();
         let mut ctx = plan_spawn_context(&mut source);
-        ctx.persistence = persistence;
+        configure(&mut ctx);
         let runtime = ctx
             .spawn_fresh_runtime(&source.state.session, None)
             .unwrap();

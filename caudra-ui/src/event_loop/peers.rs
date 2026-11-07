@@ -1944,11 +1944,13 @@ impl SessionRuntime {
         ctx: &SpawnCtx,
     ) -> Result<Receiver<Result<(), SessionError>>, ControlError> {
         let permissions = ctx.permissions_in(&cwd);
+        let reserved = self.reserve_own_rebind()?;
         self.apply_prepared_workspace_rebind(
             WorkspaceRebindTarget::Local {
                 cwd: cwd.clone(),
                 permissions,
             },
+            &reserved,
             ctx,
         )?;
         self.stay(ctx);
@@ -3336,7 +3338,10 @@ mod tests {
         use futures_lite::future;
         use smol::Timer;
 
-        use super::super::super::tests::idle_runtime_with_context;
+        use super::super::super::tests::{
+            NO_BACKGROUND, TRANSITION_NOT_HELD, idle_runtime_with_background,
+            idle_runtime_with_context,
+        };
         use super::super::super::{SessionRuntime, SpawnCtx};
         use super::super::{
             MOVED_OUT, VACATE_ONLY_TAB, VACATE_SAVE_TIMED_OUT, VACATED, vacate_tabs,
@@ -3352,6 +3357,7 @@ mod tests {
         const NOT_KEPT: &str = "a tab that moved keeps its session's lease";
         const NO_BOUNDARY: &str = "a tab that moved never opened its boundary";
         const AGREED_EARLY: &str = "a tab leaving its worktree agreed before its save landed";
+        const RESERVATION_KEPT: &str = "a tab that moved out still holds its background tasks";
         /// About as long as a commit took under disk load, past the two
         /// seconds tabs leaving a worktree once allowed.
         const SLOW_SAVE: Duration = Duration::from_secs(4);
@@ -3526,6 +3532,48 @@ mod tests {
             assert!(sessions[0].vacating.is_none());
             assert_eq!(sessions[0].app.check_run_admission(), Ok(()));
             stop(sessions);
+        }
+
+        /// A tab moving out alone holds its own background tasks still for the move, and
+        /// lets them go once it moved.
+        #[test]
+        fn a_tab_running_background_tasks_moves_out_alone() {
+            let (mut runtime, ctx) = idle_runtime_with_background();
+            let destination = tempfile::tempdir().unwrap();
+            let cwd = destination.path().to_path_buf();
+
+            let saved = runtime.move_out(cwd.clone(), &ctx).unwrap();
+
+            assert!(
+                matches!(saved.recv_timeout(WAIT), Ok(Ok(()))),
+                "{NOT_STORED}"
+            );
+            assert_eq!(runtime.app.state.session.cwd, cwd.to_string_lossy());
+            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            assert!(background.suspend().is_ok(), "{RESERVATION_KEPT}");
+            runtime.handles.cancel();
+        }
+
+        /// A tab moving out refuses, staying where it was, while another workspace
+        /// transition holds its background tasks.
+        #[test]
+        fn a_tab_moving_out_refuses_while_a_workspace_transition_holds_it() {
+            let (mut runtime, ctx) = idle_runtime_with_background();
+            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let held = background.suspend().unwrap();
+            let refusal = background.suspend().err().expect(TRANSITION_NOT_HELD);
+            let tab = runtime.app.state.session.cwd.clone();
+            let destination = tempfile::tempdir().unwrap();
+
+            let moved = runtime.move_out(destination.path().to_path_buf(), &ctx);
+
+            assert!(
+                matches!(&moved, Err(ControlError::Failed(reason)) if *reason == refusal),
+                "{moved:?}"
+            );
+            assert_eq!(runtime.app.state.session.cwd, tab);
+            drop(held);
+            runtime.handles.cancel();
         }
 
         /// The only tab told to go moves in place to the main checkout and

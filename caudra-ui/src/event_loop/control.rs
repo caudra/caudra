@@ -22,7 +22,7 @@ use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
 use flume::{Receiver, TryRecvError};
 
-use crate::agent::{AgentHandles, ModelSlot, reserve_background_transition};
+use crate::agent::{AgentHandles, ModelSlot};
 use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
 };
@@ -1086,9 +1086,28 @@ impl SessionRuntime {
         response.try_recv().map_err(|_| ControlError::Closed)?
     }
 
+    /// Holds this tab's background tasks still for a move it makes alone, once it may move.
+    pub(super) fn reserve_own_rebind(&self) -> Result<SessionTransition, ControlError> {
+        self.refuse_busy_rebind()?;
+        SessionTransition::reserve_background(&self.handles).map_err(ControlError::Failed)
+    }
+
+    /// Refuses a move to another directory while the session works or holds a revert.
+    fn refuse_busy_rebind(&self) -> Result<(), ControlError> {
+        match cwd_change_blocker([(
+            self.quiescent(),
+            self.app.state.session.meta.pending_revert.is_some(),
+        )]) {
+            Some(error) => Err(ControlError::Failed(error.into())),
+            None => Ok(()),
+        }
+    }
+
+    /// Moves the session to `target` while `_reserved` holds it still.
     pub(super) fn apply_prepared_workspace_rebind(
         &mut self,
         target: WorkspaceRebindTarget,
+        _reserved: &SessionTransition,
         ctx: &SpawnCtx,
     ) -> Result<TransitionReceipt, ControlError> {
         self.apply_prepared_command(
@@ -1185,19 +1204,7 @@ impl SessionRuntime {
     ) -> Result<TransitionReceipt, ControlError> {
         match target {
             WorkspaceRebindTarget::Local { cwd, permissions } => {
-                if let Some(error) = cwd_change_blocker([(
-                    self.quiescent(),
-                    self.app.state.session.meta.pending_revert.is_some(),
-                )]) {
-                    return Err(ControlError::Failed(error.into()));
-                }
-                let _reservation = self
-                    .handles
-                    .background()
-                    .as_ref()
-                    .map(reserve_background_transition)
-                    .transpose()
-                    .map_err(ControlError::Failed)?;
+                self.refuse_busy_rebind()?;
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
                 let mcp = ctx.mcp_for(&cwd);
@@ -3282,6 +3289,7 @@ mod tests {
                     cwd: cwd.clone(),
                     permissions: PermissionsConfig::default(),
                 },
+                &transitions[0],
                 &ctx,
             )
             .unwrap();
