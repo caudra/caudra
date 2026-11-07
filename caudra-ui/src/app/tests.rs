@@ -1886,16 +1886,18 @@ mod background_runtime {
         cache_read: 0,
     };
     const LEDGERED_ONCE: &str = "a side question's spend reaches the usage ledger once";
+    const SIDE_COUNTED_ONCE: &str = "a side question adds its spend to the goal and autopilot once";
 
     /// A tab on a live runtime whose session `persistence` writes, once it heard what a side
-    /// question it asked while its turn ran spent, and that spend's cost. `opened` runs on the
-    /// app once its tab opened.
+    /// question it asked while its turn ran spent, and that spend's cost. `prepare` runs on the
+    /// app before its tab opens and `opened` once it did.
     async fn side_question_spent(
         persistence: Duty,
+        prepare: impl FnOnce(&mut App),
         opened: impl FnOnce(&mut App),
     ) -> (Box<App>, AgentHandles, Option<f64>) {
         let (mut app, handles, _history, requests, _tab) =
-            live_app_with(false, |tab| tab.persistence = persistence, |_| {});
+            live_app_with(false, |tab| tab.persistence = persistence, prepare);
         opened(&mut app);
         let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
             text: PARENT.into(),
@@ -1947,7 +1949,7 @@ mod background_runtime {
     #[test_case(Duty::Runtime; "runtime_writes")]
     fn a_tui_side_question_is_ledgered_once(persistence: Duty) {
         smol::block_on(bounded(async {
-            let (app, _handles, _cost) = side_question_spent(persistence, |_| {}).await;
+            let (app, _handles, _cost) = side_question_spent(persistence, |_| {}, |_| {}).await;
             app.storage_writer.settle(TIMEOUT).unwrap();
             SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
 
@@ -1956,6 +1958,36 @@ mod background_runtime {
                 (ledgered.turns, ledgered.input),
                 (1, u64::from(SIDE_USAGE.input)),
                 "{LEDGERED_ONCE}"
+            );
+        }));
+    }
+
+    /// A tab's side question adds its spend to the goal and an engaged autopilot once, whoever
+    /// writes the session: the runtime and the app read the same two handles.
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_tui_side_question_adds_its_spend_to_the_goal_and_autopilot_once(persistence: Duty) {
+        smol::block_on(bounded(async {
+            let (app, _handles, cost) = side_question_spent(
+                persistence,
+                |app| app.restore_autopilot(AutopilotConfig::default()),
+                |app| {
+                    app.state.goal.set(SPEND_GOAL).unwrap();
+                    app.state.autopilot.engage(false, None);
+                },
+            )
+            .await;
+
+            let goal = app.state.goal.snapshot().unwrap();
+            let autopilot = app.state.autopilot.stored().unwrap();
+            assert!(
+                cost.is_some_and(|cost| cost > 0.0),
+                "{SIDE_COUNTED_ONCE}: {cost:?}"
+            );
+            assert_eq!(
+                (goal.usage, goal.cost, Some(autopilot.cost_usd)),
+                (SIDE_USAGE, cost, cost),
+                "{SIDE_COUNTED_ONCE}"
             );
         }));
     }

@@ -3319,6 +3319,35 @@ fn record_subagent_autopilot_spend(
     }
 }
 
+/// What a side question spent, which the goal and an engaged autopilot count as spend outside
+/// the agent's turns. A tab whose client writes the session counts it there instead.
+fn record_aside_spend(
+    goal: &GoalHandle,
+    autopilot: Option<&AutopilotHandle>,
+    envelope: &Envelope,
+    events: &flume::WeakSender<Envelope>,
+) {
+    let AgentEvent::ModelUsage {
+        usage,
+        cost,
+        billing,
+        purpose: LedgerPurpose::Btw,
+        ..
+    } = &envelope.event
+    else {
+        return;
+    };
+    if envelope.run_id != HOST_EVENT_RUN_ID {
+        return;
+    }
+    goal.record_external_usage(*usage, *cost, *billing);
+    if let Some(autopilot) = autopilot
+        && let Some(ended) = autopilot.record_spend(*cost, *billing, &autopilot.limits())
+    {
+        announce_host(events, ended);
+    }
+}
+
 /// Resolves once `due` holds, looking again whenever an event is forwarded,
 /// background work changes, the last foreground task ends, or the goal's wait
 /// is over.
@@ -7267,6 +7296,9 @@ async fn spawn_prepared_session(
                         record_subagent_goal_usage(&goal, &envelope);
                         if let Some(autopilot) = &autopilot {
                             record_subagent_autopilot_spend(autopilot, &envelope, &host_events);
+                        }
+                        if host_persistence == Duty::Runtime {
+                            record_aside_spend(&goal, autopilot.as_ref(), &envelope, &host_events);
                         }
                         // Before the deferral wakes the implement watch, so it sees the choice.
                         if let Some(plan) = plan_handoff.observe(&envelope) {
@@ -16187,6 +16219,70 @@ return { report: first.output };
             );
             assert!(!stale_stop);
             assert!(own_stop);
+        });
+    }
+
+    /// What a controller's side question spends counts toward the session's goal and its
+    /// engaged autopilot, as spend outside the agent's turns does.
+    #[test]
+    fn a_controllers_side_question_spends_toward_the_goal_and_autopilot() {
+        const COUNTED: &str = "a side question's spend must count toward the goal and autopilot";
+        /// USD per million tokens.
+        const PRICE: f64 = 3.0;
+        const ASIDE_TOKENS: u32 = 2_000;
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.pricing = ModelPricing {
+                input: PRICE,
+                output: PRICE,
+                ..ModelPricing::default()
+            };
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let (goal, autopilot) = (handle.goal.clone(), handle.autopilot.clone().unwrap());
+            goal.set(GOAL).unwrap();
+            autopilot.engage(false, None);
+            let (responses, answers) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(answers);
+            let mut answer = text_answer();
+            answer.usage = TokenUsage {
+                input: ASIDE_TOKENS,
+                output: ASIDE_TOKENS,
+                ..TokenUsage::default()
+            };
+            let (usage, billed) = (
+                answer.usage,
+                session.model.billed_cost(&answer.usage, false),
+            );
+            responses.send(answer).unwrap();
+            let controller = Controller {
+                id: CaudraId::generate(),
+                label: CONTROLLER_LABEL.into(),
+            };
+
+            let (run_id, _completion) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_QUESTION.into()),
+                Some(&controller),
+            ));
+            aside_event(&handle.event_rx, run_id, aside_ended).await;
+            shutdown_interactive(handle).await;
+
+            let counted = goal.snapshot().unwrap();
+            assert!(billed.is_some_and(|cost| cost > 0.0));
+            assert_eq!(
+                (
+                    counted.usage,
+                    counted.cost,
+                    autopilot.stored().map(|stored| stored.cost_usd)
+                ),
+                (usage, billed, billed),
+                "{COUNTED}"
+            );
         });
     }
 
