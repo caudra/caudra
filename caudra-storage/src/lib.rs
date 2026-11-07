@@ -43,6 +43,7 @@ pub mod permission_config_trust;
 pub mod permission_patterns;
 pub mod permission_state;
 pub mod plans;
+pub mod prefs;
 pub mod private_file;
 pub mod projects;
 pub mod prompt_stash;

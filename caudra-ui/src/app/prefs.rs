@@ -3,23 +3,25 @@
 //! theme, the workbench layout per project, the image model, the decision
 //! endpoint, and where the changelog starts. Each state dir gets one copy in
 //! memory, loaded the first time anything asks for it, which is at startup.
-//! Reads come from that copy, and writes reach disk on one writer thread in
-//! the order they were made, so a stalled state database never holds up the
-//! screen and a later choice never loses to an earlier one.
+//! Reads come from that copy, and writes reach disk on the writer
+//! [`caudra_storage::prefs`] keeps, in the order they were made, so a stalled
+//! state database never holds up the screen and a later choice never loses to
+//! an earlier one. The selection part is the copy the session runtimes of the
+//! same state dir read and write too.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread;
 
 use caudra_agent::decisions::DecisionsError;
 use caudra_providers::model_registry;
 use caudra_storage::decisions::persist_active_decision_endpoint;
 use caudra_storage::images::{persist_selected_image_model, read_selected_image_model};
-use caudra_storage::model::{self, ModelChoices};
+use caudra_storage::model;
+use caudra_storage::prefs::{self as storage_prefs, SelectionPrefs};
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::theme::persist_theme_name;
-use caudra_storage::thinking::{self, RememberedLevels, StoredThinking};
+use caudra_storage::thinking::StoredThinking;
 use caudra_storage::view::{self, ViewMode};
 use caudra_storage::{StateDir, StorageError, changelog, workbench};
 use caudra_workbench::Layout as WorkbenchLayout;
@@ -28,33 +30,13 @@ use tracing::warn;
 
 use crate::{theme, update};
 
-const WRITER_THREAD: &str = "prefs-writer";
 const FAVORITE_SAVE_ERR: &str = "Could not save favorite models";
 const IMAGE_MODEL_SAVE_ERR: &str = "Could not save the image model: ";
 
-type Write = Box<dyn FnOnce() + Send>;
-
-enum Job {
-    Write(Write),
-    Flush(Sender<()>),
-}
-
-impl Job {
-    fn run(self) {
-        match self {
-            Self::Write(write) => write(),
-            Self::Flush(ack) => {
-                let _ = ack.send(());
-            }
-        }
-    }
-}
+pub(crate) use caudra_storage::prefs::flushed;
 
 struct Cached {
-    models: ModelChoices,
-    recents: Vec<String>,
     favorites: Vec<String>,
-    levels: RememberedLevels,
     view: ViewMode,
     image_model: Option<String>,
     changelog_since: Option<String>,
@@ -65,10 +47,7 @@ struct Cached {
 impl Cached {
     fn load(dir: &StateDir) -> Self {
         Self {
-            models: ModelChoices::load(dir),
-            recents: model::read_recents(dir),
             favorites: model::read_favorites(dir),
-            levels: RememberedLevels::load(dir),
             view: view::read(dir).unwrap_or_default(),
             image_model: read_selected_image_model(dir),
             changelog_since: changelog_since(dir),
@@ -79,6 +58,7 @@ impl Cached {
 
 pub(crate) struct Prefs {
     dir: StateDir,
+    selection: Arc<SelectionPrefs>,
     cached: Mutex<Cached>,
     failures: (Sender<String>, Receiver<String>),
 }
@@ -95,6 +75,7 @@ impl Prefs {
                 .or_insert_with(|| {
                     Arc::new(Self {
                         dir: dir.clone(),
+                        selection: SelectionPrefs::shared(dir),
                         cached: Mutex::new(Cached::load(dir)),
                         failures: flume::unbounded(),
                     })
@@ -110,52 +91,32 @@ impl Prefs {
     fn submit(&self, write: impl FnOnce(&StateDir) -> Result<(), String> + Send + 'static) {
         let dir = self.dir.clone();
         let failures = self.failures.0.clone();
-        send(Job::Write(Box::new(move || {
+        storage_prefs::submit(move || {
             if let Err(message) = write(&dir) {
                 let _ = failures.send(message);
             }
-        })));
+        });
     }
 
     pub(crate) fn remembered_model(&self, mode: StoredMode) -> Option<String> {
-        self.cached().models.resolve(mode)
+        self.selection.remembered_model(mode)
     }
 
     pub(crate) fn select_model(&self, mode: StoredMode, spec: &str) {
-        self.cached().models.choose(mode, spec);
-        let spec = spec.to_owned();
-        self.submit(move |dir| {
-            model::persist_model(dir, mode, &spec);
-            Ok(())
-        });
+        self.selection.select_model(mode, spec);
     }
 
     pub(crate) fn select_model_for_every_mode(&self, spec: &str) {
-        self.cached().models.choose_for_every_mode(spec);
-        let spec = spec.to_owned();
-        self.submit(move |dir| {
-            model::persist_model_for_every_mode(dir, &spec);
-            Ok(())
-        });
+        self.selection.select_model_for_every_mode(spec);
     }
 
     pub(crate) fn recents(&self) -> Vec<String> {
-        self.cached().recents.clone()
+        self.selection.recents()
     }
 
     /// Answers the list with `spec` first, as the picker shows it now.
     pub(crate) fn push_recent(&self, spec: &str) -> Vec<String> {
-        let recents = {
-            let mut cached = self.cached();
-            model::add_recent(&mut cached.recents, spec);
-            cached.recents.clone()
-        };
-        let spec = spec.to_owned();
-        self.submit(move |dir| {
-            model::push_recent(dir, &spec);
-            Ok(())
-        });
-        recents
+        self.selection.push_recent(spec)
     }
 
     pub(crate) fn favorites(&self) -> Vec<String> {
@@ -183,16 +144,11 @@ impl Prefs {
     }
 
     pub(crate) fn thinking(&self, model_spec: &str) -> Option<StoredThinking> {
-        self.cached().levels.get(model_spec)
+        self.selection.thinking(model_spec)
     }
 
     pub(crate) fn remember_thinking(&self, model_spec: &str, level: StoredThinking) {
-        self.cached().levels.insert(model_spec, level.clone());
-        let model_spec = model_spec.to_owned();
-        self.submit(move |dir| {
-            thinking::persist(dir, &model_spec, &level);
-            Ok(())
-        });
+        self.selection.remember_thinking(model_spec, level);
     }
 
     pub(crate) fn view(&self) -> ViewMode {
@@ -296,35 +252,6 @@ fn changelog_since(dir: &StateDir) -> Option<String> {
         .and_then(|mark| mark.since)
 }
 
-/// Answers once every write made before it reached disk.
-pub(crate) fn flushed() -> Receiver<()> {
-    let (ack, flushed) = flume::bounded(1);
-    send(Job::Flush(ack));
-    flushed
-}
-
-/// Runs `job` on the writer, or here when the writer could not start or died.
-fn send(job: Job) {
-    static WRITER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (jobs, queue) = flume::unbounded::<Job>();
-        thread::Builder::new()
-            .name(WRITER_THREAD.into())
-            .spawn(move || queue.iter().for_each(Job::run))
-            .inspect_err(|error| warn!(%error, "preferences are written on the UI thread"))
-            .ok()
-            .map(|_| jobs)
-    });
-    match writer {
-        Some(jobs) => {
-            if let Err(rejected) = jobs.send(job) {
-                rejected.into_inner().run();
-            }
-        }
-        None => job.run(),
-    }
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -332,6 +259,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::thread;
     use std::time::Duration;
 
     use caudra_config::decisions::{DecisionEndpointDef, DecisionProtocol};
@@ -340,6 +268,7 @@ mod tests {
     use caudra_storage::decisions::read_active_decision_endpoint;
     use caudra_storage::state;
     use caudra_storage::theme::read_theme_name;
+    use caudra_storage::thinking;
     use crossterm::event::KeyCode;
     use test_case::test_case;
 
