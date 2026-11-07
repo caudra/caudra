@@ -65,6 +65,9 @@ pub struct SessionQueue {
     held: Arc<Mutex<Vec<HeldPrompt>>>,
     /// Set while a removal holds the session's worktree.
     removing: Arc<AtomicBool>,
+    /// How many times a removal began or ended holding the runs the session starts on its own
+    /// account: odd while one holds them.
+    vacates: Arc<AtomicU64>,
     /// The controllers that gate each queued turn on facts only they hold, and whether each
     /// let the next one go.
     turn_gates: Arc<Mutex<HashMap<CaudraId, bool>>>,
@@ -101,6 +104,7 @@ impl SessionQueue {
             route,
             held: Arc::default(),
             removing: Arc::default(),
+            vacates: Arc::default(),
             turn_gates: Arc::default(),
             automatic_gates: Arc::default(),
         }
@@ -197,6 +201,41 @@ impl SessionQueue {
 
     pub fn lift_fence(&self) {
         self.removing.store(false, Ordering::Release);
+    }
+
+    /// Holds every run the session would start on its own account (wakes, automation
+    /// deliveries, goal check-ins and kickoffs) while a removal decides whether the session
+    /// leaves, until [`Self::end_vacate`].
+    pub fn begin_vacate(&self) {
+        self.step_vacate(false);
+    }
+
+    /// Lets the runs [`Self::begin_vacate`] held go, the session staying, and wakes the runtime
+    /// to start what they owe.
+    pub fn end_vacate(&self) {
+        self.step_vacate(true);
+    }
+
+    fn step_vacate(&self, from_vacating: bool) {
+        let stepped = self
+            .vacates
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |vacates| {
+                (vacates % 2 == u64::from(from_vacating)).then_some(vacates + 1)
+            });
+        if stepped.is_ok() {
+            self.sender.wake_dispatch();
+        }
+    }
+
+    /// Whether a removal holds the runs the session starts on its own account.
+    pub fn vacating(&self) -> bool {
+        self.vacate_steps() % 2 == 1
+    }
+
+    /// How many times a removal began or ended its hold, so a runtime waiting through both
+    /// still sees the hold was lifted.
+    pub(crate) fn vacate_steps(&self) -> u64 {
+        self.vacates.load(Ordering::Acquire)
     }
 
     /// Where `id` stands among what will run, counting from one.

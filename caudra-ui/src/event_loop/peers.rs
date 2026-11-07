@@ -1649,6 +1649,7 @@ impl SessionRuntime {
             }));
         }
         self.app.being_removed = true;
+        self.handles.begin_vacate();
         let saving = self.save_for_vacate(&ctx.storage_writer, deadline);
         self.vacating = Some(Vacating {
             root,
@@ -1837,6 +1838,7 @@ impl SessionRuntime {
     /// ahead.
     fn stay(&mut self) {
         self.app.being_removed = false;
+        self.handles.end_vacate();
         self.install_peer();
     }
 }
@@ -3199,6 +3201,7 @@ mod tests {
         const NOT_KEPT: &str = "a tab that moved keeps its session's lease";
         const NO_BOUNDARY: &str = "a tab that moved never opened its boundary";
         const AGREED_EARLY: &str = "a tab leaving its worktree agreed before its save landed";
+        const RUNTIME_STARTS_NOT_HELD: &str = "a tab's runtime must hold the runs it starts on its own while the tab may leave, and let them go once it stays";
         const RESERVATION_KEPT: &str = "a tab that moved out still holds its background tasks";
         /// About as long as a commit took under disk load, past the two
         /// seconds tabs leaving a worktree once allowed.
@@ -3286,6 +3289,7 @@ mod tests {
 
             assert!(matches!(agreed.try_recv(), Ok(Ok(()))), "{NOT_AGREED}");
             assert!(runtime.app.being_removed);
+            assert!(runtime.handles.vacating(), "{RUNTIME_STARTS_NOT_HELD}");
             runtime.handles.cancel();
         }
 
@@ -3306,6 +3310,7 @@ mod tests {
             ));
             assert!(runtime.vacating.is_none());
             assert!(!runtime.app.being_removed);
+            assert!(!runtime.handles.vacating(), "{RUNTIME_STARTS_NOT_HELD}");
             resume.send(()).unwrap();
             runtime.handles.cancel();
         }

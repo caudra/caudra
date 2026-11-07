@@ -385,6 +385,22 @@ impl AgentHandles {
         self.client_automations.ready()
     }
 
+    /// Holds the runs the session starts on its own account while a removal decides whether
+    /// the tab leaves.
+    pub(crate) fn begin_vacate(&self) {
+        self.session_queue.begin_vacate();
+    }
+
+    /// Lets the runs [`Self::begin_vacate`] held go, the tab staying.
+    pub(crate) fn end_vacate(&self) {
+        self.session_queue.end_vacate();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vacating(&self) -> bool {
+        self.session_queue.vacating()
+    }
+
     /// The session's registration with its peers, which its runtime keeps.
     pub(crate) fn peer(&self) -> &PeerSlot {
         &self.shares.peer

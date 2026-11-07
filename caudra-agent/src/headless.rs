@@ -4585,15 +4585,17 @@ impl InteractiveHandle {
         }
     }
 
-    /// Fences the queue before judging the session, so no prompt slips in
-    /// between, then answers once everything the session queued to its
-    /// writer is stored. Told to go, it stays fenced for the host to close
-    /// it; told to stay, it takes prompts again.
+    /// Fences the queue and holds the runs the session starts on its own account before
+    /// judging the session, so neither slips in between, then answers once everything the
+    /// session queued to its writer is stored. Told to go, it stays fenced for the host to
+    /// close it; told to stay, it takes prompts again and starts what it held.
     fn vacate(&self, leave: Leave, reply: ControlReply<()>) {
         if !self.queue.fence() {
             reply.send(Err(ControlError::BeingRemoved));
             return;
         }
+        let dispatch = self.queue.sender().lock_dispatch();
+        self.queue.begin_vacate();
         let busy = self.cancels.current().is_some()
             || !self.queue.sender().is_empty()
             || self.queue.sender().is_processing()
@@ -4601,8 +4603,10 @@ impl InteractiveHandle {
                 .background
                 .as_ref()
                 .is_some_and(|background| background.has_pending());
+        drop(dispatch);
         if busy {
             self.queue.lift_fence();
+            self.queue.end_vacate();
             reply.send(Err(ControlError::Busy {
                 session_id: self.session_id.id(),
             }));
@@ -4615,7 +4619,10 @@ impl InteractiveHandle {
             reply.send(Ok(()));
             match leave.decided().await {
                 Some(gone) => gone.send(Ok(Departed::Closed)),
-                None => queue.lift_fence(),
+                None => {
+                    queue.lift_fence();
+                    queue.end_vacate();
+                }
             }
         })
         .detach();
@@ -6558,9 +6565,9 @@ impl Drop for QueuedRun<'_> {
 }
 
 /// Waits for what the queue lets the session start next, for a controller to lift its pause,
-/// its turn hold or its hold on runs nobody prompted, or for every host to let go of the session
-/// while nothing it can claim waits. It claims nothing queued below `floor`, and calls
-/// `unclaimed` when a `floor` it got found nothing.
+/// its turn hold or its hold on runs nobody prompted, for a removal to begin or end its hold,
+/// or for every host to let go of the session while nothing it can claim waits. It claims
+/// nothing queued below `floor`, and calls `unclaimed` when a `floor` it got found nothing.
 async fn next_claim(
     queue: &QueueReceiver,
     session_queue: &SessionQueue,
@@ -6572,6 +6579,7 @@ async fn next_claim(
 ) -> NextInput {
     let held = || paused() || session_queue.turn_held();
     let held_before = (held(), automatic_held());
+    let vacate_steps = session_queue.vacate_steps();
     loop {
         if let Some(input) = queue.claim_adoption() {
             return NextInput::Adopt(Box::new(input));
@@ -6587,7 +6595,10 @@ async fn next_claim(
         if closed.is_disconnected() {
             return NextInput::Closed;
         }
-        if (held_before.0 && !held()) || (held_before.1 && !automatic_held()) {
+        if (held_before.0 && !held())
+            || (held_before.1 && !automatic_held())
+            || session_queue.vacate_steps() != vacate_steps
+        {
             return NextInput::PauseLifted;
         }
         futures_lite::future::or(
@@ -7096,6 +7107,7 @@ async fn spawn_prepared_session(
     };
     let live_mcp = Live::from(params.mcp_handle.clone());
     let (automation_wake_tx, automation_wake_rx) = flume::bounded::<()>(1);
+    let automation_rewake = automation_wake_tx.clone();
     if background_enabled
         && workflow
             .as_ref()
@@ -7493,7 +7505,8 @@ async fn spawn_prepared_session(
                             .is_some_and(|tasks| tasks.active_count() > 0),
                         ..SessionFacts::default()
                     };
-                    input.admits(&facts) == Verdict::Start
+                    // A removal deciding whether the session leaves holds it, never refuses it.
+                    !session_queue.vacating() && input.admits(&facts) == Verdict::Start
                 };
                 // The TUI's check-in rule: the last run deferred its goal
                 // evaluation, a resumed engagement owes one, or the goal's
@@ -7590,8 +7603,11 @@ async fn spawn_prepared_session(
                         .collect(),
                     )
                 };
+                // A removal's hold keeps owed starts from counting as blockers, so the
+                // automations hear nothing new until the session stays.
                 if let Some(automations) = &automations
                     && client_automations.is_none()
+                    && !session_queue.vacating()
                 {
                     let title = session_title(&store).await;
                     automations.observe(&title, &goal, settle_blockers(&automations.shared));
@@ -7739,7 +7755,11 @@ async fn spawn_prepared_session(
                         // when an item may take its turn.
                         loop {
                             let changed = client.listen();
-                            if client.ready() && queue_rx.is_empty() && automations.shared.due() {
+                            if client.ready()
+                                && !session_queue.vacating()
+                                && queue_rx.is_empty()
+                                && automations.shared.due()
+                            {
                                 return NextInput::Automation;
                             }
                             futures_lite::future::or(changed, async {
@@ -7750,18 +7770,24 @@ async fn spawn_prepared_session(
                             .await;
                         }
                     }
-                    // Runtime news, or blockers the runtime has not heard.
+                    // Runtime news, or blockers the runtime has not heard. While a removal holds
+                    // the session, the news waits for the run after it stays.
                     futures_lite::future::or(
                         async {
                             if automation_wake_rx.recv_async().await.is_err() {
                                 futures_lite::future::pending::<()>().await;
                             }
+                            if session_queue.vacating() {
+                                let _ = automation_rewake.try_send(());
+                                futures_lite::future::pending::<()>().await;
+                            }
                         },
                         until_due(
                             || {
-                                automations
-                                    .shared
-                                    .changes(&settle_blockers(&automations.shared))
+                                !session_queue.vacating()
+                                    && automations
+                                        .shared
+                                        .changes(&settle_blockers(&automations.shared))
                             },
                             &goal_deferral,
                             &goal,
@@ -8014,8 +8040,8 @@ async fn spawn_prepared_session(
                     NextInput::PauseLifted => continue,
                     NextInput::GoalKickoff => {
                         let _dispatch = queue_tx.lock_dispatch();
-                        if let Some(active) = goal.snapshot()
-                            && goal.take_kickoff()
+                        if let Some(active) =
+                            goal.snapshot().filter(|active| active.kickoff_pending)
                         {
                             let mut kickoff = goal_kickoff_input(&active.condition);
                             if let Some(mode) = client_goal_mode() {
@@ -8025,7 +8051,14 @@ async fn spawn_prepared_session(
                                     .and_then(|plan| plan.load_full())
                                     .map(|plan| (*plan).clone());
                             }
-                            let _ = session_queue.prompt(kickoff);
+                            // A removal that fenced the queue since leaves the kickoff owed for
+                            // when the session stays.
+                            if !matches!(
+                                session_queue.prompt(kickoff),
+                                Err(ControlError::BeingRemoved)
+                            ) {
+                                goal.take_kickoff();
+                            }
                         }
                         continue;
                     }
@@ -10764,6 +10797,10 @@ mod tests {
     /// What the session answers a removal asking it to leave, with the
     /// order the removal tells it to go with or, dropped, to stay.
     fn vacate(handle: &InteractiveHandle) -> (Result<(), ControlError>, LeaveOrder) {
+        smol::block_on(vacate_async(handle))
+    }
+
+    async fn vacate_async(handle: &InteractiveHandle) -> (Result<(), ControlError>, LeaveOrder) {
         let (reply, response) = ControlReply::channel();
         let (order, leave) = Leave::pair();
         handle
@@ -10778,7 +10815,7 @@ mod tests {
                 .into(),
             )
             .unwrap();
-        let answer = smol::block_on(response.recv_async()).expect(VACATE_UNANSWERED);
+        let answer = response.recv_async().await.expect(VACATE_UNANSWERED);
         (answer, order)
     }
 
@@ -20279,6 +20316,110 @@ return { report: first.output };
                 .map(|origin| origin.automation.as_str())
                 .collect();
             assert_eq!(claimed, [COURIER], "{DELIVERY_HELD}");
+        });
+    }
+
+    /// What a session owes on its own account while a removal decides whether it leaves.
+    #[derive(Clone, Copy, Debug)]
+    enum OwedStart {
+        Wake,
+        Automation,
+        Checkin,
+        Kickoff,
+    }
+
+    impl OwedStart {
+        fn started(self, run: &InteractiveRun) -> bool {
+            match self {
+                Self::Wake => run.started_by == Some(StartedBy::Mailbox),
+                Self::Automation => matches!(
+                    &run.started_by,
+                    Some(StartedBy::Automation { automation, .. }) if automation == COURIER
+                ),
+                Self::Checkin => run.started_by == Some(StartedBy::Goal),
+                Self::Kickoff => run.started_by == Some(StartedBy::User),
+            }
+        }
+    }
+
+    /// A removal deciding whether the session leaves holds what the session starts on its own
+    /// account, and refuses none of it: once the session stays, each start it owes runs once.
+    #[test_case(OwedStart::Wake ; "a_mailbox_wake")]
+    #[test_case(OwedStart::Automation ; "an_automation_delivery")]
+    #[test_case(OwedStart::Checkin ; "a_goal_checkin")]
+    #[test_case(OwedStart::Kickoff ; "a_goal_kickoff")]
+    fn a_start_owed_while_the_session_vacates_runs_once_it_stays(owed: OwedStart) {
+        const VACATE_HOLD_IGNORED: &str = "a start owed while a removal decides whether the session leaves must wait, then run once after it stays";
+        const CHILD: &str = "vacate-child";
+        smol::block_on(async {
+            let session = AutomatedSession::new();
+            session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
+            let (responses, rx) = flume::unbounded();
+            *session.session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+            let _child = if let OwedStart::Checkin = owed {
+                handle.goal.set(GOAL).unwrap();
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
+                session.session.started.recv_async().await.unwrap();
+                let child = background_child(tasks, CHILD).await;
+                responses.send(text_answer()).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+                let sender = handle.queue.sender();
+                if sender.is_processing() {
+                    let _ = sender.run_finished().recv_async().await;
+                }
+                handle.run_rx.drain();
+                Some(child)
+            } else {
+                None
+            };
+
+            let (agreed, order) = vacate_async(&handle).await;
+            assert!(agreed.is_ok(), "{agreed:?}");
+            match owed {
+                OwedStart::Wake => {
+                    SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap()
+                }
+                OwedStart::Automation => {
+                    automations.request(arm(COURIER)).await.unwrap();
+                    firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
+                    barrier(&automations).await;
+                }
+                OwedStart::Checkin => tasks.stop().await.unwrap(),
+                OwedStart::Kickoff => {
+                    handle.goal.set_pending_kickoff(GOAL).unwrap();
+                }
+            }
+            // The loop answers a rewind only once nothing it may claim waits, and a run started
+            // meanwhile would wait for answers that come only after the session stays.
+            within(VACATE_HOLD_IGNORED, async {
+                for _ in 0..2 {
+                    let _ = handle.rewind(None).await;
+                }
+            })
+            .await;
+            let held = handle.run_rx.drain().count();
+            drop(order);
+            responses.send(text_answer()).unwrap();
+            responses.send(goal_met()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            for _ in 0..2 {
+                let _ = handle.rewind(None).await;
+            }
+            let released: Vec<_> = handle.run_rx.drain().collect();
+            eof(handle).await;
+
+            assert_eq!(held, 0, "{VACATE_HOLD_IGNORED}");
+            assert!(
+                matches!(&released[..], [run] if owed.started(run)),
+                "{VACATE_HOLD_IGNORED}: {:?}",
+                released
+                    .iter()
+                    .map(|run| run.started_by.clone())
+                    .collect::<Vec<_>>()
+            );
         });
     }
 
