@@ -2347,9 +2347,8 @@ pub struct TabRuntime {
     /// [`Duty::Client`], the session starts none of them, and holds its automation events for
     /// the client in [`InteractiveHandle::automation_feed`]. The client queues its wakes as
     /// prompts instead, so a run keeps the route when all it took is automatic and runs as a
-    /// peer wake when that is all it took, and a failed run pauses the queue until the client
-    /// clears it. Strangler step: RT5-9a and RT5-9b delete it, once the runtime's scheduler
-    /// drives the tab.
+    /// peer wake when that is all it took. Strangler step: RT5-9a and RT5-9b delete it, once
+    /// the runtime's scheduler drives the tab.
     pub scheduler: Duty,
     /// The runs nobody prompted that the runtime starts itself although [`Self::scheduler`] is
     /// [`Duty::Client`], as each source moves over. Strangler step: RT5-9a and RT5-9b move
@@ -6513,26 +6512,18 @@ struct QueuedRun<'a> {
     /// The tag its prompts waited under, which the interrupts its client queues behind it
     /// count from; [`Self::generation`] when no prompt started it.
     queued_as: u64,
-    /// Whether a failure pauses the queue. Only a client that schedules the session's runs
-    /// lifts that pause, by clearing the queue once it saw the error; no other host can.
-    /// Strangler step: RT5-9b deletes it with [`TabRuntime::scheduler`].
-    pauses_on_failure: bool,
+    /// Whether the run failed while a controller gated the session's turns, which pauses the
+    /// queue as the run ends.
     failed: bool,
 }
 
 impl<'a> QueuedRun<'a> {
     /// `next` started under `generation`.
-    fn start(
-        queue: &'a QueueReceiver,
-        next: &NextInput,
-        generation: u64,
-        pauses_on_failure: bool,
-    ) -> Self {
+    fn start(queue: &'a QueueReceiver, next: &NextInput, generation: u64) -> Self {
         Self {
             queue,
             generation,
             queued_as: next.queued_run().unwrap_or(generation),
-            pauses_on_failure,
             failed: false,
         }
     }
@@ -6542,14 +6533,16 @@ impl<'a> QueuedRun<'a> {
         self.queue.begin_run(self.generation, mode);
     }
 
-    fn fail(&mut self) {
-        self.failed = self.pauses_on_failure;
+    /// Only a controller that gates the session's turns lifts the pause a failure leaves, by
+    /// clearing the queue once it saw the error, so the queue pauses only while one does.
+    fn fail(&mut self, session_queue: &SessionQueue) {
+        self.failed = session_queue.turn_gated();
     }
 }
 
 impl Drop for QueuedRun<'_> {
-    /// Pauses the queue after a failure that `pauses_on_failure` lets pause it, unless
-    /// an interrupt queued after the run waits.
+    /// Pauses the queue after a failure that paused it, unless an interrupt queued after the
+    /// run waits.
     fn drop(&mut self) {
         self.queue.finish_run(self.queued_as, self.failed);
     }
@@ -7933,7 +7926,6 @@ async fn spawn_prepared_session(
                                 run_id
                             }
                         },
-                        scheduler == Duty::Client,
                     )
                 });
                 let _pass = match &run_gate {
@@ -8226,7 +8218,9 @@ async fn spawn_prepared_session(
                                     reason: DoneReason::Cancelled,
                                 });
                             } else {
-                                queued_run.iter_mut().for_each(QueuedRun::fail);
+                                queued_run
+                                    .iter_mut()
+                                    .for_each(|run| run.fail(&session_queue));
                                 error!(%error, "compaction failed");
                                 let _ = event_tx.send(AgentEvent::Error {
                                     message: error.user_message(),
@@ -9032,7 +9026,9 @@ async fn spawn_prepared_session(
                         let _ = error_tx.send(AgentEvent::Error {
                             message: error.user_message(),
                         });
-                        queued_run.iter_mut().for_each(QueuedRun::fail);
+                        queued_run
+                            .iter_mut()
+                            .for_each(|run| run.fail(&session_queue));
                         stop.cancel().await;
                         run.finish();
                         cancel_rx.drain();
@@ -9096,7 +9092,9 @@ async fn spawn_prepared_session(
                     let _ = error_tx.send(AgentEvent::Error {
                         message: e.user_message(),
                     });
-                    queued_run.iter_mut().for_each(QueuedRun::fail);
+                    queued_run
+                        .iter_mut()
+                        .for_each(|run| run.fail(&session_queue));
                 }
 
                 let ended_badly = match &result {
@@ -22403,8 +22401,8 @@ return { report: first.output };
             queued_run: CLIENT_QUEUED_RUN,
             ..QueuedPrompts::default()
         });
-        let mut run = QueuedRun::start(&receiver, &next, FIRST_GENERATION, true);
-        run.fail();
+        let mut run = QueuedRun::start(&receiver, &next, FIRST_GENERATION);
+        run.failed = true;
         drop(run);
 
         assert_eq!(
@@ -22419,7 +22417,7 @@ return { report: first.output };
     const DISPLAYED_UNBATCHED: &str = "a prompt its client already shows never joins a batch";
     const RUN_FAILED: &str = "the run failed";
     const PAUSED_AFTER_FAILURE: &str =
-        "a failed run pauses the queue only for a client that schedules the runs";
+        "a failed run pauses the queue only while a controller gates the session's turns";
     const WOKEN_AS_PEER: &str = "a peer wake a client queued runs as a peer wake";
     const ROUTE_KEPT: &str = "a wake a client queued keeps the route in force";
     const SELECTED_MODEL_ID: &str = "claude-selected";
@@ -22504,14 +22502,13 @@ return { report: first.output };
         assert_eq!(prompts.consumed.len(), 1, "{DISPLAYED_UNBATCHED}");
     }
 
-    #[test_case(Duty::Runtime ; "the_runtime_scheduler_runs_on")]
-    #[test_case(Duty::Client ; "a_client_scheduler_pauses")]
-    fn a_failed_run_pauses_the_queue_for_a_client_scheduler(scheduler: Duty) {
+    /// Only a controller that gates the session's turns lifts the pause a failed run leaves, so
+    /// the queue pauses only while one does: its next turn waits once the controller lets it go.
+    #[test_case(false ; "without_a_gating_controller_the_queue_runs_on")]
+    #[test_case(true ; "a_gating_controller_finds_it_paused")]
+    fn a_failed_run_pauses_the_queue_for_a_gating_controller(gated: bool) {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                scheduler,
-                ..TabRuntime::default()
-            });
+            let session = WorkflowSession::new(false);
             session
                 .provider
                 .errors
@@ -22521,6 +22518,10 @@ return { report: first.output };
                     message: RUN_FAILED.into(),
                 });
             let handle = session.spawn(false).await;
+            let controller = gated.then(CaudraId::generate);
+            if let Some(controller) = controller {
+                handle.queue.allow_next_turn(controller, true);
+            }
             handle.queue.sender().set_paused(true);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -22534,21 +22535,22 @@ return { report: first.output };
                     .event,
                 AgentEvent::Error { .. }
             ) {}
-            let rewound = rewind_when_settled(&handle).await;
+            let mut rewound = rewind_when_settled(&handle).await;
+            if let Some(controller) = controller {
+                handle.queue.allow_next_turn(controller, true);
+                rewound = rewind_when_settled(&handle).await;
+            }
             shutdown_interactive(handle).await;
 
             let prompts = session.provider.user_prompts();
-            match scheduler {
-                Duty::Runtime => {
-                    assert_eq!(prompts, [PROMPT, SECOND_PROMPT], "{PAUSED_AFTER_FAILURE}");
-                }
-                Duty::Client => {
-                    assert_eq!(prompts, [PROMPT], "{PAUSED_AFTER_FAILURE}");
-                    assert!(
-                        matches!(rewound, Err(RewindError::PromptsWaiting)),
-                        "{PAUSED_AFTER_FAILURE}"
-                    );
-                }
+            if gated {
+                assert_eq!(prompts, [PROMPT], "{PAUSED_AFTER_FAILURE}");
+                assert!(
+                    matches!(rewound, Err(RewindError::PromptsWaiting)),
+                    "{PAUSED_AFTER_FAILURE}"
+                );
+            } else {
+                assert_eq!(prompts, [PROMPT, SECOND_PROMPT], "{PAUSED_AFTER_FAILURE}");
             }
         });
     }

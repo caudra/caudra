@@ -294,6 +294,11 @@ impl SessionQueue {
             .allow_next_turn_locked(gates.values().all(|ready| *ready));
     }
 
+    /// Whether any controller gates the session's turns.
+    pub fn turn_gated(&self) -> bool {
+        !lock(&self.turn_gates).is_empty()
+    }
+
     /// Whether a gating controller holds the next queued turn.
     pub fn turn_held(&self) -> bool {
         lock(&self.turn_gates).values().any(|ready| !ready)
