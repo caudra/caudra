@@ -4893,10 +4893,12 @@ fn activity_survives_revert_and_model_change_but_new_session_starts_empty() {
     app.restore_display();
 
     app.revert_to(first_reply, RestoreMode::Conversation);
+    app.restored_actions();
     app.state.update_model(&test_model());
     app.checkpoint();
     assert_eq!(app.state.session.meta.activity.as_ref(), Some(&activity));
     app.unrevert();
+    app.restored_actions();
     assert_eq!(app.state.session.meta.activity.as_ref(), Some(&activity));
 
     let forked = app
@@ -15746,13 +15748,11 @@ fn peer_controls_survive_conversation_rewind() {
         ],
     );
     app.checkpoint_now();
-    assert!(
-        !app.rewind_to(RewindEntry {
-            turn_index: 1,
-            prompt_preview: PEER_CONTROL_PROMPT.into(),
-        })
-        .is_empty()
-    );
+    app.rewind_to(RewindEntry {
+        turn_index: 1,
+        prompt_preview: PEER_CONTROL_PROMPT.into(),
+    });
+    assert!(!app.restored_actions().is_empty());
     app.checkpoint_now();
     assert_eq!(
         app.state.session.meta.peer_controls,
@@ -15994,7 +15994,8 @@ fn every_restore_from_the_stored_session_holds_queued_prompts(restore: StoredRes
             app.restore_resumed_session();
         }
         StoredRestore::Rewind => {
-            assert!(!app.rewind_to(rewind_to_second_turn()).is_empty());
+            app.rewind_to(rewind_to_second_turn());
+            assert!(!app.restored_actions().is_empty());
             app.state.session_mut().meta.queued_messages = queued;
             app.flush_restored_queue();
         }
@@ -17782,6 +17783,7 @@ fn cd_lifecycle_guard_is_deferred_to_the_multi_session_event_loop() {
 
     let mut reverted = build_rewind_app();
     reverted.rewind_to(rewind_to_second_turn());
+    reverted.restored_actions();
     let reverted_cwd = reverted.state.session.cwd.clone();
     let actions = reverted.execute_command(
         ParsedCommand {
@@ -18276,7 +18278,8 @@ fn rewind_to_middle_stages_head_move_and_populates_input() {
     let mut app = build_rewind_app();
     let old_run_id = app.run_id;
     let original_head = crate::session_history_head(&app.state.session);
-    let actions = app.rewind_to(rewind_to_second_turn());
+    app.rewind_to(rewind_to_second_turn());
+    let actions = app.restored_actions();
 
     assert_eq!(app.state.session.messages().len(), 6);
     assert_eq!(
@@ -18318,6 +18321,7 @@ fn rewind_recomputes_context_size(measured: u32, floor: u32) {
     let mut app = build_rewind_app();
     app.state.context_size = measured;
     app.rewind_to(rewind_to_second_turn());
+    app.restored_actions();
 
     let size = app.state.context_size;
     assert!(
@@ -18338,7 +18342,8 @@ fn rewind_to_first_turn_selects_empty_root_without_deleting_state() {
         turn_index: 0,
         prompt_preview: "1: first".into(),
     };
-    let actions = app.rewind_to(entry);
+    app.rewind_to(entry);
+    let actions = app.restored_actions();
 
     assert_eq!(app.state.session.messages().len(), 6);
     assert!(
@@ -18372,6 +18377,7 @@ fn reverting_the_first_turn_takes_its_reminders_with_it() {
     app.state.session_mut().replace_messages(items);
 
     app.revert_to(first_user, RestoreMode::Conversation);
+    app.restored_actions();
 
     assert!(
         crate::active_session_history(&app.state.session)
@@ -18400,6 +18406,7 @@ fn reverting_a_turn_keeps_the_arrivals_that_preceded_it() {
     app.state.session_mut().replace_messages(items);
 
     app.revert_to(prompt, RestoreMode::Conversation);
+    app.restored_actions();
 
     let active = crate::active_session_history(&app.state.session).unwrap();
     let texts: Vec<_> = active
@@ -18419,8 +18426,10 @@ fn unrevert_restores_exact_original_head_and_clears_the_rewound_draft() {
     let original_head = crate::session_history_head(&app.state.session);
     let expected = crate::active_session_history(&app.state.session).unwrap();
     app.rewind_to(rewind_to_second_turn());
+    app.restored_actions();
 
-    let actions = app.unrevert();
+    app.unrevert();
+    let actions = app.restored_actions();
 
     assert_eq!(
         crate::session_history_head(&app.state.session),
@@ -18489,6 +18498,7 @@ fn user_revert_restores_display_text_and_images_as_draft() {
     app.state.session_mut().replace_messages(items);
 
     app.revert_to(user_id, RestoreMode::Conversation);
+    app.restored_actions();
     let submission = app.input_box.submit().unwrap();
 
     assert_eq!(submission.text, "typed prompt");
@@ -18533,6 +18543,7 @@ fn tool_revert_uses_last_atomic_completed_item(completed: bool) {
     app.state.session_mut().replace_messages(items);
 
     app.revert_to(call_id, RestoreMode::Conversation);
+    app.restored_actions();
 
     assert_eq!(
         crate::session_history_head(&app.state.session),
@@ -18590,6 +18601,7 @@ fn fork_and_revert_through_parallel_result_include_the_whole_result_group() {
     );
 
     app.revert_to(first_result, RestoreMode::Conversation);
+    app.restored_actions();
     assert_eq!(
         crate::session_history_head(&app.state.session),
         Some(last_result)
@@ -18828,6 +18840,7 @@ fn fork_command_follows_a_pending_revert() {
     ]);
     app.state.session_mut().replace_messages(items.clone());
     app.revert_to(items[2].id, RestoreMode::Conversation);
+    app.restored_actions();
     assert!(app.state.session.meta.pending_revert.is_some());
 
     let forked = forked_by_command(&mut app);
@@ -20238,7 +20251,8 @@ fn a_files_revert_without_change_records_says_why() {
     let mut app = build_rewind_app();
     let target = app.state.session.messages()[0].id;
 
-    let actions = app.revert_to(target, RestoreMode::Files);
+    app.revert_to(target, RestoreMode::Files);
+    let actions = app.restored_actions();
 
     assert!(actions.is_empty(), "{EXPLAINED_MSG}");
     assert_eq!(
@@ -20257,7 +20271,8 @@ fn a_both_revert_without_change_records_still_rewinds_the_conversation() {
     let mut app = build_rewind_app();
     let target = app.state.session.messages()[0].id;
 
-    let actions = app.revert_to(target, RestoreMode::Both);
+    app.revert_to(target, RestoreMode::Both);
+    let actions = app.restored_actions();
 
     assert!(
         matches!(actions.as_slice(), [Action::LoadSession(_)]),
@@ -20277,7 +20292,8 @@ fn revert_is_rejected_while_streaming() {
     let head = crate::session_history_head(&app.state.session);
     app.status = Status::Streaming;
 
-    let actions = app.revert_at(source, RestoreMode::Conversation);
+    app.revert_at(source, RestoreMode::Conversation);
+    let actions = app.restored_actions();
 
     assert!(actions.is_empty());
     assert_eq!(crate::session_history_head(&app.state.session), head);
@@ -20294,11 +20310,8 @@ fn revert_and_unrevert_are_rejected_while_cancellation_is_pending() {
     let _reverting_receiver = attach_processing_queue(&mut reverting);
     reverting.handle_cancel();
 
-    assert!(
-        reverting
-            .revert_to(second_user, RestoreMode::Conversation)
-            .is_empty()
-    );
+    reverting.revert_to(second_user, RestoreMode::Conversation);
+    assert!(reverting.restored_actions().is_empty());
     assert_eq!(
         crate::session_history_head(&reverting.state.session),
         original_head
@@ -20306,13 +20319,15 @@ fn revert_and_unrevert_are_rejected_while_cancellation_is_pending() {
 
     let mut unreverting = build_rewind_app();
     unreverting.revert_to(second_user, RestoreMode::Conversation);
+    unreverting.restored_actions();
     let reverted_head = crate::session_history_head(&unreverting.state.session);
     unreverting.status = Status::Streaming;
     unreverting.run_id = 1;
     let _unreverting_receiver = attach_processing_queue(&mut unreverting);
     unreverting.handle_cancel();
 
-    assert!(unreverting.unrevert().is_empty());
+    unreverting.unrevert();
+    assert!(unreverting.restored_actions().is_empty());
     assert_eq!(
         crate::session_history_head(&unreverting.state.session),
         reverted_head
@@ -30566,6 +30581,7 @@ fn restored_unfinished_batch_checkpoint_keeps_pending_unrevert_until_real_work()
     assert!(caudra_agent::History::restored(forked.session.messages().to_vec()).is_ok());
 
     app.revert_to(first_call, RestoreMode::Conversation);
+    app.restored_actions();
     assert!(app.state.session.meta.pending_revert.is_some());
     assert_eq!(
         crate::session_history_head(&app.state.session),
@@ -30611,6 +30627,7 @@ fn checkpoint_after_rewind_persists_head_and_inactive_tail() {
         prompt_preview: "2: second".into(),
     };
     app.rewind_to(entry);
+    app.restored_actions();
     assert!(app.shared_history.is_none(), "mirror handle is dropped");
     app.checkpoint();
 
@@ -30638,6 +30655,7 @@ fn branched_checkpoint_and_restart_retain_the_abandoned_tail() {
         turn_index: 1,
         prompt_preview: "2: abandoned".into(),
     });
+    app.restored_actions();
 
     let mut branch = crate::active_session_history(&app.state.session).unwrap();
     let parent_id = branch.last().map(|item| item.id);

@@ -36,12 +36,12 @@ use caudra_agent::recover_session_activity;
 use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ClientState, ControlReply, ForkInto, RecoveredQueue, RestoreOutcome,
-    RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
+    BEING_REMOVED, ClientState, ControlError, ControlReply, ForkInto, RecoveredQueue,
+    RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
 };
 use caudra_agent::session::persist::SessionRecord;
 use caudra_agent::session_fork::{
-    ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
+    BeforePrompt, ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
 };
 use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
@@ -69,6 +69,7 @@ use super::permission_editor::{
     ConversationPermissions, PERMISSION_WORKER_BUSY, attach_session_permissions,
 };
 use super::session_state::SessionState;
+use super::step::{Finish, Restore, Restored, Restoring, Step};
 use super::tasks::restored_wake_suppression;
 use super::{App, Mode, PendingInput, PlanState, RestoreMode, Status};
 
@@ -1517,85 +1518,153 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
-        match self.rewind_message(&entry).and_then(|message| {
-            self.control_rewind(Some(message))
-                .map_err(|error| error.to_string())
-        }) {
-            Ok((_, actions)) => actions,
-            Err(error) => {
-                self.flash(error);
-                Vec::new()
-            }
+    pub(crate) fn rewind_to(&mut self, entry: RewindEntry) {
+        match self.rewind_message(&entry) {
+            Ok(message) => self.restore_natively(Restore::Rewind {
+                message: Some(message),
+            }),
+            Err(error) => self.flash(error),
         }
     }
 
-    pub(crate) fn control_rewind(
-        &mut self,
-        message: Option<CaudraId>,
-    ) -> Result<(RestoreOutcome, Vec<Action>), RewindError> {
+    fn rewind_prompt(&self, message: Option<CaudraId>) -> Result<BeforePrompt, RewindError> {
         let history = crate::active_session_history(&self.state.session)?;
         let message = message
             .or_else(|| last_prompt(&history))
             .ok_or(RewindError::NoPrompt)?;
-        let prompt = before_prompt(&history, message).ok_or(RewindError::UnknownPrompt(message))?;
-        let (outcome, actions) = self.control_revert(prompt.first, RestoreMode::Conversation);
-        Ok((
-            if outcome == RestoreOutcome::Applied {
-                RestoreOutcome::Rewound(Box::new(prompt))
-            } else {
-                outcome
+        before_prompt(&history, message).ok_or(RewindError::UnknownPrompt(message))
+    }
+
+    /// Reverts to `item_id` once the step it starts lands. A file revert previews first and
+    /// runs when the same action is repeated; a conflict aborts both halves.
+    pub fn revert_to(&mut self, item_id: CaudraId, mode: RestoreMode) {
+        self.restore_natively(Restore::Revert { item_id, mode });
+    }
+
+    pub fn unrevert(&mut self) {
+        self.restore_natively(Restore::Unrevert);
+    }
+
+    fn restore_natively(&mut self, restore: Restore) {
+        if let Some(Restoring {
+            ended: Err(error), ..
+        }) = self.start_restore(restore, Finish::Native)
+        {
+            self.flash(error.to_string());
+        }
+    }
+
+    /// Starts `restore` on the change service off this thread, as the tab's step. Answers at
+    /// once when it is refused before it starts.
+    pub(crate) fn start_restore(&mut self, restore: Restore, finish: Finish) -> Option<Restoring> {
+        let (target, rewound) = match restore {
+            Restore::Rewind { message } => match self.rewind_prompt(message) {
+                Ok(prompt) => (
+                    Some((prompt.first, RestoreMode::Conversation)),
+                    Some(Box::new(prompt)),
+                ),
+                Err(error) => {
+                    return Some(Restoring {
+                        finish,
+                        ended: Err(ControlError::Rewind(error)),
+                    });
+                }
             },
-            actions,
-        ))
-    }
-
-    /// Reverts to `item_id`. A file revert previews first and runs when the
-    /// same action is repeated; a conflict aborts both halves.
-    pub fn revert_to(&mut self, item_id: CaudraId, mode: RestoreMode) -> Vec<Action> {
-        self.control_revert(item_id, mode).1
-    }
-
-    pub(crate) fn control_revert(
-        &mut self,
-        item_id: CaudraId,
-        mode: RestoreMode,
-    ) -> (RestoreOutcome, Vec<Action>) {
+            Restore::Revert { item_id, mode } => (Some((item_id, mode)), None),
+            Restore::Unrevert => (None, None),
+        };
         if self.is_reverting_blocked() {
             self.status_bar.flash(REVERT_BUSY_MSG.into());
-            return (RestoreOutcome::Refused(RestoreRefusal::Busy), Vec::new());
+            return Some(Restoring {
+                finish,
+                ended: Ok((RestoreOutcome::Refused(RestoreRefusal::Busy), Vec::new())),
+            });
         }
-        self.checkpoint_now();
+        let unrevert = target.is_none();
+        if !unrevert {
+            self.checkpoint_now();
+        }
         let previous_head = crate::session_history_head(&self.state.session);
-        let step = smol::block_on(self.changes.revert_session(
-            self.state.session_mut(),
-            self.workspace_session.as_ref(),
-            item_id,
-            mode,
-            &self.snapshots_config,
-        ));
-        self.finish_restore(step, previous_head, false)
+        let mut changes = self.changes.detach();
+        let mut session = AppSession::clone(&self.state.session);
+        let workspace = self.workspace_session.clone();
+        let config = self.snapshots_config;
+        let (answer, restored) = flume::bounded(1);
+        smol::spawn(async move {
+            let step = match target {
+                Some((item_id, mode)) => {
+                    changes
+                        .revert_session(&mut session, workspace.as_ref(), item_id, mode, &config)
+                        .await
+                }
+                None => {
+                    changes
+                        .unrevert_session(&mut session, workspace.as_ref())
+                        .await
+                }
+            };
+            let _ = answer.send(Box::new(Restored {
+                changes,
+                history_head: session.meta.history_head,
+                pending_revert: session.meta.pending_revert,
+                step,
+            }));
+        })
+        .detach();
+        self.step = Some(Step::Restore {
+            previous_head,
+            unrevert,
+            rewound,
+            finish,
+            restored,
+        });
+        None
+    }
+
+    /// Takes up the restore the change service answered: its changes and conversation come
+    /// back to the tab, which follows. `None` while no restore waits.
+    pub(crate) fn restore_landed(&mut self, restored: Option<Box<Restored>>) -> Option<Restoring> {
+        let Some(Step::Restore {
+            previous_head,
+            unrevert,
+            rewound,
+            finish,
+            ..
+        }) = self
+            .step
+            .take_if(|step| matches!(step, Step::Restore { .. }))
+        else {
+            return None;
+        };
+        let Some(restored) = restored else {
+            return Some(Restoring {
+                finish,
+                ended: Err(ControlError::Closed),
+            });
+        };
+        let Restored {
+            changes,
+            history_head,
+            pending_revert,
+            step,
+        } = *restored;
+        self.changes.rejoin(changes);
+        self.state
+            .session_mut()
+            .set_conversation_state(history_head, pending_revert);
+        let (outcome, actions) = self.finish_restore(step, previous_head, unrevert);
+        let outcome = match (outcome, rewound) {
+            (RestoreOutcome::Applied, Some(prompt)) => RestoreOutcome::Rewound(prompt),
+            (outcome, _) => outcome,
+        };
+        Some(Restoring {
+            finish,
+            ended: Ok((outcome, actions)),
+        })
     }
 
     fn is_reverting_blocked(&self) -> bool {
         self.status == Status::Streaming || self.awaiting_input() || self.cancelling_run.is_some()
-    }
-
-    pub fn unrevert(&mut self) -> Vec<Action> {
-        self.control_unrevert().1
-    }
-
-    pub(crate) fn control_unrevert(&mut self) -> (RestoreOutcome, Vec<Action>) {
-        if self.is_reverting_blocked() {
-            self.status_bar.flash(REVERT_BUSY_MSG.into());
-            return (RestoreOutcome::Refused(RestoreRefusal::Busy), Vec::new());
-        }
-        let previous_head = crate::session_history_head(&self.state.session);
-        let step = smol::block_on(
-            self.changes
-                .unrevert_session(self.state.session_mut(), self.workspace_session.as_ref()),
-        );
-        self.finish_restore(step, previous_head, true)
     }
 
     /// Saves what a revert or unrevert moved, takes the conversation where
@@ -1637,8 +1706,8 @@ impl App {
         (step.outcome, actions)
     }
 
-    pub fn revert_at(&mut self, source: DisplaySource, mode: RestoreMode) -> Vec<Action> {
-        self.revert_to(source_target_id(source), mode)
+    pub fn revert_at(&mut self, source: DisplaySource, mode: RestoreMode) {
+        self.revert_to(source_target_id(source), mode);
     }
 
     fn finish_conversation_restore(

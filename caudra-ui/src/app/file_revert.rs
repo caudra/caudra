@@ -199,7 +199,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::MutexGuard;
@@ -284,6 +284,7 @@ mod tests {
     /// on the store.
     const STALL_DEADLINE: Duration = Duration::from_secs(5);
     const RELEASE_STALLED: &str = "letting a preview go must not wait on the change store";
+    const REVERT_STALLED: &str = "a revert must not wait on the change store";
     const LIMITS: RecordLimits = RecordLimits {
         max_files: 1_000,
         max_file_bytes: 1024 * 1024,
@@ -292,7 +293,7 @@ mod tests {
 
     /// What the app asked the store to change, in order.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Call {
+    pub(crate) enum Call {
         AbandonOpen,
         Hold(RecordHolder),
         PrepareRevert(Vec<u64>),
@@ -311,11 +312,30 @@ mod tests {
         lands_in: RevertState,
     }
 
-    struct ScriptedChanges {
+    pub(crate) struct ScriptedChanges {
         script: Mutex<Script>,
         calls: Mutex<Vec<Call>>,
-        /// A release waits until this disconnects.
-        held_release: Mutex<Option<flume::Receiver<()>>>,
+        pub(crate) hold: Hold,
+    }
+
+    /// Holds the store's prepares and releases until the test lets them go.
+    #[derive(Default)]
+    pub(crate) struct Hold(Mutex<Option<flume::Receiver<()>>>);
+
+    impl Hold {
+        /// Holds every prepare and release from now until the sender this answers drops.
+        pub(crate) fn hold(&self) -> flume::Sender<()> {
+            let (release, held) = flume::bounded(0);
+            *self.0.lock().unwrap() = Some(held);
+            release
+        }
+
+        async fn wait(&self) {
+            let held = self.0.lock().unwrap().clone();
+            if let Some(held) = held {
+                let _ = held.recv_async().await;
+            }
+        }
     }
 
     impl Default for ScriptedChanges {
@@ -329,7 +349,7 @@ mod tests {
                     lands_in: RevertState::Completed,
                 }),
                 calls: Mutex::default(),
-                held_release: Mutex::default(),
+                hold: Hold::default(),
             }
         }
     }
@@ -339,7 +359,7 @@ mod tests {
             self.script.lock().unwrap()
         }
 
-        fn calls(&self) -> Vec<Call> {
+        pub(crate) fn calls(&self) -> Vec<Call> {
             self.calls.lock().unwrap().clone()
         }
 
@@ -471,6 +491,7 @@ mod tests {
             seqs: &[u64],
         ) -> Result<PreparedChangeOperation, WorkspaceError> {
             self.call(Call::PrepareRevert(seqs.to_vec()));
+            self.hold.wait().await;
             Ok(self.prepared(RevertDirection::Revert))
         }
 
@@ -479,6 +500,7 @@ mod tests {
             _holder: &RecordHolder,
         ) -> Result<PreparedChangeOperation, WorkspaceError> {
             self.call(Call::PrepareUnrevert);
+            self.hold.wait().await;
             Ok(self.prepared(RevertDirection::Unrevert))
         }
 
@@ -551,10 +573,7 @@ mod tests {
             _prepared: &PreparedChangeOperation,
         ) -> Result<ReleaseResult, WorkspaceError> {
             self.call(Call::Release);
-            let held = self.held_release.lock().unwrap().clone();
-            if let Some(held) = held {
-                let _ = held.recv_async().await;
-            }
+            self.hold.wait().await;
             Ok(ReleaseResult {
                 state: OperationPhase::Forgotten,
                 released: true,
@@ -864,15 +883,15 @@ mod tests {
     }
 
     /// Two turns, each of which recorded one change while it ran.
-    struct Turns {
+    pub(crate) struct Turns {
         items: Vec<HistoryItem>,
         first_prompt: CaudraId,
         first_reply: CaudraId,
-        second_prompt: CaudraId,
+        pub(crate) second_prompt: CaudraId,
         made: [CaudraId; 2],
     }
 
-    fn two_turns() -> Turns {
+    pub(crate) fn two_turns() -> Turns {
         let mut items = Vec::new();
         let first_prompt = push(&mut items, Message::user(PROMPT.into()));
         let first_made = CaudraId::generate();
@@ -890,6 +909,13 @@ mod tests {
     }
 
     fn scripted_app(turns: &Turns) -> (App, Arc<ScriptedChanges>) {
+        let mut app = test_app();
+        let changes = script(&mut app, turns);
+        (app, changes)
+    }
+
+    /// Gives `app` the history of `turns`, its changes recorded in a scripted store.
+    pub(crate) fn script(app: &mut App, turns: &Turns) -> Arc<ScriptedChanges> {
         let changes = Arc::new(ScriptedChanges::default());
         changes.script().records = turns
             .made
@@ -903,12 +929,11 @@ mod tests {
                 unrecorded: 0,
             })
             .collect();
-        let mut app = test_app();
         let session = app.state.session_mut();
         session.replace_messages(turns.items.clone());
         session.meta.record_coverage = everything();
         app.changes.local = Some(Arc::clone(&changes) as Arc<dyn WorkspaceChangeService>);
-        (app, changes)
+        changes
     }
 
     fn head(app: &App) -> Option<CaudraId> {
@@ -990,6 +1015,7 @@ mod tests {
         });
 
         app.revert_to(turns.first_prompt, RestoreMode::Files);
+        app.restored_actions();
 
         assert!(changes.calls().is_empty());
         assert_eq!(flash(&app), RECORDS_UNREACHABLE);
@@ -1001,7 +1027,8 @@ mod tests {
         let (mut app, changes) = scripted_app(&turns);
         let source = head(&app);
 
-        let actions = app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.revert_to(turns.second_prompt, RestoreMode::Both);
+        let actions = app.restored_actions();
 
         assert!(actions.is_empty());
         assert_eq!(changes.calls(), [Call::PrepareRevert(vec![2])]);
@@ -1016,8 +1043,10 @@ mod tests {
         let (mut app, changes) = scripted_app(&turns);
         let source = head(&app);
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
 
-        let actions = app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.revert_to(turns.second_prompt, RestoreMode::Both);
+        let actions = app.restored_actions();
 
         assert!(matches!(actions.as_slice(), [Action::LoadSession(_)]));
         assert_eq!(
@@ -1039,6 +1068,7 @@ mod tests {
         let turns = two_turns();
         let (mut app, changes) = scripted_app(&turns);
         app.revert_to(turns.second_prompt, RestoreMode::Files);
+        app.restored_actions();
         let (target, seqs) = if other_message {
             (turns.first_prompt, vec![1, 2])
         } else {
@@ -1046,6 +1076,7 @@ mod tests {
         };
 
         app.revert_to(target, mode);
+        app.restored_actions();
 
         assert_eq!(
             changes.calls(),
@@ -1064,8 +1095,8 @@ mod tests {
         let turns = two_turns();
         let (mut app, changes) = scripted_app(&turns);
         app.revert_to(turns.second_prompt, RestoreMode::Files);
-        let (release, held) = flume::bounded::<()>(0);
-        *changes.held_release.lock().unwrap() = Some(held);
+        app.restored_actions();
+        let release = changes.hold.hold();
         let (returned, finished) = flume::bounded(1);
         let watchdog = thread::spawn(move || {
             let stalled = finished.recv_timeout(STALL_DEADLINE).is_err();
@@ -1078,6 +1109,7 @@ mod tests {
 
         assert!(!watchdog.join().unwrap(), "{RELEASE_STALLED}");
         app.revert_to(turns.second_prompt, RestoreMode::Files);
+        app.restored_actions();
         assert_eq!(
             changes.calls(),
             [
@@ -1088,6 +1120,31 @@ mod tests {
         );
     }
 
+    /// A remote store prepares over the network, and a local one opens its engine first. The
+    /// tab follows once it answered.
+    #[test]
+    fn a_revert_never_waits_on_the_change_store() {
+        let turns = two_turns();
+        let (mut app, changes) = scripted_app(&turns);
+        let release = changes.hold.hold();
+        let (returned, finished) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = finished.recv_timeout(STALL_DEADLINE).is_err();
+            drop(release);
+            stalled
+        });
+
+        app.revert_to(turns.second_prompt, RestoreMode::Files);
+        let held = app.stepping();
+        let _ = returned.send(());
+
+        assert!(!watchdog.join().unwrap(), "{REVERT_STALLED}");
+        assert!(held, "{REVERT_STALLED}");
+        assert!(app.restored_actions().is_empty());
+        assert_eq!(changes.calls(), [Call::PrepareRevert(vec![2])]);
+        assert!(flash(&app).ends_with(REPEAT_TO_CONFIRM));
+    }
+
     #[test]
     fn a_conflict_aborts_both_halves_and_names_the_paths() {
         let turns = two_turns();
@@ -1096,7 +1153,9 @@ mod tests {
         let source = head(&app);
 
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
 
         assert_eq!(
             changes.calls(),
@@ -1123,7 +1182,9 @@ mod tests {
         let source = head(&app);
 
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
 
         assert_eq!(head(&app), source);
         assert!(flash(&app).contains(PARTIAL));
@@ -1137,9 +1198,12 @@ mod tests {
         let (mut app, changes) = scripted_app(&turns);
         let source = head(&app);
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
 
-        let actions = app.unrevert();
+        app.unrevert();
+        let actions = app.restored_actions();
 
         assert!(matches!(actions.as_slice(), [Action::LoadSession(_)]));
         assert_eq!(changes.calls()[2..], [Call::PrepareUnrevert, Call::Execute]);
@@ -1152,10 +1216,13 @@ mod tests {
         let turns = two_turns();
         let (mut app, changes) = scripted_app(&turns);
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
         app.revert_to(turns.second_prompt, RestoreMode::Both);
+        app.restored_actions();
         changes.script().conflicts = vec![conflict()];
 
-        let actions = app.unrevert();
+        app.unrevert();
+        let actions = app.restored_actions();
 
         assert!(actions.is_empty());
         assert_eq!(changes.calls()[2..], [Call::PrepareUnrevert, Call::Release]);
@@ -1172,7 +1239,9 @@ mod tests {
         let turns = two_turns();
         let (mut app, changes) = scripted_app(&turns);
         app.revert_to(turns.second_prompt, RestoreMode::Files);
+        app.restored_actions();
         app.revert_to(turns.second_prompt, RestoreMode::Files);
+        app.restored_actions();
         let mirror: SharedHistory = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
         let mut history =
             History::restored(crate::active_session_history(&app.state.session).unwrap())
@@ -1608,6 +1677,7 @@ mod tests {
         fn revert_twice(&mut self, target: CaudraId, mode: RestoreMode) {
             for _ in 0..2 {
                 self.app.revert_to(target, mode);
+                self.app.restored_actions();
             }
         }
     }

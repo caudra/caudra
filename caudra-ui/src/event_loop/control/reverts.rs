@@ -128,10 +128,9 @@ impl Recorded {
     /// The TUI asks for the file revert at the prompt.
     fn tui_reverts(&mut self) -> RestoreOutcome {
         let item_id = self.prompt();
-        self.sessions[0]
-            .app
-            .control_revert(item_id, RestoreMode::Files)
-            .0
+        let app = &mut self.sessions[0].app;
+        app.revert_to(item_id, RestoreMode::Files);
+        app.land_restore().0
     }
 
     fn file(&self) -> String {

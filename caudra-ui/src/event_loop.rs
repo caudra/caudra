@@ -149,7 +149,7 @@ use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
 };
-use crate::app::step::Landed;
+use crate::app::step::{Landed, Restore};
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
     App, ClientStateSink, Msg, Notification, PreparedSessionReset, QueuedMessage,
@@ -3283,7 +3283,7 @@ impl<'t> EventLoop<'t> {
 
     fn land_step(&mut self, index: usize, landed: Landed) {
         let runtime = &mut self.sessions[index];
-        match runtime.land_step(landed) {
+        match runtime.land_step(landed, &self.ctx) {
             Ok(Some(_)) => {
                 let moved = format!("cd {}", runtime.app.state.session.cwd);
                 runtime.app.flash(moved);
@@ -5850,32 +5850,18 @@ impl<'t> EventLoop<'t> {
             }
             Action::RevertSession { source, mode } => {
                 let item_id = crate::app::source_target_id(source);
-                if let Err(error) = self.session_control(idx, |reply| ControlRequest::Revert {
-                    item_id,
-                    mode,
-                    reply,
-                }) {
-                    self.sessions[idx].app.flash(error.to_string());
-                }
+                self.start_restore(idx, Restore::Revert { item_id, mode });
             }
             Action::RewindSession(entry) => match self.sessions[idx].app.rewind_message(&entry) {
-                Ok(message) => {
-                    if let Err(error) = self.session_control(idx, |reply| ControlRequest::Rewind {
+                Ok(message) => self.start_restore(
+                    idx,
+                    Restore::Rewind {
                         message: Some(message),
-                        reply,
-                    }) {
-                        self.sessions[idx].app.flash(error.to_string());
-                    }
-                }
+                    },
+                ),
                 Err(error) => self.sessions[idx].app.flash(error),
             },
-            Action::UnrevertSession => {
-                if let Err(error) =
-                    self.session_control(idx, |reply| ControlRequest::Unrevert { reply })
-                {
-                    self.sessions[idx].app.flash(error.to_string());
-                }
-            }
+            Action::UnrevertSession => self.start_restore(idx, Restore::Unrevert),
             Action::ChangeWorkingDirectory(cwd) => {
                 self.change_working_directory(idx, cwd);
             }
@@ -6475,7 +6461,7 @@ impl<'t> EventLoop<'t> {
         // A step landing late would leave the session where its runtime no
         // longer is, so each one ends before the sessions close.
         for runtime in &mut self.sessions {
-            if let Err(error) = runtime.finish_step() {
+            if let Err(error) = runtime.finish_step(&self.ctx) {
                 warn!(session_id = %runtime.id(), %error, "a step failed to land at shutdown");
             }
         }

@@ -824,6 +824,24 @@ impl SessionChanges {
         self.preview.is_some()
     }
 
+    /// What a revert or unrevert run off the caller's thread works with: the same store and
+    /// recorder, and the preview and release this one hands over until [`Self::rejoin`].
+    pub fn detach(&mut self) -> Self {
+        Self {
+            local: self.local.clone(),
+            recorder: self.recorder.clone(),
+            first: self.first,
+            preview: self.preview.take(),
+            releasing: self.releasing.take(),
+        }
+    }
+
+    /// Takes back the preview and release `detached` ended with.
+    pub fn rejoin(&mut self, detached: Self) {
+        self.preview = detached.preview;
+        self.releasing = detached.releasing;
+    }
+
     /// Reconciles a session the moment its records can be reached. A session
     /// with nothing to reconcile is skipped, so a fresh one never opens a
     /// store.

@@ -1,17 +1,25 @@
 use std::sync::Arc;
 
-use caudra_agent::session::control::{ControlError, TransitionReceipt};
+use caudra_agent::session::changes::{RestoreStep, SessionChanges};
+use caudra_agent::session::control::{
+    ControlError, ControlReply, RestoreOutcome, TransitionReceipt,
+};
 use caudra_agent::session::persist::SaveAcknowledgment;
-use caudra_storage::sessions::SessionError;
+use caudra_agent::session_fork::BeforePrompt;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{PendingConversationRevert, SessionError};
 use flume::{Receiver, RecvError, Selector};
 use tracing::warn;
 
-use super::App;
 use super::shell::RemoteDirectoryChange;
+use super::{App, RestoreMode};
 use crate::AppSession;
+use crate::components::Action;
 
 pub(crate) const REMOTE_CD_UNSAVED: &str =
     "cd: session persistence failed; directory was not changed";
+#[cfg(test)]
+const NO_RESTORE: &str = "the tab started no restore";
 
 /// Work a session started that the event loop waits on off its thread. Until it lands, the
 /// session takes up none of its own events, and no tab takes input or controls.
@@ -29,12 +37,59 @@ pub(crate) enum Step {
         candidate: Arc<AppSession>,
         saved: SaveAcknowledgment,
     },
+    /// The change service reverts or unreverts the session's files, and the tab follows once
+    /// it answered.
+    Restore {
+        previous_head: Option<CaudraId>,
+        unrevert: bool,
+        /// The prompt a rewind goes back to, which it answers with.
+        rewound: Option<Box<BeforePrompt>>,
+        finish: Finish,
+        restored: Receiver<Box<Restored>>,
+    },
+}
+
+/// Where a revert, unrevert or rewind goes.
+pub(crate) enum Restore {
+    Rewind {
+        message: Option<CaudraId>,
+    },
+    Revert {
+        item_id: CaudraId,
+        mode: RestoreMode,
+    },
+    Unrevert,
+}
+
+/// Who hears how a restore ended.
+pub(crate) enum Finish {
+    /// The tab's own action, which shows an error on the tab.
+    Native,
+    /// A controller's command.
+    Controller(ControlReply<RestoreOutcome>),
+}
+
+/// A restore as the change service left it, run on a detached copy of the session's changes
+/// and of the session.
+pub(crate) struct Restored {
+    pub(super) changes: SessionChanges,
+    pub(super) history_head: Option<CaudraId>,
+    pub(super) pending_revert: Option<PendingConversationRevert>,
+    pub(super) step: RestoreStep,
+}
+
+/// A restore that ended, for whoever asked for it, with the actions the tab follows it with.
+pub(crate) struct Restoring {
+    pub(crate) finish: Finish,
+    pub(crate) ended: Result<(RestoreOutcome, Vec<Action>), ControlError>,
 }
 
 /// What a step's stage came back with.
 pub(crate) enum Landed {
     Moved(Result<TransitionReceipt, ControlError>),
     Saved(bool),
+    /// `None` when the restore stopped before it answered.
+    Restored(Option<Box<Restored>>),
 }
 
 impl Step {
@@ -51,6 +106,9 @@ impl Step {
             Self::RemoteCdSaving { saved, .. } => {
                 selector.recv(saved, move |answer| wake(Landed::saved(answer)))
             }
+            Self::Restore { restored, .. } => {
+                selector.recv(restored, move |answer| wake(Landed::Restored(answer.ok())))
+            }
         }
     }
 
@@ -59,6 +117,20 @@ impl Step {
         match self {
             Self::RemoteCdMoving { moved, .. } => Landed::moved(moved.recv()),
             Self::RemoteCdSaving { saved, .. } => Landed::saved(saved.recv()),
+            Self::Restore { restored, .. } => Landed::Restored(restored.recv().ok()),
+        }
+    }
+}
+
+impl Finish {
+    pub(crate) fn answer(self, ended: Result<RestoreOutcome, ControlError>, app: &mut App) {
+        match self {
+            Self::Native => {
+                if let Err(error) = ended {
+                    app.flash(error.to_string());
+                }
+            }
+            Self::Controller(reply) => reply.send(ended),
         }
     }
 }
@@ -121,6 +193,29 @@ impl App {
                 self.step = step;
                 Ok(None)
             }
+        }
+    }
+
+    /// Waits out the restore the tab started, and answers how it ended.
+    #[cfg(test)]
+    pub(crate) fn land_restore(&mut self) -> (RestoreOutcome, Vec<Action>) {
+        let Some(Step::Restore { restored, .. }) = &self.step else {
+            panic!("{NO_RESTORE}");
+        };
+        let restored = restored.recv().ok();
+        match self.restore_landed(restored).expect(NO_RESTORE).ended {
+            Ok(ended) => ended,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// The actions the restore the tab started ends with, none when it started none.
+    #[cfg(test)]
+    pub(crate) fn restored_actions(&mut self) -> Vec<Action> {
+        if self.stepping() {
+            self.land_restore().1
+        } else {
+            Vec::new()
         }
     }
 

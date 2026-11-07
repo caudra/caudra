@@ -2005,6 +2005,10 @@ impl EventLoop<'_> {
                 release.refuse(UNKNOWN_SESSION.into());
                 continue;
             };
+            if self.sessions[index].stepping() {
+                self.releases.push(release);
+                continue;
+            }
             let only_tab = self.sessions.len() == 1;
             match self.sessions[index].advance_release(release, transition, only_tab, &self.ctx) {
                 ReleaseProgress::Pending(release, actions) => {
@@ -2080,7 +2084,7 @@ pub(super) fn vacate_tabs(
 ) -> Dirty {
     let mut dirty = Dirty::NO;
     for index in (0..sessions.len()).rev() {
-        if sessions[index].vacating.is_none() {
+        if sessions[index].vacating.is_none() || sessions[index].stepping() {
             continue;
         }
         let alone = !sessions
