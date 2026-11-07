@@ -22486,6 +22486,81 @@ return { report: first.output };
         });
     }
 
+    #[cfg(unix)]
+    const PICKED_AS_PEER: &str =
+        "a peer wake a tab's runtime picked asks no model once its messages are taken";
+
+    /// The runtime path of a client's queued peer wake: a tab's runtime picks a peer wake, and
+    /// its messages are gone before the run takes them in.
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_wake_a_tabs_runtime_picked_runs_as_one() {
+        smol::block_on(async {
+            let directory = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
+                .tempdir()
+                .unwrap();
+            let cwd = directory.path().canonicalize().unwrap();
+            let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
+            let session = WorkflowSession {
+                tab: TabRuntime {
+                    scheduler: Duty::Client,
+                    runtime_starts: &[AutomaticInput::Peer],
+                    ..TabRuntime::default()
+                },
+                peer_host: Some(Arc::clone(&host)),
+                messaging: MessagingConfig {
+                    inbound: caudra_config::InboundPolicy::Accept,
+                    ..MessagingConfig::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let (held, release) = handle.pick_hold.arm();
+            let sender = host
+                .register(PeerDescriptor {
+                    session_id: CaudraId::generate(),
+                    name: PEER_REQUEST.into(),
+                    cwd,
+                    mode: AgentMode::Build,
+                    permission_mode: PermissionMode::Ask,
+                    inbound: caudra_config::InboundPolicy::Auto,
+                    blocked: false,
+                    busy: false,
+                })
+                .unwrap();
+            let target = sender
+                .list_named()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|peer| peer.cwd == session.project)
+                .expect(PICKED_AS_PEER)
+                .target;
+            sender
+                .send_named(&target, PEERED, None, PEER_REQUEST)
+                .await
+                .unwrap();
+            within(TURN_NEVER_ENDED, held.recv_async()).await.unwrap();
+            handle
+                .peer()
+                .current()
+                .and_then(|peer| peer.claim())
+                .expect(PICKED_AS_PEER)
+                .commit();
+            release.send(()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [true], "{PICKED_AS_PEER}");
+            assert!(
+                session.provider.requests.lock().unwrap().is_empty(),
+                "{PICKED_AS_PEER}"
+            );
+        });
+    }
+
     #[test_case(Duty::Runtime, SELECTED_MODEL_ID ; "the_runtime_scheduler_takes_the_selected_route")]
     #[test_case(Duty::Client, COMMITTED_MODEL_ID ; "a_client_scheduler_keeps_the_route")]
     fn a_wake_a_client_queued_keeps_the_route(scheduler: Duty, expected: &str) {
