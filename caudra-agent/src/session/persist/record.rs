@@ -188,6 +188,16 @@ impl<'a> Spend<'a> {
         })
     }
 
+    /// Files the spend in `session`'s per-model and per-purpose breakdowns, which `/usage`
+    /// answers from.
+    pub fn file_in(&self, session: &mut StoredSession) {
+        session.add_model_usage(
+            &usage_key(self.provider, self.model),
+            self.purpose,
+            self.usage.billed(self.cost, self.billing),
+        );
+    }
+
     /// The spend ledger's row, or `None` for a purpose its maker records at
     /// the source.
     pub fn ledger_row(&self, cwd: &str) -> Option<TurnUsage> {
@@ -208,6 +218,27 @@ impl<'a> Spend<'a> {
             subscription: self.billing.is_subscription(),
         })
     }
+}
+
+/// The key `/usage` groups a session's spend under: always the full spec, so a
+/// row names whoever served it even after the conversation moves to another
+/// provider, and two providers serving the same model id stay apart. The modal
+/// is what drops the prefix when it matches the session's own provider, so the
+/// common case still reads as the model alone.
+fn usage_key(provider: &str, model: &str) -> String {
+    format!("{provider}/{model}")
+}
+
+/// Files one finished call in the session's own tool breakdown, so `/tools` can still answer
+/// for the session after a resume.
+pub fn file_tool_call(session: &mut StoredSession, call: &ToolCall) {
+    session.add_tool_usage(
+        &call.tool,
+        &call.source,
+        call.outcome,
+        call.duration_ms,
+        call.tokens,
+    );
 }
 
 /// The spend ledger's row for `event`, or `None` when it spent nothing the
@@ -278,4 +309,21 @@ fn code_calls(output: &ToolOutput, cwd: &str, calls: &mut Vec<ToolCall>) {
             tokens: 0,
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::usage_key;
+
+    #[test_case("anthropic", "claude-haiku", "anthropic/claude-haiku" ; "own_provider_is_still_named")]
+    #[test_case("openrouter", "vendor/model", "openrouter/vendor/model" ; "a_nested_model_id_gains_one_prefix")]
+    fn the_session_usage_key_always_names_its_provider(
+        provider: &str,
+        model: &str,
+        expected: &str,
+    ) {
+        assert_eq!(usage_key(provider, model), expected);
+    }
 }

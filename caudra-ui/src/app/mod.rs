@@ -60,7 +60,9 @@ use caudra_agent::session::choice;
 pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORTED_MSG;
 pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
 use caudra_agent::session::peer_steward::PeerHold;
-use caudra_agent::session::persist::{SessionWriter, Spend, WarmingWrite, tool_calls};
+use caudra_agent::session::persist::{
+    SessionWriter, Spend, WarmingWrite, file_tool_call, tool_calls,
+};
 use caudra_agent::session::scheduler;
 use caudra_agent::session::{SessionSelection, SessionStateChange};
 use std::borrow::Cow;
@@ -863,8 +865,9 @@ pub struct App {
     /// remain valid until a replacement starts at a later run.
     pub(crate) agent_first_run_id: u64,
     pub(crate) btw_prompt: Option<crate::agent::SharedBtwPrompt>,
-    /// Whether the session's runtime ledgers the side spend it reports and counts it toward the
-    /// goal and autopilot, as it does for a session it writes itself. Until then the tab does.
+    /// Whether the session's runtime ledgers the side spend it reports and counts it and the
+    /// title's spend toward the goal and autopilot, as it does for a session it writes itself.
+    /// Until then the tab does.
     /// RT5-10 deletes this along with [`Duty::Client`](caudra_agent::headless::Duty::Client).
     pub(crate) runtime_counts_side_spend: bool,
     /// Every finished task's transcript, which a `/btw` over a task reads once
@@ -5602,7 +5605,9 @@ impl App {
                 cost,
                 billing,
             });
-            self.record_external_spend(usage, cost, billing, LedgerPurpose::Title);
+            if !self.runtime_counts_side_spend {
+                self.record_external_spend(usage, cost, billing, LedgerPurpose::Title);
+            }
             if let Some(title) = title {
                 self.state.session_mut().set_title_if_auto(title);
             }
@@ -8161,13 +8166,7 @@ impl App {
     /// The rows are what [`tool_calls`] makes of it, as headless records them.
     fn record_tool_call(&mut self, done: &caudra_agent::ToolDoneEvent) {
         for call in tool_calls(done, &self.state.session.cwd) {
-            self.state.session_mut().add_tool_usage(
-                &call.tool,
-                &call.source,
-                call.outcome,
-                call.duration_ms,
-                call.tokens,
-            );
+            file_tool_call(self.state.session_mut(), &call);
             self.storage_writer.record_tool_call(call);
         }
     }
@@ -8191,12 +8190,7 @@ impl App {
 
     /// Files `spend` in the session's per-model usage, without a ledger row.
     fn fold_model_usage(&mut self, spend: &Spend<'_>) {
-        let key = session_usage_model(spend.provider, spend.model);
-        self.state.session_mut().add_model_usage(
-            &key,
-            spend.purpose,
-            spend.usage.billed(spend.cost, spend.billing),
-        );
+        spend.file_in(self.state.session_mut());
     }
 
     /// A goal check's spend, as [`Spend::goal`] reads it.
@@ -8632,15 +8626,6 @@ impl App {
         self.main_chat().show_user_message(handoff.header);
         actions
     }
-}
-
-/// The key `/usage` groups a session's spend under: always the full spec, so a
-/// row names whoever served it even after the conversation moves to another
-/// provider, and two providers serving the same model id stay apart. The modal
-/// is what drops the prefix when it matches the session's own provider, so the
-/// common case still reads as the model alone.
-fn session_usage_model(provider: &str, model: &str) -> String {
-    format!("{provider}/{model}")
 }
 
 pub(crate) fn no_favorites_msg() -> String {

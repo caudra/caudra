@@ -146,8 +146,8 @@ use crate::session::control::{
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::{PeerHold, PeerRegistrar, PeerSlot};
 use crate::session::persist::{
-    AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, WarmingWrite,
-    acknowledged, answered, tool_calls, turn_usage,
+    AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, Spend, WarmingWrite,
+    acknowledged, answered, file_tool_call, tool_calls, turn_usage,
 };
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::scheduler::{
@@ -190,7 +190,8 @@ use crate::{
     ImageSource, InterruptSource, McpHandle, McpSession, PermissionsConfig, PromptAdmission,
     QueueConsumedItem, QueueItemId, Replacement, SessionMailbox, SettingsChange, SharedHistory,
     SteeringQueue, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec,
-    TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session_with_cursor,
+    TaskCard, ThinkingConfig, ToolDoneEvent, ToolOutput, ToolOutputLines,
+    open_stored_session_with_cursor,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -777,19 +778,11 @@ impl SessionStore {
             return;
         };
         let cwd = &self.session.cwd;
-        let chat_provider = self
-            .session
-            .model
-            .split_once('/')
-            .map_or(self.session.model.as_str(), |(provider, _)| provider);
-        if let Some(turn) = turn_usage(event, cwd, chat_provider) {
+        if let Some(turn) = turn_usage(event, cwd, self.chat_provider()) {
             writer.record_usage(turn);
         }
         match event {
-            // A plan write the session already holds was counted when it first arrived.
-            AgentEvent::ToolDone(done)
-                if &*done.tool == plan::NAME
-                    && self.session.tool_outputs().contains_key(&done.id) => {}
+            AgentEvent::ToolDone(done) if self.counted(done) => {}
             AgentEvent::ToolDone(done) => {
                 for call in tool_calls(done, cwd) {
                     writer.record_tool_call(call);
@@ -805,6 +798,58 @@ impl SessionStore {
                 writer.record_calibration(calibration.clone());
             }
             _ => {}
+        }
+    }
+
+    /// The provider of the session's chat model, which stands for a goal check whose spec names
+    /// none.
+    fn chat_provider(&self) -> &str {
+        let model = &self.session.model;
+        model
+            .split_once('/')
+            .map_or(model, |(provider, _)| provider)
+    }
+
+    /// A plan write the session already holds was counted when it first arrived.
+    fn counted(&self, done: &ToolDoneEvent) -> bool {
+        &*done.tool == plan::NAME && self.session.tool_outputs().contains_key(&done.id)
+    }
+
+    /// Folds what `envelope` spent, the context its main chat now takes and the calls it
+    /// finished into the session's own totals, as the TUI folds them for `/usage` and `/tools`.
+    /// `true` when any of them moved.
+    fn fold_usage(&mut self, envelope: &Envelope) -> bool {
+        let event = &envelope.event;
+        match event {
+            AgentEvent::ToolDone(done) if self.counted(done) => false,
+            AgentEvent::ToolDone(done) => {
+                let calls = tool_calls(done, &self.session.cwd);
+                for call in &calls {
+                    file_tool_call(&mut self.session, call);
+                }
+                !calls.is_empty()
+            }
+            AgentEvent::TurnComplete(_)
+            | AgentEvent::ModelUsage { .. }
+            | AgentEvent::SessionTitle { .. }
+            | AgentEvent::GoalEvaluation { .. }
+            | AgentEvent::GoalEvaluationFailed { .. } => {
+                let chat_provider = self.chat_provider().to_owned();
+                let Some(spend) = Spend::of(event, &chat_provider) else {
+                    return false;
+                };
+                spend.file_in(&mut self.session);
+                self.session.token_usage += spend.usage;
+                if let AgentEvent::TurnComplete(turn) = event
+                    && envelope.subagent.is_none()
+                {
+                    self.session.meta.context_size = turn
+                        .context_size
+                        .unwrap_or_else(|| turn.usage.context_tokens());
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1173,6 +1218,7 @@ impl SessionStore {
     fn record_event(&mut self, envelope: &Envelope) -> Result<(), SessionError> {
         self.write_goal_log();
         self.record_ledgers(&envelope.event);
+        let folded = self.fold_usage(envelope);
         match &envelope.event {
             AgentEvent::UserExchangeAdmitted { group_id } if envelope.subagent.is_none() => {
                 self.session
@@ -1320,6 +1366,7 @@ impl SessionStore {
             }) if self.autopilot.is_some() => {
                 self.end_autopilot_engagement(*engagement, reason, spend);
             }
+            _ if folded => {}
             _ => return Ok(()),
         }
         self.submit()
@@ -3335,27 +3382,31 @@ fn record_subagent_autopilot_spend(
     }
 }
 
-/// What a side question spent, which the goal and an engaged autopilot count as spend outside
-/// the agent's turns. A tab whose client writes the session counts it there instead.
+/// What a side question or the session's title spent, which the goal and an engaged autopilot
+/// count as spend outside the agent's turns. A tab whose client writes the session counts it
+/// there instead.
 fn record_aside_spend(
     goal: &GoalHandle,
     autopilot: Option<&AutopilotHandle>,
     envelope: &Envelope,
     events: &flume::WeakSender<Envelope>,
 ) {
-    let AgentEvent::ModelUsage {
-        usage,
-        cost,
-        billing,
-        purpose: LedgerPurpose::Btw,
-        ..
-    } = &envelope.event
-    else {
-        return;
+    let (usage, cost, billing) = match &envelope.event {
+        AgentEvent::ModelUsage {
+            usage,
+            cost,
+            billing,
+            purpose: LedgerPurpose::Btw,
+            ..
+        } if envelope.run_id == HOST_EVENT_RUN_ID => (usage, cost, billing),
+        AgentEvent::SessionTitle {
+            usage,
+            cost,
+            billing,
+            ..
+        } => (usage, cost, billing),
+        _ => return,
     };
-    if envelope.run_id != HOST_EVENT_RUN_ID {
-        return;
-    }
     goal.record_external_usage(*usage, *cost, *billing);
     if let Some(autopilot) = autopilot
         && let Some(ended) = autopilot.record_spend(*cost, *billing, &autopilot.limits())

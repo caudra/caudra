@@ -2037,6 +2037,105 @@ mod background_runtime {
         }));
     }
 
+    const PARENT_USAGE: TokenUsage = TokenUsage {
+        input: 20_000,
+        output: 1_000,
+        cache_creation: 0,
+        cache_read: 4_000,
+    };
+    const PARENT_REPLY: &str = "The change is in and the audit passed.";
+    const FOLDED_AS_THE_TAB_FOLDS: &str =
+        "the runtime's record must fold a run's spend, calls and context as the tab folds them";
+
+    /// What a run spent, the calls it finished and the context it left reach the record the
+    /// session's runtime writes as the tab folds them from the same events.
+    #[test]
+    fn a_runtime_record_folds_a_runs_spend_calls_and_context_as_the_tab_does() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) =
+                live_app_with(true, |tab| tab.persistence = Duty::Runtime, |_| {});
+            let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }) else {
+                panic!("parent prompt was not admitted");
+            };
+            enqueue(&app, &handles, actions);
+            let replies = [
+                (
+                    ContentBlock::ToolUse {
+                        id: TASK.into(),
+                        name: "task".into(),
+                        input: json!({"description": TASK, "prompt": CHILD}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                    PARENT_USAGE,
+                ),
+                (
+                    ContentBlock::Text {
+                        text: SUBAGENT_REPLY.into(),
+                    },
+                    StopReason::EndTurn,
+                    SUBAGENT_USAGE,
+                ),
+                (
+                    ContentBlock::Text {
+                        text: PARENT_REPLY.into(),
+                    },
+                    StopReason::EndTurn,
+                    PARENT_USAGE,
+                ),
+            ];
+            for (content, stop, usage) in replies {
+                requests
+                    .recv_async()
+                    .await
+                    .unwrap()
+                    .reply
+                    .send(Ok(StreamResponse {
+                        usage,
+                        ..response(content, stop).unwrap()
+                    }))
+                    .unwrap();
+            }
+            loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let done = envelope.subagent.is_none()
+                    && matches!(envelope.event, AgentEvent::Done { .. });
+                app.update(Msg::Agent(Box::new(envelope)));
+                if done {
+                    break;
+                }
+            }
+            SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
+
+            let stored = AppSession::load(app.state.session.id, &app.storage).unwrap();
+            let folded = &app.state.session;
+            assert!(!folded.tool_usage().is_empty(), "{FOLDED_AS_THE_TAB_FOLDS}");
+            assert_eq!(
+                (
+                    stored.usage_by_model(),
+                    stored.usage_by_purpose(),
+                    stored.tool_usage(),
+                    stored.token_usage,
+                    stored.meta.context_size,
+                ),
+                (
+                    folded.usage_by_model(),
+                    folded.usage_by_purpose(),
+                    folded.tool_usage(),
+                    app.state.token_usage,
+                    app.state.context_size,
+                ),
+                "{FOLDED_AS_THE_TAB_FOLDS}"
+            );
+        }));
+    }
+
     const RUNTIME_GOAL: &str = "Keep the migration green.";
     const GOAL_LIMIT: u32 = 7;
     const ANNOUNCED_TO_EVERY_CONTROLLER: &str =
@@ -18005,12 +18104,6 @@ fn an_unusable_title_still_records_what_it_cost() {
     let rows = UsageLedger::open(&dir).unwrap().buckets(None).unwrap();
     assert_eq!(rows.len(), 1, "{TITLE_SPEND_IS_RECORDED}");
     assert_eq!(rows[0].cost, GOAL_COST, "{TITLE_SPEND_IS_RECORDED}");
-}
-
-#[test_case("anthropic", "claude-haiku", "anthropic/claude-haiku" ; "own_provider_is_still_named")]
-#[test_case("openrouter", "vendor/model", "openrouter/vendor/model" ; "a_nested_model_id_gains_one_prefix")]
-fn the_session_usage_key_always_names_its_provider(provider: &str, model: &str, expected: &str) {
-    assert_eq!(session_usage_model(provider, model), expected);
 }
 
 #[test]
