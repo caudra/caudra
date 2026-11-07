@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ use caudra_agent::session::control::{
     BEING_REMOVED, ClientState, ControlError, ControlReply, ForkInto, RecoveredQueue,
     RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
 };
-use caudra_agent::session::persist::SessionRecord;
+use caudra_agent::session::persist::{SaveAcknowledgment, SessionRecord};
 use caudra_agent::session_fork::{
     BeforePrompt, ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
 };
@@ -51,6 +52,7 @@ use caudra_providers::{
     AgentError, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model,
     TokenUsage, UserOrigin, active_history_items, project_messages,
 };
+use caudra_storage::StorageError;
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
@@ -78,6 +80,7 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 /// Below this many restored subagents a resume never pays for a thread.
 const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
+const SAVE_ACK_LOST: &str = "the session save ended without reporting its commit";
 pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
 const REWIND_UNAVAILABLE: &str = "Selected turn is no longer available";
@@ -106,9 +109,32 @@ impl ClientStateSink {
         {
             return;
         }
+        self.send(state, ControlReply::ignored());
+    }
+
+    /// Hands the runtime `state` at once, answered once a save holding it, and every save the
+    /// runtime queued before it, is stored.
+    fn save(&mut self, state: ClientState) -> SaveAcknowledgment {
+        let (reply, saved) = ControlReply::channel();
+        self.send(state, reply);
+        let (answer, answered) = flume::bounded(1);
+        smol::spawn(async move {
+            let stored = saved
+                .recv_async()
+                .await
+                .map_err(|_| SAVE_ACK_LOST.to_owned())
+                .and_then(|stored| stored.map_err(|error| error.to_string()));
+            let _ = answer
+                .send(stored.map_err(|error| StorageError::Io(io::Error::other(error)).into()));
+        })
+        .detach();
+        answered
+    }
+
+    fn send(&mut self, state: ClientState, reply: ControlReply<()>) {
         let command = SessionCommand::SaveClientState {
             state: Box::new(state.clone()),
-            reply: ControlReply::ignored(),
+            reply,
         };
         if let Err(error) = self.runtime.request(command.into()) {
             tracing::warn!(%error, "the session runtime refused the tab's client state");
@@ -430,6 +456,10 @@ impl App {
             {
                 self.storage_writer.delete(id, |_| {});
             }
+            return;
+        }
+        // A runtime that writes the record saves it, and the client state offered with it.
+        if self.runtime_records_events {
             return;
         }
         let session = &self.state.session;
@@ -777,6 +807,25 @@ impl App {
                 .map(PendingPrompt::stored)
                 .collect(),
         }
+    }
+
+    /// Saves the session as it stands, answered once it is stored. A runtime that writes the
+    /// record saves it with the tab's client state, behind every save it queued, since a write
+    /// of the tab's own would collide with the runtime's.
+    pub(crate) fn save_answered(&mut self) -> SaveAcknowledgment {
+        self.save_answered_as(Arc::clone(&self.state.session))
+    }
+
+    /// [`Self::save_answered`], with `session` what the tab's own writer saves. A runtime that
+    /// writes the record saves its own, which took the change `session` holds already.
+    pub(crate) fn save_answered_as(&mut self, session: Arc<AppSession>) -> SaveAcknowledgment {
+        if self.runtime_records_events && self.client_state_sink.is_some() {
+            let state = self.client_state();
+            if let Some(sink) = &mut self.client_state_sink {
+                return sink.save(state);
+            }
+        }
+        self.storage_writer.save_acked(session)
     }
 
     /// Hands the session's runtime this tab's client state once it changed, when the runtime

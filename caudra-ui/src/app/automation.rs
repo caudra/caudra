@@ -561,9 +561,7 @@ impl App {
             return;
         }
         self.update_record();
-        let ack = self
-            .storage_writer
-            .save_acked(Arc::clone(&self.state.session));
+        let ack = self.save_answered();
         let barrier = self.storage_writer.barrier(vec![ack], None);
         self.automation.saving = Some(AutomationSave {
             automations,

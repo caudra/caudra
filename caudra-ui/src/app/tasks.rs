@@ -699,10 +699,8 @@ impl App {
             .map_err(|error| DeliveryFailure::Save(error.to_string()))?;
         let messages =
             project_messages(&history).map_err(|error| DeliveryFailure::Save(error.to_string()))?;
-        let saved = (self.background_saved_revision != Some(revision)).then(|| {
-            self.storage_writer
-                .save_acked(Arc::clone(&self.state.session))
-        });
+        let saved =
+            (self.background_saved_revision != Some(revision)).then(|| self.save_answered());
         self.background_delivery.schedule(DeliveryJob {
             key,
             messages,

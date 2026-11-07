@@ -1602,6 +1602,8 @@ mod background_runtime {
             .save_sync(Arc::clone(&app.state.session))
             .unwrap();
         prepare(&mut app);
+        // A runtime that writes the session writes it from its attach on, behind the app.
+        app.storage_writer.flushed().recv().unwrap().unwrap();
         let (requests, received) = flume::unbounded();
         let mut live_tab = Tab::new(&app.storage, &app, Arc::new(ControlledProvider(requests)));
         live_tab.without_background = false;
@@ -1627,11 +1629,17 @@ mod background_runtime {
         }
 
         async fn after_final_with_reminders(show_reminders: bool) -> Self {
-            Self::after_final_with_options(show_reminders, false).await
+            Self::after_final_with_options(show_reminders, false, Duty::Client).await
         }
 
-        async fn after_final_with_options(show_reminders: bool, rearm: bool) -> Self {
-            let (app, handles, history, received, tab) = live_app(show_reminders);
+        /// The fixture on a session `persistence` writes.
+        async fn after_final_with_options(
+            show_reminders: bool,
+            rearm: bool,
+            persistence: Duty,
+        ) -> Self {
+            let (app, handles, history, received, tab) =
+                live_app_with(show_reminders, |tab| tab.persistence = persistence, |_| {});
             if rearm {
                 let background = handles.background().unwrap();
                 background.stop().await.unwrap();
@@ -4421,7 +4429,7 @@ mod background_runtime {
         rearmed: bool,
     ) {
         smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final_with_options(true, rearmed).await;
+            let mut fixture = Fixture::after_final_with_options(true, rearmed, Duty::Client).await;
             let task = fixture.fail_child().await;
             if archived {
                 let background = fixture.handles.background().unwrap();
@@ -5527,6 +5535,56 @@ mod background_runtime {
             );
             fixture.close().await;
         }));
+    }
+
+    /// A tab whose runtime writes the session has the runtime save what a background delivery
+    /// settles, never writing the record itself.
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_background_delivery_saves_through_whoever_writes_the_session(persistence: Duty) {
+        smol::block_on(bounded(async {
+            let mut fixture = Fixture::after_final_with_options(true, false, persistence).await;
+            let background = fixture.handles.background().unwrap();
+            fixture.child.reply.send(final_response()).unwrap();
+            background.notified().await;
+            fixture.app.background_delivery.invalidate();
+            fixture.app.background_saved_revision = None;
+
+            fixture.app.persist_background_delivery(true).unwrap();
+            while fixture.app.background_delivery.pending() {
+                let reply = fixture
+                    .app
+                    .background_delivery
+                    .replies
+                    .recv_async()
+                    .await
+                    .unwrap();
+                fixture.app.apply_delivery_reply(reply).unwrap();
+            }
+
+            assert_eq!(
+                fixture.app.background_saved_revision,
+                Some(fixture.app.state.session.content_revision())
+            );
+            fixture.close().await;
+        }));
+    }
+
+    /// A checkpoint of a tab whose runtime writes the session leaves the record to the runtime.
+    #[test]
+    fn a_checkpoint_leaves_a_runtime_written_record_to_the_runtime() {
+        let (mut app, handles, _history, _requests, _tab) =
+            live_app_with(false, |tab| tab.persistence = Duty::Runtime, |_| {});
+        let (notices, noticed) = flume::unbounded();
+        app.storage_writer.listen(notices);
+        crate::push_history_message(app.state.session_mut(), Message::user(PARENT.into()));
+
+        app.checkpoint_now();
+        app.storage_writer.flushed().recv().unwrap().unwrap();
+
+        let notices: Vec<String> = noticed.try_iter().collect();
+        assert!(notices.is_empty(), "{notices:?}");
+        handles.cancel();
     }
 
     #[test_case(false; "checkpoint")]

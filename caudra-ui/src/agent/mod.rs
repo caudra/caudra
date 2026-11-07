@@ -52,9 +52,9 @@ use std::collections::HashSet;
 use tracing::{info, warn};
 
 use crate::TabOpener;
-use crate::app::App;
 use crate::app::automation::AutomationLink;
 use crate::app::background_delivery::DeliveryFence;
+use crate::app::{App, ClientStateSink};
 
 pub(crate) use self::shared_queue::QueuedMessage;
 #[cfg(test)]
@@ -157,12 +157,13 @@ impl RunControl for AgentHandles {
 }
 
 impl AgentHandles {
-    /// The control of a session runtime that keeps the tab's client state in its record.
+    /// The control of a session runtime that keeps the tab's client state in its record. The
+    /// tab's own control refuses client state, so only the tab sets it.
     pub(crate) fn client_state_runtime(&self) -> Option<Arc<dyn SessionControl>> {
-        self.session_control
+        self.control
             .capabilities()
             .supports(&UnsupportedControl::ClientState)
-            .then(|| Arc::new(self.session_control.clone()) as Arc<dyn SessionControl>)
+            .then(|| Arc::clone(&self.control))
     }
 }
 
@@ -563,6 +564,7 @@ impl AgentHandles {
         app.forget_merged_history();
         app.btw_prompt = Some(Arc::clone(&self.btw_prompt));
         app.runtime_records_events = self.runtime_records_events;
+        app.client_state_sink = self.client_state_runtime().map(ClientStateSink::new);
         app.subagent_history = Some(self.shares.subagent_history.clone());
         app.learner = Some(Arc::clone(&self.shares.learner));
         app.context_store = Some(self.context_store.clone());
