@@ -243,7 +243,7 @@ Every session offers these ACP config options, always in this order. Editors suc
 | `permissions` | none | `ask`, `auto`, or `yolo`, starting from `--auto`, `--yolo`, your config, or the mode the session saved |
 | `fast` | `model_config` | A boolean, offered only for a model that sells fast mode and only to an editor that advertises boolean config options |
 
-`effort` is absent for a model that cannot reason. A model switch keeps the level you asked for and sends the nearest level the new model declares, as the TUI does, so the option shows that level. The level and fast mode are saved with the session and come back when it loads, resumes, or forks.
+`effort` is absent for a model that cannot reason. Caudra remembers the level you last chose for each model, in an editor or in the TUI. A model switch moves to the level remembered for the new model. Without one, the switch keeps the level you asked for and sends the nearest level the new model declares. The option shows the level in force. A model you pick is remembered for the current mode too, and the TUI and later sessions start from it. The level and fast mode are saved with the session and come back when it loads, resumes, or forks.
 
 All configured providers show up in `model`. Providers that list their models over the wire (OpenRouter and friends) are discovered in the background, so the list keeps filling up for a moment after the session starts, one provider at a time.
 

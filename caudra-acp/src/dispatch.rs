@@ -1580,6 +1580,7 @@ mod tests {
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
     use caudra_storage::StateDir;
     use caudra_storage::id::CaudraId;
+    use caudra_storage::prefs::SelectionPrefs;
     use caudra_storage::sessions::{
         OpenSession, PermissionMode, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, Session,
         SessionDatabase, SessionLease,
@@ -4777,6 +4778,45 @@ mod tests {
 
         assert_eq!(models.try_recv().unwrap().spec(), OFFLINE_SPEC);
         assert_eq!(test.session().model.spec(), OFFLINE_SPEC);
+    }
+
+    #[test]
+    fn a_model_switch_restores_the_effort_chosen_for_it() {
+        let (mut test, _models) = reasoning_session();
+        let sid = test.sid.clone();
+        let chosen = ThinkingConfig::choices(&Model::from_spec(OFFLINE_SPEC).unwrap())
+            .into_iter()
+            .find(|level| level.to_string() != EFFORT_HIGH)
+            .expect("the model declares levels besides high");
+        SelectionPrefs::shared(&state_dir()).remember_thinking(OFFLINE_SPEC, chosen.clone().into());
+        test.server.handle_message(set_option(
+            &sid,
+            methods::EFFORT_CONFIG_ID,
+            json!({"value": EFFORT_HIGH}),
+        ));
+        test.settle_next();
+        test.next_message();
+        test.next_message();
+
+        test.server.handle_message(set_option(
+            &sid,
+            methods::MODEL_CONFIG_ID,
+            json!({"value": OFFLINE_SPEC}),
+        ));
+        test.settle_next();
+
+        assert_eq!(
+            session_update_kind(&test.next_message()),
+            CONFIG_OPTION_UPDATE
+        );
+        let answer = test.next_message();
+        assert_eq!(
+            current(
+                &answer["result"]["configOptions"],
+                methods::EFFORT_CONFIG_ID
+            ),
+            &json!(chosen.to_string())
+        );
     }
 
     #[test]

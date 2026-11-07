@@ -64,6 +64,7 @@ use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
 };
+use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
     SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSubagent,
@@ -2973,6 +2974,25 @@ impl ModeSelector {
     }
 }
 
+/// The mode a model pick is remembered against: the one selected for the next run, else the
+/// one the session's record keeps.
+async fn picking_mode(
+    route: &InteractiveModeRoute,
+    store: &Weak<Mutex<Option<SessionStore>>>,
+) -> StoredMode {
+    if let Some(mode) = route.mode.load().as_deref().and_then(stored_mode) {
+        return mode;
+    }
+    let Some(store) = store.upgrade() else {
+        return StoredMode::Build;
+    };
+    let store = store.lock().await;
+    store
+        .as_ref()
+        .and_then(|store| store.session.meta.mode)
+        .unwrap_or(StoredMode::Build)
+}
+
 async fn stored_plan(store: &Weak<Mutex<Option<SessionStore>>>) -> Option<PlanTarget> {
     let store = store.upgrade()?;
     let store = store.lock().await;
@@ -3137,6 +3157,8 @@ struct SessionChoices {
     selected: Arc<StdMutex<Selected>>,
     cwd: PathBuf,
     documents: Option<Arc<LocalDocumentStore>>,
+    /// What the user chose across sessions: the model per mode and the level per model.
+    prefs: Arc<SelectionPrefs>,
 }
 
 struct Selected {
@@ -3155,7 +3177,7 @@ impl Selected {
 }
 
 impl SessionChoices {
-    fn new(params: &InteractiveParams, model: &Model) -> Self {
+    fn new(params: &InteractiveParams, model: &Model, state_dir: &StateDir) -> Self {
         Self {
             models: ModelChoice::new(Arc::clone(&params.model_policy), params.timeouts),
             selected: Arc::new(StdMutex::new(Selected {
@@ -3164,6 +3186,7 @@ impl SessionChoices {
             })),
             cwd: params.initial_wd.clone(),
             documents: params.local_documents.clone(),
+            prefs: SelectionPrefs::shared(state_dir),
         }
     }
 
@@ -5210,6 +5233,7 @@ impl InteractiveHandle {
                 })),
                 cwd: PathBuf::new(),
                 documents: None,
+                prefs: SelectionPrefs::shared(&state_dir),
             },
             cancel_tx: flume::unbounded().0,
             subagent_cancels: Arc::default(),
@@ -5339,7 +5363,8 @@ impl InteractiveHandle {
             .and_then(|state| state.lock().ok().map(|state| state.session.clone()))
     }
 
-    /// Moves the session onto `model` and fits its reasoning to it. The pick joins the recent
+    /// Moves the session onto `model`, on the level last chosen for it if there is one, and fits
+    /// its reasoning to it. The pick is remembered for the selected mode and joins the recent
     /// models, and a prompted run on the model it replaces takes it at its next request.
     pub fn set_model(
         &self,
@@ -5349,8 +5374,8 @@ impl InteractiveHandle {
         let model_tx = self.model_tx.clone();
         let cache_warmer = self.shares.cache_warmer.clone();
         let news = self.selection_news();
-        let state_dir = self.state_dir.clone();
         let main = self.main_switch();
+        let store = self.store.clone();
         async move {
             let model = match &route {
                 Some(route) => route.set(model).await?,
@@ -5361,16 +5386,17 @@ impl InteractiveHandle {
                 .map_err(|_| AgentError::Channel)?;
             cache_warmer.stop(WarmStop::PrefixChanged);
             let spec = model.spec();
-            let recent = spec.clone();
-            smol::spawn(smol::unblock(move || {
-                caudra_storage::model::push_recent(&state_dir, &recent);
-            }))
-            .detach();
+            let prefs = &news.choices.prefs;
+            prefs.select_model(picking_mode(&news.route, &store).await, &spec);
+            prefs.push_recent(&spec);
             let before = news.selection();
             let (selected, replaced, thinking) = {
                 let mut selected = news.choices.selected();
                 let replaced = selected.model.spec();
                 let thinking = selected.reasoning.thinking.clone();
+                if let Some(chosen) = prefs.thinking(&spec) {
+                    selected.reasoning.thinking = chosen.into();
+                }
                 selected.reasoning.fit(&model);
                 selected.model = model;
                 let refitted = selected.reasoning.thinking != thinking;
@@ -5427,6 +5453,9 @@ impl InteractiveHandle {
             let mut selected = self.choices.selected();
             let Selected { model, reasoning } = &mut *selected;
             reasoning.select_thinking(model, input)?;
+            self.choices
+                .prefs
+                .remember_thinking(&model.spec(), reasoning.thinking.clone().into());
             reasoning.thinking.clone()
         };
         news.announce_change(&before);
@@ -7072,7 +7101,7 @@ async fn spawn_prepared_session(
     let cancels = Arc::new(RunCancels::default());
     let task_conversations = Arc::new(TaskConversations::default());
     let prompted_plan = Arc::new(ArcSwapOption::empty());
-    let choices = SessionChoices::new(&params, &model);
+    let choices = SessionChoices::new(&params, &model, &state_dir);
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (transition_tx, transition_rx) = flume::unbounded::<TransitionRequest>();
     let (workflow_wake_tx, workflow_wake_rx) = flume::bounded::<()>(1);
@@ -19072,6 +19101,250 @@ return { report: first.output };
                 }
             })
             .await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    const CHOSEN_LEVEL: &str = "high";
+    const LEVEL_NOT_RESTORED: &str = "a picked model must come back on the level chosen for it";
+    const FITTED_LEVEL_LOST: &str =
+        "a model without a level of its own must keep the one the session runs on";
+    const LEVEL_NOT_REMEMBERED: &str = "a chosen level must be remembered for its model alone";
+    const MODEL_NOT_REMEMBERED: &str =
+        "a picked model must be remembered for the mode selected for the next run alone";
+    const COMMIT_REMEMBERED: &str = "a selection a client already chose must record nothing";
+    const PICK_STALLED: &str = "a pick must answer while the state database is busy";
+    const PICK_DEADLINE: Duration = Duration::from_secs(5);
+
+    fn thinking_model(spec: &str) -> Model {
+        Model {
+            thinking_override: Some(ThinkingSupport::Yes),
+            ..Model::from_spec(spec).unwrap()
+        }
+    }
+
+    fn chosen_level() -> StoredThinking {
+        StoredThinking::Effort {
+            level: CHOSEN_LEVEL.into(),
+        }
+    }
+
+    /// Moves the session's preferences into a state dir of their own, which the session's
+    /// writer never holds open, so a test can hold its database alone.
+    fn own_prefs(handle: &mut InteractiveHandle) -> (TempDir, StateDir) {
+        let temp = TempDir::new().unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(temp.path(), Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
+            .unwrap();
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        handle.choices.prefs = SelectionPrefs::shared(&dir);
+        (temp, dir)
+    }
+
+    /// Holds the state database until `released` sends or [`PICK_DEADLINE`] passes; the
+    /// watchdog answers whether the deadline passed first.
+    fn hold_state(dir: &StateDir) -> (flume::Sender<()>, std::thread::JoinHandle<bool>) {
+        let holder = caudra_storage::state::hold_alone(dir).unwrap();
+        let (released, release) = flume::bounded(1);
+        let watchdog = std::thread::spawn(move || {
+            let stalled = release.recv_timeout(PICK_DEADLINE).is_err();
+            drop(holder);
+            stalled
+        });
+        (released, watchdog)
+    }
+
+    async fn next_selection(events: &NativeSubscription) -> SessionSelection {
+        loop {
+            if let AgentEvent::SessionState(change) =
+                events.recv_async().await.expect(EVENTS_CLOSED).event
+                && let SessionStateChange::Selection(selection) = *change
+            {
+                return selection;
+            }
+        }
+    }
+
+    #[test]
+    fn a_picked_model_restores_the_level_chosen_for_it() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            caudra_storage::thinking::persist(&session.state_dir, PICKED_SPEC, &chosen_level());
+            let handle = session.spawn(false).await;
+            let events = handle.events.subscribe();
+
+            let selected = handle.set_model(thinking_model(PICKED_SPEC)).await.unwrap();
+
+            assert_eq!(
+                selected.thinking.to_string(),
+                CHOSEN_LEVEL,
+                "{LEVEL_NOT_RESTORED}"
+            );
+            assert_eq!(
+                next_selection(&events).await.thinking.as_deref(),
+                Some(CHOSEN_LEVEL),
+                "{LEVEL_NOT_RESTORED}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_model_without_a_chosen_level_keeps_the_fitted_one() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            let handle = session.spawn(false).await;
+            let thinking = handle.select_thinking(CHOSEN_LEVEL).unwrap();
+
+            let selected = handle.set_model(thinking_model(PICKED_SPEC)).await.unwrap();
+
+            assert_eq!(selected.thinking, thinking, "{FITTED_LEVEL_LOST}");
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_chosen_level_is_remembered_for_its_model() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            let handle = session.spawn(false).await;
+            handle.set_model(thinking_model(PICKED_SPEC)).await.unwrap();
+
+            handle.select_thinking(CHOSEN_LEVEL).unwrap();
+
+            caudra_storage::prefs::flushed().recv_async().await.unwrap();
+            assert_eq!(
+                [PICKED_SPEC, MODEL_SPEC]
+                    .map(|spec| caudra_storage::thinking::read(&session.state_dir, spec)),
+                [Some(chosen_level()), None],
+                "{LEVEL_NOT_REMEMBERED}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picked_model_is_remembered_against_the_selected_mode() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            std::fs::set_permissions(
+                session.state_dir.persistent_path(),
+                Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
+            )
+            .unwrap();
+            caudra_storage::model::persist_model(&session.state_dir, StoredMode::Build, MODEL_SPEC);
+            let (respond, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            command(&handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Plan,
+                reply,
+            })
+            .await
+            .unwrap();
+
+            command(&handle, |reply| SessionCommand::SetModel {
+                spec: PICKED_SPEC.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+
+            caudra_storage::prefs::flushed().recv_async().await.unwrap();
+            assert_eq!(
+                [StoredMode::Plan, StoredMode::Build]
+                    .map(|mode| caudra_storage::model::read_model(&session.state_dir, mode)),
+                [PICKED_SPEC, MODEL_SPEC].map(|spec| Some(spec.to_owned())),
+                "{MODEL_NOT_REMEMBERED}"
+            );
+            respond.send(text_answer()).unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_runtime_pick_never_waits_on_the_state_database() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            let mut handle = session.spawn(false).await;
+            let (_prefs_temp, prefs_dir) = own_prefs(&mut handle);
+            let (picked, watchdog) = hold_state(&prefs_dir);
+
+            command(&handle, |reply| SessionCommand::SetThinking {
+                thinking: CHOSEN_LEVEL.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+            command(&handle, |reply| SessionCommand::SetModel {
+                spec: PICKED_SPEC.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+            let _ = picked.send(());
+
+            assert!(!watchdog.join().unwrap(), "{PICK_STALLED}");
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_level_an_app_chose_is_what_the_runtime_restores() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let mut handle = session.spawn(false).await;
+            let (_prefs_temp, prefs_dir) = own_prefs(&mut handle);
+            let (picked, watchdog) = hold_state(&prefs_dir);
+            SelectionPrefs::shared(&prefs_dir).remember_thinking(PICKED_SPEC, chosen_level());
+
+            let selected = handle.set_model(thinking_model(PICKED_SPEC)).await.unwrap();
+
+            let _ = picked.send(());
+            assert!(!watchdog.join().unwrap(), "{PICK_STALLED}");
+            assert_eq!(
+                selected.thinking.to_string(),
+                CHOSEN_LEVEL,
+                "{LEVEL_NOT_RESTORED}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_committed_selection_remembers_nothing() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+
+            command(&handle, |reply| SessionCommand::CommitSelection {
+                selection: Box::new(SessionModel {
+                    model: thinking_model(PICKED_SPEC),
+                    thinking: chosen_level().into(),
+                    fast: false,
+                }),
+                reply,
+            })
+            .await
+            .unwrap();
+
+            let prefs = SelectionPrefs::shared(&session.state_dir);
+            assert_eq!(
+                (
+                    prefs.thinking(PICKED_SPEC),
+                    prefs.remembered_model(StoredMode::Build),
+                    prefs.recents()
+                ),
+                (None, None, Vec::new()),
+                "{COMMIT_REMEMBERED}"
+            );
             shutdown_interactive(handle).await;
         });
     }
