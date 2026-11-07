@@ -5418,11 +5418,13 @@ impl App {
             other => envelope.event = other,
         }
         match &envelope.event {
-            AgentEvent::SessionState(change) => {
-                if let SessionStateChange::Selection(selection) = &**change {
-                    self.mirror_selection(selection);
+            AgentEvent::SessionState(change) => match &**change {
+                SessionStateChange::Selection(selection) => self.mirror_selection(selection),
+                SessionStateChange::Title { title } if self.state.session.title != *title => {
+                    self.state.session_mut().set_title(title.clone());
                 }
-            }
+                _ => {}
+            },
             AgentEvent::QuestionResolved {
                 by: Answerer::Controller { label },
                 ..

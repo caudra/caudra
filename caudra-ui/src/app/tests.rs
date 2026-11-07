@@ -2739,6 +2739,46 @@ mod background_runtime {
     }
 
     /// What the tab's session runtime answers a goal another controller sets straight to it.
+    const MIRRORED_TITLE: &str = "Named by another controller";
+    const TITLE_MIRRORED: &str = "a tab shows the title its session's runtime announces";
+
+    /// A title the session's runtime takes from any controller reaches the tab, whoever writes
+    /// the session.
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_tab_shows_the_title_its_runtime_announces(duty: Duty) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) =
+                live_app_with(false, |tab| tab.persistence = duty, |_| {});
+            let (reply, _answer) = ControlReply::channel();
+            app.session_runtime
+                .as_ref()
+                .unwrap()
+                .request(
+                    SessionCommand::SetTitle {
+                        title: MIRRORED_TITLE.into(),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let titled = matches!(
+                    &envelope.event,
+                    AgentEvent::SessionState(change)
+                        if matches!(&**change, SessionStateChange::Title { .. })
+                );
+                app.update(Msg::Agent(Box::new(envelope)));
+                if titled {
+                    break;
+                }
+            }
+
+            assert_eq!(app.state.session.title, MIRRORED_TITLE, "{TITLE_MIRRORED}");
+        }));
+    }
+
     async fn runtime_goal(app: &App) -> GoalAdmission {
         let (reply, answer) = ControlReply::channel();
         app.session_runtime
