@@ -85,6 +85,13 @@ impl AsideSource {
         self.prefix.load_full()
     }
 
+    /// Binds the prefix side questions continue, as the session's next
+    /// request would, for a front end's tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bind(&self, prefix: Option<RequestPrefix>) {
+        self.prefix.store(prefix.map(Arc::new));
+    }
+
     /// The main conversation as it stands now.
     pub(crate) fn conversation(&self) -> Arc<HistorySnapshot> {
         self.conversation.load_full()

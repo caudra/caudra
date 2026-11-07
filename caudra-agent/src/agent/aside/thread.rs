@@ -88,6 +88,7 @@ pub fn final_answer(messages: &[Message]) -> String {
 /// every exchange, tool turns included. The agent projects it exactly as the
 /// live request does, so the provider reads the cached prefix. Nothing here
 /// is persisted.
+#[derive(Clone)]
 pub struct AsideThread {
     prefix: Arc<RequestPrefix>,
     messages: Vec<Message>,

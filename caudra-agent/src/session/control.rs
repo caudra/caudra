@@ -24,7 +24,7 @@ use flume::TryRecvError;
 use serde::Serialize;
 use strum::{EnumIter, IntoEnumIterator};
 
-use crate::agent::aside::{AsideQuestion, AsideReply};
+use crate::agent::aside::{AsideQuestion, AsideReply, catch_up_question};
 use crate::automation::handle::AutomationHandle;
 use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
@@ -512,12 +512,26 @@ impl From<&str> for AsideAsk {
     }
 }
 
+impl AsideAsk {
+    /// The canned catch-up narrowed to `focus`, headed by a short label so
+    /// the window does not repeat the whole prompt.
+    pub fn catch_up(focus: &str) -> Self {
+        let (header, question) = catch_up_question(focus);
+        Self {
+            header,
+            question: AsideQuestion::text(question),
+        }
+    }
+}
+
 pub enum AsidePrompt {
     Question(AsideAsk),
     /// A question that leaves the thread its conversation kept and starts
     /// another.
     NewThread(AsideAsk),
-    CatchUp(String),
+    /// A catch-up, as [`AsideAsk::catch_up`] asks it, which needs a prompt in
+    /// the conversation to catch up on.
+    CatchUp(AsideAsk),
     /// A question about the question form waiting on an answer, asked in a
     /// thread of its own with `context`, the form as it stands. Only the
     /// session's own front end shows the form, so only it asks one.

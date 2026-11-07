@@ -4102,6 +4102,9 @@ pub struct SessionShares {
     settings: LiveSettings,
     /// Stopped by a model change, which leaves the warmed prefix behind.
     cache_warmer: WarmerRef,
+    /// The session's side conversations, for a front end's tests to read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub asides: Option<SessionAsides>,
 }
 
 impl SessionShares {
@@ -4797,6 +4800,7 @@ impl InteractiveHandle {
             peer: PeerSlot::default(),
             settings: LiveSettings::default(),
             cache_warmer: WarmerRef::default(),
+            asides: None,
         };
         let resources = SessionResourceSlot::new(SessionReadResources {
             history: Arc::clone(&shares.history),
@@ -7168,6 +7172,8 @@ async fn spawn_prepared_session(
         peer: peer.clone(),
         settings,
         cache_warmer: sidecars.warmer_ref(),
+        #[cfg(any(test, feature = "test-support"))]
+        asides: Some(aside.clone()),
     };
     let owed = OwedRuntimes {
         background_enabled,
@@ -16043,7 +16049,7 @@ return { report: first.output };
             let fresh = answered_aside(&handle, None, AsidePrompt::NewThread(FRESH.into())).await;
             let started_fresh = last_request(&session);
             let caught_up =
-                answered_aside(&handle, None, AsidePrompt::CatchUp(String::new())).await;
+                answered_aside(&handle, None, AsidePrompt::CatchUp(AsideAsk::catch_up(""))).await;
             let stale_stop = stop_aside(&handle, first.aside_id);
             shutdown_interactive(handle).await;
 
@@ -16137,6 +16143,50 @@ return { report: first.output };
             );
             assert_eq!(answered_ended.thread_id, stopped_ended.thread_id);
             assert!(mentions(&asked_again, ASIDE_FOLLOW_UP) > 0);
+        });
+    }
+
+    /// The session's own front end asking while a controller's side question
+    /// runs stops that run, and the controller's completion says so.
+    #[test_case(false; "question")]
+    #[test_case(true; "catch_up")]
+    fn the_front_end_asking_stops_a_controllers_side_question(catch_up: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let _unanswered = hold_requests(&session);
+            let controller = Controller {
+                id: CaudraId::generate(),
+                label: CONTROLLER_LABEL.into(),
+            };
+            let prompt = match catch_up {
+                true => AsidePrompt::CatchUp(AsideAsk::catch_up("")),
+                false => AsidePrompt::Question(ASIDE_QUESTION.into()),
+            };
+
+            let (controlled_run, controlled) =
+                aside_started(ask_aside(&handle, None, prompt, Some(&controller)));
+            let unanswered_before = controlled.is_empty();
+            let (own_run, _own) = aside_started(ask_aside(
+                &handle,
+                None,
+                AsidePrompt::Question(ASIDE_FOLLOW_UP.into()),
+                None,
+            ));
+            let controlled_reply = within(ASIDE_NEVER_ENDED, controlled.recv_async())
+                .await
+                .unwrap();
+            let stale_stop = stop_aside(&handle, controlled_run);
+            let own_stop = stop_aside(&handle, own_run);
+            shutdown_interactive(handle).await;
+
+            assert!(unanswered_before);
+            assert_eq!(
+                AsideEnd::of(&controlled_reply).outcome,
+                AsideOutcome::Cancelled
+            );
+            assert!(!stale_stop);
+            assert!(own_stop);
         });
     }
 
@@ -16412,7 +16462,7 @@ return { report: first.output };
             let silent = ask_aside(
                 &handle,
                 Some(SILENT_TASK),
-                AsidePrompt::CatchUp(String::new()),
+                AsidePrompt::CatchUp(AsideAsk::catch_up("")),
                 None,
             );
             shutdown_interactive(handle).await;

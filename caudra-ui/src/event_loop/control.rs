@@ -4,13 +4,13 @@ use std::slice;
 use std::sync::Arc;
 
 use caudra_agent::session::control::{
-    AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
-    CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, GoalAdmission,
-    GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
-    QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
-    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TaskSwitched, Transition, TransitionReceipt, UnsupportedControl,
-    WorkflowControl, WorkspaceRebindTarget,
+    AgentCommand, AutomationControl, AutopilotReceipt, AutopilotRequest, CancelOutcome,
+    CancelTarget, ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
+    QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome, QueuePrompt,
+    QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal, RemoteDirectoryChange,
+    RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    TaskSwitched, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
 use caudra_agent::session::transition::Swap;
@@ -253,20 +253,12 @@ impl EventLoop<'_> {
         actions
     }
 
-    pub(super) fn start_controlled_aside(&mut self, index: usize, prompt: AsidePrompt) {
-        let task_id = self.sessions[index]
-            .app
-            .active_subagent_id()
-            .map(str::to_owned);
-        if let Err(error) = self.session_control(index, |reply| {
-            SessionCommand::Aside(AsideRequest::Start {
-                task_id,
-                prompt,
-                controller: None,
-                reply,
-            })
-        }) {
-            self.sessions[index].app.flash(error.to_string());
+    /// The tab's own `/btw` or `/catchup`, asked once the requests queued
+    /// ahead of it are applied.
+    pub(super) fn start_own_aside(&mut self, index: usize, ask: impl FnOnce(&mut App)) {
+        match self.controls().drain_pending(index) {
+            Ok(()) => ask(&mut self.sessions[index].app),
+            Err(error) => self.sessions[index].app.flash(error.to_string()),
         }
     }
 }
@@ -318,24 +310,6 @@ pub(super) fn prepare_workspace_rebind(
 }
 
 impl SessionRuntime {
-    #[cfg(test)]
-    pub(super) fn start_aside(&mut self, prompt: AsidePrompt, ctx: &SpawnCtx) {
-        let task_id = self.app.active_subagent_id().map(str::to_owned);
-        if let Err(error) = self.control(
-            |reply| {
-                SessionCommand::Aside(AsideRequest::Start {
-                    task_id,
-                    prompt,
-                    controller: None,
-                    reply,
-                })
-            },
-            ctx,
-        ) {
-            self.app.flash(error.to_string());
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn handle_native_input(&mut self, msg: Msg, ctx: &SpawnCtx) -> Vec<Action> {
         if let Err(error) = self.drain_pending_control(ctx) {
@@ -488,7 +462,7 @@ impl SessionRuntime {
             SessionCommand::Transition { transition, reply } => {
                 reply.send(self.transition(transition, ctx));
             }
-            SessionCommand::Aside(request) => self.app.control_aside(request),
+            command @ SessionCommand::Aside(_) => self.handles.forward(command),
             SessionCommand::Goal(request) => self.apply_goal_request(request),
             SessionCommand::Autopilot { request, reply } => {
                 let goal = match request {
@@ -1356,15 +1330,14 @@ mod tests {
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::changes::REPEAT_TO_CONFIRM;
     use caudra_agent::session::control::{
-        AgentCommand, AsideAdmission, AsidePrompt, AsideRequest, AutomationControl,
-        AutomationFuture, AutopilotReceipt, AutopilotRequest, BEING_REMOVED, CancelOutcome,
-        CancelTarget, ControlCapabilities, ControlError, ControlReply, Controller, ForkInto,
-        ForkPlace, GoalAdmission, GoalRequest, Leave, LiveCommand, QueueAdmission, QueueControl,
-        QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
-        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl,
-        SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
-        TaskGuideState, TaskOperation, TaskTarget, Transition, WorkflowControl, WorkflowFuture,
-        WorkspaceRebindTarget,
+        AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
+        BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
+        ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
+        LiveCommand, QueueAdmission, QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt,
+        QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage, RemoteDirectoryChange,
+        RestoreMode, RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionRequest,
+        TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
+        Transition, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
     };
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
@@ -1372,7 +1345,7 @@ mod tests {
     use caudra_agent::session::{SessionEvent, SessionReadResources, SessionStateChange};
     use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{
-        AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope, McpCommand,
+        AgentEvent, AgentMode, CancelToken, ConversationControl, Envelope, McpCommand,
         McpConfigErrors, McpPromptRef, McpServerStatus, PromptAdmission, QueueDelivery,
         QueueItemId, SettingsChange, SubagentInfo, steering_queue,
     };
@@ -1414,9 +1387,7 @@ mod tests {
     use crate::app::prefs::Prefs;
     use crate::app::shell::ShellEvent;
     use crate::app::step::Step;
-    use crate::app::tests::{
-        EmptyRemoteAssets, btw_ready_app, private_tempdir, remote_workspace_session,
-    };
+    use crate::app::tests::{EmptyRemoteAssets, private_tempdir, remote_workspace_session};
     use crate::app::{
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
     };
@@ -3455,51 +3426,6 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    #[test_case(false; "question")]
-    #[test_case(true; "catch_up")]
-    fn aside_control_precedes_native_start_and_keeps_its_completion(catch_up: bool) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
-        let source = btw_ready_app();
-        runtime.app.task_host = source.task_host;
-        runtime.app.btw_prompt = source.btw_prompt;
-        runtime.app.shared_history = source.shared_history;
-        let prompt = if catch_up {
-            AsidePrompt::CatchUp(INPUT_TEXT.into())
-        } else {
-            AsidePrompt::Question(INPUT_TEXT.into())
-        };
-        let (reply, response) = ControlReply::channel();
-        runtime
-            .handles
-            .request(
-                SessionCommand::Aside(AsideRequest::Start {
-                    task_id: None,
-                    prompt,
-                    controller: None,
-                    reply,
-                })
-                .into(),
-            )
-            .unwrap();
-        runtime.start_aside(AsidePrompt::Question(LOCAL_PROMPT.into()), &ctx);
-        let AsideAdmission::Started { run_id, completion } = response.try_recv().unwrap().unwrap()
-        else {
-            panic!("{INPUT_TEXT}")
-        };
-        assert!(completion.is_empty());
-        assert!(runtime.app.btw.is_running());
-        assert!(matches!(
-            runtime.control(
-                |reply| SessionCommand::Aside(AsideRequest::Stop { run_id, reply }),
-                &ctx
-            ),
-            Ok(true)
-        ));
-        assert_eq!(completion.try_recv().unwrap().1, Ok(DoneReason::Cancelled));
-        assert!(!runtime.app.btw.is_running());
-        runtime.handles.cancel();
-    }
-
     #[test_case(false; "idle_kickoff")]
     #[test_case(true; "deferred_kickoff")]
     fn goal_control_uses_native_admission_and_kickoff_timing(deferred: bool) {
@@ -3966,15 +3892,18 @@ mod tests {
             WorkspaceRebindTarget,
         };
         use caudra_agent::tools::PermissionScopes;
-        use caudra_agent::types::{Answerer, AskedQuestion, QuestionEvent};
+        use caudra_agent::types::{Answerer, AskedQuestion, HOST_EVENT_RUN_ID, QuestionEvent};
         use caudra_agent::{
             AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, EventSender, History,
             SubagentInfo, steering_queue,
         };
         use caudra_config::{Feature, PermissionsConfig, ToolKey};
-        use caudra_providers::{ContentBlock, Message};
+        use caudra_providers::{
+            ContentBlock, Message, Role, StopReason, StreamResponse, TokenUsage,
+        };
         use caudra_storage::id::{CaudraId, SessionRef};
         use caudra_storage::sessions::PermissionMode;
+        use caudra_storage::usage_ledger::LedgerPurpose;
         use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
         use crossterm::event::KeyCode;
         use flume::{Receiver, Sender};
@@ -3998,8 +3927,8 @@ mod tests {
         use super::{
             EDITED_PROMPT, LIVE_TASK, LOCAL_PROMPT, LoadProgress, Mode, Msg, NO_REPLACEMENT,
             QueueItem, REMOTE_PROMPT, REPLY_DEADLINE, SessionRuntime, SessionTab, SpawnCtx, Status,
-            btw_ready_app, history_runtime, idle_runtime_with_context, key, queue_runtime,
-            queue_submit, queued_message,
+            history_runtime, idle_runtime_with_context, key, queue_runtime, queue_submit,
+            queued_message,
         };
 
         const INITIALIZE: u64 = 1;
@@ -4044,6 +3973,13 @@ mod tests {
         const WORKING_DIRECTORY: &str = "Working directory: ";
         const IMAGE_SIDE: u32 = 4;
         const PNG_MIME: &str = "image/png";
+        const SIDE_CALL: &str = "side-call";
+        const MISSING_TOOL: &str = "missing_tool";
+        const STREAMED_INPUT: u32 = 40;
+        const RETIRING_BILLED: &str =
+            "the retiring session keeps what its side question spent before the switch";
+        const REPLACEMENT_UNBILLED: &str =
+            "the session that takes its place is billed nothing of the side question";
 
         enum Ending {
             Remove,
@@ -5462,19 +5398,15 @@ mod tests {
         #[test]
         fn an_adopted_aside_uses_the_replacement_apps_context() {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, _) = queue_runtime();
-                let mut runtime = Box::new(runtime);
+                let (mut runtime, ctx, _script) = scripted_runtime();
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
                 transition_and_reload(&mut runtime, &ctx, &mut client, restore()).await;
                 runtime.app.state.mode = Mode::Build;
-                let source = btw_ready_app();
-                runtime.app.task_host = source.task_host;
-                runtime.app.btw_prompt = source.btw_prompt;
-                runtime.app.shared_history = source.shared_history;
                 client.send(json!({"id": ASIDE, "method": "_caudra/btw/ask", "params": {"sessionId": runtime.id(), "question": REMOTE_PROMPT}})).await;
                 let started = service(&mut runtime, &ctx, client.response(ASIDE)).await;
                 assert!(started.get("error").is_none(), "{started}");
+                drain_native(&mut runtime);
                 assert!(runtime.app.btw.is_running());
                 let run_id = started["result"]["runId"].as_u64().unwrap();
                 runtime
@@ -5744,18 +5676,14 @@ mod tests {
         #[test_case(true; "native_stop")]
         fn native_aside_completion_reaches_acp_without_blocking_stop(native: bool) {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, _receiver) = queue_runtime();
-                let mut runtime = Box::new(runtime);
+                let (mut runtime, ctx, _script) = scripted_runtime();
                 runtime.app.state.mode = Mode::Build;
-                let source = btw_ready_app();
-                runtime.app.task_host = source.task_host;
-                runtime.app.btw_prompt = source.btw_prompt;
-                runtime.app.shared_history = source.shared_history;
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
                 client.send(json!({"id": ASIDE, "method": "_caudra/btw/ask", "params": {"sessionId": runtime.id(), "question": REMOTE_PROMPT}})).await;
                 let started = service(&mut runtime, &ctx, client.response(ASIDE)).await;
                 let run_id = started["result"]["runId"].as_u64().unwrap();
+                drain_native(&mut runtime);
                 assert!(runtime.app.btw.is_running());
                 client.send(json!({"id": CONTROL, "method": "_caudra/btw/cancel", "params": {"sessionId": runtime.id(), "runId": run_id + 1}})).await;
                 let stale = service(&mut runtime, &ctx, client.response(CONTROL)).await;
@@ -5794,9 +5722,94 @@ mod tests {
                     .unwrap();
                 assert_eq!(ended["params"]["asideId"], run_id.to_string());
                 assert_eq!(ended["params"]["outcome"], CANCELLED);
+                drain_native(&mut runtime);
                 assert!(!runtime.app.btw.is_running());
                 drop(adoption);
                 service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        /// A side question asked before an in-place `/new` bills the session it was asked in
+        /// for what its runtime published before the switch, answered or `streaming` still, and
+        /// the session that takes its place nothing.
+        #[test_case(false; "answered")]
+        #[test_case(true; "streaming")]
+        fn a_side_question_spends_only_on_the_session_it_was_asked_in(streaming: bool) {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, ctx, script) = scripted_runtime();
+                runtime.app.state.mode = Mode::Build;
+                let published = runtime.handles.events.subscribe_envelopes();
+                let retired = runtime.id();
+                let first = if streaming {
+                    StreamResponse {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::tool_use(
+                                SIDE_CALL,
+                                MISSING_TOOL,
+                                json!({}),
+                            )],
+                            ..Message::default()
+                        },
+                        usage: TokenUsage {
+                            input: STREAMED_INPUT,
+                            ..TokenUsage::default()
+                        },
+                        stop_reason: Some(StopReason::ToolUse),
+                        ..StreamResponse::default()
+                    }
+                } else {
+                    btw_reply(SCRIPTED_REPLY)
+                };
+                let billed = first.usage.input;
+                runtime.app.start_btw(REMOTE_PROMPT.into());
+                script.responses.send(first).unwrap();
+                service(&mut runtime, &ctx, async {
+                    while !matches!(
+                        *published.recv_sequenced_async().await.unwrap().envelope,
+                        Envelope {
+                            event: AgentEvent::ModelUsage {
+                                purpose: LedgerPurpose::Btw,
+                                ..
+                            },
+                            run_id: HOST_EVENT_RUN_ID,
+                            ..
+                        }
+                    ) {}
+                })
+                .await;
+                if streaming {
+                    service(&mut runtime, &ctx, script.requests.recv_async())
+                        .await
+                        .unwrap();
+                }
+                let Some(Action::NewSession(lease)) = runtime
+                    .replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset)
+                    .unwrap()
+                    .pop()
+                else {
+                    panic!("{NO_REPLACEMENT}");
+                };
+                runtime.start_new_session(lease, &ctx);
+                drain_native(&mut runtime);
+
+                let side = LedgerPurpose::Btw.storage_name();
+                let old = crate::load_app_session(retired, &runtime.app.storage).unwrap();
+                assert_eq!(
+                    old.usage_by_purpose().get(side).map(|usage| usage.input),
+                    Some(billed),
+                    "{RETIRING_BILLED}"
+                );
+                assert_eq!(
+                    runtime.app.state.session.usage_by_purpose().get(side),
+                    None,
+                    "{REPLACEMENT_UNBILLED}"
+                );
+                assert_eq!(
+                    runtime.app.state.token_usage.input, 0,
+                    "{REPLACEMENT_UNBILLED}"
+                );
                 runtime.handles.cancel();
             }));
         }

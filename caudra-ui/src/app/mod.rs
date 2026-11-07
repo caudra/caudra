@@ -859,6 +859,10 @@ pub struct App {
     /// remain valid until a replacement starts at a later run.
     pub(crate) agent_first_run_id: u64,
     pub(crate) btw_prompt: Option<crate::agent::SharedBtwPrompt>,
+    /// Whether the session's runtime ledgers the side spend it reports and counts it toward the
+    /// goal and autopilot, as it does for a session it writes itself. Until then the tab does.
+    /// RT5-10 deletes this along with [`Duty::Client`](caudra_agent::headless::Duty::Client).
+    pub(crate) runtime_counts_side_spend: bool,
     /// Every finished task's transcript, which a `/btw` over a task reads once
     /// the task is no longer open.
     pub(crate) subagent_history: Option<SubagentHistoryStore>,
@@ -1222,6 +1226,7 @@ impl App {
             agent_rewrite_generation: 0,
             agent_first_run_id: 0,
             btw_prompt: None,
+            runtime_counts_side_spend: false,
             subagent_history: None,
             btw: btw::Btw::default(),
             context_store: None,
@@ -5473,7 +5478,12 @@ impl App {
             self.on_workflow_event(*event);
             return vec![];
         }
-        if let AgentEvent::Aside(_) | AgentEvent::AsideStep(_) = envelope.event {
+        if let AgentEvent::Aside(event) = envelope.event {
+            self.on_aside_event(*event);
+            return vec![];
+        }
+        if let AgentEvent::AsideStep(step) = envelope.event {
+            self.on_aside_step(step);
             return vec![];
         }
         // A workflow agent reports under the workflow's run id like the run
@@ -6064,7 +6074,7 @@ impl App {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
-                self.record_model_usage(Spend {
+                let spend = Spend {
                     provider: &provider,
                     account: account.as_deref(),
                     model: &model,
@@ -6072,7 +6082,16 @@ impl App {
                     usage,
                     cost,
                     billing,
-                });
+                };
+                let side = purpose == LedgerPurpose::Btw && envelope.run_id == HOST_EVENT_RUN_ID;
+                if side && self.runtime_counts_side_spend {
+                    self.fold_model_usage(&spend);
+                    return vec![];
+                }
+                self.record_model_usage(spend);
+                if side {
+                    self.record_external_spend(usage, cost, billing, purpose);
+                }
                 return vec![];
             }
             AgentEvent::CacheWarmEpisode(episode) => {
@@ -8146,15 +8165,20 @@ impl App {
     /// is the provider account that served the turn, when routing named one.
     /// The ledger row is the one headless records.
     fn record_model_usage(&mut self, spend: Spend<'_>) {
+        self.fold_model_usage(&spend);
+        if let Some(turn) = spend.ledger_row(&self.state.session.cwd) {
+            self.storage_writer.record_usage(turn);
+        }
+    }
+
+    /// Files `spend` in the session's per-model usage, without a ledger row.
+    fn fold_model_usage(&mut self, spend: &Spend<'_>) {
         let key = session_usage_model(spend.provider, spend.model);
         self.state.session_mut().add_model_usage(
             &key,
             spend.purpose,
             spend.usage.billed(spend.cost, spend.billing),
         );
-        if let Some(turn) = spend.ledger_row(&self.state.session.cwd) {
-            self.storage_writer.record_usage(turn);
-        }
     }
 
     /// A goal check's spend, as [`Spend::goal`] reads it.

@@ -73,9 +73,9 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
-    AsidePrompt, BEING_REMOVED, ControlError, QueueControl, QueueOutcome, QueuePrompt,
-    QueueRefusal, QueueRequest, RunControl, SessionCommand as ControlRequest,
-    SessionRequest as RuntimeRequest, Transition, WorkspaceRebindTarget,
+    BEING_REMOVED, ControlError, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
+    QueueRequest, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
+    Transition, WorkspaceRebindTarget,
 };
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
@@ -847,6 +847,7 @@ impl SessionRuntime {
         let prepared = prepare(&self.app)?;
         self.close_peer();
         self.handles.quiesce();
+        self.take_published();
         commit(&mut self.app, prepared).inspect_err(|_| {
             let history = self.handles.history.load().messages.to_vec();
             let rewrite_generation = self.app.state.session.meta.rewrite_generation;
@@ -855,6 +856,16 @@ impl SessionRuntime {
             }
             self.install_peer();
         })
+    }
+
+    /// Hands the app what the session's runtime already published, so the
+    /// session leaving the tab saves it in its own record rather than the
+    /// next one hearing it. What those events ask of the tab is for a
+    /// session on its way out, so it is dropped.
+    fn take_published(&mut self) {
+        while let Ok(envelope) = self.handles.agent_rx.try_recv() {
+            let _ = self.handle_agent(Box::new(envelope));
+        }
     }
 
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
@@ -6185,10 +6196,10 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::Btw(question) => {
-                self.start_controlled_aside(idx, AsidePrompt::Question(question.into()));
+                self.start_own_aside(idx, |app| app.start_btw(question));
             }
             Action::Catchup(focus) => {
-                self.start_controlled_aside(idx, AsidePrompt::CatchUp(focus));
+                self.start_own_aside(idx, |app| app.start_catchup(&focus));
             }
             Action::Extract => {
                 let chat = self.sessions[idx].handles.model_slot.load_full();

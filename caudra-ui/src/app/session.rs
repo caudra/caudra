@@ -1299,10 +1299,12 @@ impl App {
         })
     }
 
+    /// `/new` in place, as the tab's `replace_session` runs it.
     #[cfg(test)]
     pub(crate) fn try_reset_session(&mut self) -> Result<Vec<Action>, String> {
-        self.prepare_session_reset()
-            .and_then(|prepared| self.commit_session_reset(prepared))
+        let prepared = self.prepare_session_reset()?;
+        self.deliver_btw_harness();
+        self.commit_session_reset(prepared)
     }
 
     #[cfg(test)]
@@ -2054,14 +2056,16 @@ impl App {
         self.state.context_size = if current == 0 { 0 } else { baseline + current };
     }
 
+    /// A load in place, as the tab's `replace_session` runs it.
     #[cfg(test)]
     pub(crate) fn apply_loaded_session(
         &mut self,
         session: AppSession,
         fallback_model: &Model,
     ) -> Result<LoadedSession, String> {
-        self.prepare_load(session, LoadProgress::SILENT)
-            .and_then(|prepared| self.commit_load(prepared, fallback_model, LoadProgress::SILENT))
+        let prepared = self.prepare_load(session, LoadProgress::SILENT)?;
+        self.deliver_btw_harness();
+        self.commit_load(prepared, fallback_model, LoadProgress::SILENT)
     }
 
     pub(crate) fn prepare_load(

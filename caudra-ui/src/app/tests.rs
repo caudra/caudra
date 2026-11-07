@@ -53,6 +53,7 @@ use crate::components::{
 use crate::repaint::expect::{OWED, QUIET};
 use crate::sandbox::NETWORK_PENDING;
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
+use crate::test_host::{install_asides, reinstall_asides};
 use crate::test_pattern_discovery_report;
 use arc_swap::ArcSwap;
 use caudra_agent::agent::aside::{
@@ -1365,6 +1366,7 @@ mod background_runtime {
     use caudra_storage::StorageError;
     use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError};
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
     };
@@ -1374,8 +1376,8 @@ mod background_runtime {
     use test_case::test_case;
 
     use super::{
-        App, ImageMediaType, ImageSource, Msg, SHELL_TOOL_NAME, Status, subagent_info, test_app,
-        tool_start,
+        App, ImageMediaType, ImageSource, Msg, SHELL_TOOL_NAME, SessionWriter, Status,
+        subagent_info, test_app, tool_start,
     };
     use crate::AppSession;
     use crate::agent::shared_queue::QueueItem;
@@ -1872,6 +1874,88 @@ mod background_runtime {
                 (goal.usage, goal.cost, Some(autopilot.cost_usd)),
                 (SUBAGENT_USAGE, cost, cost),
                 "{COUNTED_ONCE}"
+            );
+        }));
+    }
+
+    const SIDE_ANSWER: &str = "Because the cache is local.";
+    const SIDE_USAGE: TokenUsage = TokenUsage {
+        input: 8_000,
+        output: 2_000,
+        cache_creation: 0,
+        cache_read: 0,
+    };
+    const LEDGERED_ONCE: &str = "a side question's spend reaches the usage ledger once";
+
+    /// A tab on a live runtime whose session `persistence` writes, once it heard what a side
+    /// question it asked while its turn ran spent, and that spend's cost. `opened` runs on the
+    /// app once its tab opened.
+    async fn side_question_spent(
+        persistence: Duty,
+        opened: impl FnOnce(&mut App),
+    ) -> (Box<App>, AgentHandles, Option<f64>) {
+        let (mut app, handles, _history, requests, _tab) =
+            live_app_with(false, |tab| tab.persistence = persistence, |_| {});
+        opened(&mut app);
+        let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+            text: PARENT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }) else {
+            panic!("parent prompt was not admitted");
+        };
+        enqueue(&app, &handles, actions);
+        let _turn = requests.recv_async().await.unwrap();
+        app.start_btw(super::BTW_QUESTION.into());
+        requests
+            .recv_async()
+            .await
+            .unwrap()
+            .reply
+            .send(Ok(StreamResponse {
+                usage: SIDE_USAGE,
+                ..response(
+                    ContentBlock::Text {
+                        text: SIDE_ANSWER.into(),
+                    },
+                    StopReason::EndTurn,
+                )
+                .unwrap()
+            }))
+            .unwrap();
+        let cost = loop {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            let spent = match &envelope.event {
+                AgentEvent::ModelUsage {
+                    purpose: LedgerPurpose::Btw,
+                    cost,
+                    ..
+                } if envelope.run_id == HOST_EVENT_RUN_ID => Some(*cost),
+                _ => None,
+            };
+            app.update(Msg::Agent(Box::new(envelope)));
+            if let Some(cost) = spent {
+                break cost;
+            }
+        };
+        (app, handles, cost)
+    }
+
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_tui_side_question_is_ledgered_once(persistence: Duty) {
+        smol::block_on(bounded(async {
+            let (app, _handles, _cost) = side_question_spent(persistence, |_| {}).await;
+            app.storage_writer.settle(TIMEOUT).unwrap();
+            SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
+
+            let ledgered = super::btw_ledgered(&app.storage).expect(LEDGERED_ONCE);
+            assert_eq!(
+                (ledgered.turns, ledgered.input),
+                (1, u64::from(SIDE_USAGE.input)),
+                "{LEDGERED_ONCE}"
             );
         }));
     }
@@ -22154,7 +22238,8 @@ fn btw_usage_settles_into_the_session_ledger() {
     app.state.goal.set("ship it").unwrap();
     app.chats[0].context_size = 1000;
 
-    EventSender::new(app.btw.sender().clone(), 0).try_send(AgentEvent::ModelUsage {
+    let (session, published) = flume::unbounded();
+    EventSender::new(session, HOST_EVENT_RUN_ID).try_send(AgentEvent::ModelUsage {
         usage: TokenUsage {
             input: 100,
             output: 40,
@@ -22168,6 +22253,9 @@ fn btw_usage_settles_into_the_session_ledger() {
         purpose: LedgerPurpose::Btw,
         account: None,
     });
+    for envelope in published.try_iter() {
+        app.update(Msg::Agent(Box::new(envelope)));
+    }
     let _ = app.tick();
 
     assert_eq!(app.state.token_usage.input, 100);
@@ -22556,7 +22644,9 @@ fn ready_for_btw(app: &mut App, provider: Arc<dyn Provider>) {
         opts: RequestOptions::default(),
         profile: None,
     })));
-    app.task_host = Some(btw_host());
+    let host = btw_host();
+    app.task_host = Some(Arc::clone(&host));
+    install_asides(app, host);
 }
 
 /// A session a side question can be asked in, whose provider never answers.
@@ -22567,6 +22657,30 @@ pub(crate) fn btw_ready_app() -> App {
 fn btw_scripted_app() -> (App, BtwScript) {
     let (provider, script) = gated_provider();
     (btw_app_over(provider), script)
+}
+
+/// Gives `app` the prompt and tools `ready` asks side questions with, and a runtime of its own
+/// that answers them over `app`'s conversation, as the tab's runtime would.
+fn btw_ready_like(app: &mut App, ready: App) {
+    app.btw_prompt = ready.btw_prompt;
+    let host = ready.task_host.unwrap();
+    app.task_host = Some(Arc::clone(&host));
+    install_asides(app, host);
+}
+
+/// Makes the `file_read` a side question calls ask `app`'s permissions first, in the runtime
+/// that calls it.
+fn asking_btw_host(app: &mut App) {
+    let host = btw_asking_host(Arc::clone(&app.permissions));
+    app.task_host = Some(Arc::clone(&host));
+    install_asides(app, host);
+}
+
+/// Takes the session's request prefix away from `app` and from the runtime that answers its side
+/// questions, as before the session's first request.
+fn unready_btw_prompt(app: &mut App) {
+    app.btw_prompt = None;
+    app.btw.harness.as_ref().unwrap().bind(None);
 }
 
 fn controlled_aside(app: &mut App, task_id: Option<String>, prompt: AsidePrompt) -> AsideAdmission {
@@ -22580,20 +22694,32 @@ fn aside_asked_by(
     controller: Option<Controller>,
 ) -> AsideAdmission {
     let (reply, response) = ControlReply::channel();
-    app.control_aside(AsideRequest::Start {
-        task_id,
-        prompt,
-        controller,
-        reply,
-    });
+    ask_tab_runtime(
+        app,
+        AsideRequest::Start {
+            task_id,
+            prompt,
+            controller,
+            reply,
+        },
+    );
     response.try_recv().unwrap().unwrap()
 }
 
-/// Gives `app` a session stream and returns what attached clients read off it.
-fn attach_aside_client(app: &mut App) -> flume::Receiver<Envelope> {
-    let (events, received) = flume::unbounded();
-    app.restore_event_tx = Some(EventSender::new(events, RESTORE_RUN_ID));
-    received
+/// Sends `request` to the tab's runtime as a client of the session does, then hands the app
+/// what the runtime published, as the event loop would.
+fn ask_tab_runtime(app: &mut App, request: AsideRequest) {
+    let runtime = app.session_runtime.clone().unwrap();
+    runtime
+        .request(SessionCommand::Aside(request).into())
+        .unwrap();
+    app.deliver_btw_harness();
+}
+
+/// What a client attached to the session's stream reads off it, where the runtime publishes
+/// side questions.
+fn attach_aside_client(app: &App) -> flume::Receiver<Envelope> {
+    app.btw.harness.as_ref().unwrap().attach()
 }
 
 fn published_asides(received: &flume::Receiver<Envelope>) -> Vec<AsideEvent> {
@@ -22615,7 +22741,7 @@ fn remote_controller() -> Controller {
 
 fn stop_controlled_aside(app: &mut App, run_id: u64) -> bool {
     let (reply, response) = ControlReply::channel();
-    app.control_aside(AsideRequest::Stop { run_id, reply });
+    ask_tab_runtime(app, AsideRequest::Stop { run_id, reply });
     response.try_recv().unwrap().unwrap()
 }
 
@@ -22658,7 +22784,7 @@ fn aside_control_completion_keeps_the_closed_thread(answers: bool) {
 #[test_case(None; "cancel")]
 fn aside_control_preserves_approval_and_cancellation(answer: Option<PermissionAnswer>) {
     let (mut app, script) = btw_scripted_app();
-    app.task_host = Some(btw_asking_host(Arc::clone(&app.permissions)));
+    asking_btw_host(&mut app);
     let AsideAdmission::Started { run_id, completion } =
         controlled_aside(&mut app, None, AsidePrompt::Question(BTW_QUESTION.into()))
     else {
@@ -22720,26 +22846,9 @@ fn aside_control_targets_the_conversation_without_changing_focus(task: bool) {
 }
 
 #[test]
-fn aside_control_refuses_busy_thread_without_replacing_its_completion() {
-    let mut app = btw_ready_app();
-    let AsideAdmission::Started { run_id, completion } =
-        controlled_aside(&mut app, None, AsidePrompt::Question(BTW_QUESTION.into()))
-    else {
-        panic!("{BTW_NOT_SENT}")
-    };
-    assert!(matches!(
-        controlled_aside(&mut app, None, AsidePrompt::Question(BTW_FOLLOW_UP.into())),
-        AsideAdmission::Refused(_)
-    ));
-    assert_eq!(btw_input(&app), BTW_FOLLOW_UP);
-    assert!(stop_controlled_aside(&mut app, run_id));
-    assert_eq!(completion.try_recv().unwrap().1, Ok(DoneReason::Cancelled));
-}
-
-#[test]
 fn a_remote_aside_streams_to_every_client_under_its_asker() {
     let (mut app, script) = btw_scripted_app();
-    let received = attach_aside_client(&mut app);
+    let received = attach_aside_client(&app);
     let controller = remote_controller();
     let AsideAdmission::Started { run_id, .. } = aside_asked_by(
         &mut app,
@@ -22782,7 +22891,7 @@ fn a_remote_aside_streams_to_every_client_under_its_asker() {
 fn a_stopped_task_aside_tells_clients_it_was_cancelled() {
     let mut app = focused_task_btw_app();
     let _live = task_btw_source(&mut app, TaskSource::Live, true);
-    let received = attach_aside_client(&mut app);
+    let received = attach_aside_client(&app);
     let AsideAdmission::Started { run_id, .. } = controlled_aside(
         &mut app,
         Some(TASK_ID.into()),
@@ -22818,7 +22927,7 @@ fn started_by(published: &[AsideEvent]) -> Vec<Option<String>> {
 #[test_case(false; "remote_first")]
 fn asking_at_once_runs_only_the_first_question(screen_first: bool) {
     let mut app = btw_ready_app();
-    let received = attach_aside_client(&mut app);
+    let received = attach_aside_client(&app);
     let remote_ask = |app: &mut App| {
         aside_asked_by(
             app,
@@ -22848,7 +22957,7 @@ fn asking_at_once_runs_only_the_first_question(screen_first: bool) {
 #[test]
 fn following_up_at_once_runs_only_the_first_follow_up() {
     let (mut app, script) = btw_scripted_app();
-    let received = attach_aside_client(&mut app);
+    let received = attach_aside_client(&app);
     app.start_btw(BTW_QUESTION.into());
     script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
     app.await_btw_run();
@@ -22888,7 +22997,7 @@ fn following_up_at_once_runs_only_the_first_follow_up() {
 #[test_case(false; "remote_stops_a_screen_question")]
 fn a_stop_from_the_other_side_ends_the_run_for_everyone(remote_asks: bool) {
     let mut app = btw_ready_app();
-    let received = attach_aside_client(&mut app);
+    let received = attach_aside_client(&app);
     if remote_asks {
         let AsideAdmission::Started { completion, .. } = aside_asked_by(
             &mut app,
@@ -22923,7 +23032,7 @@ fn a_stop_from_the_other_side_ends_the_run_for_everyone(remote_asks: bool) {
 #[test]
 fn a_clarification_reaches_clients_marked_as_one() {
     let (mut app, _answers) = question_btw_app();
-    let received = attach_aside_client(&mut app);
+    let received = attach_aside_client(&app);
     question_btw_streaming(&mut app);
     let published = published_asides(&received);
     assert!(published.iter().all(|event| event.clarifying));
@@ -23183,7 +23292,7 @@ fn a_btw_thread_catches_up_with_a_conversation_that_moved_on(new_epoch: bool) {
 fn a_btw_question_that_cannot_catch_up_stays_in_the_composer() {
     let (mut app, _script) = btw_answered_and_closed();
     advance_main_history(&mut app, false);
-    app.btw_prompt = None;
+    unready_btw_prompt(&mut app);
 
     app.start_btw(BTW_SECOND_QUESTION.into());
 
@@ -23357,6 +23466,34 @@ fn ctrl_l_forgets_the_btw_thread_and_leaves_an_empty_ask() {
     assert!(btw_questions(&app).is_empty());
 }
 
+/// A revert forgets the side thread in the session's runtime as in the pane, so the next
+/// question starts a thread of its own in both.
+#[test]
+fn after_a_revert_the_next_btw_starts_a_fresh_thread() {
+    let mut app = build_rewind_app();
+    let (provider, script) = gated_provider();
+    ready_for_btw(&mut app, provider);
+    app.start_btw(BTW_QUESTION.into());
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+    app.close_btw();
+    let harness = Arc::clone(app.btw.harness.as_ref().unwrap());
+    let (kept, _) = harness.thread(None, false).unwrap();
+
+    app.rewind_to(rewind_to_second_turn());
+    app.restored_actions();
+    assert!(
+        harness.thread(None, false).is_none(),
+        "{BTW_REVERT_FORGETS}"
+    );
+    app.start_btw(BTW_FOLLOW_UP.into());
+
+    assert_eq!(btw_questions(&app), [BTW_FOLLOW_UP], "{BTW_REVERT_FORGETS}");
+    assert_eq!(app.btw.thread().unwrap().exchange_count(), 0);
+    let (fresh, _) = harness.thread(None, false).unwrap();
+    assert_ne!(fresh, kept, "{BTW_REVERT_FORGETS}");
+}
+
 #[test_case(true ; "new_session")]
 #[test_case(false ; "interrupt")]
 fn only_a_session_change_forgets_a_closed_btw_thread(new_session: bool) {
@@ -23444,6 +23581,7 @@ fn catchup_on_an_empty_conversation_flashes_instead_of_asking() {
     app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
         crate::history_items(&[]),
     ))));
+    reinstall_asides(&mut app);
 
     app.start_catchup("");
 
@@ -23501,7 +23639,7 @@ fn task_btw_source_over(
             cache_key: Some(CacheKey::task(None, TASK_ID)),
         });
     }
-    match source {
+    let live = match source {
         TaskSource::Live => Some(publisher.track_history(Arc::new(ArcSwap::from_pointee(
             HistorySnapshot::new(crate::history_items(&task_transcript())),
         )))),
@@ -23513,7 +23651,9 @@ fn task_btw_source_over(
             None
         }
         TaskSource::Missing => None,
-    }
+    };
+    reinstall_asides(app);
+    live
 }
 
 const TASK_REPLY_IN_GAP: &str = "The cache keys on the request prefix.";
@@ -23565,10 +23705,9 @@ fn a_reload_rebuilds_an_open_task_chat_that_keeps_taking_its_events() {
 /// A task chat focused over a main session `/btw` could already ask about.
 fn focused_task_btw_app() -> App {
     let (mut app, _steer_tx) = focused_task_composer();
-    let ready = btw_ready_app();
-    app.shared_history = ready.shared_history;
-    app.btw_prompt = ready.btw_prompt;
-    app.task_host = ready.task_host;
+    let mut ready = btw_ready_app();
+    app.shared_history = ready.shared_history.take();
+    btw_ready_like(&mut app, ready);
     app
 }
 
@@ -24018,6 +24157,7 @@ const BTW_NOT_SENT: &str = "the side question never reached the provider";
 const BTW_RUN_LEFT: &str = "leaving /btw must stop the run it was showing";
 const BTW_RUN_KEPT: &str = "closing /btw must leave its answer running";
 const BTW_TOOL_TURNS_KEPT: &str = "a follow-up must carry the tool turns of the answer before it";
+const BTW_REVERT_FORGETS: &str = "a revert must forget the side thread in the runtime and the pane";
 
 /// A btw whose first answer has landed, with the follow-up typed but not yet
 /// sent.
@@ -24073,7 +24213,7 @@ const BTW_APPROVAL_NOT_ASKED: &str = "the read must wait on the prompt";
 /// request the prompt shows for it.
 fn btw_awaiting_approval() -> (App, BtwScript, String) {
     let (mut app, script) = btw_scripted_app();
-    app.task_host = Some(btw_asking_host(Arc::clone(&app.permissions)));
+    asking_btw_host(&mut app);
     app.start_btw(BTW_QUESTION.into());
     script.responses.send(btw_file_read()).unwrap();
     app.await_btw_approval();
@@ -24356,7 +24496,8 @@ fn question_btw_first_composer_owns_keys_and_paste_without_answering(workbench: 
     assert!(app.update(Msg::Key(kb::ASK_BTW.to_key_event())).is_empty());
     assert_eq!(btw_input(&app), BTW_QUESTION);
     assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
-    let pending = app.btw.thread().unwrap().pending().unwrap();
+    let thread = app.btw.thread().unwrap();
+    let pending = thread.pending().unwrap();
     assert!(pending.contains(&app.question_form.clarification_context()));
     assert!(pending.ends_with(BTW_QUESTION));
     assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
@@ -24576,7 +24717,7 @@ fn question_btw_reads_the_asking_tasks_conversation(task: bool) {
 #[test]
 fn question_btw_missing_initialization_preserves_the_form() {
     let (mut app, answers) = question_btw_app();
-    app.btw_prompt = None;
+    unready_btw_prompt(&mut app);
     let before = rendered_question(&mut app);
     assert!(app.update(Msg::Key(kb::ASK_BTW.to_key_event())).is_empty());
 
@@ -26515,9 +26656,7 @@ const LAST_PLAN_OPTION: usize = 2;
 /// A ready plan with the form up, and a /btw that can be asked over it.
 pub(crate) fn btw_plan_app() -> App {
     let mut app = plan_app();
-    let ready = btw_ready_app();
-    app.btw_prompt = ready.btw_prompt;
-    app.task_host = ready.task_host;
+    btw_ready_like(&mut app, btw_ready_app());
     app
 }
 
@@ -33339,9 +33478,9 @@ mod autopilot {
     use super::goal_log::{EVALUATION as GOAL_EVALUATION, check as goal_check};
     use super::{
         App, BlockKind, Msg, Notification, PaneState, PaneStatus, PlanState, Status, agent_msg,
-        btw_ready_app, build_app, cancel_app, click_status, done_event, drain_writer, key,
-        open_question, plan_app, queued_msg, rendered, rendered_wide, sent_input, tempdir_app,
-        test_app, test_model, test_writer,
+        btw_ready_app, btw_ready_like, build_app, cancel_app, click_status, done_event,
+        drain_writer, key, open_question, plan_app, queued_msg, rendered, rendered_wide,
+        sent_input, tempdir_app, test_app, test_model, test_writer,
     };
     use crate::AppSession;
     use crate::app::Mode;
@@ -34253,9 +34392,7 @@ mod autopilot {
     #[test_case(kb::ASK_BTW.to_key_event(), true ; "f2")]
     fn the_first_key_takes_the_question_form_from_autopilot(pressed: KeyEvent, asks_btw: bool) {
         let mut app = running_app();
-        let ready = btw_ready_app();
-        app.btw_prompt = ready.btw_prompt;
-        app.task_host = ready.task_host;
+        btw_ready_like(&mut app, btw_ready_app());
         deciding_question(&mut app);
         let _ = rendered(&mut app);
 

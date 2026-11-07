@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use caudra_providers::{Message, Role, project_messages};
 use flume::Sender;
+#[cfg(any(test, feature = "test-support"))]
+use flume::WeakSender;
 use futures_lite::future;
 use tracing::warn;
 
@@ -16,13 +18,21 @@ use super::{
     AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideReply,
     AsideSource, AsideStep, AsideStepKind, AsideThread, ConversationMark,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::agent::task_runner::WorkflowHostContext;
 use crate::cancel::{CancelToken, CancelTrigger};
+#[cfg(any(test, feature = "test-support"))]
+use crate::context::MainPrefix;
 use crate::context::{ContextKey, ContextStore, RequestPrefix};
+#[cfg(any(test, feature = "test-support"))]
+use crate::memory::compactor::Ledger;
 use crate::session::control::{
     AsideAdmission, AsidePrompt, AsideRefusal, AsideRequest, Controller,
 };
 use crate::types::AgentEvent;
 use crate::{DoneReason, EventSender, HistorySnapshot, SubagentHistoryStore};
+#[cfg(any(test, feature = "test-support"))]
+use crate::{Envelope, SharedHistory};
 
 /// The run id a side question's own events carry, which nothing else reads.
 const ASIDE_RUN_ID: u64 = 0;
@@ -239,9 +249,38 @@ impl SessionAsides {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn source(&self) -> &AsideSource {
+    /// Side conversations over `conversation`, with no prefix bound yet,
+    /// whose events go to `events`, for a front end's tests to ask on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(
+        host: Arc<WorkflowHostContext>,
+        conversation: SharedHistory,
+        events: WeakSender<Envelope>,
+        ledger: Ledger,
+        tasks: ContextStore,
+        kept: SubagentHistoryStore,
+    ) -> Self {
+        let source = AsideSource::new(host, conversation, MainPrefix::default(), events, ledger);
+        Self::new(source, tasks, kept)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn source(&self) -> &AsideSource {
         &self.source
+    }
+
+    /// The thread kept for `task_id`'s conversation, and what clients know
+    /// it by.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn thread(&self, task_id: Option<&str>, clarifying: bool) -> Option<(u64, AsideThread)> {
+        let key = ThreadKey {
+            task_id: task_id.map(str::to_owned),
+            clarifying,
+        };
+        locked(&self.state)
+            .threads
+            .get(&key)
+            .map(|slot| (slot.id, slot.thread.clone()))
     }
 
     /// Where the live run's events go, kept past its end, so a test can send
@@ -291,7 +330,8 @@ impl SessionAsides {
     }
 
     /// A controller's question waits for the run answering; the session's
-    /// own front end stops that run instead, as the TUI's `/btw` does.
+    /// own front end stops that run instead, as the TUI's `/btw` does, once
+    /// its own question is admitted.
     fn start(
         &self,
         task_id: Option<String>,
@@ -303,22 +343,15 @@ impl SessionAsides {
             return AsideAdmission::Refused(AsideRefusal::FrontEndOnly);
         }
         let mut state = locked(&self.state);
-        if state.run.is_some() {
-            if controller.is_some() {
-                return AsideAdmission::Busy;
-            }
-            state.stop(&self.source);
+        if state.run.is_some() && controller.is_some() {
+            return AsideAdmission::Busy;
         }
         let new_thread = matches!(prompt, AsidePrompt::NewThread(_));
         let catching_up = matches!(prompt, AsidePrompt::CatchUp(_));
         let (header, question, context) = match prompt {
-            AsidePrompt::Question(ask) | AsidePrompt::NewThread(ask) => {
-                (ask.header, ask.question, None)
-            }
-            AsidePrompt::CatchUp(focus) => {
-                let (header, question) = catch_up_question(&focus);
-                (header, AsideQuestion::text(question), None)
-            }
+            AsidePrompt::Question(ask)
+            | AsidePrompt::NewThread(ask)
+            | AsidePrompt::CatchUp(ask) => (ask.header, ask.question, None),
             AsidePrompt::Clarify { ask, context } => (ask.header, ask.question, Some(context)),
         };
         let key = ThreadKey {
@@ -337,6 +370,28 @@ impl SessionAsides {
             .get(&key)
             .filter(|_| !new_thread)
             .map(|slot| slot.thread.mark() == mark);
+        let base = match kept {
+            Some(true) => None,
+            _ => match read.messages() {
+                Ok(messages) => Some(messages),
+                Err(error) => {
+                    warn!(%error, "a side question could not read its conversation");
+                    return AsideAdmission::Refused(AsideRefusal::Unreadable(error));
+                }
+            },
+        };
+        if catching_up
+            && !match &base {
+                Some(messages) => reads_a_prompt(messages),
+                None => state
+                    .threads
+                    .get(&key)
+                    .is_some_and(|slot| reads_a_prompt(slot.thread.messages())),
+            }
+        {
+            return AsideAdmission::Refused(AsideRefusal::NothingToCatchUp);
+        }
+        state.stop(&self.source);
         let State {
             threads,
             threads_started,
@@ -344,38 +399,22 @@ impl SessionAsides {
             runs,
         } = &mut *state;
         let slot = match threads.entry(key.clone()) {
-            Entry::Occupied(entry) if kept == Some(true) => entry.into_mut(),
+            Entry::Occupied(entry) if kept.is_some() => {
+                let slot = entry.into_mut();
+                if let Some(messages) = base {
+                    slot.thread.rebase(prefix, messages, mark);
+                }
+                slot
+            }
             entry => {
-                let messages = match read.messages() {
-                    Ok(messages) => messages,
-                    Err(error) => {
-                        warn!(%error, "a side question could not read its conversation");
-                        return AsideAdmission::Refused(AsideRefusal::Unreadable(error));
-                    }
+                *threads_started += 1;
+                let slot = ThreadSlot {
+                    id: *threads_started,
+                    thread: AsideThread::new(prefix, base.unwrap_or_default(), mark),
                 };
-                if catching_up && !reads_a_prompt(&messages) {
-                    return AsideAdmission::Refused(AsideRefusal::NothingToCatchUp);
-                }
-                match entry {
-                    Entry::Occupied(entry) if kept.is_some() => {
-                        let slot = entry.into_mut();
-                        slot.thread.rebase(prefix, messages, mark);
-                        slot
-                    }
-                    entry => {
-                        *threads_started += 1;
-                        let slot = ThreadSlot {
-                            id: *threads_started,
-                            thread: AsideThread::new(prefix, messages, mark),
-                        };
-                        entry.insert_entry(slot).into_mut()
-                    }
-                }
+                entry.insert_entry(slot).into_mut()
             }
         };
-        if catching_up && !reads_a_prompt(slot.thread.messages()) {
-            return AsideAdmission::Refused(AsideRefusal::NothingToCatchUp);
-        }
         match context {
             Some(context) => slot.thread.ask_clarification(question, context),
             None => slot.thread.ask(question),
