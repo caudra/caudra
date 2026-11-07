@@ -1736,6 +1736,7 @@ impl SpawnCtx {
                     AutomaticInput::Wake,
                     AutomaticInput::Resume,
                     AutomaticInput::GoalCheckin,
+                    AutomaticInput::Implement,
                 ],
                 peer_hold: Some(app.peer_hold.clone()),
                 without_background: !self.background_enabled,

@@ -1364,9 +1364,9 @@ mod background_runtime {
     use caudra_lua::EventHandle;
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent,
-        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, ThinkingConfig,
-        ThinkingSupport, TokenUsage, project_messages,
+        AgentError, AutopilotMessageKind, CacheKey, ContentBlock, Message, Model, ModelInfo,
+        ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse,
+        ThinkingConfig, ThinkingSupport, TokenUsage, project_messages,
     };
     use caudra_storage::StorageError;
     use caudra_storage::id::CaudraId;
@@ -2900,6 +2900,111 @@ mod background_runtime {
                 pause.map(|latch| latch.source),
                 Some(PauseSource::User),
                 "{AUTOPILOT_CHECKIN_MISCOUNTED}"
+            );
+        }));
+    }
+
+    const PLAN_WRITE_CALL: &str = "write-the-plan";
+    const PLAN_READY: &str = "The plan is written. Shall I implement it?";
+    const IMPLEMENT_VERDICT: &str = r#"{"action":"implement","reason":"the plan covers it"}"#;
+    const IMPLEMENTED_AS_HELD: &str = "the plan autopilot chose runs once in build mode, as the tab holds it, and the tab leaves plan mode with it";
+    const REPLAN: &str = "Plan the follow-up.";
+    const REPLAN_IN_BUILD: &str = "a prompt from plan mode after an implement run plans";
+
+    fn shows_plan(app: &mut App, content: &str) -> bool {
+        let chat = &mut app.chats[0];
+        chat.flush();
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .any(|message| message.role == DisplayRole::Assistant && message.text == content)
+    }
+
+    /// The plan the tab holds is what autopilot implements: an edit the user saved after the
+    /// agent wrote it is in the implement run's opening.
+    #[test]
+    fn autopilot_implements_the_plan_as_the_tab_holds_it() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    plan_mode(app);
+                    app.restore_autopilot(AutopilotConfig::default());
+                    app.engage_autopilot(false);
+                },
+            );
+            submit(&mut app, &handles, PARENT);
+            requests
+                .recv_async()
+                .await
+                .unwrap()
+                .reply
+                .send(response(
+                    ContentBlock::ToolUse {
+                        id: PLAN_WRITE_CALL.into(),
+                        name: caudra_agent::tools::native::plan::NAME.into(),
+                        input: json!({"action": "write", "content": PLAN_TEXT}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                ))
+                .unwrap();
+            let request = requests.recv_async().await.unwrap();
+            fs::write(app.state.plan.path().unwrap(), REVISED_PLAN_TEXT).unwrap();
+            let planned = answer(&mut app, &handles, request, PLAN_READY).await;
+            requests
+                .recv_async()
+                .await
+                .unwrap()
+                .reply
+                .send(response(
+                    ContentBlock::Text {
+                        text: IMPLEMENT_VERDICT.into(),
+                    },
+                    StopReason::EndTurn,
+                ))
+                .unwrap();
+            finish(&mut app, &handles, planned).await;
+
+            let implement = requests.recv_async().await.unwrap();
+            let planning = handles.execution_mode.load().is_planning();
+            let openings: Vec<_> = implement
+                .messages
+                .iter()
+                .filter(|message| {
+                    message
+                        .autopilot_event
+                        .as_ref()
+                        .is_some_and(|origin| origin.kind == AutopilotMessageKind::Implement)
+                })
+                .filter_map(Message::first_text_content)
+                .map(str::to_owned)
+                .collect();
+            let implemented = answer(&mut app, &handles, implement, WOKEN).await;
+            finish(&mut app, &handles, implemented).await;
+            let implemented_mode = app.state.mode;
+            let plan_row = shows_plan(&mut app, REVISED_PLAN_TEXT);
+            app.state.mode = super::Mode::Plan;
+            submit(&mut app, &handles, REPLAN);
+            requests.recv_async().await.unwrap();
+            let replanning = handles.execution_mode.load().is_planning();
+
+            let [opening] = &openings[..] else {
+                panic!("{IMPLEMENTED_AS_HELD}: {openings:?}");
+            };
+            assert!(opening.contains(REVISED_PLAN_TEXT), "{IMPLEMENTED_AS_HELD}");
+            assert!(!planning, "{IMPLEMENTED_AS_HELD}");
+            assert_eq!(
+                implemented_mode,
+                super::Mode::Build,
+                "{IMPLEMENTED_AS_HELD}"
+            );
+            assert!(plan_row, "{IMPLEMENTED_AS_HELD}");
+            assert!(replanning, "{REPLAN_IN_BUILD}");
+            assert_eq!(
+                app.state.autopilot.stored().unwrap().continuations,
+                1,
+                "{IMPLEMENTED_AS_HELD}"
             );
         }));
     }
@@ -33932,15 +34037,18 @@ mod autopilot {
     use std::slice;
     use std::sync::Arc;
 
+    use arc_swap::ArcSwapOption;
+
     use caudra_agent::autopilot::{
         ActionName, AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome,
         EngagementSpend, StoodDown,
     };
+    use caudra_agent::headless::ClientImplement;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::session::control::RunController;
     use caudra_agent::types::{Answerer, AutopilotEvent};
-    use caudra_agent::{AgentEvent, AgentMode, DoneReason, GoalVerdict};
-    use caudra_automation::event::{AutopilotView, InputKind, SessionStatus};
+    use caudra_agent::{AgentEvent, DoneReason, GoalVerdict};
+    use caudra_automation::event::{AutopilotView, InputKind, SessionStatus, StartedBy};
     use caudra_automation::snapshot::PauseSource;
     use caudra_config::{AutopilotConfig, ToolKey};
     use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message, TokenUsage};
@@ -33958,10 +34066,10 @@ mod autopilot {
     };
     use super::goal_log::{EVALUATION as GOAL_EVALUATION, check as goal_check};
     use super::{
-        App, BlockKind, Msg, Notification, PaneState, PaneStatus, PlanState, Status, agent_msg,
-        btw_ready_app, btw_ready_like, build_app, cancel_app, click_status, done_event,
-        drain_writer, key, open_question, plan_app, queued_msg, rendered, rendered_wide,
-        sent_input, tempdir_app, test_app, test_model, test_writer,
+        App, BlockKind, HANDOFF_PLAN_CONTENT, Msg, Notification, PaneState, PaneStatus, PlanState,
+        Status, agent_msg, btw_ready_app, btw_ready_like, build_app, cancel_app, click_status,
+        done_event, drain_writer, key, open_question, plan_app, queued_msg, rendered,
+        rendered_wide, tempdir_app, test_app, test_model, test_writer,
     };
     use crate::AppSession;
     use crate::app::Mode;
@@ -33978,7 +34086,7 @@ mod autopilot {
     use crate::components::goal_panel::not_met_row;
     use crate::components::keybindings::key as kb;
     use crate::components::status_bar::StatusBarHitTarget;
-    use crate::components::{Action, DisplayMessage, DisplayRole, Overlay};
+    use crate::components::{DisplayMessage, DisplayRole, Overlay};
     use caudra_agent::session::persist::AutopilotWrite;
 
     const AUTOPILOT: &str = "/autopilot";
@@ -34027,6 +34135,8 @@ mod autopilot {
     const NOT_HUMAN_INPUT: &str =
         "what autopilot does in the user's place must leave the automation pause latch alone";
     const TURN_STARTED: &str = "autopilot's turn must start";
+    const IMPLEMENT_UNDECIDED: &str =
+        "the app must hand the session what it made of the plan the run chose, once the run ends";
     const NOTHING_DONE: &str = "0 continuations";
     const SPENT_CONTINUATIONS: u32 = 12;
     const SPENT_COST: f64 = 0.42;
@@ -34117,11 +34227,27 @@ mod autopilot {
         }));
     }
 
-    fn implements(actions: &[Action]) -> bool {
-        actions.iter().any(|action| {
-            matches!(action, Action::SendMessage(input)
-                if input.preamble.iter().any(|message| message.autopilot_event.is_some()))
-        })
+    fn has_plan_row(app: &mut App, content: &str) -> bool {
+        let chat = &mut app.chats[0];
+        chat.flush();
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .any(|message| message.role == DisplayRole::Assistant && message.text == content)
+    }
+
+    /// `app` hands the session what it makes of a plan autopilot chose to implement.
+    fn handing_implement(app: &mut App) -> Arc<ArcSwapOption<ClientImplement>> {
+        let handoff = Arc::<ArcSwapOption<ClientImplement>>::default();
+        app.implement_handoff = Some(Arc::clone(&handoff));
+        handoff
+    }
+
+    /// The opening `app` handed the session for run `chosen_by`, `None` when it left the plan
+    /// to the user.
+    fn handed_opening(handoff: &ArcSwapOption<ClientImplement>, chosen_by: u64) -> Option<Message> {
+        let decided = handoff.load_full().expect(IMPLEMENT_UNDECIDED);
+        assert_eq!(decided.chosen_by, chosen_by, "{IMPLEMENT_UNDECIDED}");
+        decided.opening.clone()
     }
 
     #[test]
@@ -34376,34 +34502,40 @@ mod autopilot {
         command(app, AUTOPILOT_OFF);
     }
 
-    /// The implement turn is autopilot's, so its text is an observation and
-    /// the turn counts as one of its continuations.
+    /// The implement turn is autopilot's, so its text is an observation. The app hands it to
+    /// the session once the run that chose it is done, and leaves plan mode as it starts.
     #[test]
-    fn autopilot_implements_the_plan_it_chose_once_the_run_ends() {
+    fn autopilot_hands_the_plan_it_chose_to_the_session_once_the_run_ends() {
         let mut app = plan_app();
         enable(&mut app);
         app.engage_autopilot(false);
+        let handoff = handing_implement(&mut app);
+        let chosen_by = app.run_id;
 
         app.update(agent_msg(AgentEvent::Autopilot(
             AutopilotEvent::ImplementPlan { seq: SEQ },
         )));
         let actions = app.update(done_event());
+        let opening = handed_opening(&handoff, chosen_by).expect(IMPLEMENT_UNDECIDED);
+        let planning_until_it_starts = app.state.mode;
+        app.begin_session_run(chosen_by + 1, StartedBy::Autopilot);
 
-        let input = sent_input(&actions);
-        assert!(input.message.is_empty());
-        assert_eq!(input.mode, AgentMode::Build);
+        assert!(actions.is_empty(), "{IMPLEMENT_UNDECIDED}");
         assert_eq!(
-            input
-                .preamble
-                .last()
-                .and_then(|message| message.autopilot_event.clone()),
+            opening.autopilot_event,
             Some(AutopilotOrigin {
                 seq: SEQ,
                 kind: AutopilotMessageKind::Implement,
             })
         );
+        assert!(
+            opening
+                .user_text()
+                .is_some_and(|text| text.contains(HANDOFF_PLAN_CONTENT))
+        );
+        assert_eq!(planning_until_it_starts, Mode::Plan);
         assert_eq!(app.state.mode, Mode::Build);
-        assert_eq!(app.state.autopilot.stored().unwrap().continuations, 1);
+        assert!(has_plan_row(&mut app, HANDOFF_PLAN_CONTENT));
     }
 
     /// A stop, or input the user queued while the run went on, leaves the
@@ -34414,14 +34546,16 @@ mod autopilot {
         let mut app = plan_app();
         enable(&mut app);
         app.engage_autopilot(false);
+        let handoff = handing_implement(&mut app);
+        let chosen_by = app.run_id;
         app.update(agent_msg(AgentEvent::Autopilot(
             AutopilotEvent::ImplementPlan { seq: SEQ },
         )));
 
         before_the_end(&mut app);
-        let actions = app.update(done_event());
+        app.update(done_event());
 
-        assert!(!implements(&actions));
+        assert!(handed_opening(&handoff, chosen_by).is_none());
         assert!(app.state.plan.is_ready());
         assert_eq!(
             app.status_bar.flash_text() == Some(PLAN_LEFT_TO_YOU),
@@ -35345,9 +35479,15 @@ mod autopilot {
     }
 
     fn autopilot_implements_the_plan(app: &mut App) {
+        let handoff = handing_implement(app);
+        let chosen_by = app.run_id;
         autopilot_event(app, AutopilotEvent::ImplementPlan { seq: SEQ });
-        let actions = app.update(done_event());
-        assert!(implements(&actions), "{TURN_STARTED}");
+        app.update(done_event());
+        assert!(
+            handed_opening(&handoff, chosen_by).is_some(),
+            "{TURN_STARTED}"
+        );
+        app.begin_session_run(chosen_by + 1, StartedBy::Autopilot);
     }
 
     #[test_case(the_delegate_answers_a_permission ; "a_permission_answer")]

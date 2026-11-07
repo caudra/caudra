@@ -13,7 +13,9 @@ use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore};
-use caudra_agent::headless::{Duty, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal};
+use caudra_agent::headless::{
+    ClientImplement, Duty, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
+};
 use caudra_agent::restart::RestoredInterruption;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
@@ -135,6 +137,8 @@ pub(crate) struct AgentHandles {
     client_plan: Arc<ArcSwapOption<PlanTarget>>,
     /// The mode the app's goal runs in, as it last published it for the runs nobody prompted.
     client_mode: Arc<ArcSwapOption<AgentMode>>,
+    /// What the app made of the plan a run chose to implement, as it decided it.
+    client_implement: Arc<ArcSwapOption<ClientImplement>>,
     session_id: CaudraId,
     background_wake: Option<BackgroundWake>,
     /// The close [`Self::begin_close`] started, which exit joins.
@@ -216,6 +220,8 @@ impl AgentHandles {
         tab.runtime.client_plan = Some(Arc::clone(&client_plan));
         let client_mode = Arc::<ArcSwapOption<AgentMode>>::default();
         tab.runtime.client_mode = Some(Arc::clone(&client_mode));
+        let client_implement = Arc::<ArcSwapOption<ClientImplement>>::default();
+        tab.runtime.client_implement = Some(Arc::clone(&client_implement));
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
         tab.runtime.submission_refusal = Some({
             let current = Arc::clone(&submission_refusal);
@@ -298,6 +304,7 @@ impl AgentHandles {
             delivery_fence,
             client_plan,
             client_mode,
+            client_implement,
             session_id,
             background_wake,
             closing: None,
@@ -545,6 +552,7 @@ impl AgentHandles {
             self.goal.adopt(&app.state.goal);
         }
         app.state.goal = self.goal.clone();
+        app.implement_handoff = Some(Arc::clone(&self.client_implement));
         if let Some(autopilot) = &self.autopilot {
             app.state.autopilot = autopilot.clone();
         }

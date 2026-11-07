@@ -128,6 +128,7 @@ impl Tab {
                 AutomaticInput::Wake,
                 AutomaticInput::Resume,
                 AutomaticInput::GoalCheckin,
+                AutomaticInput::Implement,
             ],
             pick_hold: None,
         }

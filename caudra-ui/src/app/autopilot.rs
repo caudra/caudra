@@ -6,18 +6,17 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use caudra_agent::AgentMode;
 use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::autopilot::{
     ActionName, AutopilotDecision, AutopilotHandle, DecisionKind, EngagementSpend, StoodDown,
     running_engagement,
 };
+use caudra_agent::headless::ClientImplement;
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::session::control::{AutopilotRequest, SessionCommand, UnsupportedControl};
 use caudra_agent::session::persist::AutopilotWrite;
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::types::AutopilotEvent;
-use caudra_automation::event::StartedBy;
 use caudra_config::AutopilotConfig;
 use caudra_providers::model_registry;
 use caudra_providers::{
@@ -634,15 +633,6 @@ impl App {
         }
     }
 
-    /// Counts a turn autopilot starts without a human. A budget that runs out
-    /// ends autopilot, never the turn.
-    pub(super) fn count_autopilot_continuation(&mut self) {
-        let autopilot = &self.state.autopilot;
-        if let Err(ended) = autopilot.try_continue(&autopilot.limits()) {
-            self.note_autopilot_event(ended);
-        }
-    }
-
     /// An event from the agent path, sent under `run_id`.
     pub(super) fn on_autopilot_event(&mut self, event: AutopilotEvent, run_id: u64) {
         match event {
@@ -899,12 +889,20 @@ impl App {
             .map_or(transcript, |snapshot| snapshot.history_len.max(transcript))
     }
 
-    /// Starts the plan's implementation as `implement_plan` does, once the run
-    /// that chose it is done. The text is an autopilot observation, not a
-    /// message, so the turn reads as no human's. Input queued meanwhile goes
-    /// first, and the plan stays for the user. A stop or a plan the user
-    /// already took leaves nothing to do.
-    pub(super) fn implement_for_autopilot(&mut self, seq: u32) -> Vec<Action> {
+    /// Decides the plan's implementation as `implement_plan` does, once the run that chose it
+    /// is done, and hands the session its opening, which the session starts in build mode. A
+    /// stop, input queued meanwhile, or a plan the user already took leaves the plan to the
+    /// user, which the session hears too.
+    pub(super) fn implement_for_autopilot(&mut self, chosen_by: u64, seq: u32) {
+        let opening = self.autopilot_implement_opening(seq);
+        if let Some(handoff) = &self.implement_handoff {
+            handoff.store(Some(Arc::new(ClientImplement { chosen_by, opening })));
+        }
+    }
+
+    /// The implement run's opening, an autopilot observation rather than a message, so the
+    /// turn reads as no human's. The plan it captures is shown once the run starts.
+    fn autopilot_implement_opening(&mut self, seq: u32) -> Option<Message> {
         let verdict = AutomaticInput::Implement.admits(&SessionFacts {
             prompt_waiting: !self.queue.is_empty(),
             running: self.status != Status::Idle,
@@ -916,39 +914,33 @@ impl App {
             || !self.state.plan.is_ready()
             || self.plan_unsaved()
         {
-            return Vec::new();
+            return None;
         }
         if verdict == Verdict::PromptFirst {
             self.flash(PLAN_LEFT_TO_YOU.into());
-            return Vec::new();
+            return None;
         }
         let snapshot = match self.capture_plan() {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.flash(format!("{IMPLEMENT_CAPTURE_FAILED}: {error}"));
-                return Vec::new();
+                return None;
             }
         };
         if let Err(error) = self.admit_run() {
             self.flash(error);
-            return Vec::new();
+            return None;
         }
-        self.count_autopilot_continuation();
         let header = self.implement_header(&snapshot.target);
-        let mut input = self.continuation_input();
-        input.mode = AgentMode::Build;
-        input.preamble.push(Message::autopilot_observation(
+        let opening = Message::autopilot_observation(
             format!("{header}\n\n{}", snapshot.content),
             AutopilotOrigin {
                 seq,
                 kind: AutopilotMessageKind::Implement,
             },
-        ));
-        let actions = self.start_admitted_run(input, String::new(), StartedBy::Autopilot);
-        self.leave_plan();
-        self.main_chat()
-            .push(DisplayMessage::plan(snapshot.content, snapshot.source));
-        actions
+        );
+        self.implementing = Some(snapshot);
+        Some(opening)
     }
 }
 

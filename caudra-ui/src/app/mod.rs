@@ -196,7 +196,7 @@ use caudra_agent::autopilot::{ActionName, DecisionKind};
 use caudra_agent::background::{BackgroundTasks, ShellSnapshot};
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
-use caudra_agent::headless::InteractiveRun;
+use caudra_agent::headless::{ClientImplement, InteractiveRun};
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
@@ -260,8 +260,8 @@ use ratatui::layout::{Position, Rect};
 
 pub(crate) use crate::agent::QueuedMessage;
 pub use crate::components::RestoreMode;
-use mode::PLAN_COPY_FAILED;
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
+use mode::{PLAN_COPY_FAILED, PlanSnapshot};
 use mouse::Autoscroll;
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
@@ -795,8 +795,12 @@ pub struct App {
     /// An engagement started or resumed is owed a check of what it runs without.
     autopilot_check_due: bool,
     /// The implement handoff autopilot chose, with the run that chose it. It
-    /// starts once that run is done, and any other run's end drops it.
+    /// is decided once that run is done, and any other run's end drops it.
     autopilot_implement: Option<(u64, u32)>,
+    /// Where the session reads what the app made of the plan a run chose to implement.
+    pub(crate) implement_handoff: Option<Arc<ArcSwapOption<ClientImplement>>>,
+    /// The plan the session implements next, shown as its run starts.
+    implementing: Option<PlanSnapshot>,
     /// Decisions autopilot announced and has not made yet, by seq. A
     /// permission card carries its own state, so none is kept here.
     autopilot_deciding: Vec<(u32, DecisionKind)>,
@@ -1190,6 +1194,8 @@ impl App {
             autopilot_checkin_due: false,
             autopilot_check_due: false,
             autopilot_implement: None,
+            implement_handoff: None,
+            implementing: None,
             autopilot_deciding: Vec::new(),
             goal_verdict_seq: None,
             autopilot_plan_escalation: None,
@@ -6492,7 +6498,7 @@ impl App {
             && let Some((chosen_by, seq)) = self.autopilot_implement.take()
             && chosen_by == run_id
         {
-            return self.implement_for_autopilot(seq);
+            self.implement_for_autopilot(chosen_by, seq);
         }
         vec![]
     }

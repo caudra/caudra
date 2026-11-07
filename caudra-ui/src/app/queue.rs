@@ -2196,6 +2196,7 @@ impl App {
 
     /// What a starting run changes in the app, `from_user` when a person's input starts it.
     fn begin_run(&mut self, started_by: StartedBy, from_user: bool) {
+        let implements = started_by == StartedBy::Autopilot;
         self.open_run(started_by == StartedBy::Resume);
         self.background_delivery.invalidate();
         if from_user {
@@ -2217,6 +2218,14 @@ impl App {
         // call that could change a file, so a turn that only reads or only
         // talks costs nothing and the run starts without waiting on a walk.
         self.fire_session_autocmd("TurnStart", serde_json::json!({}));
+        // Any other run's start leaves the plan autopilot chose to the user.
+        if let Some(snapshot) = self.implementing.take()
+            && implements
+        {
+            self.leave_plan();
+            self.main_chat()
+                .push(DisplayMessage::plan(snapshot.content, snapshot.source));
+        }
     }
 }
 

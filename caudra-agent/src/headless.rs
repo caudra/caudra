@@ -2369,6 +2369,10 @@ pub struct TabRuntime {
     /// draft in it, with [`Self::client_plan`], once the client published one. Strangler step:
     /// RT5-10 deletes it with [`Self::client_plan`].
     pub client_mode: Option<Arc<ArcSwapOption<AgentMode>>>,
+    /// What the client made of the plan its last run chose to implement, which the runtime
+    /// waits for before it implements: the client checks and captures the plan, and leaves plan
+    /// mode as the run starts. Strangler step: RT5-10 deletes it with [`Self::client_plan`].
+    pub client_implement: Option<Arc<ArcSwapOption<ClientImplement>>>,
     /// Why the front end refuses what a person submits now, such as a choice it still waits on
     /// or a network change its sandbox is making. A goal set meanwhile is refused with it.
     pub submission_refusal: Option<SubmissionRefusal>,
@@ -2382,6 +2386,13 @@ pub struct TabRuntime {
     /// The hold a test arms to act between the session picking its next run and arming it.
     #[cfg(any(test, feature = "test-support"))]
     pub pick_hold: Option<Arc<PickHold>>,
+}
+
+/// What a client made of the plan run `chosen_by` chose to implement.
+pub struct ClientImplement {
+    pub chosen_by: u64,
+    /// The implement run's opening, `None` when the client leaves the plan to the user.
+    pub opening: Option<Message>,
 }
 
 /// Why the front end refuses what a person submits now, `None` while it refuses nothing.
@@ -7394,6 +7405,7 @@ async fn spawn_prepared_session(
             let run_gate = params.tab.run_gate.clone();
             let client_plan = params.tab.client_plan.clone();
             let client_mode = params.tab.client_mode.clone();
+            let client_implement = params.tab.client_implement.clone();
             let client_goal_mode = || {
                 client_mode
                     .as_ref()
@@ -7518,6 +7530,10 @@ async fn spawn_prepared_session(
                         && run_id
                             .checked_sub(1)
                             .is_some_and(|last| plan_handoff.chosen_by(last))
+                        && client_implement.as_ref().is_none_or(|decided| {
+                            decided.load().as_ref().map(|decided| decided.chosen_by)
+                                == run_id.checked_sub(1)
+                        })
                         && cancels.epoch() == run_epoch
                         && continuation.is_some()
                         && admitted(AutomaticInput::Implement)
@@ -8277,18 +8293,31 @@ async fn spawn_prepared_session(
                         automatic_input(&continuation, vec![Message::synthetic(checkin)])
                     }
                     NextInput::Implement => {
-                        let (Some(continuation), Some((seq, plan))) = (
-                            &continuation,
-                            run_id
-                                .checked_sub(1)
-                                .and_then(|last| plan_handoff.take(last)),
-                        ) else {
-                            continue;
-                        };
-                        let before = selection_news.selection();
-                        mode_route.mode.store(Some(Arc::new(AgentMode::Build)));
-                        selection_news.announce_change(&before);
-                        automatic_input(continuation, vec![implement_message(seq, &plan)])
+                        let chosen = run_id
+                            .checked_sub(1)
+                            .and_then(|last| plan_handoff.take(last));
+                        // The client leaves plan mode as the run starts, so the session's mode stays its own.
+                        if let Some(decided) = &client_implement {
+                            let opening = decided
+                                .swap(None)
+                                .and_then(|decided| decided.opening.clone());
+                            let (Some(continuation), Some(opening)) = (&continuation, opening)
+                            else {
+                                continue;
+                            };
+                            let mut input = automatic_input(continuation, vec![opening]);
+                            input.mode = AgentMode::Build;
+                            input
+                        } else {
+                            let (Some(continuation), Some((seq, plan))) = (&continuation, chosen)
+                            else {
+                                continue;
+                            };
+                            let before = selection_news.selection();
+                            mode_route.mode.store(Some(Arc::new(AgentMode::Build)));
+                            selection_news.announce_change(&before);
+                            automatic_input(continuation, vec![implement_message(seq, &plan)])
+                        }
                     }
                     NextInput::Automation => {
                         let Some(automations) = &automations else {
