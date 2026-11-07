@@ -32,7 +32,7 @@ pub use config_reload::SettingsReloader;
 use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
-use linked::{TabLink, TabRequest};
+use linked::{LinkedFork, TabLink, TabRequest};
 use root_mcp::{RootMcp, RootMcps};
 use worktree_removal::{
     LocalRemoval, Progress as RemovalProgress, REMOVAL_UNDER_WAY, refuse_open_elsewhere, works_in,
@@ -1549,11 +1549,12 @@ impl SpawnCtx {
         Ok((model, Arc::from(provider)))
     }
 
-    fn spawn_fresh_runtime(
+    /// A new session where `current` works, reserved for a tab of its own.
+    fn fresh_tab(
         &self,
         current: &AppSession,
         mode: Option<StoredMode>,
-    ) -> Result<SessionRuntime, String> {
+    ) -> Result<SessionTab, String> {
         let mut session = current.workspace_binding().map_or_else(
             || AppSession::new(&current.model, &current.cwd),
             |binding| AppSession::new_with_workspace(&current.model, &current.cwd, binding.clone()),
@@ -1561,13 +1562,22 @@ impl SpawnCtx {
         session.meta.mode = mode;
         let lease = SessionLease::acquire(&self.storage, session.id)
             .map_err(|error| format!("Failed to reserve new session: {error}"))?;
+        Ok(SessionTab {
+            session,
+            lease: Arc::new(lease),
+            link_private: false,
+            cursor: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn spawn_fresh_runtime(
+        &self,
+        current: &AppSession,
+        mode: Option<StoredMode>,
+    ) -> Result<SessionRuntime, String> {
         self.spawn_runtime(
-            SessionTab {
-                session,
-                lease: Arc::new(lease),
-                link_private: false,
-                cursor: None,
-            },
+            self.fresh_tab(current, mode)?,
             Vec::new(),
             LoadProgress::SILENT,
         )
@@ -1575,19 +1585,16 @@ impl SpawnCtx {
 
     /// The session that implements a plan starts in Build, so it never makes
     /// a plan of its own before it takes the handed-over one.
+    fn plan_tab(&self, source: &App) -> Result<SessionTab, String> {
+        check_plan_source(source)?;
+        self.fresh_tab(&source.state.session, Some(StoredMode::Build))
+    }
+
+    #[cfg(test)]
     fn spawn_plan_runtime(&self, source: &App) -> Result<SessionRuntime, String> {
-        source.check_run_admission()?;
-        if source.permission_mutation_pending() {
-            return Err(crate::app::permission_editor::PERMISSION_WORKER_BUSY.into());
-        }
-        let mut runtime =
-            self.spawn_fresh_runtime(&source.state.session, Some(StoredMode::Build))?;
-        if let Err(error) = runtime.app.admit_run() {
-            runtime.app.discard_unstarted_session(runtime.id());
-            runtime.handles.cancel();
-            return Err(error);
-        }
-        Ok(runtime)
+        let runtime =
+            self.spawn_runtime(self.plan_tab(source)?, Vec::new(), LoadProgress::SILENT)?;
+        admit_plan_runtime(Some(source), runtime)
     }
 
     fn resolve_prompt_profile(
@@ -2098,24 +2105,46 @@ async fn resume_remote(
     Ok((session, RemoteOpening { workspace, context }))
 }
 
-/// A remote session opening for focus in a tab of its own, which waits off
-/// the loop for the network behind every open asked before it.
+/// A remote session opening in a tab of its own, which waits off the loop
+/// for the network behind every open asked before it.
 struct PendingOpen {
+    id: CaudraId,
     lease: Arc<SessionLease>,
     started: Instant,
     model: Arc<ModelSlot>,
-    focus: FocusAsk,
+    then: OpenThen,
+    /// The focuses asked for the session while it opens, which land once it does.
+    joined: Vec<Joined>,
     loading: LoadingScreen,
     /// The round trips, until they start.
     resume: Option<Boxed<Resumed>>,
 }
 
-/// Who asked to focus a stored session opening in a tab of its own, the
-/// hit to land on there, and what the open cost before its runtime starts.
-struct FocusAsk {
+/// What follows once the runtime of a tab opening off the loop starts, or
+/// fails to.
+enum OpenThen {
+    /// A stored session brought up for focus.
+    Focus(OpenTiming),
+    /// A fork from tab `source`, with what it tells the new tab.
+    Fork {
+        source: CaudraId,
+        notice: Option<String>,
+    },
+    /// A busy tab's `/new`, then the actions that followed it.
+    Fresh { source: CaudraId, rest: Vec<Action> },
+    /// A busy tab's plan, implemented in a session of its own.
+    Plan {
+        source: CaudraId,
+        handoff: Box<PlanHandoff>,
+    },
+    /// A linked hub's fork, which hears once the tab opens.
+    LinkedFork(Box<LinkedFork>),
+}
+
+/// Who asked to focus a session, and the hit to land on once it is focused.
+struct Joined {
     asker: Asker,
     jump: Option<HistoryRef>,
-    timing: OpenTiming,
 }
 
 /// What opening a stored session for focus cost before its runtime starts.
@@ -2131,6 +2160,32 @@ struct FocusOpen {
     tab: SessionTab,
     loading: LoadingScreen,
     timing: OpenTiming,
+}
+
+/// Refuses a plan handoff the source session cannot start a run for.
+fn check_plan_source(source: &App) -> Result<(), String> {
+    source.check_run_admission()?;
+    if source.permission_mutation_pending() {
+        return Err(crate::app::permission_editor::PERMISSION_WORKER_BUSY.into());
+    }
+    Ok(())
+}
+
+/// Admits the first run of the runtime a plan handoff opened, checking the source again if its
+/// tab is still open, and discards the runtime's session when either refuses.
+fn admit_plan_runtime(
+    source: Option<&App>,
+    mut runtime: SessionRuntime,
+) -> Result<SessionRuntime, String> {
+    if let Err(error) = source
+        .map_or(Ok(()), check_plan_source)
+        .and_then(|()| runtime.app.admit_run())
+    {
+        runtime.app.discard_unstarted_session(runtime.id());
+        runtime.handles.cancel();
+        return Err(error);
+    }
+    Ok(runtime)
 }
 
 /// The servers `servers` holds, shared with a tab's session while it holds them.
@@ -4603,22 +4658,18 @@ impl<'t> EventLoop<'t> {
     /// as a new runtime so the session you came from stays live. `asker`
     /// hears how it went, and `jump` is the hit to land on once it is focused.
     fn focus_session(&mut self, id: CaudraId, asker: Asker, jump: Option<HistoryRef>) {
+        let focus = Joined { asker, jump };
+        if let Some(open) = self.pending_opens.iter_mut().find(|open| open.id == id) {
+            return open.joined.push(focus);
+        }
         match self.bring_up(id) {
-            Ok(None) => self.focus_landed(id, asker, jump),
+            Ok(None) => self.focus_landed(id, focus),
             Ok(Some(FocusOpen {
                 tab,
                 loading,
                 timing,
-            })) => self.open_tab(
-                tab,
-                FocusAsk {
-                    asker,
-                    jump,
-                    timing,
-                },
-                loading,
-            ),
-            Err(error) => self.answer(asker, Err(error)),
+            })) => self.open_tab(tab, OpenThen::Focus(timing), vec![focus], loading),
+            Err(error) => self.answer(focus.asker, Err(error)),
         }
     }
 
@@ -4709,8 +4760,8 @@ impl<'t> EventLoop<'t> {
         }))
     }
 
-    /// Tells `asker` session `id` is focused, then lands on `jump` in it.
-    fn focus_landed(&mut self, id: CaudraId, asker: Asker, jump: Option<HistoryRef>) {
+    /// Tells `focus`'s asker session `id` is focused, then lands on its jump.
+    fn focus_landed(&mut self, id: CaudraId, Joined { asker, jump }: Joined) {
         self.answer(asker, Ok(()));
         let focused = &mut self.sessions[self.focused].app;
         if let Some(reference) = jump
@@ -4720,16 +4771,22 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Opens `tab` in a tab of its own and focuses it, as `focus` asked. A
-    /// remote session waits for its round trips off the loop, behind every
-    /// open asked before it, with `loading` up meanwhile.
-    fn open_tab(&mut self, tab: SessionTab, focus: FocusAsk, loading: LoadingScreen) {
+    /// Opens `tab` in a tab of its own, does what `then` says, and lands the
+    /// `joined` focuses. A remote session waits for its round trips off the
+    /// loop, behind every open asked before it, with `loading` up meanwhile.
+    fn open_tab(
+        &mut self,
+        tab: SessionTab,
+        then: OpenThen,
+        joined: Vec<Joined>,
+        loading: LoadingScreen,
+    ) {
         let model = self.ctx.model_slot.load_full();
         let Some(workspace) = self.ctx.workspace_session.clone() else {
             let runtime = self
                 .ctx
                 .spawn_runtime_on(tab, model, Vec::new(), loading.progress());
-            return self.opened(runtime, focus, loading);
+            return self.opened(runtime, then, joined, loading);
         };
         let AdmittedTab {
             session,
@@ -4737,13 +4794,15 @@ impl<'t> EventLoop<'t> {
             started,
         } = match self.ctx.admit_tab(tab) {
             Ok(admitted) => admitted,
-            Err(error) => return self.opened(Err(error), focus, loading),
+            Err(error) => return self.opened(Err(error), then, joined, loading),
         };
         self.pending_opens.push_back(PendingOpen {
+            id: session.id,
             lease,
             started,
             model,
-            focus,
+            then,
+            joined,
             loading,
             resume: Some(Box::pin(resume_remote(
                 session,
@@ -4777,7 +4836,8 @@ impl<'t> EventLoop<'t> {
             lease,
             started,
             model,
-            focus,
+            then,
+            joined,
             loading,
             ..
         }) = self.pending_opens.pop_front()
@@ -4798,41 +4858,119 @@ impl<'t> EventLoop<'t> {
                 loading.progress(),
             )
         });
-        self.opened(runtime, focus, loading);
+        self.opened(runtime, then, joined, loading);
     }
 
-    /// Focuses the runtime an open started in a tab of its own, or tells
-    /// whoever asked why it did not start.
+    /// Puts the runtime an open started in a tab of its own as `then` says,
+    /// or tells whoever asked why it did not start, then lands the `joined`
+    /// focuses or tells them why they cannot.
     fn opened(
         &mut self,
         runtime: Result<SessionRuntime, String>,
-        FocusAsk {
-            asker,
-            jump,
-            timing,
-        }: FocusAsk,
+        then: OpenThen,
+        joined: Vec<Joined>,
         loading: LoadingScreen,
     ) {
-        let runtime = match runtime {
-            Ok(runtime) => runtime,
+        let landed = match runtime {
+            Ok(runtime) => self.place(runtime, then, loading),
             Err(error) => {
                 drop(loading);
-                return self.answer(asker, Err(error));
+                self.refuse_open(then, error.clone());
+                Err(error)
             }
         };
+        for focus in joined {
+            match &landed {
+                Ok(id) => {
+                    if let Some(index) = self.position(*id) {
+                        self.focused = index;
+                    }
+                    self.focus_landed(*id, focus);
+                }
+                Err(error) => self.answer(focus.asker, Err(error.clone())),
+            }
+        }
+    }
+
+    /// Tells whoever `then` answers to that its tab did not open.
+    fn refuse_open(&mut self, then: OpenThen, error: String) {
+        match then {
+            OpenThen::Focus(_) => {}
+            OpenThen::Fork { source, .. }
+            | OpenThen::Fresh { source, .. }
+            | OpenThen::Plan { source, .. } => self.flash_tab(Some(source), error),
+            OpenThen::LinkedFork(fork) => fork.refuse(error),
+        }
+    }
+
+    /// Puts `runtime` in a tab of its own as `then` says, and names the
+    /// session that landed, or why none did.
+    fn place(
+        &mut self,
+        runtime: SessionRuntime,
+        then: OpenThen,
+        loading: LoadingScreen,
+    ) -> Result<CaudraId, String> {
         let id = runtime.id();
-        self.loading = loading;
-        let open_ms = timing.read.elapsed().as_millis() as u64;
-        log_session_opened(
-            id,
-            false,
-            timing.lease_ms,
-            timing.read_ms,
-            open_ms,
-            timing.started,
-        );
-        self.focused = self.push_runtime(runtime);
-        self.focus_landed(id, asker, jump);
+        match then {
+            OpenThen::Focus(timing) => {
+                self.loading = loading;
+                let open_ms = timing.read.elapsed().as_millis() as u64;
+                log_session_opened(
+                    id,
+                    false,
+                    timing.lease_ms,
+                    timing.read_ms,
+                    open_ms,
+                    timing.started,
+                );
+                self.focused = self.push_runtime(runtime);
+            }
+            OpenThen::Fork { notice, .. } => {
+                self.loading = loading;
+                let child = self.push_runtime(runtime);
+                if let Some(message) = notice {
+                    self.sessions[child].app.flash(message);
+                }
+                self.sessions[child].app.checkpoint_now();
+                self.focused = child;
+                caudra_otel::emit::session_started(
+                    caudra_otel::emit::START_FORK,
+                    Some(&id.to_string()),
+                );
+            }
+            OpenThen::Fresh { rest, .. } => {
+                self.focused = self.push_runtime(runtime);
+                caudra_otel::emit::session_started(
+                    caudra_otel::emit::START_FRESH,
+                    Some(&id.to_string()),
+                );
+                self.dispatch(self.focused, rest);
+            }
+            OpenThen::Plan { source, handoff } => {
+                let source = self.position(source);
+                let checked = source.map(|index| &*self.sessions[index].app);
+                let runtime = admit_plan_runtime(checked, runtime).inspect_err(|error| {
+                    let tab = source.map(|index| self.sessions[index].id());
+                    self.flash_tab(tab, error.clone());
+                })?;
+                if let Some(index) = source {
+                    self.sessions[index].app.consume_plan();
+                }
+                let child = self.push_runtime(runtime);
+                self.focused = child;
+                caudra_otel::emit::session_started(
+                    caudra_otel::emit::START_FRESH,
+                    Some(&id.to_string()),
+                );
+                let app = &mut self.sessions[child].app;
+                app.adopt_plan(&handoff);
+                let actions = app.finish_plan_handoff(*handoff);
+                self.dispatch(child, actions);
+            }
+            OpenThen::LinkedFork(fork) => return self.land_linked_fork(runtime, *fork),
+        }
+        Ok(id)
     }
 
     fn cancel_transfers(&mut self) {
@@ -5011,11 +5149,12 @@ impl<'t> EventLoop<'t> {
         (latest, leftover)
     }
 
-    fn dispatch(&mut self, mut idx: usize, actions: Vec<Action>) {
+    fn dispatch(&mut self, idx: usize, actions: Vec<Action>) {
         if crate::sandbox::transfer::active() {
             return;
         }
-        for action in actions {
+        let mut actions = actions.into_iter();
+        while let Some(action) = actions.next() {
             if self.relocation.is_some() {
                 break;
             }
@@ -5024,11 +5163,8 @@ impl<'t> EventLoop<'t> {
                 continue;
             }
             if matches!(&action, Action::RequestNewSession) {
-                if !self.request_new_session(idx) {
-                    break;
-                }
-                idx = self.focused;
-                continue;
+                self.request_new_session(idx, actions.collect());
+                break;
             }
             self.handle_action(idx, action);
         }
@@ -5048,37 +5184,32 @@ impl<'t> EventLoop<'t> {
         Ok(())
     }
 
-    fn request_new_session(&mut self, idx: usize) -> bool {
+    /// `/new` from the tab at `idx`, then `rest`, the actions that followed
+    /// it, in the tab focused once the new session is.
+    fn request_new_session(&mut self, idx: usize, rest: Vec<Action>) {
         let cwd = Path::new(&self.sessions[idx].app.state.session.cwd);
         if let Err(error) = self.admit_new_session(cwd) {
-            self.sessions[idx].app.flash(error);
-            return false;
+            return self.sessions[idx].app.flash(error);
         }
         if !self.sessions[idx].work_quiescent() {
-            let runtime = match self
+            let source = self.sessions[idx].id();
+            match self
                 .ctx
-                .spawn_fresh_runtime(&self.sessions[idx].app.state.session, None)
+                .fresh_tab(&self.sessions[idx].app.state.session, None)
             {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    self.sessions[idx].app.flash(error);
-                    return false;
-                }
-            };
-            let child = self.push_runtime(runtime);
-            self.focused = child;
-            caudra_otel::emit::session_started(
-                caudra_otel::emit::START_FRESH,
-                Some(&self.sessions[child].id().to_string()),
-            );
-            return true;
+                Ok(tab) => self.open_tab(
+                    tab,
+                    OpenThen::Fresh { source, rest },
+                    Vec::new(),
+                    LoadingScreen::idle(),
+                ),
+                Err(error) => self.sessions[idx].app.flash(error),
+            }
+            return;
         }
         match self.reset_in_place(idx, App::prepare_session_reset) {
-            Ok(()) => true,
-            Err(error) => {
-                self.sessions[idx].app.flash(error);
-                false
-            }
+            Ok(()) => self.dispatch(self.focused, rest),
+            Err(error) => self.sessions[idx].app.flash(error),
         }
     }
 
@@ -5112,21 +5243,17 @@ impl<'t> EventLoop<'t> {
             self.dispatch(idx, actions);
             idx
         } else {
-            let runtime = match self.ctx.spawn_plan_runtime(&self.sessions[idx].app) {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    self.sessions[idx].app.flash(error);
-                    return;
+            match self.ctx.plan_tab(&self.sessions[idx].app) {
+                Ok(tab) => {
+                    let then = OpenThen::Plan {
+                        source: self.sessions[idx].id(),
+                        handoff: Box::new(handoff),
+                    };
+                    self.open_tab(tab, then, Vec::new(), LoadingScreen::idle());
                 }
-            };
-            self.sessions[idx].app.consume_plan();
-            let child = self.push_runtime(runtime);
-            self.focused = child;
-            caudra_otel::emit::session_started(
-                caudra_otel::emit::START_FRESH,
-                Some(&self.sessions[child].id().to_string()),
-            );
-            child
+                Err(error) => self.sessions[idx].app.flash(error),
+            }
+            return;
         };
         let app = &mut self.sessions[target].app;
         app.adopt_plan(&handoff);
@@ -5693,25 +5820,11 @@ impl<'t> EventLoop<'t> {
                     ),
                 };
                 let loading = self.show_loading(&tab.session.title);
-                let runtime = match self.ctx.spawn_runtime(tab, Vec::new(), loading.progress()) {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        drop(loading);
-                        self.sessions[idx].app.flash(error);
-                        return;
-                    }
+                let then = OpenThen::Fork {
+                    source: self.sessions[idx].id(),
+                    notice: fork_tab::joined([host_warning, warning]),
                 };
-                self.loading = loading;
-                let child = self.push_runtime(runtime);
-                if let Some(message) = fork_tab::joined([host_warning, warning]) {
-                    self.sessions[child].app.flash(message);
-                }
-                self.sessions[child].app.checkpoint_now();
-                self.focused = child;
-                caudra_otel::emit::session_started(
-                    caudra_otel::emit::START_FORK,
-                    Some(&id.to_string()),
-                );
+                self.open_tab(tab, then, Vec::new(), loading);
             }
             Action::RevertSession { source, mode } => {
                 let item_id = crate::app::source_target_id(source);
@@ -8830,12 +8943,14 @@ mod tests {
     const REMOTE_CWD: &str = "nested";
     const REMOTE_PLATFORM: &str = "linux";
     const HELD_TITLE: &str = "titled once the open finished";
+    const MISSING_SESSION: &str = "Failed to load session:";
+    const CLAIMED_RESULT: &str = "a background result the tab claimed";
 
     /// Where a site asked to open a session hears how it went, when not on its tab.
     type Asked = Option<flume::Receiver<UiReply>>;
 
-    /// A stored session bound to a remote workspace, working in its `REMOTE_CWD`.
-    fn stored_remote_session(ctx: &SpawnCtx) -> CaudraId {
+    /// A binding to a remote workspace's `REMOTE_CWD`.
+    fn stored_remote_binding() -> StoredWorkspaceBinding {
         let (workspace, service) = remote_workspace(STORED_BINDING, "");
         let nested = smol::block_on(service.resolve_directory(
             workspace.binding(),
@@ -8843,13 +8958,14 @@ mod tests {
             &WorkspacePath::new(REMOTE_CWD).unwrap(),
         ))
         .unwrap();
-        let binding = StoredWorkspaceBinding::new_with_cursor(
-            workspace.binding().clone(),
-            nested.cursor,
-            None,
-        )
-        .unwrap();
-        let stored = AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, binding);
+        StoredWorkspaceBinding::new_with_cursor(workspace.binding().clone(), nested.cursor, None)
+            .unwrap()
+    }
+
+    /// A stored session bound to a remote workspace, working in its `REMOTE_CWD`.
+    fn stored_remote_session(ctx: &SpawnCtx) -> CaudraId {
+        let stored =
+            AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
         let id = stored.id;
         ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
         id
@@ -8940,30 +9056,172 @@ mod tests {
         None
     }
 
-    #[test_case(focus_from_tab, false; "focus_action")]
-    #[test_case(focus_from_lua, false; "lua_focus_request")]
-    #[test_case(open_elsewhere, false; "open_elsewhere")]
-    #[test_case(open_history_hit, true; "history_hit")]
+    /// Asserts what a site's open did once it finished.
+    pub(super) type Landed = Box<dyn FnOnce(&mut EventLoop<'_>)>;
+
+    /// The focus `asked` for session `id` landed, on its hit when it `jumps`.
+    fn focus_lands(asked: Asked, id: CaudraId, jumps: bool) -> Landed {
+        Box::new(move |event_loop| {
+            let focused = &event_loop.sessions[event_loop.focused].app;
+            assert_eq!(focused.state.session.id, id);
+            assert_eq!(focused.history_jump_pending(), jumps);
+            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
+            if let Some(reply) = asked {
+                assert_eq!(reply.recv().unwrap(), Ok(json!(true)));
+            }
+        })
+    }
+
+    fn focus_action(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        focus_lands(focus_from_tab(event_loop, id), id, false)
+    }
+
+    fn lua_focus_request(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        focus_lands(focus_from_lua(event_loop, id), id, false)
+    }
+
+    fn open_elsewhere_lands(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        focus_lands(open_elsewhere(event_loop, id), id, false)
+    }
+
+    fn history_hit(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        focus_lands(open_history_hit(event_loop, id), id, true)
+    }
+
+    /// The stored session `id` as a fork of it would hand it over, under its lease.
+    pub(super) fn forked(event_loop: &EventLoop<'_>, id: CaudraId) -> ForkedSession {
+        ForkedSession {
+            session: load_app_session(id, &event_loop.ctx.storage).unwrap(),
+            lease: Arc::new(SessionLease::acquire(&event_loop.ctx.storage, id).unwrap()),
+            draft: None,
+            warning: None,
+        }
+    }
+
+    fn fork_into_tab(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        let fork = forked(event_loop, id);
+        event_loop.handle_action(0, Action::ForkSession(Box::new(fork)));
+        Box::new(move |event_loop| {
+            assert_eq!(event_loop.sessions.len(), 2);
+            let child = &event_loop.sessions[event_loop.focused].app;
+            assert_eq!(child.state.session.id, id);
+            assert_eq!(child.status_bar.flash_text(), None);
+        })
+    }
+
+    /// Binds tab 0's session to the remote workspace, working in `REMOTE_CWD`,
+    /// and leaves a background result claimed there, so a new session opens
+    /// in a tab of its own.
+    fn busy_remote_tab(event_loop: &mut EventLoop<'_>) {
+        let tab = &mut event_loop.sessions[0];
+        let mut session =
+            AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
+        session.id = tab.app.state.session.id;
+        tab.app.state.session = Arc::new(session);
+        tab.app
+            .background_claims
+            .push(Message::user(CLAIMED_RESULT.into()));
+    }
+
+    /// `/new` in a busy tab, then a focus on a session nobody stored, which
+    /// fails on the tab focused once the new session is.
+    fn busy_new_session(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
+        busy_remote_tab(event_loop);
+        let missing = CaudraId::generate();
+        let actions = vec![Action::RequestNewSession, Action::FocusSession(missing)];
+        event_loop.dispatch(0, actions);
+        Box::new(|event_loop| {
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(event_loop.focused, 1);
+            let fresh = &event_loop.sessions[1].app;
+            assert_eq!(fresh.state.session.cwd, REMOTE_CWD);
+            let flash = fresh.status_bar.flash_text().unwrap_or_default();
+            assert!(flash.starts_with(MISSING_SESSION), "{flash}");
+            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
+        })
+    }
+
+    /// A busy tab's plan, handed to a session of its own.
+    fn busy_plan_handoff(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
+        let mut planner = plan_app();
+        plan_spawn_context(&mut planner);
+        let handoff = captured_plan_action(&mut planner);
+        busy_remote_tab(event_loop);
+        event_loop.dispatch(0, vec![Action::ClearAndImplement(Box::new(handoff))]);
+        Box::new(move |event_loop| {
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(event_loop.focused, 1);
+            let child = &event_loop.sessions[1].app;
+            assert_eq!(child.state.mode, Mode::Build);
+            assert_eq!(child.status, Status::Streaming);
+            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
+            drop(planner);
+        })
+    }
+
+    #[test_case(focus_action; "focus_action")]
+    #[test_case(lua_focus_request; "lua_focus_request")]
+    #[test_case(open_elsewhere_lands; "open_elsewhere")]
+    #[test_case(history_hit; "history_hit")]
+    #[test_case(fork_into_tab; "fork_into_tab")]
+    #[test_case(busy_new_session; "busy_new_session")]
+    #[test_case(busy_plan_handoff; "busy_plan_handoff")]
+    #[test_case(linked::tests::fork_for_hub; "linked_fork")]
     fn opening_a_remote_tab_never_waits_on_the_network(
-        open: fn(&mut EventLoop<'_>, CaudraId) -> Asked,
-        jumps: bool,
+        open: fn(&mut EventLoop<'_>, CaudraId) -> Landed,
     ) {
         let mut terminal = undrawn_terminal();
         let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
         let (opened, watchdog) = hold_network(gate, None);
 
-        let asked = open(&mut event_loop, id);
+        let landed = open(&mut event_loop, id);
         let _ = opened.send(());
 
         assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
         finish_remote_open(&mut event_loop);
-        let focused = &event_loop.sessions[event_loop.focused].app;
-        assert_eq!(focused.state.session.id, id);
-        assert_eq!(focused.history_jump_pending(), jumps);
-        assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
-        if let Some(reply) = asked {
-            assert_eq!(reply.recv().unwrap(), Ok(json!(true)));
-        }
+        landed(&mut event_loop);
+        close_tabs(event_loop);
+    }
+
+    #[test]
+    fn a_focus_on_an_opening_session_joins_its_open() {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let (opened, watchdog) = hold_network(gate, None);
+
+        focus_from_tab(&mut event_loop, id);
+        let asked = focus_from_lua(&mut event_loop, id);
+        let early = asked.as_ref().unwrap().try_recv();
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        assert_eq!(early, Err(flume::TryRecvError::Empty));
+        finish_remote_open(&mut event_loop);
+        assert_eq!(event_loop.sessions.len(), 2);
+        focus_lands(asked, id, false)(&mut event_loop);
+        close_tabs(event_loop);
+    }
+
+    /// The source tab is being removed by the time the plan's session opens,
+    /// so the handoff is refused as it would have been before the open.
+    #[test]
+    fn a_plan_handoff_checks_its_source_again_once_the_session_opens() {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let (opened, watchdog) = hold_network(gate, None);
+
+        let landed = busy_plan_handoff(&mut event_loop, id);
+        event_loop.sessions[0].app.being_removed = true;
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        finish_remote_open(&mut event_loop);
+        assert_eq!((event_loop.sessions.len(), event_loop.focused), (1, 0));
+        assert_eq!(
+            event_loop.sessions[0].app.status_bar.flash_text(),
+            Some(BEING_REMOVED)
+        );
+        drop(landed);
         close_tabs(event_loop);
     }
 

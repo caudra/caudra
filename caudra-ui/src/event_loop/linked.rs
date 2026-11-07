@@ -14,12 +14,12 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, TryRecvError};
 
-use super::{EventLoop, SessionRuntime, SpawnCtx, install_fork_draft};
+use super::{EventLoop, OpenThen, SessionRuntime, SpawnCtx, install_fork_draft};
 use crate::SessionTab;
 use crate::agent::ModelSlot;
 use crate::components::link_modal::{LINK_UNAVAILABLE, LinkStatus, PRIVATE_TAB};
 use crate::components::{DisplayMessage, DisplayRole};
-use crate::loading_screen::LoadProgress;
+use crate::loading_screen::{LoadProgress, LoadingScreen};
 
 const STOPPED: &str = "The TUI stopped before opening the requested tab";
 const ADOPTION_FAILED: &str = "The tab could not be shared with linked hubs";
@@ -473,11 +473,18 @@ impl EventLoop<'_> {
                     adoption,
                     reply,
                 } = *request;
-                let result = self
-                    .ctx
-                    .spawn_linked_fork(session)
-                    .and_then(|runtime| self.register_linked_tab(runtime, adoption));
-                let _ = reply.send(result);
+                let (tab, warning) = linked_fork_tab(session);
+                let fork = LinkedFork {
+                    warning,
+                    adoption,
+                    reply,
+                };
+                self.open_tab(
+                    tab,
+                    OpenThen::LinkedFork(Box::new(fork)),
+                    Vec::new(),
+                    LoadingScreen::idle(),
+                );
             }
             TabRequest::New(request) => {
                 let NewRequest {
@@ -494,6 +501,22 @@ impl EventLoop<'_> {
         }
     }
 
+    /// Shares the tab a linked hub's fork opened, and tells the hub.
+    pub(super) fn land_linked_fork(
+        &mut self,
+        mut runtime: SessionRuntime,
+        fork: LinkedFork,
+    ) -> Result<CaudraId, String> {
+        if let Some(warning) = fork.warning {
+            runtime.app.flash(warning);
+        }
+        let id = runtime.id();
+        let shared = self.register_linked_tab(runtime, fork.adoption);
+        let landed = shared.as_ref().map(|_| id).map_err(Clone::clone);
+        let _ = fork.reply.send(shared);
+        landed
+    }
+
     fn register_linked_tab(
         &mut self,
         mut runtime: SessionRuntime,
@@ -507,22 +530,40 @@ impl EventLoop<'_> {
     }
 }
 
+/// A linked hub's fork, opening in a tab of its own: the hub hears once
+/// it opens.
+pub(super) struct LinkedFork {
+    warning: Option<String>,
+    adoption: Receiver<Adoption>,
+    reply: Sender<Result<AdoptedSession, String>>,
+}
+
+impl LinkedFork {
+    pub(super) fn refuse(self, error: String) {
+        let _ = self.reply.send(Err(error));
+    }
+}
+
+/// The tab a linked hub's fork opens in, with the warning it shows there.
+fn linked_fork_tab(mut session: ForkedSession) -> (SessionTab, Option<String>) {
+    if let Some(draft) = session.draft {
+        install_fork_draft(&mut session.session, draft);
+    }
+    let tab = SessionTab {
+        session: session.session,
+        lease: session.lease,
+        link_private: false,
+        cursor: None,
+    };
+    (tab, session.warning)
+}
+
 impl SpawnCtx {
-    fn spawn_linked_fork(&self, mut session: ForkedSession) -> Result<SessionRuntime, String> {
-        if let Some(draft) = session.draft {
-            install_fork_draft(&mut session.session, draft);
-        }
-        let mut runtime = self.spawn_runtime(
-            SessionTab {
-                session: session.session,
-                lease: session.lease,
-                link_private: false,
-                cursor: None,
-            },
-            Vec::new(),
-            LoadProgress::SILENT,
-        )?;
-        if let Some(warning) = session.warning {
+    #[cfg(test)]
+    fn spawn_linked_fork(&self, session: ForkedSession) -> Result<SessionRuntime, String> {
+        let (tab, warning) = linked_fork_tab(session);
+        let mut runtime = self.spawn_runtime(tab, Vec::new(), LoadProgress::SILENT)?;
+        if let Some(warning) = warning {
             runtime.app.flash(warning);
         }
         Ok(runtime)
@@ -572,7 +613,7 @@ impl SpawnCtx {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
@@ -580,7 +621,7 @@ mod tests {
     use caudra_agent::session::control::{SessionCommand, Transition};
     use caudra_config::PermissionsConfig;
     use caudra_providers::{Message, Model};
-    use caudra_storage::id::SessionRef;
+    use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{
         PermissionMode, SessionLease, hold_lease_catalog, private_sessions,
     };
@@ -589,12 +630,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        LinkedTabs, PRIVACY_CHANGED_TAB, PRIVACY_PENDING, Registration, STOPPED, TabHandoff,
-        TabRequest,
+        ForkRequest, LinkedTabs, PRIVACY_CHANGED_TAB, PRIVACY_PENDING, Registration, STOPPED,
+        TabHandoff, TabRequest,
     };
     use crate::components::Action;
-    use crate::event_loop::tests::idle_runtime_with_context;
-    use crate::event_loop::{SessionRuntime, SpawnCtx};
+    use crate::event_loop::tests::{Landed, forked, idle_runtime_with_context};
+    use crate::event_loop::{EventLoop, SessionRuntime, SpawnCtx};
     use crate::loading_screen::LoadProgress;
     use crate::test_host::ModelAccounts;
     use crate::{AppSession, SessionTab};
@@ -636,6 +677,36 @@ mod tests {
         );
         let linked = TabHandoff::default().attach(host.adopter());
         (host, linked)
+    }
+
+    /// Forks the stored session `id` into a tab as a linked hub asks, which
+    /// shares the tab and leaves the focus where it was.
+    pub(in crate::event_loop) fn fork_for_hub(
+        event_loop: &mut EventLoop<'_>,
+        id: CaudraId,
+    ) -> Landed {
+        let (host, linked) = host(&event_loop.sessions[0], &event_loop.ctx);
+        event_loop.linked = Some(linked);
+        let (adopted, adoption) = flume::bounded(1);
+        let (reply, replied) = flume::bounded(1);
+        let session = forked(event_loop, id);
+        let request = ForkRequest {
+            session,
+            adoption,
+            reply,
+        };
+        event_loop.open_linked_tab(TabRequest::Fork(Box::new(request)));
+        Box::new(move |event_loop| {
+            let shared = replied.try_recv().unwrap().unwrap();
+            assert_eq!(shared.resources.session.id(), id);
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(event_loop.focused, 0);
+            for runtime in &mut event_loop.sessions {
+                runtime.link.registration = None;
+            }
+            drop(adopted);
+            smol::block_on(host.shutdown()).unwrap();
+        })
     }
 
     /// Waits for the tab's adoption, which `sync_link` already holds when the
