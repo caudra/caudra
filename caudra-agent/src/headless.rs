@@ -6720,9 +6720,9 @@ async fn spawn_prepared_session(
             );
         })
     });
-    // A scheduling client restores the saved queue itself. Strangler step: RT5-9b deletes the
-    // check with [`TabRuntime::scheduler`].
-    if params.tab.scheduler == Duty::Runtime {
+    // A client that tags the queue restores the saved queue into its own held lane. Strangler
+    // step: QT1 deletes the check with [`TabRuntime::queue_tags`].
+    if params.tab.queue_tags == Duty::Runtime {
         session_queue.restore(&store.session.meta);
     }
     store.queue = Some(session_queue.clone());
@@ -15545,11 +15545,12 @@ return { report: first.output };
         });
     }
 
-    /// A scheduling client restores the saved queue itself, so the session holds none of it.
-    #[test_case(Duty::Runtime, &[PROMPT] ; "the_runtime_scheduler_holds_it")]
-    #[test_case(Duty::Client, &[] ; "a_client_scheduler_leaves_it_to_the_client")]
-    fn a_saved_queue_comes_back_only_under_the_runtimes_scheduler(
-        scheduler: Duty,
+    /// A client that tags the queue restores the saved queue itself, so the session holds none
+    /// of it.
+    #[test_case(Duty::Runtime, &[PROMPT] ; "the_runtime_tags_hold_it")]
+    #[test_case(Duty::Client, &[] ; "a_client_that_tags_it_restores_it_itself")]
+    fn a_saved_queue_comes_back_only_while_the_runtime_tags_the_queue(
+        queue_tags: Duty,
         expected: &[&str],
     ) {
         smol::block_on(async {
@@ -15559,7 +15560,7 @@ return { report: first.output };
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             shutdown_interactive(handle).await;
 
-            session.tab.scheduler = scheduler;
+            session.tab.queue_tags = queue_tags;
             let handle = session.spawn(false).await;
             let listing = handle.queue.listing();
             shutdown_interactive(handle).await;
