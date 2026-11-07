@@ -42,6 +42,10 @@ use crate::{
 
 /// Why a session whose worktree a removal holds takes no new prompt.
 pub const BEING_REMOVED: &str = "The worktree this session works in is being removed";
+/// Why a prompt with nothing to send is refused.
+pub const EMPTY_PROMPT_ERR: &str = "prompt is empty";
+/// Why a prompt is refused that plans for another target than the session's.
+pub const PLAN_TARGET_ERR: &str = "Plan target is unavailable; select Plan again before submitting";
 /// Why a task control fails in a session that runs no background tasks.
 pub const TASK_UNAVAILABLE: &str = "Background tasks are unavailable in this session";
 

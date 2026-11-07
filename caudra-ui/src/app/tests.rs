@@ -81,8 +81,8 @@ use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
     AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
-    Controller, RunController, SessionCommand, SessionController, SessionRequest, TaskSwitched,
-    TransitionReceipt,
+    Controller, EMPTY_PROMPT_ERR, RunController, SessionCommand, SessionController, SessionRequest,
+    TaskSwitched, TransitionReceipt,
 };
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
@@ -7479,7 +7479,7 @@ fn submit_prompt_queues_while_streaming() {
     assert_eq!(app.queue.len(), 1);
 }
 
-#[test_case(test_app as fn() -> App, "   ", queue::EMPTY_PROMPT_ERR ; "blank_text")]
+#[test_case(test_app as fn() -> App, "   ", EMPTY_PROMPT_ERR ; "blank_text")]
 #[test_case(streaming_app_without_queue, "hi", queue::NO_QUEUE_ERR ; "streaming_without_shared_queue")]
 fn submit_prompt_rejects(mk: fn() -> App, text: &str, expected: &str) {
     let mut app = mk();

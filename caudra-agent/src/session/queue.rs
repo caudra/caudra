@@ -80,6 +80,13 @@ impl QueueItem {
         }
     }
 
+    /// Moves an item waiting under a run before `boundary` over to it.
+    fn carry_over_to(&mut self, boundary: u64) {
+        if self.run_id() < boundary {
+            self.set_run_id(boundary);
+        }
+    }
+
     pub fn admission(&self) -> PromptAdmission {
         match self {
             Self::Message { admission, .. } => *admission,
@@ -352,9 +359,7 @@ impl QueueControl for QueueSender {
         ) {
             let run_id = entry.run_id();
             self.queue.retain_mut_and_push(entry, |_, item| {
-                if item.run_id() < run_id {
-                    item.set_run_id(run_id);
-                }
+                item.carry_over_to(run_id);
                 true
             })
         } else {
@@ -432,7 +437,27 @@ impl QueueControl for QueueSender {
         self.queue.cancel_edit(id)
     }
 
+    /// Moves a queued or steering prompt between those two lanes. An interrupt
+    /// is only ever queued with the cancel that makes room for it.
     fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
+        if admission == PromptAdmission::Interrupt
+            || !self
+                .queue
+                .entries(|candidate, item, _| {
+                    candidate == id
+                        && matches!(
+                            item,
+                            QueueItem::Message {
+                                admission: PromptAdmission::Queue | PromptAdmission::Steer,
+                                displayed: false,
+                                ..
+                            }
+                        )
+                })
+                .contains(&true)
+        {
+            return false;
+        }
         self.queue.update_with_delivery_guard(
             id,
             |item| {
@@ -566,12 +591,13 @@ impl QueueControl for QueueSender {
 
 impl QueueSender {
     pub fn edit_prepared(&self, id: QueueItemId, replacement: AgentInput) -> bool {
-        if self
-            .queue
-            .begin_edit(id, |item| {
-                matches!(item, QueueItem::Message { .. }).then_some(())
-            })
-            .is_none()
+        if replacement.is_blank()
+            || self
+                .queue
+                .begin_edit(id, |item| {
+                    matches!(item, QueueItem::Message { .. }).then_some(())
+                })
+                .is_none()
         {
             return false;
         }
@@ -646,6 +672,12 @@ impl QueueSender {
 
     pub fn announce_removal(&self, removal: QueueRemoval) {
         announce(&self.removals, removal);
+    }
+
+    /// Carries every item waiting under a run before `boundary` over to it.
+    pub fn carry_over(&self, boundary: u64) {
+        self.queue
+            .update_unlisted(|item| item.carry_over_to(boundary));
     }
 
     /// Drops at once, announcing each, what a claim would drop for waiting
@@ -1001,11 +1033,8 @@ impl QueueReceiver {
     /// Carries every prompt waiting under a run before `boundary` over to
     /// it, so a transition keeps the queue instead of dropping it on claim.
     pub fn carry_over(&self, boundary: u64) {
-        self.queue.update_unlisted(|item| {
-            if item.run_id() < boundary {
-                item.set_run_id(boundary);
-            }
-        });
+        self.queue
+            .update_unlisted(|item| item.carry_over_to(boundary));
     }
 }
 
@@ -1471,6 +1500,21 @@ mod tests {
             prepared: false,
             controller: None,
         }
+    }
+
+    #[test_case(msg(false), PromptAdmission::Interrupt => false ; "a_queued_prompt_is_not_made_an_interrupt")]
+    #[test_case(QueueItem::Compact { run_id: 0, message_id: None, controller: None }, PromptAdmission::Steer => false ; "a_compaction_is_not_made_a_steer")]
+    #[test_case(msg(true), PromptAdmission::Steer => false ; "a_shown_prompt_keeps_its_lane")]
+    #[test_case(msg(false), PromptAdmission::Steer => true ; "a_queued_prompt_is_made_a_steer")]
+    #[test_case(steer(AgentMode::Build), PromptAdmission::Queue => true ; "a_steer_is_queued")]
+    fn only_a_waiting_prompt_moves_between_the_queue_and_the_steers(
+        item: QueueItem,
+        admission: PromptAdmission,
+    ) -> bool {
+        let (sender, _receiver) = queue();
+        let id = sender.push(item);
+
+        sender.set_admission(id, admission)
     }
 
     #[test]

@@ -573,6 +573,7 @@ mod tests {
     use std::sync::Arc;
 
     use arc_swap::ArcSwap;
+    use caudra_agent::session::control::EMPTY_PROMPT_ERR;
     use caudra_agent::session::goal as goal_admission;
     use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use caudra_agent::{AgentEvent, PromptAdmission, ToolDoneEvent};
@@ -595,7 +596,7 @@ mod tests {
     };
     use crate::agent::ModelSlot;
     use crate::agent::shared_queue::{self, QueueItem, QueuedMessage};
-    use crate::app::queue::{EMPTY_PROMPT_ERR, SubmitOutcome};
+    use crate::app::queue::SubmitOutcome;
     use crate::app::tests::{agent_msg, test_app};
     use crate::components::mode_submission::{ModeSubmissionAction, ModeSubmissionChoice};
     use crate::components::{Action, Status};

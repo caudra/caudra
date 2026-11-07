@@ -130,6 +130,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn update_unlisted<T>(state: &Mutex<State<T>>, mut update: impl FnMut(&mut T)) {
+    for item in &mut lock(state).items {
+        update(&mut item.value);
+    }
+}
+
 fn compatible_neighbor<T, K: Eq>(
     items: &VecDeque<Item<T>>,
     candidates: impl Iterator<Item = usize>,
@@ -224,6 +230,12 @@ impl<T> EditableQueue<T> {
         drop(state);
         self.notify();
         true
+    }
+
+    /// Changes every item, those being edited too, in a way no listing
+    /// shows, so the revision stays.
+    pub fn update_unlisted(&self, update: impl FnMut(&mut T)) {
+        update_unlisted(&self.state, update);
     }
 
     pub fn update(&self, id: QueueItemId, update: impl FnOnce(&mut T)) -> bool {
@@ -419,12 +431,9 @@ impl<T> EditableQueueReceiver<T> {
         self.claim(|_| false).pop()
     }
 
-    /// Changes every item, those being edited too, in a way no listing
-    /// shows, so the revision stays.
-    pub fn update_unlisted(&self, mut update: impl FnMut(&mut T)) {
-        for item in &mut lock(&self.state).items {
-            update(&mut item.value);
-        }
+    /// [`EditableQueue::update_unlisted`] from the claiming side.
+    pub fn update_unlisted(&self, update: impl FnMut(&mut T)) {
+        update_unlisted(&self.state, update);
     }
 
     pub fn claim(&self, eligible: impl Fn(&T) -> bool) -> Vec<(QueueItemId, T)> {

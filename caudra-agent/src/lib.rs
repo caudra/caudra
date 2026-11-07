@@ -269,6 +269,16 @@ impl AgentInput {
         self.prompt = input.prompt;
     }
 
+    /// Whether the caller gave nothing to send: no text, image, document,
+    /// preamble or prompt.
+    pub fn is_blank(&self) -> bool {
+        self.message.trim().is_empty()
+            && self.images.is_empty()
+            && self.documents.is_empty()
+            && self.preamble.is_empty()
+            && self.prompt.is_none()
+    }
+
     /// Whether the run this input starts has a session plan to work on.
     pub fn has_session_plan(&self) -> bool {
         self.mode.has_session_plan(self.plan.as_ref())

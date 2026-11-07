@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering;
 use caudra_agent::autopilot::ActionName;
 use caudra_agent::headless::SubmissionRefusal;
 use caudra_agent::session::control::{
-    BEING_REMOVED, Controller, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
-    QueueRemoval,
+    BEING_REMOVED, Controller, EMPTY_PROMPT_ERR, PLAN_TARGET_ERR, QueueControl, QueueEntrySnapshot,
+    QueueLane, QueueReceipt, QueueRemoval,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use caudra_agent::{AgentEvent, AgentInput, AgentMode};
@@ -36,7 +36,6 @@ use crate::theme;
 pub(crate) use crate::agent::shared_queue::QueuedMessage;
 
 pub(crate) const ALREADY_SENT_ERR: &str = "Queued message was already sent";
-pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 pub(crate) const NO_QUEUE_ERR: &str = "session cannot queue messages";
 pub(crate) const HELD_QUEUE_ERR: &str = "The queue is held";
 pub(crate) const REPLACE_BUSY_ERR: &str = "session is already stopping a run";
@@ -47,7 +46,6 @@ pub(crate) const PERMISSION_PUBLISH_ERR: &str = "Failed to initialize conversati
 pub(crate) const MODE_DECISION_ERR: &str =
     "Plan submission needs a choice: keep editing, queue in Plan, or stop work and submit in Plan";
 const MODE_DECISION_STALE: &str = "Session work changed; submit again to choose how to enter Plan";
-const PLAN_TARGET_ERR: &str = "Plan target is unavailable; select Plan again before submitting";
 pub(crate) const GOAL_SET: &str = "Goal set";
 pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
@@ -400,16 +398,8 @@ impl MessageQueue {
     }
 
     pub(crate) fn edit_prepared(&mut self, id: QueueItemId, replacement: Box<AgentInput>) -> bool {
-        if replacement.message.trim().is_empty()
-            && replacement.images.is_empty()
-            && replacement.documents.is_empty()
-            && replacement.preamble.is_empty()
-            && replacement.prompt.is_none()
-        {
-            return false;
-        }
         if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
-            if held.editing {
+            if held.editing || replacement.is_blank() {
                 return false;
             }
             held.prompt.text.clone_from(&replacement.message);
@@ -1480,13 +1470,7 @@ impl App {
         if let Some(reason) = self.sandbox_network_dispatch_blocker() {
             return Some(reason);
         }
-        if submission.input.message.trim().is_empty()
-            && submission.input.images.is_empty()
-            && submission.input.documents.is_empty()
-            && submission.input.preamble.is_empty()
-            && !submission.input.resume
-            && submission.input.prompt.is_none()
-        {
+        if submission.input.is_blank() && !submission.input.resume {
             return Some(EMPTY_PROMPT_ERR);
         }
         if submission.input.mode.is_read_only() && self.state.mode == super::Mode::Plan {

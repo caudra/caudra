@@ -12,8 +12,8 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionMeta, StoredPromptAdmission};
 
 use crate::session::control::{
-    ControlError, Controller, PendingPrompt, QueueControl, QueueEntrySnapshot, QueueItem,
-    QueueLane, QueueListing, QueueRemoval, QueueWithdrawal,
+    ControlError, Controller, PendingPrompt, QueueControl, QueueDraft, QueueEntrySnapshot,
+    QueueItem, QueueLane, QueueListing, QueueRemoval, QueueWithdrawal, QueuedMessage,
 };
 use crate::session::queue::{QueueReceiver, QueueSender};
 use crate::{AgentInput, AgentMode, PromptAdmission, QueueDelivery, QueueItemId};
@@ -39,7 +39,11 @@ impl QueueGenerations {
 
     /// Calls off everything queued behind the running run.
     pub fn call_off(&self) {
-        self.advance_to(self.running.load(Ordering::Acquire) + 1);
+        self.advance_to(self.past_running());
+    }
+
+    fn past_running(&self) -> u64 {
+        self.running.load(Ordering::Acquire) + 1
     }
 
     fn advance_to(&self, generation: u64) {
@@ -47,11 +51,14 @@ impl QueueGenerations {
     }
 }
 
-/// A prompt a reopened session brought back from its saved queue. The run it
-/// waited behind is gone, so it waits for a host to send it again.
+/// A prompt that waits for a host to send it: one a host held, or one a
+/// reopened session brought back from its saved queue, whose run is gone.
 struct HeldPrompt {
     id: QueueItemId,
     prompt: PendingPrompt,
+    /// The prompt as its sender prepared it. A restored one has none.
+    input: Option<AgentInput>,
+    editing: bool,
 }
 
 /// The mode the session runs its next prompt in, when one was selected.
@@ -132,13 +139,20 @@ impl SessionQueue {
         admission: PromptAdmission,
         controller: Option<Controller>,
     ) -> Result<QueueItemId, ControlError> {
-        self.ensure_open()?;
-        Ok(self.sender.push(QueueItem::prepared(
+        self.push(QueueItem::prepared(
             self.routed(input),
             self.generations.current(),
             admission,
             controller,
-        )))
+        ))
+    }
+
+    /// Queues an item its host built in full, in the mode the host gave it,
+    /// under the generation new items wait under.
+    pub fn push(&self, mut item: QueueItem) -> Result<QueueItemId, ControlError> {
+        self.ensure_open()?;
+        item.set_run_id(self.generations.current());
+        Ok(self.sender.push(item))
     }
 
     /// Queues `input` to replace the running run: it takes the place of any
@@ -149,17 +163,59 @@ impl SessionQueue {
         input: AgentInput,
         controller: Option<Controller>,
     ) -> Result<QueueItemId, ControlError> {
-        self.ensure_open()?;
-        let generation = self.generations.current();
         let item = QueueItem::prepared(
             self.routed(input),
-            generation,
+            self.generations.current(),
             PromptAdmission::Interrupt,
             controller,
         );
-        let (id, _) = self.sender.replace(generation, generation + 1, item);
+        self.replace_running(item).map(|(id, _)| id)
+    }
+
+    /// Queues `item`, built in full by its host, to replace the running run,
+    /// as [`Self::interrupt`] does, and says whether a run under the current
+    /// generation is active for the cancel to stop.
+    pub fn replace_running(&self, item: QueueItem) -> Result<(QueueItemId, bool), ControlError> {
+        self.ensure_open()?;
+        let generation = self.generations.current();
+        let replaced = self.sender.replace(generation, generation + 1, item);
         self.generations.advance_to(generation + 1);
-        Ok(id)
+        Ok(replaced)
+    }
+
+    /// Puts `item` in the place of the interrupt still waiting, or hands it
+    /// back when none waits.
+    pub fn update_interrupt(&self, mut item: QueueItem) -> Result<QueueItemId, Box<QueueItem>> {
+        let generation = self.generations.current();
+        item.set_run_id(generation);
+        self.sender.update_pending_replacement(generation, item)
+    }
+
+    /// Moves past the running run's generation and carries what waits over,
+    /// so a steer queued from now on waits for the next run and a call-off of
+    /// the running run drops nothing.
+    pub fn move_past_running(&self) {
+        let next = self.generations.past_running();
+        self.sender.carry_over(next);
+        self.generations.advance_to(next);
+    }
+
+    /// Brings back the queue a host kept, waiting under the current generation.
+    pub fn restore_pending(
+        &self,
+        entries: impl IntoIterator<Item = QueueItem>,
+        delivery: QueueDelivery,
+        ready: bool,
+    ) {
+        let generation = self.generations.current();
+        self.sender.restore_pending(
+            &mut entries.into_iter().map(|mut item| {
+                item.set_run_id(generation);
+                item
+            }),
+            delivery,
+            ready,
+        );
     }
 
     pub fn prompt(&self, input: AgentInput) -> Result<QueueItemId, ControlError> {
@@ -264,13 +320,106 @@ impl SessionQueue {
         }
         let mut held = lock(&self.held);
         let index = held.iter().position(|held| held.id == id)?;
-        held.remove(index);
+        let removal = QueueRemoval {
+            id,
+            message_id: held.remove(index).input.and_then(|input| input.message_id),
+        };
         drop(held);
         self.sender.revision().advance();
-        Some(QueueRemoval {
-            id,
-            message_id: None,
+        self.sender.announce_removal(removal.clone());
+        Some(removal)
+    }
+
+    fn holds(&self, id: QueueItemId) -> bool {
+        lock(&self.held).iter().any(|held| held.id == id)
+    }
+
+    /// Applies `edit` to the held prompt `id`, with a new revision when it
+    /// edited something.
+    fn edit_held<R>(
+        &self,
+        id: QueueItemId,
+        edit: impl FnOnce(&mut HeldPrompt) -> Option<R>,
+    ) -> Option<R> {
+        let mut held = lock(&self.held);
+        let edited = edit(held.iter_mut().find(|held| held.id == id)?);
+        drop(held);
+        if edited.is_some() {
+            self.sender.revision().advance();
+        }
+        edited
+    }
+
+    pub fn begin_edit(&self, id: QueueItemId) -> Option<QueueDraft> {
+        if !self.holds(id) {
+            return self.sender.begin_edit(id);
+        }
+        self.edit_held(id, |held| {
+            (!held.editing).then(|| {
+                held.editing = true;
+                QueueDraft {
+                    text: held.prompt.text.clone(),
+                    images: held.prompt.images.clone(),
+                    paste_ranges: held.prompt.paste_ranges.clone(),
+                }
+            })
         })
+    }
+
+    pub fn finish_edit(&self, id: QueueItemId, message: QueuedMessage) -> bool {
+        if !self.holds(id) {
+            return self.sender.finish_edit(id, message);
+        }
+        if message.text.trim().is_empty() {
+            return false;
+        }
+        self.edit_held(id, |held| {
+            if let Some(input) = &mut held.input {
+                input.message.clone_from(&message.text);
+                input.images.clone_from(&message.images);
+                input.mentions = message.mentions;
+                input.commits = message.commits;
+            }
+            held.prompt.text = message.text;
+            held.prompt.images = message.images;
+            held.prompt.paste_ranges = message.paste_ranges;
+            held.editing = false;
+            Some(())
+        })
+        .is_some()
+    }
+
+    pub fn cancel_edit(&self, id: QueueItemId) -> bool {
+        if !self.holds(id) {
+            return self.sender.cancel_edit(id);
+        }
+        self.edit_held(id, |held| held.editing.then(|| held.editing = false));
+        true
+    }
+
+    /// Puts `replacement` in place of the content of the prompt `id`. False
+    /// for a replacement with nothing to send.
+    pub fn edit_prepared(&self, id: QueueItemId, replacement: AgentInput) -> bool {
+        if !self.holds(id) {
+            return self.sender.edit_prepared(id, replacement);
+        }
+        if replacement.is_blank() {
+            return false;
+        }
+        self.edit_held(id, |held| {
+            if held.editing {
+                return None;
+            }
+            held.prompt.text.clone_from(&replacement.message);
+            held.prompt.images.clone_from(&replacement.images);
+            held.prompt.paste_ranges.clear();
+            match &mut held.input {
+                Some(input) => input.replace_content(replacement),
+                None => held.input = Some(replacement),
+            }
+            Some(())
+        })
+        .is_some()
     }
 
     /// Takes back every prompt no run has started, and says how many.
@@ -412,7 +561,20 @@ impl SessionQueue {
         let Some(prompt) = item.pending_prompt() else {
             return false;
         };
-        lock(&self.held).push(HeldPrompt { id, prompt });
+        let input = match item {
+            QueueItem::Message {
+                input,
+                prepared: true,
+                ..
+            } => Some(*input),
+            QueueItem::Message { .. } | QueueItem::Compact { .. } => None,
+        };
+        lock(&self.held).push(HeldPrompt {
+            id,
+            prompt,
+            input,
+            editing: false,
+        });
         true
     }
 
@@ -420,11 +582,11 @@ impl SessionQueue {
         let mut entries = self.sender.snapshot_entries();
         entries.extend(lock(&self.held).iter().map(|held| QueueEntrySnapshot {
             id: held.id,
-            message_id: None,
+            message_id: held.input.as_ref().and_then(|input| input.message_id),
             lane: QueueLane::Held,
             controller: held.prompt.controller.clone(),
             summary: held.prompt.text.clone(),
-            editing: false,
+            editing: held.editing,
         }));
         entries
     }
@@ -473,6 +635,8 @@ impl SessionQueue {
             .map(|prompt| HeldPrompt {
                 id: QueueItemId::new(),
                 prompt,
+                input: None,
+                editing: false,
             });
         lock(&self.held).extend(held);
         self.sender.set_delivery(if meta.queued_messages_together {
@@ -490,13 +654,23 @@ mod tests {
 
     use test_case::test_case;
 
+    use caudra_providers::ImageMediaType;
+
     use super::*;
+    use crate::ImageSource;
     use crate::session::queue::{QueueReceiver, queue};
     use crate::session::{SessionEvents, SessionSnapshot};
 
     const CONTENDERS: usize = 2;
     const STARTED_RUN: u64 = 5;
     const LISTED: &str = "an attach snapshot must list the queue as it stood, held lane included";
+    const PROMPT: &str = "queued prompt";
+    const EDITED: &str = "edited prompt";
+    const BLANK: &str = "   ";
+    const IMAGE_DATA: &str = "aGVsbG8=";
+    const ROUTED_PLAN: &str = "routed-plan.md";
+    const DRAFTED: &str = "a held prompt being edited must hand out its draft";
+    const UNTOUCHED: &str = "a refused edit must leave the prompt and the revision as they were";
 
     fn input() -> AgentInput {
         AgentInput {
@@ -529,11 +703,214 @@ mod tests {
     }
 
     fn claimed_ids(receiver: &QueueReceiver) -> Vec<QueueItemId> {
+        claimed_from(receiver, 0)
+    }
+
+    fn claimed_from(receiver: &QueueReceiver, floor: u64) -> Vec<QueueItemId> {
         receiver
-            .claim_idle(0)
+            .claim_idle(floor)
             .into_iter()
             .map(|(id, _)| id)
             .collect()
+    }
+
+    fn prompt(text: &str) -> AgentInput {
+        AgentInput {
+            message: text.into(),
+            ..input()
+        }
+    }
+
+    fn interrupt() -> QueueItem {
+        QueueItem::prepared(input(), 0, PromptAdmission::Interrupt, None)
+    }
+
+    fn entry(queue: &SessionQueue, id: QueueItemId) -> QueueEntrySnapshot {
+        queue
+            .entries()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect(LISTED)
+    }
+
+    fn held(queue: &SessionQueue, input: AgentInput) -> QueueItemId {
+        let id = queue.prompt(input).unwrap();
+        assert!(queue.hold(id));
+        id
+    }
+
+    #[test]
+    fn a_steer_after_moving_past_the_running_run_waits_for_the_next() {
+        let (queue, receiver, _) = announcing();
+        receiver.begin_run(queue.generations().run_started(), AgentMode::Build);
+
+        queue.move_past_running();
+        let steer = queue.steer(input()).unwrap();
+
+        assert!(receiver.claim_steers().is_empty());
+        receiver.clear_active_run();
+        assert_eq!(
+            claimed_from(&receiver, queue.generations().current()),
+            [steer]
+        );
+    }
+
+    #[test]
+    fn what_waited_before_moving_past_the_running_run_survives_its_call_off() {
+        let (queue, receiver, announced) = announcing();
+        queue.generations().run_started();
+        let kept = queue.prompt(input()).unwrap();
+
+        queue.move_past_running();
+        queue.call_off();
+
+        assert!(lock(&announced).is_empty());
+        assert_eq!(
+            claimed_from(&receiver, queue.generations().current()),
+            [kept]
+        );
+    }
+
+    #[test_case(false => true ; "a_run_under_the_current_generation_is_active")]
+    #[test_case(true => false ; "a_run_already_moved_past_is_not")]
+    fn a_replacement_says_whether_its_cancel_stops_a_run(moved_past: bool) -> bool {
+        let (queue, receiver, _) = announcing();
+        receiver.begin_run(queue.generations().run_started(), AgentMode::Build);
+        if moved_past {
+            queue.move_past_running();
+        }
+
+        queue.replace_running(interrupt()).unwrap().1
+    }
+
+    #[test]
+    fn an_updated_interrupt_waits_with_the_queue_past_the_cancelled_run() {
+        let (queue, receiver, announced) = announcing();
+        queue.generations().run_started();
+        let queued = queue.prompt(input()).unwrap();
+        let (first, _) = queue.replace_running(interrupt()).unwrap();
+
+        let second = queue.update_interrupt(interrupt()).ok().unwrap();
+
+        assert_eq!(*lock(&announced), [first]);
+        let floor = queue.generations().current();
+        assert_eq!(claimed_from(&receiver, floor), [second]);
+        assert_eq!(claimed_from(&receiver, floor), [queued]);
+    }
+
+    #[test_case(false ; "a_pushed_item")]
+    #[test_case(true ; "a_restored_item")]
+    fn a_host_built_item_waits_under_the_current_generation_in_its_own_mode(restored: bool) {
+        let (sender, receiver) = queue();
+        let queue = SessionQueue::new(
+            sender,
+            Arc::default(),
+            Arc::new(|| Some(AgentMode::Plan(ROUTED_PLAN.into()))),
+        );
+        queue.generations().run_started();
+        queue.call_off();
+        let item = QueueItem::prepared(input(), 0, PromptAdmission::Queue, None);
+
+        if restored {
+            queue.restore_pending([item], QueueDelivery::Separate, true);
+        } else {
+            queue.push(item).unwrap();
+        }
+
+        let claimed = receiver.claim_idle(queue.generations().current());
+        let modes: Vec<_> = claimed.iter().map(|(_, item)| item.mode()).collect();
+        assert_eq!(modes, [Some(&AgentMode::Build)]);
+    }
+
+    #[test]
+    fn a_held_prompt_lists_its_message_id_and_answers_its_removal() {
+        let (queue, _receiver, announced) = announcing();
+        let input = input();
+        let message_id = input.message_id;
+        let id = held(&queue, input);
+
+        let listed = entry(&queue, id).message_id;
+        let removal = queue.remove(id).unwrap();
+
+        assert_eq!(listed, message_id);
+        assert_eq!(removal.message_id, message_id);
+        assert_eq!(*lock(&announced), [id]);
+    }
+
+    #[test]
+    fn a_held_prompt_is_edited_where_it_waits() {
+        let (queue, _receiver, _) = announcing();
+        let id = held(&queue, prompt(PROMPT));
+
+        let draft = queue.begin_edit(id).expect(DRAFTED);
+        let editing = entry(&queue, id).editing;
+        let again = queue.begin_edit(id);
+        let finished = queue.finish_edit(
+            id,
+            QueuedMessage {
+                text: EDITED.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            },
+        );
+        let mut meta = SessionMeta::default();
+        queue.save(&mut meta);
+
+        assert_eq!(draft.text, PROMPT, "{DRAFTED}");
+        assert!(editing);
+        assert!(again.is_none());
+        assert!(finished);
+        let listed = entry(&queue, id);
+        assert_eq!((listed.summary.as_str(), listed.editing), (EDITED, false));
+        let saved: Vec<_> = meta
+            .held_queued_messages
+            .iter()
+            .map(|held| held.text.as_str())
+            .collect();
+        assert_eq!(saved, [EDITED]);
+    }
+
+    #[test]
+    fn a_cancelled_edit_of_a_held_prompt_lets_it_be_edited_again() {
+        let (queue, _receiver, _) = announcing();
+        let id = held(&queue, prompt(PROMPT));
+        queue.begin_edit(id).expect(DRAFTED);
+
+        assert!(queue.cancel_edit(id));
+
+        assert!(!entry(&queue, id).editing);
+        assert!(queue.begin_edit(id).is_some(), "{DRAFTED}");
+    }
+
+    #[test_case(false, false => false ; "a_blank_edit_of_a_waiting_prompt_is_refused")]
+    #[test_case(true, false => false ; "a_blank_edit_of_a_held_prompt_is_refused")]
+    #[test_case(false, true => true ; "an_image_edit_of_a_waiting_prompt_is_applied")]
+    #[test_case(true, true => true ; "an_image_edit_of_a_held_prompt_is_applied")]
+    fn an_edit_with_nothing_to_send_is_refused(is_held: bool, image: bool) -> bool {
+        let (queue, _receiver, _) = announcing();
+        let id = if is_held {
+            held(&queue, prompt(PROMPT))
+        } else {
+            queue.prompt(prompt(PROMPT)).unwrap()
+        };
+        let revision = queue.listing().revision;
+        let replacement = AgentInput {
+            images: image
+                .then(|| ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA)))
+                .into_iter()
+                .collect(),
+            ..prompt(BLANK)
+        };
+
+        let applied = queue.edit_prepared(id, replacement);
+
+        if !applied {
+            assert_eq!(entry(&queue, id).summary, PROMPT, "{UNTOUCHED}");
+            assert_eq!(queue.listing().revision, revision, "{UNTOUCHED}");
+        }
+        applied
     }
 
     #[test]
