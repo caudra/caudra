@@ -41,6 +41,7 @@ mod settings;
 pub(crate) mod shell;
 mod shells;
 mod stash;
+pub(crate) mod step;
 mod task_history;
 pub(crate) mod tasks;
 #[cfg(test)]
@@ -80,6 +81,7 @@ use crate::app::decisions::decision_choices;
 use crate::app::env::ShellEnvLink;
 use crate::app::prefs::Prefs;
 use crate::app::settings::SettingsLink;
+use crate::app::step::Step;
 use crate::app::tasks::TaskOutcome;
 use crate::app::workbench::{MountScope, StoredDocument};
 use crate::chat::Chat;
@@ -882,6 +884,7 @@ pub struct App {
     pub(crate) permission_authority_factory: Option<crate::PermissionAuthorityFactory>,
     pattern_suggestion_loader: Option<PatternSuggestionLoader>,
     pending_pattern_suggestions: Option<PendingPatternSuggestions>,
+    pub(crate) step: Option<Step>,
     pattern_discovery_context: Option<(PathBuf, u64, Weak<PermissionManager>)>,
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: EventHandle,
@@ -1230,6 +1233,7 @@ impl App {
             permission_authority_factory: None,
             pattern_suggestion_loader: None,
             pending_pattern_suggestions: None,
+            step: None,
             pattern_discovery_context: None,
             model_policy: Arc::clone(&model_policy),
             lua_event_handle,
@@ -7247,26 +7251,35 @@ impl App {
         self.command_palette.set_mcp_reader(reader);
     }
 
-    pub(crate) fn install_remote_working_directory(
-        &mut self,
-        change: shell::RemoteDirectoryChange,
-    ) -> Result<(), String> {
+    /// The session as it stands at `change`, refused before anything is saved or installed.
+    pub(crate) fn remote_working_directory_candidate(
+        &self,
+        change: &shell::RemoteDirectoryChange,
+    ) -> Result<Arc<AppSession>, String> {
         caudra_workspace::WorkspacePath::new(&change.display_path)
             .map_err(|error| error.to_string())?;
+        if let Some(asset) = change.context.permissions() {
+            asset
+                .source
+                .trust_key()
+                .map_err(|error| error.to_string())?;
+        }
         let mut candidate = self.state.session.as_ref().clone();
         candidate
             .replace_workspace_cursor(change.binding.clone())
             .map_err(|_| "cd: session workspace identity changed".to_owned())?;
         candidate.set_cwd(change.display_path.clone());
-        let candidate = Arc::new(candidate);
+        Ok(Arc::new(candidate))
+    }
+
+    /// Moves the tab to `change` once `candidate`, the session saved there, is on disk.
+    pub(crate) fn install_remote_working_directory(
+        &mut self,
+        change: shell::RemoteDirectoryChange,
+        candidate: Arc<AppSession>,
+    ) -> Result<(), String> {
         self.permissions
-            .replace_remote_permission_asset_after(change.context.permissions(), || {
-                self.storage_writer
-                    .save_sync(Arc::clone(&candidate))
-                    .map_err(|_| {
-                        "cd: session persistence failed; directory was not changed".to_owned()
-                    })
-            })
+            .replace_remote_permission_asset_after(change.context.permissions(), || Ok(()))
             .map_err(|error| error.to_string())?;
         self.release_revert_confirmation();
         self.file_picker.close();

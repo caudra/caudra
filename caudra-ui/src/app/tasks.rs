@@ -574,7 +574,7 @@ impl App {
         task_response_current(self.background.as_ref(), origin)
     }
     pub(crate) fn has_session_work(&self) -> bool {
-        self.session_work().pending()
+        self.stepping() || self.session_work().pending()
     }
 
     pub(crate) fn session_work(&self) -> SessionWork {

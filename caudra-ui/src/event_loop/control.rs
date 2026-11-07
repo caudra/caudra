@@ -19,12 +19,14 @@ use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::sessions::normalize_title;
 use caudra_storage::thinking::StoredThinking;
+use caudra_workspace::WorkspaceCursor;
 use flume::{Receiver, TryRecvError};
 
 use crate::agent::{AgentHandles, ModelSlot, reserve_background_transition};
 use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
 };
+use crate::app::step::{Landed, Step};
 use crate::app::{App, Msg};
 use crate::components::{Action, LoadedSession, Status};
 
@@ -185,6 +187,18 @@ impl EventLoop<'_> {
             sessions: &mut self.sessions,
             ctx: &self.ctx,
         }
+    }
+
+    /// Starts the move of session `index` to another remote directory once the requests
+    /// queued ahead of it are applied.
+    pub(super) fn start_remote_cd(
+        &mut self,
+        index: usize,
+        previous: WorkspaceCursor,
+        change: Box<RemoteDirectoryChange>,
+    ) -> Result<(), ControlError> {
+        self.controls().drain_pending(index)?;
+        self.sessions[index].start_remote_cd(previous, change)
     }
 
     pub(super) fn session_control<T>(
@@ -1152,32 +1166,67 @@ impl SessionRuntime {
                 receipt
             }
             WorkspaceRebindTarget::Remote { previous, change } => {
-                let current =
-                    self.app
-                        .workspace_session
-                        .as_ref()
-                        .ok_or(ControlError::Unsupported(
-                            UnsupportedControl::RemoteWorkspace,
-                        ))?;
-                if current.cursor() != &previous {
-                    return Err(ControlError::Failed(WORKSPACE_CURSOR_CHANGED.into()));
-                }
-                if !self.quiescent() {
-                    return Err(ControlError::Failed(WORKSPACE_ACQUIRED_WORK.into()));
-                }
-                self.reset_run_notifications();
-                let installed = RemoteDirectoryChange::clone(&change);
-                let receipt = self.handles.rebind(
-                    WorkspaceRebindTarget::Remote { previous, change },
-                    &self.app,
-                )?;
-                self.app
-                    .install_remote_working_directory(installed)
-                    .map_err(ControlError::Failed)?;
-                self.handles.follow_boundary(&receipt, &mut self.app);
-                Ok(receipt)
+                self.start_remote_cd(previous, change)?;
+                self.finish_step()?.ok_or(ControlError::Closed)
             }
         }
+    }
+
+    /// Refuses a move to another remote directory the tab can no longer make, else asks the
+    /// session's runtime to make it. The tab follows once the step lands.
+    fn start_remote_cd(
+        &mut self,
+        previous: WorkspaceCursor,
+        change: Box<RemoteDirectoryChange>,
+    ) -> Result<(), ControlError> {
+        let current = self
+            .app
+            .workspace_session
+            .as_ref()
+            .ok_or(ControlError::Unsupported(
+                UnsupportedControl::RemoteWorkspace,
+            ))?;
+        if current.cursor() != &previous {
+            return Err(ControlError::Failed(WORKSPACE_CURSOR_CHANGED.into()));
+        }
+        if !self.quiescent() {
+            return Err(ControlError::Failed(WORKSPACE_ACQUIRED_WORK.into()));
+        }
+        self.reset_run_notifications();
+        let installed = change.clone();
+        let moved = self.handles.request_rebind(
+            WorkspaceRebindTarget::Remote { previous, change },
+            &self.app,
+        )?;
+        self.app.step = Some(Step::RemoteCdMoving {
+            change: installed,
+            moved,
+        });
+        Ok(())
+    }
+
+    /// Takes up what the step's stage came back with: the receipt once the tab followed, `None`
+    /// while another stage waits. An error ends the step and leaves the tab where it was.
+    pub(super) fn land_step(
+        &mut self,
+        landed: Landed,
+    ) -> Result<Option<TransitionReceipt>, ControlError> {
+        let receipt = self.app.land_step(landed)?;
+        if let Some(receipt) = &receipt {
+            self.handles.follow_boundary(receipt, &mut self.app);
+        }
+        Ok(receipt)
+    }
+
+    /// Waits the step out, for a caller that may block.
+    pub(super) fn finish_step(&mut self) -> Result<Option<TransitionReceipt>, ControlError> {
+        while let Some(step) = &self.app.step {
+            let landed = step.wait();
+            if let Some(receipt) = self.land_step(landed)? {
+                return Ok(Some(receipt));
+            }
+        }
+        Ok(None)
     }
 
     fn take_transition(&mut self, swap: Swap) -> Result<TransitionReceipt, ControlError> {
@@ -1237,13 +1286,15 @@ mod tests {
     use caudra_agent::mcp::start_with_config;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
-        AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
-        BEING_REMOVED, CancelOutcome, CancelTarget, ControlError, ControlReply, Controller,
-        ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave, LiveCommand, QueueAdmission,
-        QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
-        QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
-        SessionCommand, SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState,
-        TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
+        AgentCommand, AsideAdmission, AsidePrompt, AsideRequest, AutomationControl,
+        AutomationFuture, AutopilotReceipt, AutopilotRequest, BEING_REMOVED, CancelOutcome,
+        CancelTarget, ControlCapabilities, ControlError, ControlReply, Controller, ForkInto,
+        ForkPlace, GoalAdmission, GoalRequest, Leave, LiveCommand, QueueAdmission, QueueControl,
+        QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
+        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl,
+        SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
+        TaskGuideState, TaskOperation, TaskTarget, Transition, WorkflowControl, WorkflowFuture,
+        WorkspaceRebindTarget,
     };
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::session::{SessionEvent, SessionReadResources, SessionStateChange};
@@ -1253,7 +1304,7 @@ mod tests {
         McpConfigErrors, McpPromptRef, McpServerStatus, PromptAdmission, QueueDelivery,
         QueueItemId, SettingsChange, SubagentInfo, steering_queue,
     };
-    use caudra_automation::request::{AutomationError, AutomationRequest};
+    use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{FeatureFlags, ModelPolicy, PermissionsConfig};
     use caudra_providers::provider::{BoxFuture, Provider};
@@ -1288,6 +1339,8 @@ mod tests {
     use crate::agent::{ModelSlot, shared_queue};
     use crate::app::mode::{Mode, PlanState};
     use crate::app::prefs::Prefs;
+    use crate::app::shell::ShellEvent;
+    use crate::app::step::Step;
     use crate::app::tests::{
         EmptyRemoteAssets, btw_ready_app, private_tempdir, remote_workspace_session,
     };
@@ -1296,9 +1349,10 @@ mod tests {
     };
     use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, Status, key};
+    use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::root_mcp::RootMcp;
-    use crate::event_loop::tests::idle_runtime_with_context;
-    use crate::event_loop::{SessionRuntime, SpawnCtx};
+    use crate::event_loop::tests::{idle_runtime_with_context, quiet_event_loop, undrawn_terminal};
+    use crate::event_loop::{EventLoop, SessionRuntime, SpawnCtx, Wake};
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
 
@@ -1310,6 +1364,8 @@ mod tests {
     const INPUT_PREAMBLE: &str = "existing preamble";
     const SHELL_RESULT: &str = "shell result";
     const REPLY_DEADLINE: Duration = Duration::from_secs(5);
+    const REMOTE_TARGET: &str = "the rebind target is a remote one";
+    const STEP_NEVER_LANDED: &str = "the tab's step never landed";
     const NO_WORKFLOW_REPLY: &str = "workflow control did not reply";
     const NO_AUTOMATION_REPLY: &str = "automation control did not reply";
     const LIVE_TASK: &str = "live-task";
@@ -2569,12 +2625,215 @@ mod tests {
             stalled
         });
 
-        let receipt = runtime.handles.rebind(target, &runtime.app);
+        let receipt = runtime
+            .handles
+            .request_rebind(target, &runtime.app)
+            .unwrap()
+            .recv();
         let _ = rebound.send(());
 
         assert!(!watchdog.join().unwrap(), "{REBIND_STALLED}");
-        receipt.unwrap();
+        receipt.unwrap().unwrap();
         runtime.handles.cancel();
+    }
+
+    /// The tab's runtime, but for a workspace rebind, which it takes up once the test opens
+    /// the gate.
+    struct GatedRebind {
+        runtime: Arc<dyn SessionControl>,
+        gate: flume::Receiver<()>,
+    }
+
+    impl RunControl for GatedRebind {
+        fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+            self.runtime.run_command(command)
+        }
+    }
+
+    impl TaskControl for GatedRebind {
+        fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+            self.runtime.task_control(target, operation)
+        }
+    }
+
+    impl WorkflowControl for GatedRebind {
+        fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+            self.runtime.workflow_control(request)
+        }
+    }
+
+    impl AutomationControl for GatedRebind {
+        fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+            self.runtime.automation_control(request)
+        }
+
+        fn automation_signal(&self, signal: SessionSignal) {
+            self.runtime.automation_signal(signal);
+        }
+    }
+
+    impl SessionControl for GatedRebind {
+        fn capabilities(&self) -> ControlCapabilities {
+            self.runtime.capabilities()
+        }
+
+        fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+            if !matches!(
+                &request,
+                SessionRequest::Command(SessionCommand::Transition {
+                    transition: Transition::Rebind(_),
+                    ..
+                })
+            ) {
+                return self.runtime.request(request);
+            }
+            let runtime = Arc::clone(&self.runtime);
+            let gate = self.gate.clone();
+            thread::spawn(move || {
+                let _ = gate.recv();
+                let _ = runtime.request(request);
+            });
+            Ok(())
+        }
+    }
+
+    /// The directory a native `/cd` resolved for the first tab, moving it as `target` does.
+    fn resolved(target: &WorkspaceRebindTarget) -> Wake {
+        let WorkspaceRebindTarget::Remote { previous, change } = target else {
+            panic!("{REMOTE_TARGET}");
+        };
+        Wake::Shell(
+            0,
+            ShellEvent::RemoteDirectoryResolved {
+                previous: previous.clone(),
+                result: Box::new(Ok(RemoteDirectoryChange::clone(change))),
+            },
+        )
+    }
+
+    /// Takes up what the loop hears until the first tab's step landed.
+    fn land_step(event_loop: &mut EventLoop<'_>) {
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while event_loop.sessions[0].stepping() {
+            let wake = event_loop
+                .next_wake(deadline.saturating_duration_since(Instant::now()))
+                .expect(STEP_NEVER_LANDED);
+            event_loop.handle_wake(wake).unwrap();
+        }
+    }
+
+    /// The tab moved to `NEXT_DIRECTORY` and saved itself there.
+    fn assert_moved(runtime: &SessionRuntime) {
+        assert_eq!(runtime.app.state.session.cwd, NEXT_DIRECTORY);
+        assert_eq!(
+            runtime.app.status_bar.flash_text(),
+            Some(format!("cd {NEXT_DIRECTORY}").as_str())
+        );
+        let persisted =
+            crate::load_app_session(runtime.app.state.session.id, &runtime.app.storage).unwrap();
+        assert_eq!(
+            Some(runtime.app.workspace_session.as_ref().unwrap().cursor()),
+            persisted.workspace_binding().unwrap().cursor()
+        );
+    }
+
+    #[test]
+    fn a_remote_cd_never_waits_on_the_session_runtime() {
+        const CD_STALLED: &str = "a remote cd must not wait on the session's runtime";
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let target = remote_rebind_target(&mut runtime, &mut ctx);
+        let (release, gate) = flume::bounded::<()>(0);
+        runtime
+            .handles
+            .wrap_control(|runtime| Arc::new(GatedRebind { runtime, gate }));
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (started, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
+            drop(release);
+            stalled
+        });
+
+        event_loop.handle_wake(resolved(&target)).unwrap();
+        let held = event_loop.sessions[0].stepping();
+        let _ = started.send(());
+
+        assert!(!watchdog.join().unwrap(), "{CD_STALLED}");
+        assert!(held, "{CD_STALLED}");
+        land_step(&mut event_loop);
+        assert_moved(&event_loop.sessions[0]);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_remote_cd_never_waits_on_the_session_save() {
+        const CD_STALLED: &str = "a remote cd must not wait on the shared writer";
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let target = remote_rebind_target(&mut runtime, &mut ctx);
+        let paused = ctx.storage_writer.pause();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (saving, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
+            drop(paused);
+            stalled
+        });
+
+        event_loop.handle_wake(resolved(&target)).unwrap();
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while matches!(
+            event_loop.sessions[0].app.step,
+            Some(Step::RemoteCdMoving { .. })
+        ) {
+            let wake = event_loop
+                .next_wake(deadline.saturating_duration_since(Instant::now()))
+                .expect(STEP_NEVER_LANDED);
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let held = event_loop.sessions[0].stepping();
+        let _ = saving.send(());
+
+        assert!(!watchdog.join().unwrap(), "{CD_STALLED}");
+        assert!(held, "{CD_STALLED}");
+        land_step(&mut event_loop);
+        assert_moved(&event_loop.sessions[0]);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_remote_cd_resolved_behind_another_sees_the_cursor_it_moved() {
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let target = remote_rebind_target(&mut runtime, &mut ctx);
+        let shell_tx = runtime.shell_tx.clone();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let Wake::Shell(_, behind) = resolved(&target) else {
+            panic!("{REMOTE_TARGET}");
+        };
+        shell_tx.send(behind).unwrap();
+
+        event_loop.handle_wake(resolved(&target)).unwrap();
+        land_step(&mut event_loop);
+        assert_moved(&event_loop.sessions[0]);
+        while !event_loop.sessions[0].shell_rx.is_empty() {
+            let wake = event_loop
+                .next_wake(REPLY_DEADLINE)
+                .expect(STEP_NEVER_LANDED);
+            event_loop.handle_wake(wake).unwrap();
+        }
+
+        assert!(!event_loop.sessions[0].stepping());
+        assert_eq!(
+            event_loop.sessions[0].app.status_bar.flash_text(),
+            Some(WORKSPACE_CURSOR_CHANGED)
+        );
+        assert_eq!(event_loop.sessions[0].app.state.session.cwd, NEXT_DIRECTORY);
+        event_loop.sessions.remove(0).handles.cancel();
     }
 
     #[test]

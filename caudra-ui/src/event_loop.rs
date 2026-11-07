@@ -149,6 +149,7 @@ use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
 };
+use crate::app::step::Landed;
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
     App, ClientStateSink, Msg, Notification, PreparedSessionReset, QueuedMessage,
@@ -817,6 +818,10 @@ impl SessionRuntime {
         self.app.state.session.id
     }
 
+    fn stepping(&self) -> bool {
+        self.app.stepping()
+    }
+
     /// Runs the agent of the fresh session the app reset to, under `lease`,
     /// letting go of the departing session's off the loop, since the
     /// retiring agent may have let go of its share already.
@@ -1017,7 +1022,7 @@ impl SessionRuntime {
     /// work, so the session tells its automations nothing until the answer lands: they would
     /// see it busy before its turn has started, and idle again when no item came.
     fn sync_automations(&mut self) -> Option<Vec<Action>> {
-        if !self.app.has_automations() {
+        if !self.app.has_automations() || self.stepping() {
             return None;
         }
         if self.app.awaits_automation_claim() {
@@ -2402,6 +2407,7 @@ enum Wake {
     Title(GeneratedTitle),
     OpeningPrompt(OpeningPrompt),
     Resumed(Box<Resumed>),
+    Stepped(usize, Box<Landed>),
     Retitled(Retitled),
     Caveats(AutopilotCaveats),
     Config(ConfigChange),
@@ -3131,11 +3137,13 @@ impl<'t> EventLoop<'t> {
     /// Wait for the next event from any source, or time out so animations
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
     /// already pending.
-    /// While a remote open waits, input, UI actions, linked tabs, tab controls
-    /// and config changes wait in their channels, as they did while the loop
-    /// waited on the network itself.
+    /// While a remote open or a session's step waits, input, UI actions, linked
+    /// tabs, tab controls and config changes wait in their channels, as they
+    /// did while the loop waited on the network or the session itself. The
+    /// stepping session's own events wait until its step lands.
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
-        let holding = !self.pending_opens.is_empty();
+        let holding =
+            !self.pending_opens.is_empty() || self.sessions.iter().any(SessionRuntime::stepping);
         let mut sel = flume::Selector::new();
         if !holding {
             sel = sel.recv(self.input.receiver(), |res| match res {
@@ -3170,6 +3178,10 @@ impl<'t> EventLoop<'t> {
                 sel = sel.recv(&rt.handles.control_rx, move |res| {
                     res.ok().map(|request| Wake::Control(i, Box::new(request)))
                 });
+            }
+            if let Some(step) = &rt.app.step {
+                sel = step.select(sel, move |landed| Some(Wake::Stepped(i, Box::new(landed))));
+                continue;
             }
             sel = sel.recv(&rt.app.background_delivery.replies, move |res| {
                 res.ok().map(|reply| Wake::Delivery(i, Box::new(reply)))
@@ -3234,6 +3246,7 @@ impl<'t> EventLoop<'t> {
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
             Wake::OpeningPrompt(opening) => self.name_session(opening),
             Wake::Resumed(resumed) => self.finish_open(*resumed),
+            Wake::Stepped(index, landed) => self.land_step(index, *landed),
             Wake::Retitled(Retitled { asker, outcome }) => self.answer(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
                 if let Some(index) = self.position(id) {
@@ -3263,25 +3276,28 @@ impl<'t> EventLoop<'t> {
                 return;
             }
         };
-        let display_path = change.display_path.clone();
-        if let Err(error) = self.session_control(index, |reply| ControlRequest::Transition {
-            transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Remote {
-                previous,
-                change: Box::new(change),
-            })),
-            reply,
-        }) {
+        if let Err(error) = self.start_remote_cd(index, previous, Box::new(change)) {
             self.sessions[index].app.flash(error.to_string());
-            return;
         }
-        self.sessions[index].app.flash(format!("cd {display_path}"));
+    }
+
+    fn land_step(&mut self, index: usize, landed: Landed) {
+        let runtime = &mut self.sessions[index];
+        match runtime.land_step(landed) {
+            Ok(Some(_)) => {
+                let moved = format!("cd {}", runtime.app.state.session.cwd);
+                runtime.app.flash(moved);
+            }
+            Ok(None) => {}
+            Err(error) => runtime.app.flash(error.to_string()),
+        }
     }
 
     /// The one save trigger. A checkpoint writes only on a real change, so
     /// every tool result reaches disk within a frame while an idle session
     /// writes nothing.
     fn checkpoint_all(&mut self) {
-        for rt in &mut self.sessions {
+        for rt in self.sessions.iter_mut().filter(|rt| !rt.stepping()) {
             rt.app.checkpoint();
             if !rt.restore_transitions.is_empty() && !rt.app.has_lifecycle_work() {
                 match self
@@ -3353,6 +3369,9 @@ impl<'t> EventLoop<'t> {
         self.sync_auto_theme();
         let mut dirty = self.poll_appearance();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
+            if rt.stepping() {
+                continue;
+            }
             if i == self.focused {
                 dirty |= rt.app.tick();
             } else {
@@ -3742,6 +3761,9 @@ impl<'t> EventLoop<'t> {
             }
         }
         for index in 0..self.sessions.len() {
+            if self.sessions[index].stepping() {
+                continue;
+            }
             let lagging = self.sessions[index].app.lagging_events;
             if let Some(actions) = self.sessions[index].follow_events() {
                 self.dispatch(index, actions);
@@ -3753,7 +3775,7 @@ impl<'t> EventLoop<'t> {
         if self.models_discovered.try_recv().is_ok() {
             self.refresh_model_slots();
         }
-        for rt in &mut self.sessions {
+        for rt in self.sessions.iter_mut().filter(|rt| !rt.stepping()) {
             let slot = rt.handles.model_slot.load();
             if rt.app.state.session.model != slot.model.spec()
                 || rt.app.state.model.context_window != slot.model.context_window
@@ -6450,6 +6472,13 @@ impl<'t> EventLoop<'t> {
     fn shutdown(mut self, state: PaneState) -> Result<ShutdownReport> {
         // An open still waiting saves nothing, as one that failed.
         self.pending_opens.clear();
+        // A step landing late would leave the session where its runtime no
+        // longer is, so each one ends before the sessions close.
+        for runtime in &mut self.sessions {
+            if let Err(error) = runtime.finish_step() {
+                warn!(session_id = %runtime.id(), %error, "a step failed to land at shutdown");
+            }
+        }
         let started = Instant::now();
         let relocating =
             self.relocation.is_some() || self.sandbox.is_some() || self.sandbox_control.is_some();

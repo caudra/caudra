@@ -621,12 +621,12 @@ impl AgentHandles {
     }
 
     /// Has the session's runtime move it to `target`, reserving its work and recording the
-    /// move itself, and waits for the boundary it opens.
-    pub(crate) fn rebind(
+    /// move itself. The boundary the move opens comes on the receiver.
+    pub(crate) fn request_rebind(
         &self,
         target: WorkspaceRebindTarget,
         app: &App,
-    ) -> Result<TransitionReceipt, ControlError> {
+    ) -> Result<flume::Receiver<Result<TransitionReceipt, ControlError>>, ControlError> {
         self.cancels.issue(app.run_id);
         let (reply, response) = ControlReply::channel();
         self.control.request(
@@ -636,7 +636,16 @@ impl AgentHandles {
             }
             .into(),
         )?;
-        smol::block_on(response.recv_async()).map_err(|_| ControlError::Closed)?
+        Ok(response)
+    }
+
+    /// Puts `wrap` between the tab and its session's runtime.
+    #[cfg(test)]
+    pub(crate) fn wrap_control(
+        &mut self,
+        wrap: impl FnOnce(Arc<dyn SessionControl>) -> Arc<dyn SessionControl>,
+    ) {
+        self.control = wrap(Arc::clone(&self.control));
     }
 
     /// Has the app follow the boundary `receipt` names at once.

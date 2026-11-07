@@ -81,6 +81,7 @@ use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
     AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
     Controller, RunController, SessionCommand, SessionController, SessionRequest, TaskSwitched,
+    TransitionReceipt,
 };
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
@@ -17556,7 +17557,6 @@ impl WorkspaceAssetService for EmptyRemoteAssets {
 
 #[test]
 fn remote_cd_persistence_failure_preserves_live_state() {
-    const SAVE_FAILED: &str = "cd: session persistence failed; directory was not changed";
     let mut app = test_app();
     let original = remote_workspace_session();
     let workspace = WorkspaceSession::new(
@@ -17613,15 +17613,24 @@ fn remote_cd_persistence_failure_preserves_live_state() {
         candidate_cursor,
     )
     .unwrap();
-    let error = app
-        .install_remote_working_directory(super::shell::RemoteDirectoryChange {
+    let receipt = TransitionReceipt {
+        boundary_run_id: app.run_id,
+        rewrite_generation: 0,
+    };
+    app.save_remote_working_directory(
+        Box::new(super::shell::RemoteDirectoryChange {
             workspace,
             binding,
             context: Arc::clone(&old_context),
             display_path: "nested".into(),
-        })
-        .unwrap_err();
-    assert_eq!(error, SAVE_FAILED);
+        }),
+        receipt,
+    )
+    .unwrap();
+    let landed = app.step.as_ref().unwrap().wait();
+    let error = app.land_step(landed).unwrap_err();
+    assert_eq!(error.to_string(), super::step::REMOTE_CD_UNSAVED);
+    assert!(!app.stepping());
     assert!(Arc::ptr_eq(&app.state.session, &old_session));
     assert!(Arc::ptr_eq(
         app.remote_project_context.as_ref().unwrap(),
