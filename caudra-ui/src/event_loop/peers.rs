@@ -17,7 +17,6 @@ use caudra_agent::session::control::{
     ControlError, ControlReply, Departed, Leave, Verdict, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::PeerNotice;
-use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_agent::worktree::counterpart;
 use caudra_config::{Feature, InboundPolicy};
@@ -1359,9 +1358,8 @@ impl SessionRuntime {
         release: Release,
         transition: Option<&'static str>,
         only_tab: bool,
-        ctx: &SpawnCtx,
     ) -> ReleaseProgress {
-        self.advance_release_at(release, transition, only_tab, ctx, SystemTime::now())
+        self.advance_release_at(release, transition, only_tab, SystemTime::now())
     }
 
     /// [`Self::advance_release`] with the clock reading `now`.
@@ -1370,7 +1368,6 @@ impl SessionRuntime {
         mut release: Release,
         transition: Option<&'static str>,
         only_tab: bool,
-        ctx: &SpawnCtx,
         now: SystemTime,
     ) -> ReleaseProgress {
         if self.lease.is_private() {
@@ -1402,7 +1399,7 @@ impl SessionRuntime {
             ReleaseStep::Close => match self.app.lifecycle_blocker() {
                 Some(blocker) => self.held_back(release, blocker),
                 None => {
-                    release.stage = Stage::Saving(self.save_for_release(&ctx.storage_writer));
+                    release.stage = Stage::Saving(self.save_for_release());
                     ReleaseProgress::Pending(release, Vec::new())
                 }
             },
@@ -1436,13 +1433,12 @@ impl SessionRuntime {
 
     /// Starts saving what the session holds now, for the process taking it
     /// over. Peer messages stop reaching it meanwhile.
-    fn save_for_release(&mut self, writer: &SessionWriter) -> ReleaseSave {
+    fn save_for_release(&mut self) -> ReleaseSave {
         self.close_peer();
         self.app.checkpoint_now();
-        let saved = Arc::clone(&self.app.state.session);
         ReleaseSave {
-            done: writer.save_answered(Arc::clone(&saved)),
-            saved,
+            saved: Arc::clone(&self.app.state.session),
+            done: self.app.save_answered(),
         }
     }
 
@@ -1637,7 +1633,6 @@ impl SessionRuntime {
         deadline: Instant,
         leave: Leave,
         reply: ControlReply<()>,
-        ctx: &SpawnCtx,
     ) {
         if self.vacating.is_some() {
             return reply.send(Err(ControlError::BeingRemoved));
@@ -1648,7 +1643,7 @@ impl SessionRuntime {
                 session_id: self.id(),
             }));
         }
-        self.hold_for_vacate(root, destination, deadline, leave, reply, ctx);
+        self.hold_for_vacate(root, destination, deadline, leave, reply);
     }
 
     /// Holds the runs the session starts on its own account and saves it for [`Self::vacate`],
@@ -1661,7 +1656,6 @@ impl SessionRuntime {
         deadline: Instant,
         leave: Leave,
         reply: ControlReply<()>,
-        ctx: &SpawnCtx,
     ) {
         if self.handles.begin_vacate() {
             self.handles.end_vacate();
@@ -1670,7 +1664,7 @@ impl SessionRuntime {
             }));
         }
         self.app.being_removed = true;
-        let saving = self.save_for_vacate(&ctx.storage_writer, deadline);
+        let saving = self.save_for_vacate(deadline);
         self.vacating = Some(Vacating {
             root,
             destination,
@@ -1684,7 +1678,7 @@ impl SessionRuntime {
     /// Whenever its save is stored but the session changed since, it saves
     /// again first. It stays when a save failed or, being `alone` with
     /// nowhere to move, no other tab would stay open, answering why.
-    fn settled_vacate(&mut self, alone: bool, ctx: &SpawnCtx, now: Instant) -> Option<Departing> {
+    fn settled_vacate(&mut self, alone: bool, now: Instant) -> Option<Departing> {
         let Vacating {
             root,
             destination,
@@ -1713,7 +1707,7 @@ impl SessionRuntime {
                         saving,
                         stage: VacateStage::Going(gone),
                     };
-                    return self.depart_once_saved(vacating, alone, ctx);
+                    return self.depart_once_saved(vacating, alone);
                 }
             },
             stage => stage,
@@ -1739,7 +1733,7 @@ impl SessionRuntime {
             stage,
         };
         match stored {
-            Ok(()) => self.depart_once_saved(vacating, alone, ctx),
+            Ok(()) => self.depart_once_saved(vacating, alone),
             Err(error) => {
                 self.refuse_vacate(vacating.stage, error);
                 None
@@ -1758,7 +1752,6 @@ impl SessionRuntime {
             stage,
         }: Vacating,
         alone: bool,
-        ctx: &SpawnCtx,
     ) -> Option<Departing> {
         if alone && self.moving_to(&root, destination.as_deref()).is_none() {
             self.refuse_vacate(stage, VACATE_ONLY_TAB.to_owned());
@@ -1781,10 +1774,7 @@ impl SessionRuntime {
                 agreed @ VacateStage::Agreed(_) => (saving, agreed),
             }
         } else {
-            (
-                self.save_for_vacate(&ctx.storage_writer, saving.until),
-                stage,
-            )
+            (self.save_for_vacate(saving.until), stage)
         };
         self.vacating = Some(Vacating {
             root,
@@ -1840,16 +1830,14 @@ impl SessionRuntime {
             DisplayRole::Notice,
             format!("{MOVED_OUT} {}", cwd.display()),
         ));
-        Ok(ctx
-            .storage_writer
-            .save_answered(Arc::clone(&self.app.state.session)))
+        Ok(self.app.save_answered())
     }
 
     /// Starts saving what the session holds now, for the removal it
     /// leaves for, which waits for it until `until`.
-    fn save_for_vacate(&mut self, writer: &SessionWriter, until: Instant) -> VacateSave {
+    fn save_for_vacate(&mut self, until: Instant) -> VacateSave {
         VacateSave {
-            save: self.save_for_release(writer),
+            save: self.save_for_release(),
             until,
         }
     }
@@ -1895,7 +1883,7 @@ impl EventLoop<'_> {
                 continue;
             }
             let only_tab = self.sessions.len() == 1;
-            match self.sessions[index].advance_release(release, transition, only_tab, &self.ctx) {
+            match self.sessions[index].advance_release(release, transition, only_tab) {
                 ReleaseProgress::Pending(release, actions) => {
                     dirty |= Dirty::from(!actions.is_empty());
                     self.dispatch(index, actions);
@@ -1976,7 +1964,7 @@ pub(super) fn vacate_tabs(
             .iter()
             .enumerate()
             .any(|(other, runtime)| other != index && runtime.vacating.is_none());
-        let departing = sessions[index].settled_vacate(alone, ctx, Instant::now());
+        let departing = sessions[index].settled_vacate(alone, Instant::now());
         dirty |= Dirty::from(sessions[index].vacating.is_none());
         let Some(Departing {
             root,
@@ -2505,7 +2493,7 @@ mod tests {
             let (release, answer) = asked(&runtime, when);
             runtime.lease.set_private(true).unwrap();
             assert!(matches!(
-                runtime.advance_release(release, None, false, &ctx),
+                runtime.advance_release(release, None, false),
                 ReleaseProgress::Ended
             ));
             assert_eq!(answer.try_recv(), Ok(Err(UNKNOWN_SESSION.into())));
@@ -2619,16 +2607,12 @@ mod tests {
             change: fn(&mut SessionRuntime),
             expected: ReleaseStep,
         ) {
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             change(&mut runtime);
             let take_over = take_over(&runtime, when);
 
-            let (release, actions) = pending(runtime.advance_release(
-                Release::new(take_over.request),
-                None,
-                false,
-                &ctx,
-            ));
+            let (release, actions) =
+                pending(runtime.advance_release(Release::new(take_over.request), None, false));
 
             assert_eq!(
                 matches!(release.stage, Stage::Saving(_)),
@@ -2643,7 +2627,7 @@ mod tests {
 
         #[test]
         fn a_session_let_go_is_stored_with_its_last_change() {
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             let storage = runtime.app.storage.clone();
             runtime
                 .app
@@ -2652,9 +2636,9 @@ mod tests {
                 .replace_messages(crate::history_items(&[Message::user(SAID.into())]));
             let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
 
-            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, false));
             landed(&mut release);
-            let progress = runtime.advance_release(release, None, false, &ctx);
+            let progress = runtime.advance_release(release, None, false);
 
             assert!(matches!(progress, ReleaseProgress::Close(..)));
             let stored = load_app_session(runtime.id(), &storage).unwrap();
@@ -2678,7 +2662,7 @@ mod tests {
             let (release, answer) = asked(&runtime, ReleaseWhen::Now);
             let resume = pause(&ctx.storage_writer);
 
-            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, false));
             let Stage::Saving(saving) = &release.stage else {
                 panic!("{STILL_SAVING}");
             };
@@ -2688,7 +2672,7 @@ mod tests {
             drop(answer);
             resume.send(()).unwrap();
             landed(&mut release);
-            let progress = runtime.advance_release(release, None, false, &ctx);
+            let progress = runtime.advance_release(release, None, false);
 
             assert!(matches!(progress, ReleaseProgress::Ended));
             assert_eq!(runtime.id(), id);
@@ -2707,13 +2691,8 @@ mod tests {
             let (request, answer) =
                 ReleaseRequest::asked(runtime.id(), ReleaseWhen::Now, asked_at + RELEASE_LIMIT);
             let resume = pause(&ctx.storage_writer);
-            let (release, _) = pending(runtime.advance_release_at(
-                Release::new(request),
-                None,
-                false,
-                ctx,
-                asked_at,
-            ));
+            let (release, _) =
+                pending(runtime.advance_release_at(Release::new(request), None, false, asked_at));
             (release, answer, resume)
         }
 
@@ -2725,18 +2704,12 @@ mod tests {
             let asked_at = SystemTime::now();
             let (release, answer, resume) = held_save(&mut runtime, &ctx, asked_at);
 
-            let (mut release, _) = pending(runtime.advance_release_at(
-                release,
-                None,
-                false,
-                &ctx,
-                asked_at + SLOW_SAVE,
-            ));
+            let (mut release, _) =
+                pending(runtime.advance_release_at(release, None, false, asked_at + SLOW_SAVE));
             assert!(matches!(release.stage, Stage::Saving(_)), "{STILL_SAVING}");
             resume.send(()).unwrap();
             landed(&mut release);
-            let progress =
-                runtime.advance_release_at(release, None, false, &ctx, asked_at + SLOW_SAVE);
+            let progress = runtime.advance_release_at(release, None, false, asked_at + SLOW_SAVE);
 
             let ReleaseProgress::Close(request, None) = progress else {
                 panic!("{NOT_CLOSED}");
@@ -2757,7 +2730,7 @@ mod tests {
             let (release, answer, resume) = held_save(&mut runtime, &ctx, asked_at);
 
             let progress =
-                runtime.advance_release_at(release, None, false, &ctx, asked_at + RELEASE_LIMIT);
+                runtime.advance_release_at(release, None, false, asked_at + RELEASE_LIMIT);
 
             assert!(matches!(progress, ReleaseProgress::Ended));
             assert_eq!(answer.try_recv(), Ok(Err(RELEASE_TIMED_OUT.into())));
@@ -2783,11 +2756,11 @@ mod tests {
             if only_tab {
                 let before_deadline = past_deadline - SLOW_SAVE;
                 (release, _) =
-                    pending(runtime.advance_release_at(release, None, true, &ctx, before_deadline));
+                    pending(runtime.advance_release_at(release, None, true, before_deadline));
                 reserved(&release);
             }
 
-            let progress = runtime.advance_release_at(release, None, only_tab, &ctx, past_deadline);
+            let progress = runtime.advance_release_at(release, None, only_tab, past_deadline);
 
             assert!(matches!(progress, ReleaseProgress::Ended));
             assert_eq!(answer.try_recv(), Ok(Err(RELEASE_TIMED_OUT.into())));
@@ -2803,19 +2776,19 @@ mod tests {
         #[test_case(ReleaseWhen::Now ; "now_is_refused")]
         fn unsaved_workbench_edits_keep_the_session_here(when: ReleaseWhen) {
             let directory = tempfile::tempdir().unwrap();
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             unsaved_edit(&mut runtime, &directory);
             let id = runtime.id();
             let (release, answer) = asked(&runtime, when);
 
-            let progress = runtime.advance_release(release, None, false, &ctx);
+            let progress = runtime.advance_release(release, None, false);
 
             match when {
                 ReleaseWhen::Idle => {
                     let (release, _) = pending(progress);
                     assert!(matches!(release.stage, Stage::Asked));
                     drop(answer);
-                    let progress = runtime.advance_release(release, None, false, &ctx);
+                    let progress = runtime.advance_release(release, None, false);
                     assert!(matches!(progress, ReleaseProgress::Ended));
                 }
                 ReleaseWhen::Now => {
@@ -2836,14 +2809,14 @@ mod tests {
         #[test_case(ReleaseWhen::Idle, false ; "idle_waits_on_a_workspace_change")]
         #[test_case(ReleaseWhen::Now, false ; "now_is_refused_during_a_workspace_change")]
         fn a_change_under_way_keeps_the_session_here(when: ReleaseWhen, transferring: bool) {
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             start_a_run(&mut runtime);
             let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
             let _transfer = transferring.then(transfer::hold_active);
             let transition = (!transferring).then_some(RELEASE_TRANSITION);
             let (release, answer) = asked(&runtime, when);
 
-            let progress = runtime.advance_release(release, transition, false, &ctx);
+            let progress = runtime.advance_release(release, transition, false);
 
             match when {
                 ReleaseWhen::Idle => {
@@ -2875,18 +2848,18 @@ mod tests {
             editing: bool,
         ) {
             let directory = tempfile::tempdir().unwrap();
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             runtime.app.update(Msg::Paste(SAID.into()));
             let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
             let (release, answer) = asked(&runtime, when);
 
-            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, false));
             let _transfer = (!editing).then(transfer::hold_active);
             if editing {
                 unsaved_edit(&mut runtime, &directory);
             }
             landed(&mut release);
-            let progress = runtime.advance_release(release, None, false, &ctx);
+            let progress = runtime.advance_release(release, None, false);
 
             match when {
                 ReleaseWhen::Idle => {
@@ -2914,7 +2887,7 @@ mod tests {
         /// the take-over hears so, is saved too before the session goes.
         #[test]
         fn a_draft_typed_after_the_save_landed_is_saved_before_the_session_goes() {
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             let storage = runtime.app.storage.clone();
             runtime
                 .app
@@ -2923,13 +2896,13 @@ mod tests {
                 .replace_messages(crate::history_items(&[Message::user(SAID.into())]));
             let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
 
-            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, false));
             landed(&mut release);
             runtime.app.update(Msg::Paste(UNSAVED.into()));
-            let (release, _) = pending(runtime.advance_release(release, None, false, &ctx));
-            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            let (release, _) = pending(runtime.advance_release(release, None, false));
+            let (mut release, _) = pending(runtime.advance_release(release, None, false));
             landed(&mut release);
-            let progress = runtime.advance_release(release, None, false, &ctx);
+            let progress = runtime.advance_release(release, None, false);
 
             assert!(matches!(progress, ReleaseProgress::Close(..)));
             let stored = load_app_session(runtime.id(), &storage).unwrap();
@@ -2940,14 +2913,14 @@ mod tests {
         /// The only tab gives way to a fresh session reserved off the loop.
         #[test]
         fn the_only_tab_gives_way_to_a_session_reserved_for_it() {
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
 
-            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, true));
             landed(&mut release);
-            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (release, _) = pending(runtime.advance_release(release, None, true));
             reserved(&release);
-            let progress = runtime.advance_release(release, None, true, &ctx);
+            let progress = runtime.advance_release(release, None, true);
 
             assert!(matches!(progress, ReleaseProgress::Close(_, Some(_))));
             runtime.handles.cancel();
@@ -2967,12 +2940,12 @@ mod tests {
                 .session_mut()
                 .replace_messages(crate::history_items(&[Message::user(SAID.into())]));
             let (release, answer) = asked(&runtime, ReleaseWhen::Idle);
-            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, true));
             landed(&mut release);
-            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (release, _) = pending(runtime.advance_release(release, None, true));
             reserved(&release);
             let ReleaseProgress::Close(request, Some(replacement)) =
-                runtime.advance_release(release, None, true, &ctx)
+                runtime.advance_release(release, None, true)
             else {
                 panic!("{NOT_CLOSED}");
             };
@@ -3005,16 +2978,16 @@ mod tests {
         #[test_case(false ; "given_up_while_reserving")]
         #[test_case(true ; "given_up_once_reserved")]
         fn the_only_tab_waits_for_its_replacement_off_the_loop(landed_first: bool) {
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             let mut other = idle_runtime();
             let storage = runtime.app.storage.clone();
             let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
             let (release, answer) = asked(&runtime, ReleaseWhen::Now);
 
-            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, true));
             landed(&mut release);
             let catalog = hold_catalog(&storage);
-            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (release, _) = pending(runtime.advance_release(release, None, true));
             let replacement = replacement(&release);
             let Stage::Replacing(replacing) = &release.stage else {
                 panic!("{NOT_REPLACING}");
@@ -3030,7 +3003,7 @@ mod tests {
                 catalog.send(()).unwrap();
                 reserved(&release);
             }
-            let progress = runtime.advance_release(release, None, true, &ctx);
+            let progress = runtime.advance_release(release, None, true);
             let _ = catalog.send(());
 
             assert!(matches!(progress, ReleaseProgress::Ended));
@@ -3046,14 +3019,14 @@ mod tests {
         /// no thread behind waiting on it.
         #[test]
         fn reserving_the_fresh_session_gives_up_in_time() {
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             let storage = runtime.app.storage.clone();
             let (release, _answer) = asked(&runtime, ReleaseWhen::Now);
-            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, true));
             landed(&mut release);
             let catalog = hold_catalog(&storage);
 
-            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (release, _) = pending(runtime.advance_release(release, None, true));
             let Stage::Replacing(replacing) = &release.stage else {
                 panic!("{NOT_REPLACING}");
             };
@@ -3160,13 +3133,13 @@ mod tests {
         #[test_case(Unread::Discarded ; "discarded_for_a_session_that_moved")]
         #[test_case(Unread::LoopExited ; "left_as_the_loop_exits")]
         fn an_unread_fresh_lease_is_let_go_of_off_the_loop(unread: Unread) {
-            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut runtime = idle_runtime();
             let storage = runtime.app.storage.clone();
             let (release, _answer) = asked(&runtime, ReleaseWhen::Now);
-            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, true));
             landed(&mut release);
             let catalog = hold_catalog(&storage);
-            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let (release, _) = pending(runtime.advance_release(release, None, true));
             let replacement = replacement(&release);
             catalog.send(()).unwrap();
             reserved(&release);
@@ -3268,14 +3241,7 @@ mod tests {
             let (order, leave) = Leave::pair();
             let (reply, agreed) = ControlReply::channel();
             let deadline = Instant::now() + CLOSING_WITHIN;
-            sessions[0].vacate(
-                PathBuf::from(ROOT),
-                destination,
-                deadline,
-                leave,
-                reply,
-                &ctx,
-            );
+            sessions[0].vacate(PathBuf::from(ROOT), destination, deadline, leave, reply);
             let stored = ctx.storage_writer.flushed().recv_timeout(WAIT);
             assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
             (sessions, ctx, order, agreed)
@@ -3298,7 +3264,7 @@ mod tests {
             let (order, leave) = Leave::pair();
             let (reply, agreed) = ControlReply::channel();
             let deadline = asked_at + CLOSING_WITHIN;
-            runtime.vacate(PathBuf::from(ROOT), None, deadline, leave, reply, ctx);
+            runtime.vacate(PathBuf::from(ROOT), None, deadline, leave, reply);
             (order, agreed, resume)
         }
 
@@ -3312,7 +3278,7 @@ mod tests {
 
             assert!(
                 runtime
-                    .settled_vacate(false, &ctx, asked_at + SLOW_SAVE)
+                    .settled_vacate(false, asked_at + SLOW_SAVE)
                     .is_none()
             );
             assert!(agreed.is_empty(), "{AGREED_EARLY}");
@@ -3321,7 +3287,7 @@ mod tests {
             assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
             assert!(
                 runtime
-                    .settled_vacate(false, &ctx, asked_at + SLOW_SAVE)
+                    .settled_vacate(false, asked_at + SLOW_SAVE)
                     .is_none()
             );
 
@@ -3339,7 +3305,7 @@ mod tests {
             let asked_at = Instant::now();
             let (_order, agreed, resume) = held_vacate(&mut runtime, &ctx, asked_at);
 
-            let departing = runtime.settled_vacate(false, &ctx, asked_at + CLOSING_WITHIN);
+            let departing = runtime.settled_vacate(false, asked_at + CLOSING_WITHIN);
 
             assert!(departing.is_none());
             assert!(matches!(
@@ -3405,7 +3371,6 @@ mod tests {
                 Instant::now() + CLOSING_WITHIN,
                 leave,
                 reply,
-                &ctx,
             );
             let refused = answered.try_recv();
             let held = runtime.handles.vacating();
@@ -3619,6 +3584,90 @@ mod tests {
                     .all(|event| !matches!(event, SessionEvent::Boundary(_)))
             );
             stop(sessions);
+        }
+    }
+
+    /// A tab saves for a take-over, a removal, or a move through whoever writes its session:
+    /// a write of the tab's own would collide with the record its runtime wrote.
+    mod saved_by_the_writer {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant, SystemTime};
+
+        use caudra_agent::headless::Duty;
+        use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
+        use caudra_agent::session::control::{ControlReply, Leave};
+        use caudra_agent::worktree::CLOSING_WITHIN;
+        use caudra_storage::sessions::SessionError;
+        use test_case::test_case;
+
+        use super::super::super::tests::idle_runtime_saved_by;
+        use super::super::super::{SessionRuntime, SpawnCtx};
+        use super::super::{Release, ReleaseProgress, Stage};
+        use crate::load_app_session;
+
+        const DRAFT: &str = "a draft whoever writes the session keeps";
+        const ROOT: &str = "/projects/removed";
+        const WAIT: Duration = Duration::from_secs(5);
+        const NOT_ANSWERED: &str = "the save never answered";
+        const NOT_SAVING: &str = "the tab started no save";
+
+        type Stored = Result<(), SessionError>;
+
+        fn released(runtime: &mut SessionRuntime, _ctx: &SpawnCtx) -> Stored {
+            let (request, _answer) =
+                ReleaseRequest::asked(runtime.id(), ReleaseWhen::Idle, SystemTime::now() + WAIT);
+            let ReleaseProgress::Pending(release, _) =
+                runtime.advance_release(Release::new(request), None, false)
+            else {
+                panic!("{NOT_SAVING}");
+            };
+            let Stage::Saving(saving) = release.stage else {
+                panic!("{NOT_SAVING}");
+            };
+            saving.done.recv_timeout(WAIT).expect(NOT_ANSWERED)
+        }
+
+        fn vacated(runtime: &mut SessionRuntime, _ctx: &SpawnCtx) -> Stored {
+            let (_order, leave) = Leave::pair();
+            let (reply, _agreed) = ControlReply::channel();
+            let deadline = Instant::now() + CLOSING_WITHIN;
+            runtime.vacate(PathBuf::from(ROOT), None, deadline, leave, reply);
+            let vacating = runtime.vacating.as_ref().expect(NOT_SAVING);
+            vacating
+                .saving
+                .save
+                .done
+                .recv_timeout(WAIT)
+                .expect(NOT_ANSWERED)
+        }
+
+        fn moved_out(runtime: &mut SessionRuntime, ctx: &SpawnCtx) -> Stored {
+            let destination = tempfile::tempdir().unwrap();
+            let saved = runtime
+                .move_out(destination.path().to_path_buf(), ctx)
+                .unwrap();
+            saved.recv_timeout(WAIT).expect(NOT_ANSWERED)
+        }
+
+        #[test_case(released, Duty::Client; "release_client_writes")]
+        #[test_case(released, Duty::Runtime; "release_runtime_writes")]
+        #[test_case(vacated, Duty::Client; "vacate_client_writes")]
+        #[test_case(vacated, Duty::Runtime; "vacate_runtime_writes")]
+        #[test_case(moved_out, Duty::Client; "move_out_client_writes")]
+        #[test_case(moved_out, Duty::Runtime; "move_out_runtime_writes")]
+        fn a_tab_saves_through_whoever_writes_its_session(
+            save: fn(&mut SessionRuntime, &SpawnCtx) -> Stored,
+            persistence: Duty,
+        ) {
+            let (mut runtime, ctx) = idle_runtime_saved_by(persistence);
+            runtime.app.input_box.set_input(DRAFT.into());
+
+            let stored = save(&mut runtime, &ctx);
+
+            assert!(stored.is_ok(), "{stored:?}");
+            let record = load_app_session(runtime.id(), &ctx.storage).unwrap();
+            assert_eq!(record.meta.input_draft.as_deref(), Some(DRAFT));
+            runtime.handles.cancel();
         }
     }
 }

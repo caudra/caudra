@@ -48,12 +48,13 @@ use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::{Duty, RemoteEnvironment, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
-use caudra_agent::session::persist::SessionWriter;
+use caudra_agent::session::persist::{SaveAcknowledgment, SessionWriter};
 use caudra_agent::session::work::PlanEntry;
 use caudra_agent::tools::PathLocks;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
+use flume::TryRecvError;
 use peers::{PeerRegistration, Release, Vacating};
 
 use crate::sandbox::{
@@ -151,8 +152,7 @@ use crate::app::shell::{
 use crate::app::step::{Landed, Restore};
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
-    App, ClientStateSink, Msg, Notification, PreparedSessionReset, QueuedMessage,
-    session_has_content, turn_response,
+    App, Msg, Notification, PreparedSessionReset, QueuedMessage, session_has_content, turn_response,
 };
 use crate::appearance::{self, AutoSwitch, Observation};
 use crate::color_compat;
@@ -188,6 +188,7 @@ use caudra_terminal_host::workspaces::{PaneSite, Workspaces};
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
+const RESTORE_SAVE_LOST: &str = "The restored session's save never answered";
 const DELIVERY_SITE_REPLY: &str = "delivery_reply";
 const DELIVERY_SITE_CHECKPOINT: &str = "checkpoint";
 const DELIVERY_SITE_QUEUE_DRAINED: &str = "queue_drained";
@@ -719,6 +720,8 @@ struct SessionRuntime {
     last_tasks: Vec<(Arc<str>, TaskStatus)>,
     notifications: RunNotificationState,
     restore_transitions: Vec<SessionTransition>,
+    /// The save that lets go of [`Self::restore_transitions`] once it is stored.
+    restore_saving: Option<SaveAcknowledgment>,
     /// The last selection handed over for adoption, so one that fails to
     /// apply is not asked for again every tick.
     requested_adoption: Option<(AgentMode, String)>,
@@ -2061,7 +2064,6 @@ impl SpawnCtx {
             "session runtime spawned"
         );
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
-        app.client_state_sink = handles.client_state_runtime().map(ClientStateSink::new);
         Ok(SessionRuntime {
             link: TabLink::default(),
             peer: None,
@@ -2076,6 +2078,7 @@ impl SpawnCtx {
             last_tasks: Vec::new(),
             notifications: RunNotificationState::default(),
             restore_transitions: Vec::new(),
+            restore_saving: None,
             requested_adoption: None,
             vacating: None,
             mcp,
@@ -3310,13 +3313,23 @@ impl<'t> EventLoop<'t> {
         for rt in self.sessions.iter_mut().filter(|rt| !rt.stepping()) {
             rt.app.checkpoint();
             if !rt.restore_transitions.is_empty() && !rt.app.has_lifecycle_work() {
-                match self
-                    .ctx
-                    .storage_writer
-                    .save_sync(Arc::clone(&rt.app.state.session))
-                {
-                    Ok(()) => rt.restore_transitions.clear(),
-                    Err(error) => rt.app.flash(error.to_string()),
+                let saving = rt
+                    .restore_saving
+                    .get_or_insert_with(|| rt.app.save_answered());
+                match saving.try_recv() {
+                    Err(TryRecvError::Empty) => {}
+                    Ok(Ok(())) => {
+                        rt.restore_saving = None;
+                        rt.restore_transitions.clear();
+                    }
+                    Ok(Err(error)) => {
+                        rt.restore_saving = None;
+                        rt.app.flash(error.to_string());
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        rt.restore_saving = None;
+                        rt.app.flash(RESTORE_SAVE_LOST.into());
+                    }
                 }
             }
             let final_save = rt.delivery_idle();
@@ -5505,7 +5518,7 @@ impl<'t> EventLoop<'t> {
         }
         match self.check_worktree(&request) {
             Ok(()) => {
-                let progress = LocalRemoval::start(request, idx, &mut self.sessions, &self.ctx);
+                let progress = LocalRemoval::start(request, idx, &mut self.sessions);
                 self.settle_local_removal(progress);
             }
             Err(error) => self.sessions[idx].app.flash(error),
@@ -8225,7 +8238,7 @@ mod tests {
     }
 
     /// [`idle_runtime_with_context`], its session saved by `persistence`.
-    fn idle_runtime_saved_by(persistence: Duty) -> (SessionRuntime, SpawnCtx) {
+    pub(super) fn idle_runtime_saved_by(persistence: Duty) -> (SessionRuntime, SpawnCtx) {
         idle_runtime_configured(|ctx| ctx.persistence = persistence)
     }
 
@@ -8574,6 +8587,8 @@ mod tests {
     const QUEUED_PROMPT: &str = "Run the tests next.";
     const TAB_NOT_CUT: &str = "a tab stalled past its ceiling must be cut to a resync";
     const TAB_CUT: &str = "a tab that saves its session must keep every event";
+    const RESTORED_DRAFT: &str = "a draft the restore keeps";
+    const RESTORE_NOT_SAVED: &str = "the restore's save never answered";
 
     /// Whether the tab runs, the asks it holds, and how its permission prompt reads.
     type TabState = (bool, Vec<&'static str>, Option<AutopilotNote>);
@@ -8747,6 +8762,41 @@ mod tests {
         let expected = [before_gap, after_gap];
         assert_eq!(tab_around_gap(false, before, gap), expected);
         assert_eq!(tab_around_gap(true, before, gap), expected);
+    }
+
+    /// A restore lets go of the transitions it reserved once whoever writes the session stored
+    /// it.
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_restore_lets_go_of_its_transitions_once_stored(persistence: Duty) {
+        let (mut runtime, ctx) = idle_runtime_saved_by(persistence);
+        runtime.app.input_box.set_input(RESTORED_DRAFT.into());
+        let reserved = SessionTransition::reserve(&runtime.handles).unwrap();
+        runtime.restore_transitions.push(reserved);
+        let storage = ctx.storage.clone();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        event_loop.checkpoint_all();
+        let saving = event_loop.sessions[0]
+            .restore_saving
+            .take()
+            .expect(RESTORE_NOT_SAVED);
+        let stored = saving
+            .recv_timeout(WRITER_DRAIN_TIMEOUT)
+            .expect(RESTORE_NOT_SAVED);
+        assert!(stored.is_ok(), "{stored:?}");
+        let (answer, answered) = flume::bounded(1);
+        answer.send(stored).unwrap();
+        event_loop.sessions[0].restore_saving = Some(answered);
+        event_loop.checkpoint_all();
+
+        assert!(event_loop.sessions[0].restore_transitions.is_empty());
+        let record = crate::load_app_session(event_loop.sessions[0].id(), &storage).unwrap();
+        assert_eq!(record.meta.input_draft.as_deref(), Some(RESTORED_DRAFT));
+        event_loop.sessions.remove(0).handles.cancel();
     }
 
     /// Until the session's runtime writes it, a reload would lose what only the tab keeps.

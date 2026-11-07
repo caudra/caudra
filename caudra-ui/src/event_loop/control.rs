@@ -601,7 +601,7 @@ impl SessionRuntime {
                 deadline,
                 leave,
                 reply,
-            } => self.vacate(root, destination, deadline, leave, reply, ctx),
+            } => self.vacate(root, destination, deadline, leave, reply),
             SessionCommand::SaveClientState { reply, .. } => reply.send(Err(
                 ControlError::Unsupported(UnsupportedControl::ClientState),
             )),
@@ -1348,7 +1348,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
-    use caudra_agent::headless::{GuideError, RewindError, TitleError};
+    use caudra_agent::headless::{Duty, GuideError, RewindError, TitleError};
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
     use caudra_agent::mcp::start_with_config;
@@ -1424,7 +1424,9 @@ mod tests {
     #[cfg(unix)]
     use crate::event_loop::peers::RELEASE_TRANSITION;
     use crate::event_loop::root_mcp::RootMcp;
-    use crate::event_loop::tests::{idle_runtime_with_context, quiet_event_loop, undrawn_terminal};
+    use crate::event_loop::tests::{
+        idle_runtime_saved_by, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
+    };
     use crate::event_loop::{EventLoop, SessionRuntime, SpawnCtx, Wake};
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
@@ -2616,8 +2618,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut session = AppSession::new_with_workspace(INPUT_TEXT, ".", binding.clone());
-        session.id = runtime.app.state.session.id;
+        let session = AppSession::new_with_workspace(INPUT_TEXT, ".", binding.clone());
+        runtime.lease = Arc::new(SessionLease::acquire(&ctx.storage, session.id).unwrap());
         runtime.app.state.session = Arc::new(session);
         runtime.app.workspace_session = Some(workspace.clone());
         let context = smol::block_on(
@@ -2892,6 +2894,25 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_remote_cd_is_stored_by_whoever_writes_the_session(persistence: Duty) {
+        let (mut runtime, mut ctx) = idle_runtime_saved_by(persistence);
+        let target = remote_rebind_target(&mut runtime, &mut ctx);
+        // The tab's own writer shares the runtime's lineage, so a write of its own would land
+        // unnoticed: held, it shows the tab never waits on it.
+        let _held = (persistence == Duty::Runtime).then(|| ctx.storage_writer.pause());
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        event_loop.handle_wake(resolved(&target)).unwrap();
+        land_step(&mut event_loop);
+
+        assert_moved(&event_loop.sessions[0]);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
     #[test]
     fn a_remote_cd_resolved_behind_another_sees_the_cursor_it_moved() {
         let (mut runtime, mut ctx) = idle_runtime_with_context();
@@ -3112,14 +3133,7 @@ mod tests {
         let (order, leave) = Leave::pair();
         let (reply, agreed) = ControlReply::channel();
         let deadline = Instant::now() + CLOSING_WITHIN;
-        event_loop.sessions[0].vacate(
-            PathBuf::from(REMOVED_ROOT),
-            None,
-            deadline,
-            leave,
-            reply,
-            &event_loop.ctx,
-        );
+        event_loop.sessions[0].vacate(PathBuf::from(REMOVED_ROOT), None, deadline, leave, reply);
         advance_departures(event_loop);
         assert!(matches!(agreed.try_recv(), Ok(Ok(()))), "{NEVER_AGREED}");
         order

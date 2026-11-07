@@ -226,7 +226,7 @@ impl App {
         receipt: TransitionReceipt,
     ) -> Result<(), String> {
         let candidate = self.remote_working_directory_candidate(&change)?;
-        let saved = self.storage_writer.save_acked(Arc::clone(&candidate));
+        let saved = self.save_answered_as(Arc::clone(&candidate));
         self.step = Some(Step::RemoteCdSaving {
             change,
             receipt,

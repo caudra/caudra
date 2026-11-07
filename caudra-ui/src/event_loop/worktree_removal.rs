@@ -16,7 +16,7 @@ use caudra_storage::sessions::{SessionDatabase, own_sessions, session_holders};
 use flume::{Receiver, TryRecvError};
 use smol::Task;
 
-use super::{SessionRuntime, SpawnCtx, canonical_cwd};
+use super::{SessionRuntime, canonical_cwd};
 
 const TAB_STAYED: &str = "The worktree was kept, because a tab working in it did not leave:";
 const OPEN_ELSEWHERE: &str = "The worktree was kept, because another process has sessions open in it. Close them there first:";
@@ -75,7 +75,6 @@ impl LocalRemoval {
         request: WorktreeRequest,
         requester: usize,
         sessions: &mut [SessionRuntime],
-        ctx: &SpawnCtx,
     ) -> Progress {
         let requester_id = sessions[requester].id();
         let (root, main_root) = match &request {
@@ -101,7 +100,7 @@ impl LocalRemoval {
                 let (order, leave) = Leave::pair();
                 let (reply, agreement) = ControlReply::channel();
                 let destination = Some(main_root.clone());
-                runtime.vacate(root.clone(), destination, deadline, leave, reply, ctx);
+                runtime.vacate(root.clone(), destination, deadline, leave, reply);
                 Asked {
                     label: runtime.release_label(),
                     agreement,
@@ -427,7 +426,7 @@ mod tests {
         let (mut sessions, ctx) = tabs(&layout);
         let moved = sessions[1].id();
 
-        let progress = LocalRemoval::start(removal(&layout), 0, &mut sessions, &ctx);
+        let progress = LocalRemoval::start(removal(&layout), 0, &mut sessions);
         let progress = settle(progress, &mut sessions, &ctx);
 
         assert!(
@@ -457,7 +456,7 @@ mod tests {
         let (mut sessions, ctx) = tabs(&layout);
         sessions[1].app.status = Status::Streaming;
 
-        let progress = LocalRemoval::start(removal(&layout), 0, &mut sessions, &ctx);
+        let progress = LocalRemoval::start(removal(&layout), 0, &mut sessions);
         let progress = settle(progress, &mut sessions, &ctx);
 
         assert!(
