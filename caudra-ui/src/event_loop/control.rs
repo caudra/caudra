@@ -5132,7 +5132,9 @@ mod tests {
             "an Esc stops the run the session claimed before the tab heard from it";
 
         /// The session claims the prompt queued behind the tab's run as that run ends, and the
-        /// user presses Esc before the tab has read a single event of the claimed run.
+        /// user presses Esc before the tab has read a single event of the claimed run. The tab
+        /// lets the claim go as its event loop does, again once the run's end reaches the queue,
+        /// which comes after the run's `Done`.
         #[test]
         fn an_esc_stops_the_run_the_session_claimed_before_the_tab_heard_from_it() {
             smol::block_on(Box::pin(async {
@@ -5161,8 +5163,21 @@ mod tests {
                                 break;
                             }
                         }
-                        runtime.handles.allow_next_turn(runtime.next_turn_ready());
-                        script.requests.recv_async().await.unwrap()
+                        let finished = runtime.handles.queue.sender().run_finished().clone();
+                        loop {
+                            runtime.handles.allow_next_turn(runtime.next_turn_ready());
+                            let claimed = future::or(
+                                async { Some(script.requests.recv_async().await.unwrap()) },
+                                async {
+                                    finished.recv_async().await.unwrap();
+                                    None
+                                },
+                            )
+                            .await;
+                            if let Some(request) = claimed {
+                                break request;
+                            }
+                        }
                     },
                     async {
                         Timer::after(REPLY_DEADLINE).await;
