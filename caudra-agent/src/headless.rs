@@ -160,7 +160,7 @@ use crate::session::sidecars::{slot_resolver, task_context, task_host};
 use crate::session::transition::{BoundarySwap, LiveSession, Swap, WorkspaceReservation};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, RunKind, SessionCwd, ToolSurface, TurnAssembler, TurnSession,
-    TurnWiring, is_automatic_input, is_peer_wake, run_inputs, spawn_mcp_oauth, tool_names,
+    TurnWiring, is_automatic_input, run_inputs, spawn_mcp_oauth, tool_names,
 };
 use crate::session::work::drain_work;
 use crate::session::{
@@ -2342,18 +2342,10 @@ pub struct TabRuntime {
     /// once the record is written. Strangler step: RT5-10 deletes it, once the runtime is the
     /// only writer.
     pub persistence: Duty,
-    /// Who starts the runs nobody prompted: background and workflow wakes, mailbox and peer
-    /// wakes, an interrupted turn's resume, goal check-ins and automation deliveries. With
-    /// [`Duty::Client`], the session starts none of them, and holds its automation events for
-    /// the client in [`InteractiveHandle::automation_feed`]. The client queues its wakes as
-    /// prompts instead, so a run keeps the route when all it took is automatic and runs as a
-    /// peer wake when that is all it took. Strangler step: RT5-9a and RT5-9b delete it, once
-    /// the runtime's scheduler drives the tab.
-    pub scheduler: Duty,
-    /// The runs nobody prompted that the runtime starts itself although [`Self::scheduler`] is
-    /// [`Duty::Client`], as each source moves over. Strangler step: RT5-9a and RT5-9b move
-    /// every source, then delete it with `scheduler`.
-    pub runtime_starts: &'static [AutomaticInput],
+    /// The front end leaves the resume of a turn a restart cut off to the session: under `auto`
+    /// it resumes the turn even without background tasks, and a main chat that waited on work
+    /// none of which restarts.
+    pub handed_resume: bool,
     /// Holds back the runs of a session whose client delivers its wakes and stops its work: each
     /// run but a compaction waits for it before it starts and fails as `session_stop` while it
     /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-10
@@ -2497,8 +2489,7 @@ pub struct InteractiveHandle {
     /// The session's automation runtime, when `automations` asked for one and it started.
     pub automations: Live<AutomationHandle>,
     /// Every automation event since the session's runtimes started, for the client that
-    /// schedules the session's runs while [`TabRuntime::scheduler`] is [`Duty::Client`]. Under
-    /// the runtime's own scheduler it holds none.
+    /// observes them through [`TabRuntime::client_automations`]. Without one it holds none.
     pub automation_feed: HeldAutomationEvents,
     /// The session's MCP servers.
     pub mcp: Live<McpHandle>,
@@ -7033,12 +7024,11 @@ async fn spawn_prepared_session(
     };
     let work = SessionRuntimes::new(session_id, params.tab.plan_entry, save);
     let host_feed = work.subscribe();
-    let automation_feed =
-        if params.tab.scheduler == Duty::Client || params.tab.client_automations.is_some() {
-            work.subscribe_held()
-        } else {
-            HeldAutomationEvents::default()
-        };
+    let automation_feed = if params.tab.client_automations.is_some() {
+        work.subscribe_held()
+    } else {
+        HeldAutomationEvents::default()
+    };
     if let Err(error) = work
         .start(WorkStart {
             workflow: workflow_start,
@@ -7149,7 +7139,7 @@ async fn spawn_prepared_session(
                 &params.config,
                 restarter,
                 held_wakes.suppressed(),
-                params.tab.runtime_starts.contains(&AutomaticInput::Resume),
+                params.tab.handed_resume,
             );
             (held, HeldNotice::new(notice))
         }
@@ -7322,9 +7312,11 @@ async fn spawn_prepared_session(
                 let run_end = Arc::clone(&run_end);
                 let work = work.clone();
                 // A client that observes the automations takes the work reports to them itself.
-                let reporting_peer = (params.tab.scheduler == Duty::Runtime
-                    && params.tab.client_automations.is_none())
-                .then(|| peer.clone());
+                let reporting_peer = params
+                    .tab
+                    .client_automations
+                    .is_none()
+                    .then(|| peer.clone());
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
@@ -7410,15 +7402,7 @@ async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
-            let (queue_tags, scheduler, persistence) = (
-                params.tab.queue_tags,
-                params.tab.scheduler,
-                params.tab.persistence,
-            );
-            let runtime_starts = params.tab.runtime_starts;
-            let starts = |input: AutomaticInput| {
-                scheduler == Duty::Runtime || runtime_starts.contains(&input)
-            };
+            let (queue_tags, persistence) = (params.tab.queue_tags, params.tab.persistence);
             let stop_latch = StopLatch::default();
             let run_gate = params.tab.run_gate.clone();
             let client_plan = params.tab.client_plan.clone();
@@ -7509,7 +7493,7 @@ async fn spawn_prepared_session(
                             .is_some_and(|tasks| tasks.active_count() > 0),
                         ..SessionFacts::default()
                     };
-                    starts(input) && input.admits(&facts) == Verdict::Start
+                    input.admits(&facts) == Verdict::Start
                 };
                 // The TUI's check-in rule: the last run deferred its goal
                 // evaluation, a resumed engagement owes one, or the goal's
@@ -7639,10 +7623,7 @@ async fn spawn_prepared_session(
                     }
                 };
                 let workflow_wake = async {
-                    if !background_enabled
-                        || !starts(AutomaticInput::Wake)
-                        || workflow_wake_rx.recv_async().await.is_err()
-                    {
+                    if !background_enabled || workflow_wake_rx.recv_async().await.is_err() {
                         futures_lite::future::pending::<()>().await;
                     }
                     until_due(
@@ -7750,10 +7731,7 @@ async fn spawn_prepared_session(
                     }
                 };
                 let automation = async {
-                    let Some(automations) = automations
-                        .as_ref()
-                        .filter(|_| starts(AutomaticInput::Automation))
-                    else {
+                    let Some(automations) = automations.as_ref() else {
                         return futures_lite::future::pending().await;
                     };
                     if let Some(client) = &client_automations {
@@ -7830,12 +7808,7 @@ async fn spawn_prepared_session(
                         let polled = match retry_save.as_mut().poll(cx) {
                             // The swap behind the boundary opened last is taken up first, and a
                             // boundary opened before the picked run is armed comes after it.
-                            Poll::Pending
-                                if (scheduler == Duty::Runtime || !runtime_starts.is_empty())
-                                    && reserve() =>
-                            {
-                                scheduled.as_mut().poll(cx)
-                            }
+                            Poll::Pending if reserve() => scheduled.as_mut().poll(cx),
                             polled => polled,
                         };
                         match polled {
@@ -7958,18 +7931,7 @@ async fn spawn_prepared_session(
                 let _turn = mode_route.turn.lock().await;
                 adopt_mode(&mode_route, &cancels, &permissions, &work, &host_events).await;
                 let automatic = next.is_automatic();
-                // A client that schedules the session's runs queues its wakes as prompts: one keeps
-                // the route and runs as the wake it is. Strangler step: RT5-9b deletes it.
-                let client_queued = match &next {
-                    NextInput::Prompt(prompts) if scheduler == Duty::Client => {
-                        Some(prompts.inputs.as_slice())
-                    }
-                    _ => None,
-                };
-                let keeps_route = client_queued.map_or_else(
-                    || next.keeps_route(),
-                    |inputs| inputs.iter().all(is_automatic_input),
-                );
+                let keeps_route = next.keeps_route();
                 let autopilots_run = match next {
                     NextInput::GoalCheckin => resumed_checkin,
                     NextInput::Implement => true,
@@ -7989,7 +7951,6 @@ async fn spawn_prepared_session(
                 let peer_woken = matches!(next, NextInput::Peer);
                 let delivering = matches!(next, NextInput::Automation);
                 let run_kind = match &next {
-                    _ if client_queued.is_some_and(is_peer_wake) => RunKind::PeerWake,
                     NextInput::Prompt(prompts) if prompts.interrupting => RunKind::Initial,
                     NextInput::Peer => RunKind::PeerWake,
                     _ => RunKind::Queued,
@@ -14261,9 +14222,8 @@ return { report: first.output };
     /// A peer message to an idle session starts one run, which reaches the model once, and
     /// the next prompt's run carries it as history alone.
     #[cfg(unix)]
-    #[test_case(Duty::Runtime ; "its_runtime_scheduling_every_run")]
-    #[test_case(Duty::Client ; "a_tab_whose_runtime_starts_only_its_peer_runs")]
-    fn a_peer_message_wakes_an_idle_session_once(scheduler: Duty) {
+    #[test]
+    fn a_peer_message_wakes_an_idle_session_once() {
         smol::block_on(async {
             let directory = tempfile::Builder::new()
                 .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
@@ -14272,11 +14232,6 @@ return { report: first.output };
             let cwd = directory.path().canonicalize().unwrap();
             let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
             let session = WorkflowSession {
-                tab: TabRuntime {
-                    scheduler,
-                    runtime_starts: &[AutomaticInput::Peer],
-                    ..TabRuntime::default()
-                },
                 peer_host: Some(Arc::clone(&host)),
                 messaging: MessagingConfig {
                     inbound: caudra_config::InboundPolicy::Accept,
@@ -19938,22 +19893,16 @@ return { report: first.output };
         });
     }
 
-    /// A client that schedules the session's runs reads the automations the session started
-    /// itself, and takes once every event they announced since, also one announced before it
-    /// looked. A client that observes the automations takes them the same way. Under the
-    /// runtime's own scheduler nothing is held for any other client.
-    #[test_case(Duty::Client, false; "a_client_scheduler")]
-    #[test_case(Duty::Runtime, true; "a_client_that_observes_them")]
-    #[test_case(Duty::Runtime, false; "the_runtime_scheduler")]
-    fn a_scheduling_client_reads_the_automations_the_session_started(
-        scheduler: Duty,
-        observing: bool,
-    ) {
+    /// A client that observes the automations reads the ones the session started itself, and
+    /// takes once every event they announced since, also one announced before it looked.
+    /// Nothing is held for any other client.
+    #[test_case(true; "a_client_that_observes_them")]
+    #[test_case(false; "no_client_observes_them")]
+    fn an_observing_client_reads_the_automations_the_session_started(observing: bool) {
         const FED_SINCE_START: &str =
-            "a scheduling client must take every automation event since the start, once";
+            "an observing client must take every automation event since the start, once";
         smol::block_on(async {
             let mut session = AutomatedSession::new();
-            session.session.tab.scheduler = scheduler;
             session.session.tab.client_automations =
                 observing.then(|| Arc::new(ClientAutomations::default()));
             session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
@@ -19972,7 +19921,7 @@ return { report: first.output };
             let served = handle.runtimes().automations().is_some();
             eof(handle).await;
 
-            let fed = (scheduler == Duty::Client || observing).then_some(fired.fire_id);
+            let fed = observing.then_some(fired.fire_id);
             assert_eq!(heard, fed, "{FED_SINCE_START}");
             assert!(!taken_again, "{FED_SINCE_START}");
             assert!(served, "{NO_AUTOMATIONS}");
@@ -21864,7 +21813,7 @@ return { report: first.output };
     const NUMBERED: &str =
         "a run takes the id the runtime gives it, not the one it was queued under";
     const RECORD_KEPT: &str = "a session writes its record only when its client does not";
-    const WAKES_LEFT: &str = "a session starts a woken run only when its client does not";
+    const WAKES_LEFT: &str = "a mailbox wake starts one automatic run";
     const QUEUED_UNDER_FINISHED: &str =
         "what a client queues under the id of a finished run must still run";
 
@@ -22177,19 +22126,13 @@ return { report: first.output };
         });
     }
 
-    #[test_case(Duty::Runtime ; "the_runtime_starts_the_woken_run")]
-    #[test_case(Duty::Client ; "the_client_starts_it")]
-    fn a_mailbox_wake_runs_only_under_the_runtimes_scheduler(scheduler: Duty) {
+    #[test]
+    fn a_mailbox_wake_starts_one_automatic_run() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                scheduler,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn_session(false, None, true).await;
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
-            if scheduler == Duty::Runtime {
-                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
-            }
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             // The loop answers a rewind only once nothing it may claim waits.
             for _ in 0..2 {
                 let _ = handle.rewind(None).await;
@@ -22197,19 +22140,13 @@ return { report: first.output };
             let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
             shutdown_interactive(handle).await;
 
-            let expected: &[bool] = match scheduler {
-                Duty::Runtime => &[true],
-                Duty::Client => &[],
-            };
-            assert_eq!(runs, expected, "{WAKES_LEFT}");
+            assert_eq!(runs, [true], "{WAKES_LEFT}");
         });
     }
 
     const TURN_HOLD_IGNORED: &str =
         "a wake waits while a controller holds the next turn, and runs once it lets go";
     const AUTOMATIC_READINESS_IGNORED: &str = "a wake waits until its controller lets it go, then runs while that controller still holds the queued turn";
-    const MOVED_SOURCE_IGNORED: &str =
-        "under a client scheduler the runtime starts the sources it was handed, and only those";
     const STOP_LATCH_IGNORED: &str = "after the session's work failed to stop, runs fail as session_stop until a stop goes through";
     const RUN_STARTS_MISSED: &str =
         "every subscribed reader sees each run start, beside the one consumer of run_rx";
@@ -22277,34 +22214,6 @@ return { report: first.output };
                 "{AUTOMATIC_READINESS_IGNORED}"
             );
             assert!(turn_held, "{AUTOMATIC_READINESS_IGNORED}");
-        });
-    }
-
-    #[test_case(&[AutomaticInput::Wake], &[true] ; "a_moved_wake_runs")]
-    #[test_case(&[AutomaticInput::Peer], &[] ; "a_wake_left_to_the_client_does_not")]
-    fn a_client_scheduler_leaves_the_runtime_the_sources_it_moved(
-        runtime_starts: &'static [AutomaticInput],
-        expected: &[bool],
-    ) {
-        smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                scheduler: Duty::Client,
-                runtime_starts,
-                ..TabRuntime::default()
-            });
-            let handle = session.spawn_session(false, None, true).await;
-            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
-            if !expected.is_empty() {
-                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
-            }
-            // The loop answers a rewind only once nothing it may claim waits.
-            for _ in 0..2 {
-                let _ = handle.rewind(None).await;
-            }
-            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
-            shutdown_interactive(handle).await;
-
-            assert_eq!(runs, expected, "{MOVED_SOURCE_IGNORED}");
         });
     }
 
@@ -22437,8 +22346,7 @@ return { report: first.output };
     const RUN_FAILED: &str = "the run failed";
     const PAUSED_AFTER_FAILURE: &str =
         "a failed run pauses the queue only while a controller gates the session's turns";
-    const WOKEN_AS_PEER: &str = "a peer wake a client queued runs as a peer wake";
-    const ROUTE_KEPT: &str = "a wake a client queued keeps the route in force";
+    const ROUTE_SELECTED: &str = "a prompt nobody wrote takes the selected route";
     const SELECTED_MODEL_ID: &str = "claude-selected";
     const COMMITTED_MODEL_ID: &str = "claude-committed";
 
@@ -22574,34 +22482,12 @@ return { report: first.output };
         });
     }
 
-    #[test_case(Duty::Runtime ; "the_runtime_scheduler_asks_the_model")]
-    #[test_case(Duty::Client ; "a_client_scheduler_wakes_for_peers")]
-    fn a_peer_wake_a_client_queued_runs_as_one(scheduler: Duty) {
-        smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                scheduler,
-                ..TabRuntime::default()
-            });
-            let handle = session.spawn(false).await;
-            handle.queue.prompt(wake(Vec::new())).unwrap();
-            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
-            shutdown_interactive(handle).await;
-
-            let requests = session.provider.requests.lock().unwrap().len();
-            let expected = match scheduler {
-                Duty::Runtime => 1,
-                Duty::Client => 0,
-            };
-            assert_eq!(requests, expected, "{WOKEN_AS_PEER}");
-        });
-    }
-
     #[cfg(unix)]
     const PICKED_AS_PEER: &str =
         "a peer wake a tab's runtime picked asks no model once its messages are taken";
 
-    /// The runtime path of a client's queued peer wake: a tab's runtime picks a peer wake, and
-    /// its messages are gone before the run takes them in.
+    /// A tab's runtime picks a peer wake, and its messages are gone before the run takes them
+    /// in.
     #[cfg(unix)]
     #[test]
     fn a_peer_wake_a_tabs_runtime_picked_runs_as_one() {
@@ -22613,11 +22499,6 @@ return { report: first.output };
             let cwd = directory.path().canonicalize().unwrap();
             let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
             let session = WorkflowSession {
-                tab: TabRuntime {
-                    scheduler: Duty::Client,
-                    runtime_starts: &[AutomaticInput::Peer],
-                    ..TabRuntime::default()
-                },
                 peer_host: Some(Arc::clone(&host)),
                 messaging: MessagingConfig {
                     inbound: caudra_config::InboundPolicy::Accept,
@@ -22671,14 +22552,10 @@ return { report: first.output };
         });
     }
 
-    #[test_case(Duty::Runtime, SELECTED_MODEL_ID ; "the_runtime_scheduler_takes_the_selected_route")]
-    #[test_case(Duty::Client, COMMITTED_MODEL_ID ; "a_client_scheduler_keeps_the_route")]
-    fn a_wake_a_client_queued_keeps_the_route(scheduler: Duty, expected: &str) {
+    #[test]
+    fn a_prompt_nobody_wrote_takes_the_selected_route() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                scheduler,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
             let shares = handle.shares();
             let slot = |id: &str| {
@@ -22700,7 +22577,11 @@ return { report: first.output };
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
-            assert_eq!(session.provider.models(), [expected], "{ROUTE_KEPT}");
+            assert_eq!(
+                session.provider.models(),
+                [SELECTED_MODEL_ID],
+                "{ROUTE_SELECTED}"
+            );
         });
     }
 
@@ -22854,11 +22735,13 @@ return { report: first.output };
         smol::block_on(async {
             let session = tab_session(TabRuntime {
                 task_host: true,
-                scheduler: Duty::Client,
                 ..TabRuntime::default()
             });
             let handle = session.spawn(false).await;
             let shares = handle.shares();
+            handle
+                .queue
+                .allow_automatic_runs(CaudraId::generate(), false, None);
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             let mail_waits = shares
                 .mailbox
@@ -23638,7 +23521,7 @@ return { report: first.output };
         smol::block_on(async {
             let mut session = AutomatedSession::new();
             session.session.tab.persistence = Duty::Client;
-            session.session.tab.scheduler = Duty::Client;
+            session.session.tab.client_automations = Some(Arc::new(ClientAutomations::default()));
             session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
             let handle = session.spawn(AutomationsConfig::default()).await;
             let feed = handle.automation_feed.take().expect(CLIENT_SAVES);

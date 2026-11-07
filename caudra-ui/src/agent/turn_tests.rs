@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::slice::from_ref;
 
 use caudra_agent::context::{ContextBuiltinState, ContextMcpStatus};
 use caudra_agent::mcp::stub_session;
@@ -28,7 +27,7 @@ use caudra_providers::ModelPurpose;
 use std::sync::Arc;
 
 use caudra_agent::session::ToolsPreviewSource;
-use caudra_agent::session::turn::{SessionCwd, is_automatic_input, is_peer_wake};
+use caudra_agent::session::turn::{SessionCwd, is_automatic_input};
 use caudra_agent::tools::{ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::{AgentConfig, AgentInput};
 
@@ -206,21 +205,20 @@ fn tools_preview_reports_mcp_without_declaring_it(
     assert_eq!(source.mcp.as_ref().unwrap().tool_inventory(), before);
 }
 
-#[test_case("", false, false, None, true, true; "peer_wake")]
-#[test_case("", false, false, Some(Message::observation(AUTOMATIC_REPORT.into())), true, false; "automatic_report")]
-#[test_case("", false, false, Some(Message::synthetic(AUTOMATIC_REPORT.into())), true, false; "goal_checkin")]
-#[test_case(USER_MESSAGE, false, false, None, false, false; "explicit_message")]
-#[test_case("", true, false, None, false, false; "explicit_resume")]
-#[test_case("", false, true, None, false, false; "explicit_mcp_prompt")]
-fn only_automatic_input_uses_committed_route(
+#[test_case("", false, false, None, true; "peer_wake")]
+#[test_case("", false, false, Some(Message::observation(AUTOMATIC_REPORT.into())), true; "automatic_report")]
+#[test_case("", false, false, Some(Message::synthetic(AUTOMATIC_REPORT.into())), true; "goal_checkin")]
+#[test_case(USER_MESSAGE, false, false, None, false; "explicit_message")]
+#[test_case("", true, false, None, false; "explicit_resume")]
+#[test_case("", false, true, None, false; "explicit_mcp_prompt")]
+fn only_input_nobody_wrote_is_automatic(
     message: &str,
     resume: bool,
     prompt: bool,
     preamble: Option<Message>,
     automatic: bool,
-    peer_wake: bool,
 ) {
-    let input = || AgentInput {
+    let input = AgentInput {
         message: message.into(),
         mode: AgentMode::Build,
         plan: None,
@@ -228,7 +226,7 @@ fn only_automatic_input_uses_committed_route(
         documents: Vec::new(),
         mentions: Vec::new(),
         commits: Vec::new(),
-        preamble: preamble.clone().into_iter().collect(),
+        preamble: preamble.into_iter().collect(),
         thinking: Default::default(),
         fast: false,
         prompt: prompt.then(|| {
@@ -240,17 +238,7 @@ fn only_automatic_input_uses_committed_route(
         resume,
         message_id: None,
     };
-    assert_eq!(is_automatic_input(&input()), automatic);
-    assert_eq!(is_peer_wake(from_ref(&input())), peer_wake);
-    assert_eq!(is_peer_wake(&[input(), input()]), peer_wake);
-    let mut local_input = input();
-    local_input.message = USER_MESSAGE.into();
-    assert!(!is_peer_wake(&[input(), local_input]));
-}
-
-#[test]
-fn empty_input_batch_is_not_a_peer_wake() {
-    assert!(!is_peer_wake(&[]));
+    assert_eq!(is_automatic_input(&input), automatic);
 }
 
 #[test_case(AgentMode::Build, ModelPurpose::Chat ; "build_uses_chat")]

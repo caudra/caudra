@@ -1344,7 +1344,6 @@ mod background_runtime {
         TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, WorkflowControl,
         WorkflowFuture,
     };
-    use caudra_agent::session::scheduler::AutomaticInput;
     use caudra_agent::session::transition::Swap;
     use caudra_agent::session::{
         BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange,
@@ -3012,11 +3011,7 @@ mod background_runtime {
     #[test]
     fn a_run_the_session_starts_on_its_own_reaches_the_tab() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests, _tab) = live_app_with(
-                false,
-                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
-                |_| {},
-            );
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
             submit(&mut app, &handles, PARENT);
             let request = requests.recv_async().await.unwrap();
             let prompted = answer(&mut app, &handles, request, FINAL).await;
@@ -3035,11 +3030,7 @@ mod background_runtime {
     #[test]
     fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests, _tab) = live_app_with(
-                false,
-                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
-                |_| {},
-            );
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
             let automations = LinkedAutomations::idle(&mut app);
             let (lua, probe) = caudra_lua::test_support::probed_event_handle();
             app.lua_event_handle = lua;
@@ -3076,11 +3067,7 @@ mod background_runtime {
     #[test]
     fn a_completion_a_run_the_session_started_took_in_is_accepted_once_the_tab_saved_it() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests, _tab) = live_app_with(
-                false,
-                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
-                |_| {},
-            );
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
             submit(&mut app, &handles, PARENT);
             let request = requests.recv_async().await.unwrap();
             let prompted = answer(&mut app, &handles, request, FINAL).await;
@@ -3108,11 +3095,7 @@ mod background_runtime {
     fn a_completion_that_settles_during_a_woken_run_wakes_the_session_once_the_tab_took_in_the_first()
      {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests, _tab) = live_app_with(
-                false,
-                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
-                |_| {},
-            );
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
             submit(&mut app, &handles, PARENT);
             let request = requests.recv_async().await.unwrap();
             let prompted = answer(&mut app, &handles, request, FINAL).await;
@@ -3154,11 +3137,7 @@ mod background_runtime {
     #[test]
     fn a_save_of_an_older_revision_leaves_the_newer_one_for_the_next_run() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests, _tab) = live_app_with(
-                false,
-                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
-                |_| {},
-            );
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
             submit(&mut app, &handles, PARENT);
             let request = requests.recv_async().await.unwrap();
             let prompted = answer(&mut app, &handles, request, FINAL).await;
@@ -3233,11 +3212,7 @@ mod background_runtime {
     #[test]
     fn a_prompt_waiting_for_the_tab_to_let_its_turn_go_lets_the_wake_that_settles_it_run_first() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests, _tab) = live_app_with(
-                false,
-                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
-                |_| {},
-            );
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
             submit(&mut app, &handles, PARENT);
             let request = requests.recv_async().await.unwrap();
             submit(&mut app, &handles, QUEUED_BEHIND);
@@ -3270,7 +3245,7 @@ mod background_runtime {
         smol::block_on(bounded(async {
             let (mut app, handles, _history, requests, _tab) = live_app_with(
                 false,
-                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
+                |_| {},
                 |app| {
                     if reopened {
                         crate::push_history_message(
@@ -3551,14 +3526,8 @@ mod background_runtime {
     fn a_boundary_opened_as_a_run_is_picked_comes_after_it(automatic: bool) {
         smol::block_on(bounded(async {
             let hold = Arc::new(PickHold::default());
-            let (mut app, mut handles, _history, requests, _tab) = live_app_with(
-                false,
-                |tab| {
-                    tab.runtime_starts = &[AutomaticInput::Wake];
-                    tab.pick_hold = Some(Arc::clone(&hold));
-                },
-                |_| {},
-            );
+            let (mut app, mut handles, _history, requests, _tab) =
+                live_app_with(false, |tab| tab.pick_hold = Some(Arc::clone(&hold)), |_| {});
             let (picked, release) = if automatic {
                 let armed = hold.arm();
                 SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();

@@ -24,7 +24,6 @@ use caudra_agent::session::control::{
     RunControl, SessionCommand, SessionControl, SessionController, SessionRequest, TaskControl,
     TaskFuture, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
 };
-use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::{AgentConfig, AgentEvent, Envelope, McpConfigErrors};
@@ -96,9 +95,6 @@ pub(crate) struct Tab {
     pub(crate) automations: TabAutomations,
     /// Who writes the tab's sessions, the tab as a running TUI does unless a test says so.
     pub(crate) persistence: Duty,
-    /// The runs nobody prompted that the tab's sessions start themselves, the ones a running
-    /// TUI's sessions start unless a test says so.
-    pub(crate) runtime_starts: &'static [AutomaticInput],
     /// The hold a test arms to act between the tab's session picking its next run and arming it.
     pub(crate) pick_hold: Option<Arc<PickHold>>,
 }
@@ -123,13 +119,6 @@ impl Tab {
                 user_config_dir: None,
             },
             persistence: Duty::Client,
-            runtime_starts: &[
-                AutomaticInput::Peer,
-                AutomaticInput::Wake,
-                AutomaticInput::Resume,
-                AutomaticInput::GoalCheckin,
-                AutomaticInput::Implement,
-            ],
             pick_hold: None,
         }
     }
@@ -156,8 +145,7 @@ impl Tab {
                 peer_checkpoint: true,
                 queue_tags: Duty::Client,
                 persistence: self.persistence,
-                scheduler: Duty::Runtime,
-                runtime_starts: self.runtime_starts,
+                handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
                 without_background: self.without_background,
                 plan_entry: PlanEntry::Keep,

@@ -1420,14 +1420,6 @@ pub fn is_automatic_input(input: &AgentInput) -> bool {
         && !input.resume
 }
 
-/// Inputs that only wake the conversation for its peers' messages.
-pub fn is_peer_wake(inputs: &[AgentInput]) -> bool {
-    !inputs.is_empty()
-        && inputs
-            .iter()
-            .all(|input| is_automatic_input(input) && input.preamble.is_empty())
-}
-
 /// Authenticates, in the background, every MCP server that asked for it.
 pub fn spawn_mcp_oauth(handle: &McpHandle) {
     let snapshot = handle.reader().load().clone();
