@@ -156,7 +156,7 @@ impl Tab {
                 peer_checkpoint: true,
                 queue_tags: Duty::Client,
                 persistence: self.persistence,
-                scheduler: Duty::Client,
+                scheduler: Duty::Runtime,
                 runtime_starts: self.runtime_starts,
                 peer_hold: Some(app.peer_hold.clone()),
                 without_background: self.without_background,

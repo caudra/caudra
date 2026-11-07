@@ -29,8 +29,9 @@ use caudra_agent::session::session_queue::SessionQueue;
 pub(crate) use caudra_agent::session::sidecars::task_context;
 use caudra_agent::session::transition::{BoundarySwap, Swap};
 use caudra_agent::session::{
-    BacklogLimits, EnvelopeSender, NativeSubscription, RunCancels, SessionAutomations,
-    SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSnapshot, TAB_BACKLOG,
+    BacklogLimits, ClientAutomations, EnvelopeSender, NativeSubscription, RunCancels,
+    SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSnapshot,
+    TAB_BACKLOG,
 };
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::workflow::WorkflowHandle;
@@ -139,6 +140,8 @@ pub(crate) struct AgentHandles {
     client_mode: Arc<ArcSwapOption<AgentMode>>,
     /// What the app made of the plan a run chose to implement, as it decided it.
     client_implement: Arc<ArcSwapOption<ClientImplement>>,
+    /// Whether a `next` delivery may take its turn, as the app last said.
+    client_automations: Arc<ClientAutomations>,
     session_id: CaudraId,
     background_wake: Option<BackgroundWake>,
     /// The close [`Self::begin_close`] started, which exit joins.
@@ -222,6 +225,8 @@ impl AgentHandles {
         tab.runtime.client_mode = Some(Arc::clone(&client_mode));
         let client_implement = Arc::<ArcSwapOption<ClientImplement>>::default();
         tab.runtime.client_implement = Some(Arc::clone(&client_implement));
+        let client_automations = Arc::<ClientAutomations>::default();
+        tab.runtime.client_automations = Some(Arc::clone(&client_automations));
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
         tab.runtime.submission_refusal = Some({
             let current = Arc::clone(&submission_refusal);
@@ -305,6 +310,7 @@ impl AgentHandles {
             client_plan,
             client_mode,
             client_implement,
+            client_automations,
             session_id,
             background_wake,
             closing: None,
@@ -366,6 +372,17 @@ impl AgentHandles {
             app.automatic_runs_ready(Instant::now()),
             app.last_run_start,
         );
+    }
+
+    /// Lets the session start the turn its next `next` delivery asks for once `ready`, or holds
+    /// it.
+    pub(crate) fn allow_automation_delivery(&self, ready: bool) {
+        self.client_automations.set_ready(ready);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn automation_delivery_allowed(&self) -> bool {
+        self.client_automations.ready()
     }
 
     /// The session's registration with its peers, which its runtime keeps.
@@ -932,6 +949,7 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
+    use caudra_agent::automation::manager::GOAL_ACTIVE;
     use caudra_agent::automation::store::AutomationStore;
     use caudra_agent::automation::testing::{AutomationFixture, BootHold};
     use caudra_agent::automation::workflows::NO_WORKFLOWS;
@@ -953,9 +971,10 @@ mod tests {
         AgentConfig, AgentEvent, AgentInput, HistorySnapshot, McpPromptRef, PromptAdmission,
         QueueDelivery,
     };
+    use caudra_automation::event::StartedBy;
     use caudra_automation::host::{Failure, FailureKind};
     use caudra_automation::request::{AutomationRequest, AutomationResponse, ProfileArming};
-    use caudra_automation::snapshot::{ActionRow, ActionStatus, AutomationState};
+    use caudra_automation::snapshot::{ActionRow, ActionStatus, AutomationEvent, AutomationState};
     use caudra_config::{Feature, FeatureFlags};
     use caudra_providers::Model;
     use caudra_providers::provider::{BoxFuture, Provider};
@@ -1041,6 +1060,16 @@ mod tests {
     const BATCH_PROMPT: &str = "test:batch";
     const BATCH_PROMPT_MISSING: &str = "a batched MCP prompt was not expanded";
     const COMPACTION_PROVIDER_FAILED: &str = "compaction provider failed";
+    const COURIER: &str = "courier";
+    const COURIER_MESSAGE: &str = "check CI";
+    const GOALS: &str = "goals";
+    const GOAL: &str = "the tests pass";
+    const OTHER_GOAL: &str = "the build is green";
+    const ARMED_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
+    const DELIVERED_AS_AUTOMATION: &str =
+        "the tab's runtime must start a delivery's turn with its message once the tab lets it";
+    const REFUSAL_REACHED_TAB: &str =
+        "a goal delivery the active goal refuses must reach the tab as the runtime's notice";
 
     struct StubProvider(Option<flume::Sender<String>>);
 
@@ -2242,15 +2271,10 @@ mod tests {
         handles.close();
     }
 
-    #[test_case(AgentMode::Build, true, false; "build_automatic_keeps_committed_route")]
-    #[test_case(AgentMode::Plan(PLAN_PATH.into()), true, false; "plan_automatic_keeps_committed_route")]
-    #[test_case(AgentMode::Build, false, false; "explicit_input_uses_selected_route")]
-    #[test_case(AgentMode::Build, true, true; "workflow_keeps_committed_route")]
-    fn respawned_runtime_selects_route_at_admission(
-        mode: AgentMode,
-        automatic: bool,
-        workflow: bool,
-    ) {
+    #[test_case(AgentMode::Build, false; "explicit_input_uses_selected_route")]
+    #[test_case(AgentMode::Build, true; "workflow_keeps_committed_route")]
+    #[test_case(AgentMode::Plan(PLAN_PATH.into()), true; "plan_workflow_keeps_committed_route")]
+    fn respawned_runtime_selects_route_at_admission(mode: AgentMode, workflow: bool) {
         let (mut app, tab) = stub_tab();
         if workflow {
             Arc::make_mut(&mut app.state.session)
@@ -2296,18 +2320,13 @@ mod tests {
             .unwrap();
             assert!(matches!(response, WorkflowResponse::Started(_)));
         } else {
-            let text = if automatic {
-                String::new()
-            } else {
-                PROBE_TEXT.into()
-            };
             handles.queue.push(QueueItem::Message {
-                text: text.clone(),
+                text: PROBE_TEXT.into(),
                 prepared: false,
                 image_count: 0,
                 paste_ranges: Vec::new(),
                 input: Box::new(AgentInput {
-                    message: text,
+                    message: PROBE_TEXT.into(),
                     mode: app.execution_agent_mode(),
                     plan: None,
                     images: Vec::new(),
@@ -2332,7 +2351,7 @@ mod tests {
             received
                 .recv_timeout(LONG_TIMEOUT)
                 .expect(ROUTE_REQUEST_MISSING),
-            if automatic {
+            if workflow {
                 COMMITTED_MODEL
             } else {
                 SELECTED_MODEL
@@ -2661,6 +2680,96 @@ mod tests {
 
         assert_eq!((entered, app.state.mode), (Ok(()), Mode::Plan));
         assert_eq!(workflow.active_count(), 1, "{PLAN_KEEPS_WORK}");
+        handles.close();
+    }
+
+    /// Opens the app's session with `script` armed from the command line, its `body` run as it
+    /// is armed, on `provider`, linked to the app as a tab links it, once the app saw it settle
+    /// with the script's item waiting. The fixture holds the script.
+    fn deliver_from(
+        script: &str,
+        body: &str,
+        provider: Arc<dyn Provider>,
+    ) -> (AgentHandles, AutomationFixture) {
+        let (mut app, mut tab) = tab_on(provider);
+        app.features = FeatureFlags::all();
+        Arc::make_mut(&mut app.state.session)
+            .save(&app.storage)
+            .unwrap();
+        tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
+        let fixture = AutomationFixture::default();
+        fixture.script(&fixture.user_scripts(), script, ARMED_FIELDS, body);
+        let handles = start_automations_with(&mut app, &mut tab, &fixture, script, false);
+        handles.attach_app(&mut app);
+        automations_until(&handles, |state| !state.outbox.is_empty());
+        app.observe_automations(false, None, Vec::new());
+        (handles, fixture)
+    }
+
+    #[test]
+    fn a_delivery_takes_its_turn_once_the_tab_lets_it() {
+        let (sent, requests) = flume::unbounded();
+        let (mut handles, _fixture) = deliver_from(
+            COURIER,
+            &format!(r#"await message("{COURIER_MESSAGE}");"#),
+            Arc::new(PrefixRecorder(sent)),
+        );
+
+        handles.allow_automation_delivery(true);
+        let request = requests.recv_timeout(LONG_TIMEOUT).expect(NO_REQUEST);
+        let started: Vec<_> = handles
+            .run_starts
+            .try_iter()
+            .map(|run| run.started_by)
+            .collect();
+
+        assert!(
+            request.conversation.contains(COURIER_MESSAGE),
+            "{DELIVERED_AS_AUTOMATION}"
+        );
+        assert!(
+            matches!(
+                &started[..],
+                [Some(StartedBy::Automation { automation, .. })] if automation == COURIER
+            ),
+            "{DELIVERED_AS_AUTOMATION}: {started:?}"
+        );
+        handles.close();
+    }
+
+    #[test]
+    fn a_goal_delivery_the_active_goal_refuses_reaches_the_tab_as_a_notice() {
+        let (mut handles, _fixture) = deliver_from(
+            GOALS,
+            &format!(r#"await set_goal("{GOAL}", {{ replace: false }});"#),
+            Arc::new(StubProvider(None)),
+        );
+        handles.goal.set(OTHER_GOAL).unwrap();
+
+        handles.allow_automation_delivery(true);
+        let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
+        let refusal = loop {
+            match events
+                .recv_timeout(LONG_TIMEOUT)
+                .expect(REFUSAL_REACHED_TAB)
+            {
+                AutomationEvent::Notice {
+                    automation, text, ..
+                } => break (automation, text),
+                _ => continue,
+            }
+        };
+
+        assert_eq!(
+            refusal,
+            (GOALS.to_owned(), GOAL_ACTIVE.to_owned()),
+            "{REFUSAL_REACHED_TAB}"
+        );
+        assert_eq!(
+            handles.goal.active_condition().as_deref(),
+            Some(OTHER_GOAL),
+            "{REFUSAL_REACHED_TAB}"
+        );
         handles.close();
     }
 

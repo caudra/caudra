@@ -611,8 +611,6 @@ impl Manager {
                 }
             }
             Command::Claim { gate, reply } => {
-                #[cfg(any(test, feature = "test-support"))]
-                super::testing::held_claim(self.shared.session_id).await;
                 let claimed = if self.stopping.is_some() {
                     Err(AutomationError::Unavailable)
                 } else {

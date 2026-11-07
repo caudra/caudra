@@ -33145,18 +33145,17 @@ pub(crate) mod automation_runtime {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::thread;
     use std::time::Duration;
 
     use caudra_agent::AgentEvent;
     use caudra_agent::automation::handle::AutomationHandle;
-    use caudra_agent::automation::manager::{GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, RuntimeDeps};
+    use caudra_agent::automation::manager::RuntimeDeps;
     use caudra_agent::automation::store::AutomationStore;
-    use caudra_agent::automation::testing::{AutomationFixture, BootHold, ClaimHold};
+    use caudra_agent::automation::testing::{AutomationFixture, BootHold};
     use caudra_agent::session::persist::WriterPause;
     use caudra_agent::session::{PlanEntry, SaveResponder, SessionRuntimes};
     use caudra_automation::event::{InputKind, SessionStatus};
-    use caudra_automation::request::{AutomationError, AutomationRequest, GoalClaim, OutboxClaim};
+    use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_automation::snapshot::{
         ArmOrigin, AutomationEvent, AutomationState, ErrorView, FiringStatus, FiringSummary,
         PauseSource, SettleBlocker,
@@ -33177,8 +33176,7 @@ pub(crate) mod automation_runtime {
         ARMED_PREFIX, ARMS_ONCE_SAVED, AutomationLink, DISARMED_PREFIX, FAILED_AT_LINE,
         INSPECTOR_HINT, InputWait,
     };
-    use crate::app::{Mode, PlanState, REVERT_BUSY_MSG};
-    use crate::components::Action;
+    use crate::app::{AUTOMATION_NOTICE_PREFIX, Mode, PlanState};
     use crate::components::automation_inspector::{AutomationAction, EMPTY_CATALOG, LOADING};
     use crate::components::command::words::{ARM_ARG, DISARM_ARG};
     use crate::components::status_bar::{AutomationChip, StatusBarHitTarget};
@@ -33198,21 +33196,9 @@ pub(crate) mod automation_runtime {
     const FIRING_SHOWN: &str = "the inspector must open on the trace of the delivery clicked";
     /// Wide enough that the trace heading shows the whole firing id.
     const INSPECTOR_WIDTH: u16 = 160;
-    const NOTHING_CLAIMED: &str = "a turn that is not admitted must leave its item in the outbox";
-    const DELIVERY_STALLED: &str = "a delivery must not wait on the runtime's claim";
-    const CLAIM_HELD: &str = "the runtime must reach the held claim";
-    const SUBMISSION_QUEUED: &str = "a prompt submitted during a claim must queue behind its turn";
-    /// How long a delivery may hold the screen's thread before it counts as waiting on the
-    /// runtime.
-    const STALL_DEADLINE: Duration = Duration::from_secs(5);
-    const STOPPING_IS_NO_FAILURE: &str =
-        "a runtime that stopped keeps its items, which is no failure to show";
     const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
     const STORED_ARMED: &str = "nightly";
-    const GOAL: &str = "the tests pass";
-    const OTHER_GOAL: &str = "the build is green";
-    const CONTINUATION_LIMIT: u32 = 3;
-    const FIRE_ID: &str = "fire-1";
+    const NOTICE: &str = "another goal is active";
     const PLAN_FILE: &str = "plan.md";
     const TOOL: &str = "bash";
     const PERMISSION_ID: &str = "permission";
@@ -33221,7 +33207,6 @@ pub(crate) mod automation_runtime {
     const RUN_ID: u64 = 1;
     const STATUS_SINCE: i64 = 0;
     const COURIER_QUEUED: &str = "the courier must queue its message as it is armed";
-    const TURN_STARTS: &str = "the delivery's turn must start whatever became of its goal";
     const CONTROLS_SAVED: &str = "a session its runtime serves must save the runtime's controls";
     const OPENING_ANSWERED: &str =
         "the opening must ask for other sessions' automations and the script it opens on";
@@ -33430,29 +33415,6 @@ pub(crate) mod automation_runtime {
         start_a_run(app);
     }
 
-    fn goal_claim(replace: bool) -> OutboxClaim {
-        OutboxClaim {
-            automation: COURIER.into(),
-            fire_id: FIRE_ID.into(),
-            seq: 0,
-            text: COURIER_MESSAGE.into(),
-            attach: None,
-            done_reason: None,
-            goal: Some(GoalClaim {
-                condition: GOAL.into(),
-                continuation_limit: Some(CONTINUATION_LIMIT),
-                replace,
-            }),
-        }
-    }
-
-    fn goal_condition(app: &App) -> Option<String> {
-        app.state
-            .goal
-            .snapshot()
-            .map(|goal| goal.condition.to_string())
-    }
-
     #[test_case(press_esc_twice_during_a_run, Some(PauseSource::User) ; "esc_esc_during_a_run")]
     #[test_case(press_ctrl_c_during_a_run, Some(PauseSource::User) ; "ctrl_c_during_a_run")]
     #[test_case(cancel_the_question, Some(PauseSource::User) ; "question_cancel")]
@@ -33553,49 +33515,20 @@ pub(crate) mod automation_runtime {
         linked.stop();
     }
 
+    /// A goal delivery the runtime refused reaches the tab as a notice, which flashes.
     #[test]
-    fn a_goal_delivery_sets_its_goal_before_its_turn() {
+    fn a_notice_flashes_with_the_automation_that_sent_it() {
         let mut app = test_app();
 
-        let actions = app.start_automation_run(goal_claim(false));
+        let _ = app.handle_automation_event(AutomationEvent::Notice {
+            automation: COURIER.into(),
+            fire_id: None,
+            text: NOTICE.into(),
+        });
 
-        assert_eq!(goal_condition(&app).as_deref(), Some(GOAL));
-        assert_eq!(app.state.goal.continuation_limit(), CONTINUATION_LIMIT);
-        assert!(
-            matches!(&actions[..], [Action::SendMessage(_)]),
-            "{TURN_STARTS}"
-        );
-    }
-
-    #[test_case(false, false, OTHER_GOAL, Some(GOAL_ACTIVE) ; "keeps_it")]
-    #[test_case(true, false, GOAL, None ; "replaces_it_when_asked")]
-    #[test_case(true, true, OTHER_GOAL, Some(GOAL_OWNED_BY_AUTOPILOT) ; "keeps_one_autopilot_owns_even_when_asked")]
-    fn an_active_goal_stays_unless_the_delivery_replaces_it(
-        replace: bool,
-        autopilot_owns_goal: bool,
-        expected: &str,
-        refusal: Option<&str>,
-    ) {
-        let mut app = test_app();
-        app.state.goal.set(OTHER_GOAL).unwrap();
-        app.engage_autopilot(autopilot_owns_goal);
-
-        let actions = app.start_automation_run(goal_claim(replace));
-
-        assert_eq!(goal_condition(&app).as_deref(), Some(expected));
-        let flashed = app
-            .status_bar
-            .flash_text()
-            .filter(|flash| flash.contains(COURIER))
-            .and_then(|flash| {
-                [GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT]
-                    .into_iter()
-                    .find(|refusal| flash.ends_with(refusal))
-            });
-        assert_eq!(flashed, refusal);
-        assert!(
-            matches!(&actions[..], [Action::SendMessage(_)]),
-            "{TURN_STARTS}"
+        assert_eq!(
+            app.status_bar.flash_text(),
+            Some(format!("{AUTOMATION_NOTICE_PREFIX} {COURIER}: {NOTICE}").as_str())
         );
     }
 
@@ -33919,115 +33852,6 @@ pub(crate) mod automation_runtime {
             "{FIRING_SHOWN}"
         );
         linked.stop();
-    }
-
-    #[test]
-    fn a_delivery_claims_its_item_once_its_turn_is_admitted() {
-        let mut app = test_app();
-        let linked = LinkedAutomations::courier(&mut app);
-
-        let _ = app.deliver_automation_item();
-        let actions = app.await_automation_claim();
-
-        assert!(
-            matches!(actions.as_deref(), Some([Action::SendMessage(_)])),
-            "{TURN_STARTS}"
-        );
-        assert!(linked.state().outbox.is_empty());
-        linked.stop();
-    }
-
-    /// Holds the session's next claim on a thread of its own until the test says it is done or
-    /// the deadline passed. The thread tells whether the deadline passed, and whether the
-    /// runtime reached the claim.
-    fn hold_claim(app: &App) -> (flume::Sender<()>, thread::JoinHandle<(bool, bool)>) {
-        let hold = ClaimHold::of(app.state.session.id);
-        let (done, finished) = flume::bounded(1);
-        let watchdog = thread::spawn(move || {
-            let stalled = finished.recv_timeout(STALL_DEADLINE).is_err();
-            let entered = hold.entered(EVENT_WAIT);
-            drop(hold);
-            (stalled, entered)
-        });
-        (done, watchdog)
-    }
-
-    /// The runtime serves one command at a time, so a claim waits behind whatever it serves
-    /// first, then on the store write that marks the item delivered. The hold stands in for
-    /// both.
-    #[test]
-    fn a_delivery_never_waits_on_the_runtime_for_its_claim() {
-        let mut app = test_app();
-        let linked = LinkedAutomations::courier(&mut app);
-        let (done, watchdog) = hold_claim(&app);
-
-        let asked = app.deliver_automation_item();
-        let _ = done.send(());
-
-        let (stalled, entered) = watchdog.join().unwrap();
-        assert!(!stalled, "{DELIVERY_STALLED}");
-        assert!(entered, "{CLAIM_HELD}");
-        assert!(asked.is_none());
-        assert!(
-            matches!(
-                app.await_automation_claim().as_deref(),
-                Some([Action::SendMessage(_)])
-            ),
-            "{TURN_STARTS}"
-        );
-        assert!(linked.state().outbox.is_empty());
-        linked.stop();
-    }
-
-    #[test]
-    fn a_prompt_submitted_during_a_claim_queues_behind_its_turn() {
-        let mut app = test_app();
-        let linked = LinkedAutomations::courier(&mut app);
-        let (done, watchdog) = hold_claim(&app);
-        let _ = app.deliver_automation_item();
-
-        let submitted = type_and_submit(&mut app, PROMPT);
-        let _ = done.send(());
-
-        assert!(!watchdog.join().unwrap().0, "{DELIVERY_STALLED}");
-        assert!(submitted.is_empty(), "{SUBMISSION_QUEUED}");
-        assert_eq!(app.queue.pending_prompts().len(), 1, "{SUBMISSION_QUEUED}");
-        assert!(
-            matches!(
-                app.await_automation_claim().as_deref(),
-                Some([Action::SendMessage(_)])
-            ),
-            "{TURN_STARTS}"
-        );
-        linked.stop();
-    }
-
-    #[test]
-    fn a_turn_that_is_not_admitted_claims_nothing() {
-        let mut app = test_app();
-        let linked = LinkedAutomations::courier(&mut app);
-        app.cancelling_run = Some(RUN_ID);
-
-        assert!(app.deliver_automation_item().is_none());
-
-        assert_eq!(app.status_bar.flash_text(), Some(REVERT_BUSY_MSG));
-        assert_eq!(linked.state().outbox.len(), 1, "{NOTHING_CLAIMED}");
-        linked.stop();
-    }
-
-    #[test]
-    fn a_stopped_runtime_keeps_its_items_without_a_flash() {
-        let mut app = test_app();
-        LinkedAutomations::courier(&mut app).stop();
-
-        assert!(app.deliver_automation_item().is_none());
-        assert!(app.await_automation_claim().is_none());
-
-        assert_eq!(
-            app.status_bar.flash_text(),
-            None,
-            "{STOPPING_IS_NO_FAILURE}"
-        );
     }
 }
 

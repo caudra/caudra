@@ -597,8 +597,7 @@ impl App {
             .any(|run| run.status == RunStatus::Active);
         work.settling |= self.workflow.has_delivery()
             || !self.background_claims.is_empty()
-            || self.background_delivery.pending()
-            || self.automation_claim_pending();
+            || self.background_delivery.pending();
         work
     }
 

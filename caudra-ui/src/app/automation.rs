@@ -1,5 +1,6 @@
-//! The session's side of its automation runtime: what the runtime hears from this session, the
-//! `next` deliveries the session starts, and the controls its saves keep. The session's
+//! The session's side of its automation runtime: what the runtime hears from this session,
+//! whether it could take in the turn a `next` delivery asks for, which its runtime starts, and
+//! the controls its saves keep. The session's
 //! `SessionRuntimes` owns the runtime and its signal tally; the link holds the running
 //! automations, whose handle still reads the final mirror once the runtime has stopped, so the
 //! last save keeps its counters.
@@ -17,11 +18,9 @@ use caudra_agent::automation::busy::pause_reason;
 pub(crate) use caudra_agent::automation::frontend::InputWait;
 pub(super) use caudra_agent::automation::frontend::run_end;
 use caudra_agent::automation::frontend::{
-    autopilot_view, claim_next, goal_finished, goal_stalled, mode_name, needs_input,
-    profile_armings, set_claimed_goal,
+    autopilot_view, goal_finished, goal_stalled, mode_name, needs_input, profile_armings,
 };
 use caudra_agent::automation::handle::AutomationHandle;
-use caudra_agent::automation::outbox::claim_message;
 use caudra_agent::peers::{AssignedWork, WorkPause, WorkReported, WorkState};
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::session::control::AutomationControl;
@@ -32,7 +31,7 @@ use caudra_automation::event::{
     WorkView,
 };
 use caudra_automation::request::{
-    AutomationError, AutomationRequest, AutomationResponse, OutboxClaim, SessionSignal,
+    AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
 };
 use caudra_automation::snapshot::{
     ArmOrigin, AutomationEvent, FiringStatus, FiringSummary, PauseSource, SettleBlocker,
@@ -54,7 +53,6 @@ use crate::components::{Action, Overlay, Status, escape_terminal_controls};
 use crate::repaint::{Cadence, Dirty};
 
 pub(super) const SAVE_FAILED: &str = "Automations need this session saved, and saving it failed";
-pub(super) const CLAIM_FAILED: &str = "An automation delivery could not be claimed";
 pub(super) const UNAVAILABLE_MSG: &str = "Automations are unavailable in this session";
 pub(super) const AUTOMATIONS_USAGE: &str = "Usage: /automations [arm NAME [{json}] | disarm NAME]";
 pub(super) const ARGS_NOT_JSON: &str = "Automation args are not valid JSON: ";
@@ -87,17 +85,6 @@ pub(crate) struct AutomationLink {
     unseen_failures: usize,
     /// When each automation's failure last flashed.
     failure_flashes: HashMap<String, Instant>,
-    /// The `next` delivery between its admitted turn and the start of that turn.
-    claim: Option<DeliveryClaim>,
-}
-
-type ClaimAnswer = Result<Option<OutboxClaim>, AutomationError>;
-
-/// A `next` delivery on its way to its turn: the runtime's answer still to land, or the item
-/// it handed over, which starts once the session is idle.
-enum DeliveryClaim {
-    Asked(flume::Receiver<ClaimAnswer>),
-    Claimed(OutboxClaim),
 }
 
 /// A save for the automations that asked for it: they hear `Saved` once it and the rows queued
@@ -406,7 +393,6 @@ impl App {
     pub(super) fn automation_cadence(&self) -> Cadence {
         Cadence::when(
             self.automation.replies.awaited()
-                || self.automation.claim.is_some()
                 || self.automation.saving.is_some()
                 || self.automation_inspector.awaits_boot(),
             Cadence::PENDING,
@@ -772,134 +758,6 @@ impl App {
             && !self.has_modal_overlay()
             && self.check_run_admission().is_ok()
             && automations.due()
-    }
-
-    /// Whether a `next` delivery is on its way to its turn. It counts as session work, so what
-    /// a person submits meanwhile queues behind that turn and nothing else starts one.
-    pub(crate) fn automation_claim_pending(&self) -> bool {
-        self.automation.claim.is_some() && self.has_automations()
-    }
-
-    /// Whether the runtime has yet to answer the claim of a `next` delivery.
-    pub(crate) fn awaits_automation_claim(&self) -> bool {
-        matches!(self.automation.claim, Some(DeliveryClaim::Asked(_)))
-    }
-
-    /// Moves the next `next` delivery on: claims its item once its turn is admitted, and starts
-    /// that turn on a later tick, once the runtime's answer landed and the session is idle. The
-    /// turn is admitted before the claim, because the runtime records an item delivered as it
-    /// hands it over.
-    pub(crate) fn deliver_automation_item(&mut self) -> Option<Vec<Action>> {
-        match &self.automation.claim {
-            None => self.claim_automation_item(),
-            Some(DeliveryClaim::Asked(answer)) => match answer.try_recv() {
-                Ok(answer) => self.land_automation_claim(answer),
-                Err(flume::TryRecvError::Empty) => return None,
-                Err(flume::TryRecvError::Disconnected) => {
-                    self.land_automation_claim(Err(AutomationError::Unavailable));
-                }
-            },
-            Some(DeliveryClaim::Claimed(_)) => {}
-        }
-        self.start_claimed_automation_run()
-    }
-
-    /// Blocks until the runtime answers the claim in flight, then starts its turn as the next
-    /// tick would.
-    #[cfg(test)]
-    pub(crate) fn await_automation_claim(&mut self) -> Option<Vec<Action>> {
-        if let Some(DeliveryClaim::Asked(answer)) = &self.automation.claim {
-            let answer = answer.recv_timeout(REPLY_WAIT).expect(REPLY_MISSING);
-            self.land_automation_claim(answer);
-        }
-        self.start_claimed_automation_run()
-    }
-
-    /// Admits the turn, then asks for its item from a task of its own.
-    fn claim_automation_item(&mut self) {
-        if let Err(error) = self.admit_run() {
-            self.flash(error);
-            return;
-        }
-        let Some(handle) = self.automation_handle().cloned() else {
-            return;
-        };
-        let (answered, answer) = flume::bounded(1);
-        smol::spawn(async move {
-            let _ = answered.send(claim_next(&handle).await);
-        })
-        .detach();
-        self.automation.claim = Some(DeliveryClaim::Asked(answer));
-    }
-
-    fn start_claimed_automation_run(&mut self) -> Option<Vec<Action>> {
-        if self.status != Status::Idle {
-            return None;
-        }
-        let Some(DeliveryClaim::Claimed(claim)) = self
-            .automation
-            .claim
-            .take_if(|claim| matches!(claim, DeliveryClaim::Claimed(_)))
-        else {
-            return None;
-        };
-        Some(self.start_automation_run(claim))
-    }
-
-    /// Keeps the item the runtime handed over. The runtime records it delivered before
-    /// answering, so everything that could stop its turn was checked before the claim. A
-    /// runtime that is stopping answers `Unavailable` and keeps its items, which is no failure
-    /// to show.
-    fn land_automation_claim(&mut self, answer: ClaimAnswer) {
-        self.automation.claim = match answer {
-            Ok(claim) => claim.map(DeliveryClaim::Claimed),
-            Err(AutomationError::Unavailable) => {
-                debug!(
-                    session_id = %self.state.session.id,
-                    "automation runtime stopped before its delivery claim"
-                );
-                None
-            }
-            Err(error) => {
-                warn!(
-                    %error,
-                    session_id = %self.state.session.id,
-                    "automation delivery claim failed"
-                );
-                self.flash(format!("{CLAIM_FAILED}: {error}"));
-                None
-            }
-        };
-    }
-
-    /// Starts the turn a claimed item asked for. Unlike a mailbox wake it ignores
-    /// `automatic_wakes_suppressed`, so deliveries go on after an error: the runtime's latch,
-    /// turn rate, cap and backoff already let it through.
-    pub(super) fn start_automation_run(&mut self, claim: OutboxClaim) -> Vec<Action> {
-        if let Some(goal) = &claim.goal
-            && let Some(refusal) =
-                set_claimed_goal(&self.state.goal, goal, self.state.autopilot.owns_goal())
-        {
-            self.flash(format!(
-                "{AUTOMATION_NOTICE_PREFIX} {}: {refusal}",
-                escape_terminal_controls(&claim.automation)
-            ));
-        }
-        let mut input = self.continuation_input();
-        input.preamble.push(claim_message(&claim));
-        let OutboxClaim {
-            automation,
-            fire_id,
-            ..
-        } = claim;
-        self.start_admitted_run(
-            input,
-            String::new(),
-            StartedBy::Automation {
-                automation,
-                fire_id,
-            },
-        )
     }
 }
 

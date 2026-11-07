@@ -1020,33 +1020,24 @@ impl SessionRuntime {
         .collect()
     }
 
-    /// Tells the session's automations what this tick saw, then claims the turn its next `next`
-    /// delivery asks for once nothing waits ahead of it. The claim marks the item delivered, so
-    /// it comes only after every check that could stop the turn. A claim counts as session
-    /// work, so the session tells its automations nothing until the answer lands: they would
-    /// see it busy before its turn has started, and idle again when no item came.
-    fn sync_automations(&mut self) -> Option<Vec<Action>> {
+    /// Tells the session's automations what this tick saw, then lets the session start the turn
+    /// its next `next` delivery asks for while it could take one in. Suppressed automatic wakes
+    /// do not hold a delivery: the runtime's own latch and limits do.
+    fn sync_automations(&mut self) {
         if !self.app.has_automations() || self.stepping() {
-            return None;
-        }
-        if self.app.awaits_automation_claim() {
-            return self.app.deliver_automation_item();
+            self.handles.allow_automation_delivery(false);
+            return;
         }
         self.sync_peer_facts();
         let blockers = self.settle_blockers();
         let held_messages = self.holds_peer_messages();
         let name = self.messaging_name();
         self.app.observe_automations(held_messages, name, blockers);
-        if self.app.automation_claim_pending() {
-            return self.app.deliver_automation_item();
-        }
-        if !self.admits(AutomaticInput::Automation)
-            || crate::sandbox::transfer::active()
-            || !self.app.automation_delivery_due()
-        {
-            return None;
-        }
-        self.app.deliver_automation_item()
+        self.handles.allow_automation_delivery(
+            self.admits(AutomaticInput::Automation)
+                && !crate::sandbox::transfer::active()
+                && self.app.automation_delivery_due(),
+        );
     }
 
     fn pane_status(&self) -> PaneStatus {
@@ -1705,9 +1696,10 @@ impl SpawnCtx {
     }
 
     /// What the tab showing `app` asks of the session it opens on the host: the tab keeps its
-    /// permissions, model, file locks, change recorder and MCP servers, and still numbers and
-    /// schedules the session itself, but for its peer wakes. The session's runtime registers
-    /// its peer. Who saves it is the context's [`Self::persistence`].
+    /// permissions, model, file locks, change recorder and MCP servers, still numbers the runs
+    /// it prompts, and says when the runs nobody prompted may start. The session's runtime
+    /// schedules them and registers its peer.
+    /// Who saves it is the context's [`Self::persistence`].
     fn tab_params(
         &self,
         app: &App,
@@ -1730,7 +1722,7 @@ impl SpawnCtx {
                 peer_checkpoint: true,
                 queue_tags: Duty::Client,
                 persistence: self.persistence,
-                scheduler: Duty::Client,
+                scheduler: Duty::Runtime,
                 runtime_starts: &[
                     AutomaticInput::Peer,
                     AutomaticInput::Wake,
@@ -3826,7 +3818,7 @@ impl<'t> EventLoop<'t> {
             runtime.request_settled_adoption();
         }
         dirty |= self.restore_interruptions();
-        dirty |= self.sync_automations();
+        self.sync_automations();
         self.sync_config_watches();
         self.emit_status_changes();
         self.publish_live_sessions();
@@ -4124,17 +4116,11 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Lets each session's automations see this tick, and a settled session start the turn its
-    /// next `next` delivery asks for. Unlike the wakes above, a delivery goes on while automatic
-    /// wakes are suppressed: the runtime's own latch and limits hold it.
-    fn sync_automations(&mut self) -> Dirty {
-        let mut dirty = Dirty::NO;
-        for index in 0..self.sessions.len() {
-            if let Some(actions) = self.sessions[index].sync_automations() {
-                self.dispatch(index, actions);
-                dirty = Dirty::YES;
-            }
+    /// next `next` delivery asks for.
+    fn sync_automations(&mut self) {
+        for runtime in &mut self.sessions {
+            runtime.sync_automations();
         }
-        dirty
     }
 
     /// Shows what each session's reopening found cut off. Under `auto` the session resumes it
@@ -6627,7 +6613,7 @@ fn remove_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::automation_runtime::{COURIER_MESSAGE, LinkedAutomations};
+    use crate::app::tests::automation_runtime::LinkedAutomations;
     use crate::app::tests::{plan_app, private_tempdir, test_app};
     use crate::app::{Mode, PlanState};
     use crate::components::changelog_modal::fixture as changelog_fixture;
@@ -7188,8 +7174,8 @@ mod tests {
     const LAUNCH_AUTOMATION: &str = "nightly";
     const PERMISSION_ID: &str = "permission";
     const PERMISSION_TOOL: &str = "bash";
-    const CLAIMED_ONLY_WHEN_DELIVERED: &str =
-        "a delivery must leave the outbox exactly when its turn starts";
+    const DELIVERY_LET_GO: &str =
+        "a tab must let a delivery take its turn exactly while its session could take one in";
     const NOTICE_AUTOMATION: &str = "watchdog";
     const NOTICE_TEXT: &str = "still working";
     const NOTICE_FIRE_ID: &str = "notice-firing";
@@ -8499,7 +8485,7 @@ mod tests {
     #[test_case(|runtime| runtime.app.automatic_wakes_suppressed = true, true ; "automatic_wakes_suppressed")]
     #[test_case(start_a_run, false ; "a_run_goes_on")]
     #[test_case(leave_an_agent_event, false ; "agent_events_go_first")]
-    fn a_settled_session_starts_the_turn_its_next_delivery_asks_for(
+    fn a_settled_session_lets_its_next_delivery_take_its_turn(
         hold: fn(&mut SessionRuntime),
         delivers: bool,
     ) {
@@ -8507,17 +8493,12 @@ mod tests {
         let linked = LinkedAutomations::courier(&mut runtime.app);
         hold(&mut runtime);
 
-        let _ = runtime.sync_automations();
-        let actions = runtime.app.await_automation_claim();
+        runtime.sync_automations();
 
-        let delivered = actions.is_some_and(|actions| {
-            matches!(&actions[..], [Action::SendMessage(input)] if input.preamble.iter().any(|message| message.display_text.as_deref() == Some(COURIER_MESSAGE)))
-        });
-        assert_eq!(delivered, delivers);
         assert_eq!(
-            linked.state().outbox.is_empty(),
+            runtime.handles.automation_delivery_allowed(),
             delivers,
-            "{CLAIMED_ONLY_WHEN_DELIVERED}"
+            "{DELIVERY_LET_GO}"
         );
         linked.stop();
         runtime.handles.cancel();

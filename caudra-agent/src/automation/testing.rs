@@ -62,7 +62,6 @@ const START_DROPPED: &str = "the runtime must never drop a workflow start it sen
 const FEED_OBSERVED_ONCE: &str = "the runtime must observe the settle feed once";
 
 static BOOT_GATES: Gates = Gates::new();
-static CLAIM_GATES: Gates = Gates::new();
 
 /// Holds the next boot of the session's automation runtime before it arms anything, until
 /// dropped. Runtimes of other sessions boot as usual.
@@ -79,29 +78,9 @@ impl BootHold {
     }
 }
 
-/// Holds the next delivery claim the session's automation runtime serves before it reads its
-/// outbox, until dropped, so every command after it waits too.
-pub struct ClaimHold(Held);
-
-impl ClaimHold {
-    pub fn of(session_id: CaudraId) -> Self {
-        Self(CLAIM_GATES.hold(session_id))
-    }
-
-    /// Whether the held runtime reached the claim within `timeout`.
-    pub fn entered(&self, timeout: Duration) -> bool {
-        self.0.entered(timeout)
-    }
-}
-
 /// Waits while a [`BootHold`] holds the boot of `session_id`'s runtime.
 pub(super) async fn held_boot(session_id: CaudraId) {
     BOOT_GATES.pass(session_id).await;
-}
-
-/// Waits while a [`ClaimHold`] holds the next claim of `session_id`'s runtime.
-pub(super) async fn held_claim(session_id: CaudraId) {
-    CLAIM_GATES.pass(session_id).await;
 }
 
 /// What the runtime asked of its session's peers, in the order it asked.
