@@ -3802,6 +3802,7 @@ impl<'t> EventLoop<'t> {
         dirty |= self.start_peer_runs();
         for runtime in &self.sessions {
             runtime.handles.allow_next_turn(runtime.next_turn_ready());
+            runtime.handles.allow_automatic_runs(&runtime.app);
         }
         for runtime in &mut self.sessions {
             dirty |= runtime.sync_adopted_selection();

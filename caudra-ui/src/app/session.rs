@@ -526,6 +526,7 @@ impl App {
             .as_ref()
             .and_then(|starts| starts.try_recv().ok())
         {
+            self.last_run_start = self.last_run_start.max(Some(run.run_id));
             if !(self.run_id..LEARNING_EVENT_RUN_ID).contains(&run.run_id) {
                 continue;
             }

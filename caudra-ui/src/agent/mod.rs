@@ -3,7 +3,7 @@ pub(crate) mod shared_queue;
 mod turn_tests;
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, TabParams};
@@ -326,6 +326,16 @@ impl AgentHandles {
         self.session_queue.allow_next_turn(self.turn_gate, ready);
     }
 
+    /// Lets the session's runs nobody prompted go once `app` may take one in, as of the last
+    /// run it heard start, or holds them.
+    pub(crate) fn allow_automatic_runs(&self, app: &App) {
+        self.session_queue.allow_automatic_runs(
+            self.turn_gate,
+            app.automatic_runs_ready(Instant::now()),
+            app.last_run_start,
+        );
+    }
+
     /// Settings the session's next turn starts with.
     #[cfg(test)]
     pub(crate) fn publish_settings(&mut self, settings: Settings) {
@@ -474,6 +484,7 @@ impl AgentHandles {
         app.session_selection = self.events.snapshot().state.selection;
         app.run_control = Some(Arc::clone(&self.control) as Arc<dyn RunControl>);
         app.run_starts = Some(self.run_starts.clone());
+        app.last_run_start = None;
         app.shared_history = Some(Arc::clone(&self.history));
         app.agent_rewrite_generation = self.history.load().rewrite_generation;
         app.agent_first_run_id = app.run_id;

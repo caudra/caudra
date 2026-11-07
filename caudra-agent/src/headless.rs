@@ -7366,7 +7366,10 @@ async fn spawn_prepared_session(
                         subagent_cancels.active_count(),
                     );
                     let facts = SessionFacts {
-                        prompt_waiting: !queue_rx.is_empty(),
+                        // A prompt that waits for its controller to let the turn go starts after
+                        // the wakes that settle what holds it.
+                        prompt_waiting: queue_rx.has_priority_input()
+                            || (!queue_rx.is_empty() && !session_queue.turn_held()),
                         quiescent: !work.pending(),
                         admission_blocked: session_queue.automatic_held()
                             || run_refusal().is_some(),
@@ -7418,6 +7421,11 @@ async fn spawn_prepared_session(
                         && admitted(AutomaticInput::Implement)
                 };
                 let wake_due = || admitted(AutomaticInput::Wake);
+                // A wake runs as the last run's continuation, so without one a report or a
+                // settled workflow waits for a prompt, unless a front end that says when runs
+                // nobody prompted may start wakes the session for them.
+                let wakes_unprompted =
+                    || continuation.is_some() || session_queue.gates_automatic_runs();
                 let mailbox_due = || {
                     mailbox.as_ref().is_some_and(SessionMailbox::wake_pending)
                         && admitted(AutomaticInput::Wake)
@@ -7444,7 +7452,7 @@ async fn spawn_prepared_session(
                             .as_ref()
                             .is_some_and(|workflow| workflow.pending_completions() > 0);
                     let wakes_deliver =
-                        background_enabled && continuation.is_some() && !held_wakes.suppressed();
+                        background_enabled && wakes_unprompted() && !held_wakes.suppressed();
                     automations.blockers(
                         work.running
                             || work.unavailable
@@ -7481,12 +7489,10 @@ async fn spawn_prepared_session(
                     }
                 };
                 let background_wake = async {
-                    // A wake runs as the last run's continuation, so without one a
-                    // report waits for a prompt.
                     match &background {
-                        Some(tasks) if continuation.is_some() => {
+                        Some(tasks) => {
                             until_due(
-                                || tasks.has_pending() && wake_due(),
+                                || wakes_unprompted() && tasks.has_pending() && wake_due(),
                                 &goal_deferral,
                                 &goal,
                                 Some(tasks),
@@ -7668,9 +7674,6 @@ async fn spawn_prepared_session(
                             Poll::Ready(next) if next.starts_run() => {
                                 #[cfg(any(test, feature = "test-support"))]
                                 pick_hold.hold();
-                                if next.is_automatic() {
-                                    session_queue.hold_automatic_runs();
-                                }
                                 let armed = cancels
                                     .arm_as(reserved.load(Ordering::Relaxed), next.is_automatic());
                                 Poll::Ready((next, Some(armed)))
@@ -7732,6 +7735,17 @@ async fn spawn_prepared_session(
                     },
                 )
                 .await;
+                // A wake for a settled workflow waited on its signal, which a pick that starts no
+                // run takes with it: a front end that holds those wakes has it sent again.
+                if !next.starts_run()
+                    && background_enabled
+                    && session_queue.gates_automatic_runs()
+                    && workflow
+                        .as_ref()
+                        .is_some_and(|workflow| workflow.pending_completions() > 0)
+                {
+                    let _ = workflow_wake_tx.try_send(());
+                }
                 // The run takes the id held for it as it was picked, which a boundary opened
                 // meanwhile comes after.
                 if next.starts_run() {
@@ -8082,8 +8096,12 @@ async fn spawn_prepared_session(
                         continue;
                     }
                     NextInput::Background | NextInput::Workflow => {
-                        let Some(continuation) = &continuation else {
-                            continue;
+                        let continuation = match &continuation {
+                            Some(continuation) => continuation.clone(),
+                            None if session_queue.gates_automatic_runs() => {
+                                resting_continuation(&store, &selected).await
+                            }
+                            None => continue,
                         };
                         let Some(background) = &background else {
                             continue;
@@ -8092,7 +8110,7 @@ async fn spawn_prepared_session(
                             Ok(permit) => drop(permit),
                             Err(_) => continue,
                         }
-                        automatic_input(continuation, Vec::new())
+                        automatic_input(&continuation, Vec::new())
                     }
                     NextInput::Mailbox | NextInput::Resume => {
                         let continuation = match &continuation {
@@ -8736,6 +8754,7 @@ async fn spawn_prepared_session(
                         .filter_map(|message| message.automation_event.clone())
                         .collect(),
                 };
+                session_queue.hold_automatic_runs(run_id);
                 run_starts.publish(&started_run);
                 if background_enabled {
                     let _ = run_tx.send(started_run);
@@ -20923,14 +20942,14 @@ return { report: first.output };
             let handle = session.spawn_session(false, None, true).await;
             let controller = CaudraId::generate();
             handle.queue.allow_next_turn(controller, false);
-            handle.queue.allow_automatic_runs(controller, false);
+            handle.queue.allow_automatic_runs(controller, false, None);
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             // The loop answers a rewind only once nothing it may claim waits.
             for _ in 0..2 {
                 let _ = handle.rewind(None).await;
             }
             let held = handle.run_rx.try_iter().count();
-            handle.queue.allow_automatic_runs(controller, true);
+            handle.queue.allow_automatic_runs(controller, true, None);
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let runs: Vec<_> = handle
                 .run_rx

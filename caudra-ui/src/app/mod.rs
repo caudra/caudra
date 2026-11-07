@@ -768,6 +768,8 @@ pub struct App {
     pub(crate) run_control: Option<Arc<dyn RunControl>>,
     /// The runs the session starts, each there before the events it sends.
     pub(crate) run_starts: Option<Receiver<InteractiveRun>>,
+    /// The run of the session the app last heard start.
+    pub(crate) last_run_start: Option<u64>,
     pub(super) pending_input: PendingInput,
     pub(crate) run_id: u64,
     /// A cancel or a boundary issued [`Self::run_id`] for the next run and no run took it yet,
@@ -1165,6 +1167,7 @@ impl App {
             answers: None,
             run_control: None,
             run_starts: None,
+            last_run_start: None,
             pending_input: PendingInput::None,
             run_id: 0,
             run_id_issued: false,

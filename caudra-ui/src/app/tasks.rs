@@ -21,6 +21,7 @@ use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
 use caudra_agent::{AgentEvent, Envelope, SubagentInfo, TaskCard, TaskProvenance};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use caudra_providers::project_messages;
 use caudra_storage::background::{JobKind, JobOwner};
@@ -599,6 +600,22 @@ impl App {
             || self.background_delivery.pending()
             || self.automation_claim_pending();
         work
+    }
+
+    /// Whether a run nobody prompted may start as far as the app knows: none of its own runs or
+    /// waits on a person, nothing holds the session's wakes or its runs, and what the last run
+    /// took in is saved and accepted.
+    pub(crate) fn automatic_runs_ready(&self, now: Instant) -> bool {
+        self.status == crate::components::Status::Idle
+            && !self.awaiting_input()
+            && !self.automatic_wakes_suppressed
+            && !self.holds_recovery_text()
+            && self.sandbox_network_dispatch_blocker().is_none()
+            && !crate::sandbox::transfer::active()
+            && !self.background_delivery.pending()
+            && !self.background_delivery.retry_pending(now)
+            && !self.workflow.has_claims()
+            && self.background_claims.is_empty()
     }
 
     pub(crate) fn waiting_for_background(&self) -> bool {

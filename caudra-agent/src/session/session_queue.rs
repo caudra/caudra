@@ -69,8 +69,22 @@ pub struct SessionQueue {
     /// let the next one go.
     turn_gates: Arc<Mutex<HashMap<CaudraId, bool>>>,
     /// The controllers that say apart from their turn gate whether a run nobody prompted may
-    /// start, and whether each lets the next one go. One that never says follows its turn gate.
-    automatic_gates: Arc<Mutex<HashMap<CaudraId, bool>>>,
+    /// start. One that never says follows its turn gate.
+    automatic_gates: Arc<Mutex<AutomaticGates>>,
+}
+
+#[derive(Default)]
+struct AutomaticGates {
+    /// Whether each controller lets the next run nobody prompted go.
+    ready: HashMap<CaudraId, bool>,
+    /// The run that started last, which a controller must have heard of to let the next go.
+    started: Option<u64>,
+}
+
+impl AutomaticGates {
+    fn hold(&mut self) {
+        self.ready.values_mut().for_each(|ready| *ready = false);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -261,7 +275,7 @@ impl SessionQueue {
             }
         }
         drop(gates);
-        lock(&self.automatic_gates).remove(&controller);
+        lock(&self.automatic_gates).ready.remove(&controller);
         self.sender.wake_dispatch();
         QueueWithdrawal {
             revision: self.sender.revision().get(),
@@ -287,22 +301,33 @@ impl SessionQueue {
 
     /// Lets `controller` say whether a run nobody prompted may start, apart from what it says
     /// of the next queued turn: a front end that holds its queued turns while session work
-    /// settles still lets the wake that delivers that work go.
-    pub fn allow_automatic_runs(&self, controller: CaudraId, ready: bool) {
-        let previous = lock(&self.automatic_gates).insert(controller, ready);
+    /// settles still lets the wake that delivers that work go. It lets one go only once it has
+    /// `heard` of the run that started last, so a word it said before that run is not taken
+    /// for one about what the run left.
+    pub fn allow_automatic_runs(&self, controller: CaudraId, ready: bool, heard: Option<u64>) {
+        let mut gates = lock(&self.automatic_gates);
+        let ready = ready && heard >= gates.started;
+        let previous = gates.ready.insert(controller, ready);
+        drop(gates);
         if ready && previous != Some(true) {
             self.sender.wake_dispatch();
         }
+    }
+
+    /// Whether a controller says on its own whether runs nobody prompted may start. A front end
+    /// that does wakes its session for the work it settles before anyone prompted it.
+    pub fn gates_automatic_runs(&self) -> bool {
+        !lock(&self.automatic_gates).ready.is_empty()
     }
 
     /// Whether a gating controller holds the next run nobody prompted: by what it said of
     /// those runs, else by what it said of the next queued turn.
     pub fn automatic_held(&self) -> bool {
         let automatic = lock(&self.automatic_gates);
-        automatic.values().any(|ready| !ready)
+        automatic.ready.values().any(|ready| !ready)
             || lock(&self.turn_gates)
                 .iter()
-                .any(|(controller, ready)| !ready && !automatic.contains_key(controller))
+                .any(|(controller, ready)| !ready && !automatic.ready.contains_key(controller))
     }
 
     /// Holds the turn after the one just claimed until every gating controller lets it go,
@@ -315,15 +340,15 @@ impl SessionQueue {
         gates.values_mut().for_each(|ready| *ready = false);
         receiver.hold_next_turn();
         drop(gates);
-        self.hold_automatic_runs();
+        lock(&self.automatic_gates).hold();
     }
 
-    /// Holds the next run nobody prompted until every controller that gates those runs lets
-    /// it go, as a run starts that it has not heard of yet.
-    pub fn hold_automatic_runs(&self) {
-        lock(&self.automatic_gates)
-            .values_mut()
-            .for_each(|ready| *ready = false);
+    /// Holds the next run nobody prompted until every controller that gates those runs heard
+    /// of `run_id`, which starts now, and lets it go.
+    pub fn hold_automatic_runs(&self, run_id: u64) {
+        let mut gates = lock(&self.automatic_gates);
+        gates.started = gates.started.max(Some(run_id));
+        gates.hold();
     }
 
     /// Moves a waiting prompt to the held lane, where it waits for a host.
@@ -432,6 +457,7 @@ mod tests {
     use crate::session::{SessionEvents, SessionSnapshot};
 
     const CONTENDERS: usize = 2;
+    const STARTED_RUN: u64 = 5;
     const LISTED: &str = "an attach snapshot must list the queue as it stood, held lane included";
 
     fn input() -> AgentInput {
@@ -563,7 +589,7 @@ mod tests {
         let controller = CaudraId::generate();
         queue.allow_next_turn(controller, turn_ready);
         if let Some(ready) = automatic_ready {
-            queue.allow_automatic_runs(controller, ready);
+            queue.allow_automatic_runs(controller, ready, None);
         }
         queue.automatic_held()
     }
@@ -573,21 +599,36 @@ mod tests {
         let (queue, receiver, _) = announcing();
         let (turns, automatic) = (CaudraId::generate(), CaudraId::generate());
         queue.allow_next_turn(turns, true);
-        queue.allow_automatic_runs(automatic, true);
+        queue.allow_automatic_runs(automatic, true, None);
 
-        queue.hold_automatic_runs();
+        queue.hold_automatic_runs(STARTED_RUN);
         let held_by_a_start = queue.automatic_held();
         queue.withdraw_controller(automatic);
         let held_once_withdrawn = queue.automatic_held();
-        queue.allow_automatic_runs(automatic, true);
+        queue.allow_automatic_runs(automatic, true, Some(STARTED_RUN));
         queue.hold_gated_turn(&receiver);
         queue.allow_next_turn(turns, true);
         let held_by_a_claim = queue.automatic_held();
-        queue.allow_automatic_runs(automatic, true);
+        queue.allow_automatic_runs(automatic, true, Some(STARTED_RUN));
 
         assert!(held_by_a_start);
         assert!(!held_once_withdrawn);
         assert!(held_by_a_claim);
         assert!(!queue.automatic_held());
+    }
+
+    #[test_case(None => true ; "a_controller_that_heard_of_no_run_keeps_them_held")]
+    #[test_case(Some(STARTED_RUN - 1) => true ; "a_controller_that_heard_of_an_earlier_run_keeps_them_held")]
+    #[test_case(Some(STARTED_RUN) => false ; "a_controller_that_heard_of_the_run_lets_them_go")]
+    fn a_started_run_holds_automatic_runs_until_its_controller_heard_of_it(
+        heard: Option<u64>,
+    ) -> bool {
+        let (queue, _receiver, _) = announcing();
+        let controller = CaudraId::generate();
+        queue.hold_automatic_runs(STARTED_RUN);
+
+        queue.allow_automatic_runs(controller, true, heard);
+
+        queue.automatic_held()
     }
 }

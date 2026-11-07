@@ -2256,6 +2256,12 @@ mod background_runtime {
         "a run the session starts on its own begins in the tab as a run the tab starts does";
     const HOST_CLAIM_UNACCEPTED: &str =
         "a completion a run the session started took in is accepted once the tab saved it";
+    const LATER_COMPLETION_LOST: &str = "a completion that settles during a woken run wakes the session once the tab took in the first";
+    const HELD_PROMPT_BLOCKED_WAKE: &str = "a prompt waiting for the tab to let its turn go runs after the wake that settles what holds it";
+    const UNPROMPTED_COMPLETION_IGNORED: &str =
+        "a completion that settles before anyone prompted the tab wakes its session";
+    /// What the session tells its agent of a settled review run.
+    const REVIEW_COMPLETION: &str = "finished with status";
     const TURN_START: &str = "TurnStart";
     const SETTLED_AT: i64 = 0;
     const STEER_MISSED: &str = "a steer reaches the run it steers";
@@ -2311,6 +2317,8 @@ mod background_runtime {
     /// Streams `text` as `request`'s answer, and ends the turn on it once the session passed
     /// it on. Returns the run it streamed in.
     async fn answer(app: &mut App, handles: &AgentHandles, request: Request, text: &str) -> u64 {
+        // The run before this one has finished, so a finish waiting now is never that run's.
+        let _ = handles.queue.run_finished().try_recv();
         request
             .events
             .send(ProviderEvent::TextDelta { text: text.into() })
@@ -2330,8 +2338,30 @@ mod background_runtime {
     }
 
     /// Reads the session's events into `app` until `run_id` ends, and settles the stop a cancel
-    /// started and lets the session's next turn go, as the tab's loop does once it read that far.
+    /// started and lets the session's next turn go, and says whether a run nobody prompted may
+    /// start, as the tab's loop does once it read that far.
     async fn finish(app: &mut App, handles: &AgentHandles, run_id: u64) {
+        read_until_ended(app, handles, run_id).await;
+        while app.background_delivery.pending() {
+            let reply = app.background_delivery.replies.recv_async().await.unwrap();
+            app.apply_delivery_reply(reply).unwrap();
+        }
+        let_next_turn_go(handles).await;
+        handles.allow_automatic_runs(app);
+    }
+
+    /// Lets the session's next turn go once the queue let go of the run that ended, as the tab's
+    /// loop says it again on `Wake::RunFinished`: the queue refuses it while that run still
+    /// processes.
+    async fn let_next_turn_go(handles: &AgentHandles) {
+        if handles.queue.is_processing() {
+            let _ = handles.queue.run_finished().recv_async().await;
+        }
+        handles.allow_next_turn(true);
+    }
+
+    /// Reads the session's events into `app` until `run_id` ends.
+    async fn read_until_ended(app: &mut App, handles: &AgentHandles, run_id: u64) {
         read_until(app, handles, |envelope| {
             at_top_level(envelope)
                 && envelope.run_id == run_id
@@ -2341,11 +2371,41 @@ mod background_runtime {
                 )
         })
         .await;
-        while app.background_delivery.pending() {
-            let reply = app.background_delivery.replies.recv_async().await.unwrap();
-            app.apply_delivery_reply(reply).unwrap();
-        }
-        handles.allow_next_turn(true);
+    }
+
+    /// Starts the review workflow and fails its one agent, so the run settles owing the session
+    /// its completion. Returns the workflow run's id.
+    async fn settle_review(handles: &AgentHandles, requests: &flume::Receiver<Request>) -> String {
+        let WorkflowResponse::Started(run) = handles
+            .workflow_handle()
+            .unwrap()
+            .request(WorkflowRequest::Start(LaunchRequest {
+                name: REVIEW_WORKFLOW.into(),
+                args: json!({"scope": PARENT}),
+                agent_budget: Some(WORKFLOW_BUDGET),
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!("workflow was not started");
+        };
+        let child = requests.recv_async().await.unwrap();
+        child.reply.send(Err(AgentError::Channel)).unwrap();
+        run.run_id
+    }
+
+    /// Reads the session's events into `app` until the workflow run `run_id` owes its completion.
+    async fn read_until_owed(app: &mut App, handles: &AgentHandles, run_id: &str) {
+        read_until(app, handles, |envelope| {
+            matches!(
+                &envelope.event,
+                AgentEvent::Workflow(event) if matches!(
+                    event.as_ref(),
+                    WorkflowEvent::Snapshot(run) if run.run_id == run_id && run.outbox_pending
+                )
+            )
+        })
+        .await;
     }
 
     fn shown(app: &mut App, text: &str) -> bool {
@@ -2445,37 +2505,129 @@ mod background_runtime {
             let prompted = answer(&mut app, &handles, request, FINAL).await;
             finish(&mut app, &handles, prompted).await;
             let workflow = handles.workflow_handle().unwrap();
-            let WorkflowResponse::Started(_) = workflow
-                .request(WorkflowRequest::Start(LaunchRequest {
-                    name: REVIEW_WORKFLOW.into(),
-                    args: json!({"scope": PARENT}),
-                    agent_budget: Some(WORKFLOW_BUDGET),
-                }))
-                .await
-                .unwrap()
-            else {
-                panic!("workflow was not started");
-            };
-            let child = requests.recv_async().await.unwrap();
-            child.reply.send(Err(AgentError::Channel)).unwrap();
+            settle_review(&handles, &requests).await;
 
             let request = requests.recv_async().await.unwrap();
-            // The tab holds the next turn until its save took in what the run claimed.
-            handles.allow_next_turn(false);
             let woken = answer(&mut app, &handles, request, WOKEN).await;
             let claimed = app.workflow.has_claims();
-            read_until(&mut app, &handles, |envelope| {
-                at_top_level(envelope)
-                    && envelope.run_id == woken
-                    && matches!(envelope.event, AgentEvent::Done { .. })
-            })
-            .await;
+            read_until_ended(&mut app, &handles, woken).await;
+            // The tab says what it knows each time it read its session's events, and holds the
+            // runs nobody prompted until its save took in what the woken run claimed.
+            handles.allow_automatic_runs(&app);
             app.flush_background_delivery(true).await.unwrap();
-            handles.allow_next_turn(true);
+            handles.allow_automatic_runs(&app);
 
             assert!(claimed, "{HOST_CLAIM_UNACCEPTED}");
             assert_eq!(workflow.pending_completions(), 0, "{HOST_CLAIM_UNACCEPTED}");
             assert!(!app.workflow.has_claims(), "{HOST_CLAIM_UNACCEPTED}");
+        }));
+    }
+
+    #[test]
+    fn a_completion_that_settles_during_a_woken_run_wakes_the_session_once_the_tab_took_in_the_first()
+     {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
+                |_| {},
+            );
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            let workflow = handles.workflow_handle().unwrap();
+            settle_review(&handles, &requests).await;
+            let first = requests.recv_async().await.unwrap();
+            let later = settle_review(&handles, &requests).await;
+            read_until_owed(&mut app, &handles, &later).await;
+
+            let woken = answer(&mut app, &handles, first, WOKEN).await;
+            read_until_ended(&mut app, &handles, woken).await;
+            handles.allow_automatic_runs(&app);
+            app.flush_background_delivery(true).await.unwrap();
+            handles.allow_automatic_runs(&app);
+            let second = requests.recv_async().await.unwrap();
+            let rewoken = answer(&mut app, &handles, second, WOKEN).await;
+            finish(&mut app, &handles, rewoken).await;
+            app.flush_background_delivery(true).await.unwrap();
+
+            assert!(rewoken > woken, "{LATER_COMPLETION_LOST}");
+            assert_eq!(workflow.pending_completions(), 0, "{LATER_COMPLETION_LOST}");
+            assert!(!app.workflow.has_claims(), "{LATER_COMPLETION_LOST}");
+        }));
+    }
+
+    #[test]
+    fn a_prompt_waiting_for_the_tab_to_let_its_turn_go_lets_the_wake_that_settles_it_run_first() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
+                |_| {},
+            );
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            submit(&mut app, &handles, QUEUED_BEHIND);
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            // The tab keeps the queued turn held while session work settles, as its loop does.
+            read_until_ended(&mut app, &handles, prompted).await;
+            handles.allow_automatic_runs(&app);
+            settle_review(&handles, &requests).await;
+
+            let request = requests.recv_async().await.unwrap();
+            let woke_first = !mentions(&request, QUEUED_BEHIND);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            read_until_ended(&mut app, &handles, woken).await;
+            app.flush_background_delivery(true).await.unwrap();
+            let_next_turn_go(&handles).await;
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let asked = mentions(&request, QUEUED_BEHIND);
+            let answered = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, answered).await;
+
+            assert!(woke_first, "{HELD_PROMPT_BLOCKED_WAKE}");
+            assert!(asked, "{HELD_PROMPT_BLOCKED_WAKE}");
+        }));
+    }
+
+    #[test_case(false; "fresh_tab")]
+    #[test_case(true; "reopened_tab")]
+    fn a_completion_that_settles_before_anyone_prompted_the_tab_wakes_its_session(reopened: bool) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
+                |app| {
+                    if reopened {
+                        crate::push_history_message(
+                            app.state.session_mut(),
+                            Message::user(PARENT.into()),
+                        );
+                        app.storage_writer
+                            .save_sync(Arc::clone(&app.state.session))
+                            .unwrap();
+                    }
+                },
+            );
+            handles.allow_automatic_runs(&app);
+            let workflow = handles.workflow_handle().unwrap();
+            settle_review(&handles, &requests).await;
+
+            let request = requests.recv_async().await.unwrap();
+            let took_in = mentions(&request, REVIEW_COMPLETION);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+            app.flush_background_delivery(true).await.unwrap();
+
+            assert!(took_in, "{UNPROMPTED_COMPLETION_IGNORED}");
+            assert!(shown(&mut app, WOKEN), "{UNPROMPTED_COMPLETION_IGNORED}");
+            assert_eq!(
+                workflow.pending_completions(),
+                0,
+                "{UNPROMPTED_COMPLETION_IGNORED}"
+            );
         }));
     }
 
