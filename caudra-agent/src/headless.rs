@@ -41,7 +41,6 @@ use caudra_config::{
     AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, MessagingConfig, ModelPolicy,
     ResumeInterrupted, SnapshotsConfig,
 };
-use caudra_providers::Timeouts;
 use caudra_providers::model::{Billing, Model};
 use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
@@ -54,6 +53,7 @@ use caudra_providers::{
 use caudra_providers::{ContentBlock, Role};
 #[cfg(debug_assertions)]
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
+use caudra_providers::{ModelPurpose, Timeouts, model_registry};
 use caudra_storage::autopilot::{
     AutopilotEnd, AutopilotStopper, StoredAutopilotDecision, StoredAutopilotEngagement,
 };
@@ -5507,9 +5507,25 @@ impl InteractiveHandle {
         news.announce_change(&before);
     }
 
+    /// The model `mode` was last left on, as the TUI's mode switch asks for it: none while a
+    /// Plan job binding decides what a plan run uses, nor one the session is on already or
+    /// its policy refuses.
+    fn remembered_model(&self, mode: StoredMode) -> Option<Model> {
+        if model_registry::binding(ModelPurpose::Plan).is_some() {
+            return None;
+        }
+        let current = self.choices.selected().model.spec();
+        self.choices
+            .prefs
+            .remembered_model(mode)
+            .filter(|spec| *spec != current)
+            .and_then(|spec| self.choices.models.resolve(&spec).ok())
+    }
+
     /// The agent mode `mode` runs in, planning in the plan the session has or
     /// a new one, selected as [`Self::set_mode`] selects it. Without
-    /// `permission_mode`, the session keeps the one it has.
+    /// `permission_mode`, the session keeps the one it has. A move to another mode also
+    /// moves the session to the model that mode was last left on.
     pub fn select_mode(
         &self,
         mode: StoredMode,
@@ -5522,7 +5538,11 @@ impl InteractiveHandle {
         let workspace = self.remote_workspace_session();
         let session_id = self.session_id.to_string();
         let selecting = self.mode_selector();
+        let moving = self
+            .remembered_model(mode)
+            .map(|model| self.set_model(model));
         async move {
+            let left = picking_mode(&route, &store).await;
             let plan = match route
                 .mode
                 .load()
@@ -5542,6 +5562,11 @@ impl InteractiveHandle {
             selecting
                 .select(agent_mode.clone(), permission_mode)
                 .await?;
+            if let Some(moving) = moving.filter(|_| left != mode)
+                && let Err(error) = moving.await
+            {
+                warn!(%error, "the mode switch keeps the model it had");
+            }
             Ok(agent_mode)
         }
     }
@@ -10335,6 +10360,7 @@ mod tests {
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_providers::ImageMediaType;
     use caudra_providers::model::ThinkingSupport;
+    use caudra_providers::model_registry::Binding;
 
     const SESSION_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
     const CWD: &str = "/project";
@@ -19127,6 +19153,11 @@ return { report: first.output };
     const COMMIT_REMEMBERED: &str = "a selection a client already chose must record nothing";
     const PICK_STALLED: &str = "a pick must answer while the state database is busy";
     const PICK_DEADLINE: Duration = Duration::from_secs(5);
+    const MODE_MODEL_NOT_TAKEN: &str = "a mode switch must move to the model that mode was left on";
+    const MODE_MODEL_ASKED: &str =
+        "a mode switch must leave the model alone when the plan job or the policy decides it";
+    const RUN_SWITCHED: &str =
+        "a run under way must finish on its model when the mode waits for it";
 
     fn thinking_model(spec: &str) -> Model {
         Model {
@@ -19164,6 +19195,27 @@ return { report: first.output };
             stalled
         });
         (released, watchdog)
+    }
+
+    /// Lets the session create its plan, which a state dir others can read refuses.
+    #[cfg(unix)]
+    fn plan_ready(session: &WorkflowSession) {
+        std::fs::set_permissions(
+            session.state_dir.persistent_path(),
+            Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn select_plan(handle: &InteractiveHandle) -> SessionModel {
+        command(handle, |reply| SessionCommand::SetMode {
+            mode: StoredMode::Plan,
+            reply,
+        })
+        .await
+        .unwrap()
+        .model
     }
 
     async fn next_selection(events: &NativeSubscription) -> SessionSelection {
@@ -19280,14 +19332,17 @@ return { report: first.output };
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_runtime_pick_never_waits_on_the_state_database() {
         smol::block_on(async {
             let mut session = WorkflowSession::new(false);
             session.model.thinking_override = Some(ThinkingSupport::Yes);
+            plan_ready(&session);
             let mut handle = session.spawn(false).await;
             let (_prefs_temp, prefs_dir) = own_prefs(&mut handle);
             let (picked, watchdog) = hold_state(&prefs_dir);
+            SelectionPrefs::shared(&prefs_dir).select_model(StoredMode::Plan, MODEL_SPEC);
 
             command(&handle, |reply| SessionCommand::SetThinking {
                 thinking: CHOSEN_LEVEL.into(),
@@ -19301,9 +19356,16 @@ return { report: first.output };
             })
             .await
             .unwrap();
+            let ModeSelected { model, .. } = command(&handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Plan,
+                reply,
+            })
+            .await
+            .unwrap();
             let _ = picked.send(());
 
             assert!(!watchdog.join().unwrap(), "{PICK_STALLED}");
+            assert_eq!(model.model.spec(), MODEL_SPEC, "{MODE_MODEL_NOT_TAKEN}");
             shutdown_interactive(handle).await;
         });
     }
@@ -19357,6 +19419,116 @@ return { report: first.output };
                 (None, None, Vec::new()),
                 "{COMMIT_REMEMBERED}"
             );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_switch_moves_to_the_model_that_mode_remembers() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            plan_ready(&session);
+            caudra_storage::model::persist_model(&session.state_dir, StoredMode::Plan, PICKED_SPEC);
+            let handle = session.spawn(false).await;
+            let events = handle.events.subscribe();
+
+            let selected = select_plan(&handle).await;
+
+            assert_eq!(selected.model.spec(), PICKED_SPEC, "{MODE_MODEL_NOT_TAKEN}");
+            within(MODE_MODEL_NOT_TAKEN, async {
+                while next_selection(&events).await.model != PICKED_SPEC {}
+            })
+            .await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_switch_during_a_run_brings_its_model_when_the_run_ends() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            plan_ready(&session);
+            caudra_storage::model::persist_model(&session.state_dir, StoredMode::Plan, PICKED_SPEC);
+            let (respond, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+
+            select_plan(&handle).await;
+            assert!(
+                !handle.cancels.control().live.is_pending(),
+                "{RUN_SWITCHED}"
+            );
+            respond.send(text_answer()).unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::EndTurn);
+            assert_eq!(
+                handle.session_model().model.spec(),
+                PICKED_SPEC,
+                "{MODE_MODEL_NOT_TAKEN}"
+            );
+            assert_eq!(
+                *session.provider.models.lock().unwrap(),
+                [Model::from_spec(MODEL_SPEC).unwrap().id],
+                "{RUN_SWITCHED}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_plan_job_leaves_the_mode_switch_model_alone() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            plan_ready(&session);
+            caudra_storage::model::persist_model(&session.state_dir, StoredMode::Plan, PICKED_SPEC);
+            let handle = session.spawn(false).await;
+            let previous = model_registry::binding(ModelPurpose::Plan);
+            model_registry::set_binding_and_persist(
+                ModelPurpose::Plan,
+                Binding::Exact(PICKED_SPEC.into()),
+                &session.state_dir,
+            )
+            .unwrap();
+
+            let selected = select_plan(&handle).await;
+
+            match previous {
+                Some(binding) => model_registry::set_binding_and_persist(
+                    ModelPurpose::Plan,
+                    binding,
+                    &session.state_dir,
+                ),
+                None => model_registry::clear_binding_and_persist(
+                    ModelPurpose::Plan,
+                    &session.state_dir,
+                ),
+            }
+            .unwrap();
+            assert_eq!(selected.model.spec(), MODEL_SPEC, "{MODE_MODEL_ASKED}");
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disallowed_remembered_model_is_not_asked_for() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            plan_ready(&session);
+            caudra_storage::model::persist_model(&session.state_dir, StoredMode::Plan, PICKED_SPEC);
+            let mut handle = session.spawn(false).await;
+            handle.choices.models = ModelChoice::new(
+                Arc::new(ModelPolicy::new(&[MODEL_SPEC.into()], &[]).unwrap()),
+                Timeouts::default(),
+            );
+
+            let selected = select_plan(&handle).await;
+
+            assert_eq!(selected.model.spec(), MODEL_SPEC, "{MODE_MODEL_ASKED}");
             shutdown_interactive(handle).await;
         });
     }

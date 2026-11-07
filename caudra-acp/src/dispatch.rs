@@ -4735,6 +4735,34 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_switch_reports_the_model_it_moved_to() {
+        let (mut test, _models) = reasoning_session();
+        let sid = test.sid.clone();
+        SelectionPrefs::shared(&state_dir()).select_model(StoredMode::Plan, OFFLINE_SPEC);
+
+        test.server.handle_message(set_option(
+            &sid,
+            methods::MODE_CONFIG_ID,
+            json!({"value": methods::MODE_PLAN}),
+        ));
+        test.settle_next();
+
+        assert_eq!(
+            session_update_kind(&test.next_message()),
+            CURRENT_MODE_UPDATE
+        );
+        let update = test.next_message();
+        assert_eq!(session_update_kind(&update), CONFIG_OPTION_UPDATE);
+        let options = &test.next_message()["result"]["configOptions"];
+        assert_eq!(&update["params"]["update"]["configOptions"], options);
+        assert_eq!(current(options, methods::MODEL_CONFIG_ID), OFFLINE_SPEC);
+        assert!(
+            test.frames.is_empty(),
+            "one update carries the mode and its model"
+        );
+    }
+
+    #[test]
     fn an_unchanged_option_is_answered_but_not_announced_again() {
         let (mut test, _models) = reasoning_session();
         let sid = test.sid.clone();
