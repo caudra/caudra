@@ -314,12 +314,6 @@ impl SessionQueue {
         }
     }
 
-    /// Whether a controller says on its own whether runs nobody prompted may start. A front end
-    /// that does wakes its session for the work it settles before anyone prompted it.
-    pub fn gates_automatic_runs(&self) -> bool {
-        !lock(&self.automatic_gates).ready.is_empty()
-    }
-
     /// Whether a gating controller holds the next run nobody prompted: by what it said of
     /// those runs, else by what it said of the next queued turn.
     pub fn automatic_held(&self) -> bool {

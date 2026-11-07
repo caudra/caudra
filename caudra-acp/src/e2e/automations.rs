@@ -8,7 +8,9 @@ use caudra_config::{Feature, FeatureFlags};
 use caudra_storage::paths::config_dir;
 use serde_json::{Value, json};
 
-use super::{Client, Host, REQUEST_PERMISSION, Reply, is_response, isolated, params};
+use super::{
+    Client, Host, REQUEST_PERMISSION, Reply, is_response, isolated, params, update_kind, updates,
+};
 use crate::AcpParams;
 use crate::asks::NATIVE_PERMISSION_RESOLVED;
 use crate::controls::{AUTOMATION_CONTROL, AUTOPILOT_CONTROL, WORKFLOW_CONTROL};
@@ -47,7 +49,7 @@ const AUTOPILOT_EVENT: &str = "autopilot";
 const ENDED: &str = "ended";
 const STOPPED_BY_INTERRUPT: &str = "interrupt";
 const PAUSED_BY_USER: &str = "user";
-const UNREPORTED: &str = "the next prompt must carry the finished run's report to the model";
+const UNREPORTED: &str = "a finished run's report must wake the idle session and reach the model";
 const NO_NOTICE: &str = "the automation's notice must reach the client";
 const STILL_ASKED: &str = "the client must still be asked while autopilot decides";
 
@@ -124,14 +126,19 @@ fn workflow_completed(frame: &Value) -> bool {
     })
 }
 
+/// What the model answered streaming back, which only a turn sends.
+fn replied(frame: &Value) -> bool {
+    update_kind(frame) == Some(updates::AGENT_MESSAGE_CHUNK)
+}
+
 fn autopilot_ended(frame: &Value) -> Option<&Value> {
     event(frame, AUTOPILOT_EVENT).filter(|event| event["event"] == ENDED)
 }
 
-/// A client's ack holds no receipt of the report, so the session keeps it
-/// pending and hands it to the model with the next prompt.
+/// A finished run's report wakes the idle session, which hands it to the
+/// model without waiting for a prompt.
 #[test]
-fn a_spawned_session_runs_a_workflow_and_reports_it_with_the_next_prompt() {
+fn a_spawned_session_runs_a_workflow_and_its_report_wakes_the_idle_session() {
     isolated(|| {
         user_script(
             WORKFLOWS_SUBDIR,
@@ -148,6 +155,7 @@ fn a_spawned_session_runs_a_workflow_and_reports_it_with_the_next_prompt() {
             assert!(advertises(&opened, feature), "{feature}: {opened:#}");
         }
 
+        script.reply(Reply::Text(REPLY));
         let start = control(
             &mut client,
             WORKFLOW_CONTROL,
@@ -161,16 +169,7 @@ fn a_spawned_session_runs_a_workflow_and_reports_it_with_the_next_prompt() {
             .find(|frame| workflow_completed(frame))
             .map(|frame| &frame["params"]["event"])
             .unwrap();
-        let ack = control(
-            &mut client,
-            WORKFLOW_CONTROL,
-            &sid,
-            json!({"action": "ack", "runId": done["run_id"], "revision": done["revision"]}),
-        );
-        let acked = client.response(ack);
-        script.reply(Reply::Text(REPLY));
-        let id = client.prompt(&sid, PROMPT);
-        client.until_response(id);
+        client.until(replied);
         let reported = script.last_sent();
         host.shutdown();
 
@@ -178,7 +177,6 @@ fn a_spawned_session_runs_a_workflow_and_reports_it_with_the_next_prompt() {
         assert_eq!(done["run_id"], started["detail"]["run_id"]);
         assert_eq!(done["result"]["report"], REPORT);
         assert_eq!(done["outbox_pending"], true, "{done:#}");
-        assert_eq!(acked["result"], json!({"kind": "acked", "detail": false}));
         assert!(
             reported.iter().any(|message| message
                 .first_text_content()

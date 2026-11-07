@@ -7501,11 +7501,6 @@ async fn spawn_prepared_session(
                         && admitted(AutomaticInput::Implement)
                 };
                 let wake_due = || admitted(AutomaticInput::Wake);
-                // A wake runs as the last run's continuation, so without one a report or a
-                // settled workflow waits for a prompt, unless a front end that says when runs
-                // nobody prompted may start wakes the session for them.
-                let wakes_unprompted =
-                    || continuation.is_some() || session_queue.gates_automatic_runs();
                 let mailbox_due = || {
                     mailbox.as_ref().is_some_and(SessionMailbox::wake_pending)
                         && admitted(AutomaticInput::Wake)
@@ -7518,8 +7513,8 @@ async fn spawn_prepared_session(
                     }) && admitted(AutomaticInput::Peer)
                 };
                 // What keeps the session from settling, as its automations see it. Completions
-                // keep the session busy and wait ahead of them only once a continuation lets a
-                // wake deliver them; until then the next run carries them, whoever starts it.
+                // keep the session busy and wait ahead of them while a wake may deliver them, and
+                // while wakes are suppressed the next run carries them, whoever starts it.
                 let settle_blockers = |automations: &SessionAutomations| {
                     let work = SessionWork::capture(
                         background.as_ref(),
@@ -7532,8 +7527,7 @@ async fn spawn_prepared_session(
                         || workflow
                             .as_ref()
                             .is_some_and(|workflow| workflow.pending_completions() > 0);
-                    let wakes_deliver =
-                        background_enabled && wakes_unprompted() && !held_wakes.suppressed();
+                    let wakes_deliver = background_enabled && !held_wakes.suppressed();
                     automations.blockers(
                         work.running
                             || work.unavailable
@@ -7573,7 +7567,7 @@ async fn spawn_prepared_session(
                     match &background {
                         Some(tasks) => {
                             until_due(
-                                || wakes_unprompted() && tasks.has_pending() && wake_due(),
+                                || tasks.has_pending() && wake_due(),
                                 &goal_deferral,
                                 &goal,
                                 Some(tasks),
@@ -7836,10 +7830,9 @@ async fn spawn_prepared_session(
                 )
                 .await;
                 // A wake for a settled workflow waited on its signal, which a pick that starts no
-                // run takes with it: a front end that holds those wakes has it sent again.
+                // run takes with it, so it is sent again.
                 if !next.starts_run()
                     && background_enabled
-                    && session_queue.gates_automatic_runs()
                     && workflow
                         .as_ref()
                         .is_some_and(|workflow| workflow.pending_completions() > 0)
@@ -8198,10 +8191,7 @@ async fn spawn_prepared_session(
                     NextInput::Background | NextInput::Workflow => {
                         let continuation = match &continuation {
                             Some(continuation) => continuation.clone(),
-                            None if session_queue.gates_automatic_runs() => {
-                                resting_continuation(&store, &selected).await
-                            }
-                            None => continue,
+                            None => resting_continuation(&store, &selected).await,
                         };
                         let Some(background) = &background else {
                             continue;
@@ -13506,6 +13496,48 @@ return { report: first.output };
         });
     }
 
+    /// A background task that finishes before anyone prompted the session wakes it all the same,
+    /// and its report is accepted once.
+    #[test]
+    fn a_background_task_wakes_a_session_nobody_prompted() {
+        const CHILD: &str = "unprompted-child";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let task_id =
+                admit_background_child(tasks, CHILD, AgentMode::Build, Arc::new(FailingChild))
+                    .await;
+            let (_, origin) = within(
+                UNPROMPTED_WAKE_MISSED,
+                wait_for_task_injection(&handle.event_rx),
+            )
+            .await;
+            within(UNPROMPTED_WAKE_MISSED, wait_for_turn(&handle.event_rx)).await;
+            let woken = handle.run_rx.recv_async().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                woken.started_by,
+                Some(StartedBy::Background),
+                "{UNPROMPTED_WAKE_MISSED}"
+            );
+            assert_eq!(origin.task_id, task_id, "{UNPROMPTED_WAKE_MISSED}");
+            assert_eq!(
+                woken.task_event_ids,
+                [origin.event_id.as_str()],
+                "{UNPROMPTED_WAKE_MISSED}"
+            );
+            let database = SessionDatabase::open(&session.state_dir).unwrap();
+            assert!(
+                database
+                    .background_event_accepted(session_id(), &origin.event_id)
+                    .unwrap(),
+                "{UNPROMPTED_WAKE_MISSED}"
+            );
+        });
+    }
+
     /// A session records what a turn spent and said whether or not anyone
     /// reads its events: a client stream that drops mid-turn still leaves
     /// the turn's spend in the ledger once and its answer saved.
@@ -13760,6 +13792,8 @@ return { report: first.output };
     const PROMPT_BEFORE_WAKE: &str = "a queued prompt must start before a wake that has not";
     const HELD_UNTIL_PROMPT: &str = "a suppressed session must hold wakes until a prompt";
     const RESUMED_ONCE: &str = "a cut-off turn must resume on its own, once";
+    const UNPROMPTED_WAKE_MISSED: &str =
+        "a background task that finishes before any prompt must wake the session";
     const SHELL_TASK: &str = "cut-off-shell";
     const WAKES_ONLY_HANDED: &str = "a main chat waiting on nothing that restarts wakes only for a tab that hands its resume over";
     const LEFT_FOR_A_PROMPT: &str =
@@ -19301,7 +19335,7 @@ return { report: first.output };
     const GUIDE_HELD: &str = "a guide item must not join a run while a prompt waits";
     const GUIDE_AFTER_PROMPT: &str = "a guide item must join the waiting prompt's run after it";
     const COMPLETION_CARRIED: &str =
-        "a completion no wake can deliver must ride with the first automation run";
+        "a completion must wake a session nobody prompted, and ride with no later run";
 
     /// A [`WorkflowSession`] with its workflow runtime, as an SDK session has one, that serves
     /// automations from its own user scripts on a fake clock, and falls back to plan mode for a
@@ -20082,7 +20116,7 @@ return { report: first.output };
     }
 
     #[test]
-    fn a_completion_no_wake_can_deliver_rides_with_the_first_automation_run() {
+    fn a_completion_wakes_a_session_nobody_prompted_ahead_of_the_automation_run_after_it() {
         smol::block_on(async {
             let session = AutomatedSession::new();
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
@@ -20091,25 +20125,40 @@ return { report: first.output };
             let workflow = handle.workflow().expect(NO_RUNTIME);
             let finished = trust_and_start(&workflow).await;
             wait_for_run(&handle.event_rx, &finished.run_id, RunStatus::Completed).await;
+            let woken = handle.run_rx.recv_async().await.unwrap();
+            wait_for_turn(&handle.event_rx).await;
 
             automations.request(arm(COURIER)).await.unwrap();
-            let run = handle.run_rx.recv_async().await.unwrap();
+            let delivered = handle.run_rx.recv_async().await.unwrap();
             wait_for_turn(&handle.event_rx).await;
             eof(handle).await;
 
-            let claimed: Vec<_> = run
-                .automation_events
-                .iter()
-                .map(|origin| origin.automation.as_str())
-                .collect();
-            let completed: Vec<_> = run
-                .workflow_events
-                .iter()
-                .map(|origin| origin.run_id.as_str())
-                .collect();
+            let carried = |run: &InteractiveRun| {
+                let claimed: Vec<_> = run
+                    .automation_events
+                    .iter()
+                    .map(|origin| origin.automation.clone())
+                    .collect();
+                let completed: Vec<_> = run
+                    .workflow_events
+                    .iter()
+                    .map(|origin| origin.run_id.clone())
+                    .collect();
+                (run.started_by.clone(), claimed, completed)
+            };
             assert_eq!(
-                (run.automatic, claimed, completed),
-                (true, vec![COURIER], vec![finished.run_id.as_str()]),
+                carried(&woken),
+                (
+                    Some(StartedBy::Workflow),
+                    Vec::new(),
+                    vec![finished.run_id.clone()]
+                ),
+                "{COMPLETION_CARRIED}"
+            );
+            let (_, claimed, completed) = carried(&delivered);
+            assert_eq!(
+                (claimed, completed),
+                (vec![COURIER.to_owned()], Vec::new()),
                 "{COMPLETION_CARRIED}"
             );
         });
