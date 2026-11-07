@@ -193,6 +193,7 @@ use caudra_agent::autopilot::{ActionName, DecisionKind};
 use caudra_agent::background::{BackgroundTasks, ShellSnapshot};
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
+use caudra_agent::headless::InteractiveRun;
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
@@ -763,6 +764,8 @@ pub struct App {
     recoverable_queue_together: bool,
     pub answers: Option<Arc<AnswerBroker>>,
     pub(crate) run_control: Option<Arc<dyn RunControl>>,
+    /// The runs the session starts, each there before the events it sends.
+    pub(crate) run_starts: Option<Receiver<InteractiveRun>>,
     pub(super) pending_input: PendingInput,
     pub(crate) run_id: u64,
     /// A cancel or a boundary issued [`Self::run_id`] for the next run and no run took it yet,
@@ -1158,6 +1161,7 @@ impl App {
             recoverable_queue_together: false,
             answers: None,
             run_control: None,
+            run_starts: None,
             pending_input: PendingInput::None,
             run_id: 0,
             run_id_issued: false,

@@ -1321,8 +1321,10 @@ fn terminal_limits_suppress_background_continuation(reason: DoneReason) {
 }
 
 mod background_runtime {
+    use super::automation_runtime::LinkedAutomations;
     use super::{AUTH_REQUEST, pending_answer};
     use std::io;
+    use std::iter;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -2249,6 +2251,12 @@ mod background_runtime {
     const RACED: &str = "An answer of the run a boundary opened beside.";
     const AFTER_BOUNDARY: &str = "The first answer after the boundary.";
     const HOST_RUN_HIDDEN: &str = "a run the session starts on its own reaches the tab";
+    const HOST_RUN_UNBEGUN: &str =
+        "a run the session starts on its own begins in the tab as a run the tab starts does";
+    const HOST_CLAIM_UNACCEPTED: &str =
+        "a completion a run the session started took in is accepted once the tab saved it";
+    const TURN_START: &str = "TurnStart";
+    const SETTLED_AT: i64 = 0;
     const STEER_MISSED: &str = "a steer reaches the run it steers";
     const INTERRUPT_UNAWAITED: &str = "an interrupt waits for the end of the run it cancels";
     const LATE_SHOWN: &str = "what a cancelled run sends late is dropped";
@@ -2379,6 +2387,94 @@ mod background_runtime {
 
             assert!(woken > prompted, "{HOST_RUN_HIDDEN}");
             assert!(shown(&mut app, WOKEN), "{HOST_RUN_HIDDEN}");
+        }));
+    }
+
+    #[test]
+    fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
+                |_| {},
+            );
+            let automations = LinkedAutomations::idle(&mut app);
+            let (lua, probe) = caudra_lua::test_support::probed_event_handle();
+            app.lua_event_handle = lua;
+            app.goal_deferred = true;
+            app.autopilot_checkin_due = true;
+
+            SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+            let request = requests.recv_async().await.unwrap();
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            let begun = (
+                app.status.clone(),
+                app.state.session.meta.open_run.is_some(),
+                app.goal_deferred || app.autopilot_checkin_due,
+            );
+            let turn_started =
+                iter::from_fn(|| probe.try_recv_autocmd()).any(|(event, _)| event == TURN_START);
+            let started_by = app
+                .session_automations()
+                .and_then(|linked| linked.signals(|signals| signals.busy.settle(SETTLED_AT)))
+                .map(|idle| idle.started_by);
+            finish(&mut app, &handles, woken).await;
+            automations.stop();
+
+            assert_eq!(
+                begun,
+                (Status::Streaming, true, false),
+                "{HOST_RUN_UNBEGUN}"
+            );
+            assert!(turn_started, "{HOST_RUN_UNBEGUN}");
+            assert_eq!(started_by, Some(StartedBy::Mailbox), "{HOST_RUN_UNBEGUN}");
+        }));
+    }
+
+    #[test]
+    fn a_completion_a_run_the_session_started_took_in_is_accepted_once_the_tab_saved_it() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| tab.runtime_starts = &[AutomaticInput::Wake],
+                |_| {},
+            );
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            let workflow = handles.workflow_handle().unwrap();
+            let WorkflowResponse::Started(_) = workflow
+                .request(WorkflowRequest::Start(LaunchRequest {
+                    name: REVIEW_WORKFLOW.into(),
+                    args: json!({"scope": PARENT}),
+                    agent_budget: Some(WORKFLOW_BUDGET),
+                }))
+                .await
+                .unwrap()
+            else {
+                panic!("workflow was not started");
+            };
+            let child = requests.recv_async().await.unwrap();
+            child.reply.send(Err(AgentError::Channel)).unwrap();
+
+            let request = requests.recv_async().await.unwrap();
+            // The tab holds the next turn until its save took in what the run claimed.
+            handles.allow_next_turn(false);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            let claimed = app.workflow.has_claims();
+            read_until(&mut app, &handles, |envelope| {
+                at_top_level(envelope)
+                    && envelope.run_id == woken
+                    && matches!(envelope.event, AgentEvent::Done { .. })
+            })
+            .await;
+            app.flush_background_delivery(true).await.unwrap();
+            handles.allow_next_turn(true);
+
+            assert!(claimed, "{HOST_CLAIM_UNACCEPTED}");
+            assert_eq!(workflow.pending_completions(), 0, "{HOST_CLAIM_UNACCEPTED}");
+            assert!(!app.workflow.has_claims(), "{HOST_CLAIM_UNACCEPTED}");
         }));
     }
 

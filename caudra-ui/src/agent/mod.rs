@@ -13,7 +13,7 @@ use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::ContextStore;
-use caudra_agent::headless::{Duty, SessionShares, SubmissionRefusal};
+use caudra_agent::headless::{Duty, InteractiveRun, SessionShares, SubmissionRefusal};
 use caudra_agent::restart::RestoredInterruption;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
@@ -108,6 +108,8 @@ pub(crate) struct AgentHandles {
     pub(crate) model_slot: Arc<ArcSwap<ModelSlot>>,
     pub(crate) effective_model_slot: Arc<ArcSwap<ModelSlot>>,
     pub(crate) cancels: Arc<RunCancels>,
+    /// Every run the session starts from when the tab attached, whoever started it.
+    run_starts: flume::Receiver<InteractiveRun>,
     pub(crate) execution_mode: SharedMode,
     pub(crate) mcp_handle: Option<McpHandle>,
     pub(crate) mcp_config_errors: McpConfigErrors,
@@ -218,6 +220,7 @@ impl AgentHandles {
             events,
             queue: session_queue,
             cancels,
+            run_starts,
             subagent_cancels,
             answers,
             goal,
@@ -232,6 +235,7 @@ impl AgentHandles {
             shares,
             ..
         } = reads;
+        let run_starts = run_starts.subscribe();
         let session_id = agent_rx
             .snapshot
             .session_id
@@ -264,6 +268,7 @@ impl AgentHandles {
             model_slot: Arc::clone(&shares.model_slot),
             effective_model_slot: Arc::clone(&shares.effective_model_slot),
             cancels,
+            run_starts,
             execution_mode: Arc::clone(&shares.execution_mode),
             mcp_handle,
             mcp_config_errors,
@@ -468,6 +473,7 @@ impl AgentHandles {
         app.answers = Some(Arc::clone(&self.answers));
         app.session_selection = self.events.snapshot().state.selection;
         app.run_control = Some(Arc::clone(&self.control) as Arc<dyn RunControl>);
+        app.run_starts = Some(self.run_starts.clone());
         app.shared_history = Some(Arc::clone(&self.history));
         app.agent_rewrite_generation = self.history.load().rewrite_generation;
         app.agent_first_run_id = app.run_id;

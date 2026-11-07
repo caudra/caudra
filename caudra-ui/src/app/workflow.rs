@@ -333,11 +333,18 @@ impl WorkflowUi {
             .collect();
         for message in &messages {
             if let Some(origin) = &message.workflow_event {
-                self.set_outbox(origin, false);
-                self.claimed.push(origin.clone());
+                self.record_claim(origin.clone());
             }
         }
         Ok(messages)
+    }
+
+    /// A completion a run took in, which the app accepts once its save holds the run.
+    pub(crate) fn record_claim(&mut self, origin: WorkflowEventOrigin) {
+        self.set_outbox(&origin, false);
+        if !self.claimed.contains(&origin) {
+            self.claimed.push(origin);
+        }
     }
 
     pub(crate) fn has_claims(&self) -> bool {

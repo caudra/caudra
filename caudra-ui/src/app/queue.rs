@@ -2227,9 +2227,32 @@ impl App {
         if let Some(nudge) = self.resume_preamble.take() {
             input.preamble.insert(0, nudge);
         }
+        self.begin_run(
+            started_by,
+            !input.message.is_empty() || !input.images.is_empty() || input.resume,
+        );
+        if !display.is_empty() {
+            let images = Arc::from(input.images.as_slice());
+            self.main_chat().show_user_prompt(display, images);
+        }
+        vec![SubmissionEffect::SendInput {
+            input: Box::new(input),
+            controller,
+        }]
+    }
+
+    /// A run the session started without the app begins in the app as one the app starts does.
+    pub(super) fn begin_session_run(&mut self, run_id: u64, started_by: StartedBy) {
+        self.run_id = run_id;
+        self.run_id_issued = false;
+        self.begin_run(started_by, false);
+    }
+
+    /// What a starting run changes in the app, `from_user` when a person's input starts it.
+    fn begin_run(&mut self, started_by: StartedBy, from_user: bool) {
         self.open_run(started_by == StartedBy::Resume);
         self.background_delivery.invalidate();
-        if !input.message.is_empty() || !input.images.is_empty() || input.resume {
+        if from_user {
             self.rearm_background();
             self.human_input();
         }
@@ -2248,14 +2271,6 @@ impl App {
         // call that could change a file, so a turn that only reads or only
         // talks costs nothing and the run starts without waiting on a walk.
         self.fire_session_autocmd("TurnStart", serde_json::json!({}));
-        if !display.is_empty() {
-            let images = Arc::from(input.images.as_slice());
-            self.main_chat().show_user_prompt(display, images);
-        }
-        vec![SubmissionEffect::SendInput {
-            input: Box::new(input),
-            controller,
-        }]
     }
 }
 

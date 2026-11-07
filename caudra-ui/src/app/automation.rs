@@ -173,7 +173,7 @@ impl AutomationLink {
 
 impl App {
     /// The automations serving this session, never ones a session change left behind.
-    fn session_automations(&self) -> Option<&Arc<SessionAutomations>> {
+    pub(super) fn session_automations(&self) -> Option<&Arc<SessionAutomations>> {
         self.automation
             .automations
             .as_ref()
