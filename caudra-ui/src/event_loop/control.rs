@@ -5064,7 +5064,7 @@ mod tests {
                 AcpParams {
                     model: model.clone(),
                     timeouts: ctx.timeouts,
-                    thinking: runtime.app.state.thinking.clone(),
+                    thinking: Some(runtime.app.state.thinking.clone()),
                     system_prompt_profile_override: None,
                     permission_mode: None,
                     model_policy: Arc::clone(&ctx.model_policy),
@@ -6704,7 +6704,7 @@ mod tests {
                     AcpParams {
                         model: model.clone(),
                         timeouts: ctx.timeouts,
-                        thinking: runtime.app.state.thinking.clone(),
+                        thinking: Some(runtime.app.state.thinking.clone()),
                         system_prompt_profile_override: None,
                         permission_mode: None,
                         model_policy: Arc::clone(&ctx.model_policy),

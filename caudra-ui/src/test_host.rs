@@ -99,7 +99,7 @@ pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
         AcpParams {
             model: model.clone(),
             timeouts: Timeouts::default(),
-            thinking: ThinkingConfig::default(),
+            thinking: Some(ThinkingConfig::default()),
             system_prompt_profile_override: None,
             permission_mode: None,
             model_policy: Arc::default(),

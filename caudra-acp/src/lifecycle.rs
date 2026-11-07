@@ -36,6 +36,7 @@ use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
+use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease, private_sessions};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
@@ -875,6 +876,21 @@ pub(crate) type StartHook = Arc<dyn Fn(CaudraId, StartStep) + Send + Sync>;
 #[cfg(test)]
 pub(crate) type ThreadHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
+/// The level a session that stored none opens on: the one configured, else the one last chosen
+/// for `model`, as the TUI opens a session.
+fn opening_thinking(params: &AcpParams, storage: &StateDir, model: &Model) -> ThinkingConfig {
+    params
+        .thinking
+        .clone()
+        .or_else(|| {
+            SelectionPrefs::shared(storage)
+                .thinking(&model.spec())
+                .filter(|_| model.supports_thinking())
+                .map(ThinkingConfig::from)
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 fn reached(ctx: &StartContext, session: &SessionRef, step: StartStep) {
     if let Some(hook) = &ctx.params.start_steps {
@@ -911,8 +927,8 @@ impl Starter<'_> {
                 mcp_servers: request.mcp_servers,
                 runtime,
                 stored_profile: None,
+                thinking: opening_thinking(&ctx.params, &ctx.storage, &model),
                 model,
-                thinking: ctx.params.thinking.clone(),
                 fast: false,
                 expected_write_version: None,
                 history: Vec::new(),
@@ -1221,11 +1237,11 @@ impl Starter<'_> {
                 mcp_servers,
                 runtime,
                 stored_profile: restored.system_prompt_profile.clone(),
+                thinking: restored.thinking.take().map_or_else(
+                    || opening_thinking(&ctx.params, &ctx.storage, &model),
+                    ThinkingConfig::from,
+                ),
                 model,
-                thinking: restored
-                    .thinking
-                    .take()
-                    .map_or_else(|| ctx.params.thinking.clone(), ThinkingConfig::from),
                 fast: restored.fast,
                 expected_write_version: restored.write_version,
                 history: history.into_items(),

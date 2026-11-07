@@ -93,7 +93,8 @@ pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.
     pub model: Model,
     pub timeouts: Timeouts,
-    pub thinking: ThinkingConfig,
+    /// The level a session that stored none opens on, before the one last chosen for its model.
+    pub thinking: Option<ThinkingConfig>,
     pub system_prompt_profile_override: Option<String>,
     pub permission_mode: Option<PermissionMode>,
     pub model_policy: Arc<ModelPolicy>,

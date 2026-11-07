@@ -323,8 +323,7 @@ pub(super) fn prepare(
     let thinking = config
         .always_thinking
         .clone()
-        .map(caudra_providers::ThinkingConfig::from)
-        .unwrap_or_default();
+        .map(caudra_providers::ThinkingConfig::from);
 
     plugin_host.shutdown_checked()?;
     let stored_tools = stored_tools(cli.startup.features)?;

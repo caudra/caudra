@@ -129,11 +129,13 @@ fn host_params(config: &Config, model: &Model, storage: &StateDir) -> AcpParams 
             connect: config.provider.connect_timeout,
             stream: config.provider.stream_timeout,
         },
-        thinking: config
-            .always_thinking
-            .clone()
-            .map(Into::into)
-            .unwrap_or_default(),
+        thinking: Some(
+            config
+                .always_thinking
+                .clone()
+                .map(Into::into)
+                .unwrap_or_default(),
+        ),
         system_prompt_profile_override: None,
         permission_mode: None,
         model_policy: Arc::new(config.provider.model_policy.clone()),

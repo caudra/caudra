@@ -1192,10 +1192,11 @@ mod tests {
     use caudra_providers::pdf::PDF_PAGES_OVER_BUDGET;
     use caudra_providers::{
         ContentBlock, DOCUMENT_UNREADABLE_PREFIX, DocumentSource, HistoryItemKind, Message,
-        PDF_MEDIA_TYPE,
+        PDF_MEDIA_TYPE, ThinkingConfig,
     };
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::prefs::SelectionPrefs;
     use caudra_storage::sessions::{OpenSession, SESSIONS_DB_LOCK_FILE, StoredOpenRun};
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger, UsageSlice};
     use serde_json::{Value, json};
@@ -2257,6 +2258,36 @@ mod tests {
                     .any(|frame| is_response(frame, first) || is_response(frame, steering)),
                 "{rest:#?}"
             );
+        });
+    }
+
+    const LEVEL_OPENED: &str = "a new session must open on the configured level, else on the one last chosen for its model";
+
+    /// A new session opens as the TUI opens one: on `always_thinking`, else on the level last
+    /// chosen for its model.
+    #[test_case(false ; "remembered")]
+    #[test_case(true ; "configured")]
+    fn a_new_session_opens_on_the_level_chosen_for_it(configured: bool) {
+        isolated(|| {
+            let model = Model::from_spec(SELECTED_SPEC).unwrap();
+            let mut levels = ThinkingConfig::choices(&model)
+                .into_iter()
+                .filter(|level| matches!(level, ThinkingConfig::Effort(_)));
+            let (remembered, setting) = (levels.next().unwrap(), levels.next().unwrap());
+            SelectionPrefs::shared(&StateDir::resolve().unwrap())
+                .remember_thinking(SELECTED_SPEC, remembered.clone().into());
+            let expected = if configured { &setting } else { &remembered }.to_string();
+            let mut client = Client::serving(|models| AcpParams {
+                thinking: configured.then_some(setting),
+                ..params(SELECTED_SPEC, models)
+            });
+            client.initialize();
+            let (cwd, _script) = client.project(PROJECT);
+
+            let (_, opened) = client.open(&cwd);
+
+            let effort = option(&opened["configOptions"], "category", THOUGHT_LEVEL_CATEGORY);
+            assert_eq!(effort["currentValue"], json!(expected), "{LEVEL_OPENED}");
         });
     }
 
