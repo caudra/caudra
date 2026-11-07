@@ -2357,8 +2357,8 @@ pub struct TabRuntime {
     pub runtime_starts: &'static [AutomaticInput],
     /// Holds back the runs of a session whose client delivers its wakes and stops its work: each
     /// run but a compaction waits for it before it starts and fails as `session_stop` while it
-    /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-9a
-    /// deletes it, once the runtime delivers the tab's wakes and stops its work.
+    /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-10
+    /// deletes it with the tab's delivery fence, once the runtime stops the tab's work.
     pub run_gate: Option<Arc<dyn RunGate>>,
     /// The plan the session plans in as the client holds it, which a run nobody prompted names
     /// while the client writes the record: the client names the plan in every input it sends,
