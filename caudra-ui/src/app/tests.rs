@@ -1336,6 +1336,7 @@ mod background_runtime {
 
     use caudra_agent::background::ShellJobMetadata;
     use caudra_agent::headless::{Duty, PickHold};
+    use caudra_agent::restart::NUDGE_OPEN;
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
         ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, QueueControl,
@@ -1358,7 +1359,7 @@ mod background_runtime {
     use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
     use caudra_automation::event::StartedBy;
     use caudra_automation::request::{AutomationRequest, SessionSignal};
-    use caudra_config::{AutopilotConfig, Feature, FeatureFlags};
+    use caudra_config::{AutopilotConfig, Feature, FeatureFlags, ResumeInterrupted};
     use caudra_lua::EventHandle;
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
@@ -1368,7 +1369,10 @@ mod background_runtime {
     };
     use caudra_storage::StorageError;
     use caudra_storage::id::CaudraId;
-    use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError};
+    use caudra_storage::now_epoch;
+    use caudra_storage::sessions::{
+        PermissionMode, SessionDatabase, SessionError, StoredOpenRun, StoredQueuedPrompt,
+    };
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
@@ -1436,6 +1440,12 @@ mod background_runtime {
     const ADMISSION_FAILED: &str = "The continued task could not start.";
     const HELD_CALL: &str = "held-continuation";
     const ONE_CONTINUATION: &str = "the test admits one continuation";
+    const RESUME_MAX_AGE_HOURS: u64 = 24;
+    const RESUMED_HEADING: &str = "# Resumed after interruption: main turn";
+    const RESUMED_ONCE: &str =
+        "a reopened tab resumes its cut-off turn in one run that reads one reminder naming it";
+    const ONE_REMINDER: &str = "the run after a reopening reads the main chat's reminder once";
+    const HELD_LEAVES_RESUME: &str = "held prompts must not hold back the resume";
 
     struct Request {
         messages: Vec<Message>,
@@ -1561,6 +1571,22 @@ mod background_runtime {
         flume::Receiver<Request>,
         Tab,
     ) {
+        live_app_configured(show_reminders, live_config(), tab, prepare)
+    }
+
+    /// [`live_app_with`] on a session that runs with `config`.
+    fn live_app_configured(
+        show_reminders: bool,
+        config: AgentConfig,
+        tab: impl FnOnce(&mut Tab),
+        prepare: impl FnOnce(&mut App),
+    ) -> (
+        Box<App>,
+        AgentHandles,
+        SubagentHistoryStore,
+        flume::Receiver<Request>,
+        Tab,
+    ) {
         crate::components::register_native_tools();
         let mut app = Box::new(test_app());
         app.ui_config.show_reminders = show_reminders;
@@ -1580,7 +1606,7 @@ mod background_runtime {
         let mut live_tab = Tab::new(&app.storage, &app, Arc::new(ControlledProvider(requests)));
         live_tab.without_background = false;
         tab(&mut live_tab);
-        let handles = live_tab.open_app(&app, live_config());
+        let handles = live_tab.open_app(&app, config);
         handles.attach_app(&mut app);
         let history = app.subagent_history.clone().unwrap();
         (app, handles, history, received, live_tab)
@@ -2563,6 +2589,135 @@ mod background_runtime {
                 ContentBlock::ToolResult { content, .. } => content.contains(text),
                 _ => false,
             })
+    }
+
+    fn reminders(request: &Request) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(
+                |block| matches!(block, ContentBlock::Text { text } if text.contains(NUDGE_OPEN)),
+            )
+            .count()
+    }
+
+    /// A tab reopened on a turn Caudra shutting down cut off, resuming as `configured` says, once
+    /// it took what was cut off as the tab's loop does.
+    fn reopened(
+        configured: ResumeInterrupted,
+        background: bool,
+    ) -> (Box<App>, AgentHandles, flume::Receiver<Request>, Tab) {
+        reopened_holding(configured, background, Vec::new())
+    }
+
+    /// [`reopened`] with `held` restored as the prompts the tab holds back.
+    fn reopened_holding(
+        configured: ResumeInterrupted,
+        background: bool,
+        held: Vec<StoredQueuedPrompt>,
+    ) -> (Box<App>, AgentHandles, flume::Receiver<Request>, Tab) {
+        let config = AgentConfig {
+            resume_interrupted: configured,
+            ..live_config()
+        };
+        let (mut app, handles, _history, requests, tab) = live_app_configured(
+            false,
+            config,
+            |tab| tab.without_background = !background,
+            |app| {
+                let session = app.state.session_mut();
+                session.updated_at = now_epoch();
+                session.meta.open_run = Some(StoredOpenRun {
+                    started_at: 0,
+                    resume_attempts: 0,
+                    shut_down_at: Some(0),
+                });
+                session.meta.queued_messages = held;
+                app.restore_resumed_session();
+                app.storage_writer
+                    .save_sync(Arc::clone(&app.state.session))
+                    .unwrap();
+            },
+        );
+        let (work, dangling) = handles.restored.take().unwrap();
+        app.restore_interruption(work, dangling, configured, RESUME_MAX_AGE_HOURS);
+        handles.allow_automatic_runs(&app);
+        (app, handles, requests, tab)
+    }
+
+    #[test_case(true; "with_background_tasks")]
+    #[test_case(false; "without_background_tasks")]
+    fn a_reopened_tab_resumes_its_cut_off_turn_once_under_auto(background: bool) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, requests, _tab) = reopened(ResumeInterrupted::Auto, background);
+
+            let request = requests.recv_async().await.unwrap();
+            let read = (reminders(&request), mentions(&request, RESUMED_HEADING));
+            let resumed = answer(&mut app, &handles, request, WOKEN).await;
+            let attempts = app
+                .state
+                .session
+                .meta
+                .open_run
+                .as_ref()
+                .map(|run| run.resume_attempts);
+            finish(&mut app, &handles, resumed).await;
+            submit(&mut app, &handles, PARENT);
+            let next = requests.recv_async().await.unwrap();
+
+            assert_eq!(read, (1, true), "{RESUMED_ONCE}");
+            assert_eq!(attempts, Some(1), "{RESUMED_ONCE}");
+            assert!(mentions(&next, PARENT), "{RESUMED_ONCE}");
+            assert_eq!(reminders(&next), read.0, "{RESUMED_ONCE}");
+        }));
+    }
+
+    #[test]
+    fn held_prompts_leave_the_resume_to_the_session() {
+        smol::block_on(bounded(async {
+            let held = StoredQueuedPrompt {
+                text: CHILD.into(),
+                mode: None,
+                images: Vec::new(),
+                paste_ranges: Vec::new(),
+            };
+            let (app, _handles, requests, _tab) =
+                reopened_holding(ResumeInterrupted::Auto, true, vec![held]);
+
+            let request = requests.recv_async().await.unwrap();
+
+            assert_eq!(app.queue.held_prompts().count(), 1, "{HELD_LEAVES_RESUME}");
+            assert!(mentions(&request, RESUMED_HEADING), "{HELD_LEAVES_RESUME}");
+            assert!(!mentions(&request, CHILD), "{HELD_LEAVES_RESUME}");
+        }));
+    }
+
+    #[test]
+    fn under_ask_continue_resumes_the_cut_off_turn_reading_one_reminder() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, requests, _tab) = reopened(ResumeInterrupted::Ask, true);
+
+            let actions = app.continue_run();
+            enqueue(&app, &handles, actions);
+            let request = requests.recv_async().await.unwrap();
+
+            assert_eq!(reminders(&request), 1, "{ONE_REMINDER}");
+            assert!(mentions(&request, RESUMED_HEADING), "{ONE_REMINDER}");
+        }));
+    }
+
+    #[test]
+    fn under_off_the_next_prompt_reads_one_reminder() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, requests, _tab) = reopened(ResumeInterrupted::Off, true);
+
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+
+            assert!(mentions(&request, PARENT), "{ONE_REMINDER}");
+            assert_eq!(reminders(&request), 1, "{ONE_REMINDER}");
+        }));
     }
 
     #[test]

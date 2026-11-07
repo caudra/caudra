@@ -167,18 +167,71 @@ impl RestoredWork {
 /// its transcript left open.
 pub type CutOff = (RestoredWork, Vec<DanglingCall>);
 
-/// The [`CutOff`] of a reopened session, for the one reader that takes it.
+/// The [`CutOff`] of a reopened session, for the one reader that takes it, and the main chat's
+/// reminder, held for the session's next run.
 #[derive(Clone, Default)]
-pub struct RestoredInterruption(Arc<Mutex<Option<CutOff>>>);
+pub struct RestoredInterruption(Arc<Mutex<Restored>>);
+
+#[derive(Default)]
+struct Restored {
+    cut_off: Option<CutOff>,
+    reminder: Option<HeldResume>,
+}
+
+/// The main chat's reminder after a restart, held for its next run.
+pub(crate) struct HeldResume {
+    pub(crate) nudge: Message,
+    /// Whether the session starts that run on its own.
+    pub(crate) starts: bool,
+    /// Whether that run picks the cut-off turn back up.
+    pub(crate) resume: bool,
+}
 
 impl RestoredInterruption {
     pub fn new(work: RestoredWork, dangling: Vec<DanglingCall>) -> Self {
-        Self(Arc::new(Mutex::new(Some((work, dangling)))))
+        Self(Arc::new(Mutex::new(Restored {
+            cut_off: Some((work, dangling)),
+            reminder: None,
+        })))
+    }
+
+    fn restored(&self) -> MutexGuard<'_, Restored> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The work and the open calls for the first caller, `None` for every later one.
     pub fn take(&self) -> Option<CutOff> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.restored().cut_off.take()
+    }
+
+    pub(crate) fn hold(&self, reminder: Option<HeldResume>) {
+        self.restored().reminder = reminder;
+    }
+
+    /// Whether the session owes a run of its own that resumes what was cut off.
+    pub(crate) fn resume_owed(&self) -> bool {
+        self.restored()
+            .reminder
+            .as_ref()
+            .is_some_and(|held| held.starts)
+    }
+
+    /// The reminder the starting run reads, and whether it picks the cut-off turn back up.
+    pub(crate) fn take_reminder(&self) -> Option<(Message, bool)> {
+        self.restored()
+            .reminder
+            .take()
+            .map(|held| (held.nudge, held.resume))
+    }
+
+    /// For a front end that resumes what was cut off itself: the next run reads `nudge` in place
+    /// of the session's reminder, and the session resumes nothing on its own.
+    pub fn hand_over(&self, nudge: Option<Message>) {
+        self.hold(nudge.map(|nudge| HeldResume {
+            nudge,
+            starts: false,
+            resume: false,
+        }));
     }
 }
 

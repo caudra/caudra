@@ -1731,7 +1731,11 @@ impl SpawnCtx {
                 queue_tags: Duty::Client,
                 persistence: self.persistence,
                 scheduler: Duty::Client,
-                runtime_starts: &[AutomaticInput::Peer, AutomaticInput::Wake],
+                runtime_starts: &[
+                    AutomaticInput::Peer,
+                    AutomaticInput::Wake,
+                    AutomaticInput::Resume,
+                ],
                 peer_hold: Some(app.peer_hold.clone()),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
@@ -3819,7 +3823,7 @@ impl<'t> EventLoop<'t> {
             dirty |= runtime.sync_adopted_selection();
             runtime.request_settled_adoption();
         }
-        dirty |= self.start_interrupted_resumes();
+        dirty |= self.restore_interruptions();
         dirty |= self.start_goal_checkins();
         dirty |= self.sync_automations();
         self.sync_config_watches();
@@ -4132,9 +4136,9 @@ impl<'t> EventLoop<'t> {
         dirty
     }
 
-    /// Takes what a session's reopening found cut off, and resumes it once
-    /// the session is quiet enough for a run of its own.
-    fn start_interrupted_resumes(&mut self) -> Dirty {
+    /// Shows what each session's reopening found cut off. Under `auto` the session resumes it
+    /// on its own.
+    fn restore_interruptions(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         let configured = self.ctx.config.resume_interrupted;
         let max_age_hours = self.ctx.config.resume_max_age_hours;
@@ -4145,23 +4149,6 @@ impl<'t> EventLoop<'t> {
                     .restore_interruption(work, dangling, configured, max_age_hours);
                 dirty = Dirty::YES;
             }
-        }
-        if crate::sandbox::transfer::active() {
-            return dirty;
-        }
-        let ready: Vec<_> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, runtime)| {
-                (runtime.admits(AutomaticInput::Resume) && runtime.app.interrupted_resume_due())
-                    .then_some(index)
-            })
-            .collect();
-        for index in ready {
-            let actions = self.sessions[index].app.resume_interrupted();
-            self.dispatch(index, actions);
-            dirty = Dirty::YES;
         }
         dirty
     }

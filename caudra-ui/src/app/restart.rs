@@ -49,8 +49,6 @@ impl App {
             .detach();
         }
         self.interrupted = None;
-        self.resume_due = false;
-        self.resume_preamble = None;
         if !work.recovered.is_empty()
             && self.automatic_wakes_suppressed
             && self.wakes_suppressed_reason.is_none()
@@ -93,9 +91,6 @@ impl App {
         if choice == ResumeInterrupted::Off || !(interruption.resumable() || wakes_main) {
             self.abandon_code_runs(code_resumes.into_iter().map(|run| run.run_id).collect());
             self.state.session_mut().meta.open_run = None;
-            if let Some(nudge) = interruption.main_nudge(false) {
-                self.resume_preamble = Some(Message::synthetic(nudge));
-            }
             self.notice(format!("{INTERRUPTED_NOTICE}{}", interruption.summary()));
             return;
         }
@@ -104,22 +99,29 @@ impl App {
                 "{INTERRUPTED_NOTICE}{} ({ASK_HINT})",
                 interruption.summary()
             ));
+            self.interrupted = Some(interruption);
+            return;
         }
-        self.resume_due = choice == ResumeInterrupted::Auto;
-        self.interrupted = Some(interruption);
-    }
-
-    pub(crate) fn interrupted_resume_due(&self) -> bool {
-        self.resume_due && self.interrupted.is_some()
+        let jobs = interruption.work.resumable().count();
+        let resumes_at_once = match interruption.main {
+            MainState::Working => true,
+            MainState::AwaitingBackground => jobs == 0,
+            MainState::Idle => false,
+        };
+        if interruption.main != MainState::Working {
+            self.state.session_mut().meta.open_run = None;
+        }
+        if !resumes_at_once {
+            self.notice(format!("{RESUMED_NOTICE}{}", interruption.summary()));
+        }
     }
 
     /// Restarts the tasks the main chat started, then the main turn itself
     /// when one was running. A main chat that was only waiting gets its
-    /// reminder with the first report a restarted task sends. The reminder's
-    /// row names what resumed, so the notice saying it shows only while the
-    /// reminder is held back.
+    /// reminder with the next run, which the first report a restarted task
+    /// sends starts. The reminder's row names what resumed, so the notice
+    /// saying it shows only while the reminder is held back.
     pub(crate) fn resume_interrupted(&mut self) -> Vec<Action> {
-        self.resume_due = false;
         let Some(interruption) = self.interrupted.take() else {
             return Vec::new();
         };
@@ -133,6 +135,10 @@ impl App {
         }
         let nudge = interruption.main_nudge(true).map(Message::synthetic);
         let reminds = nudge.is_some();
+        let held_back = interruption.main == MainState::AwaitingBackground && !jobs.is_empty();
+        if let Some(session_reminder) = &self.session_reminder {
+            session_reminder.hand_over(nudge.clone().filter(|_| held_back));
+        }
         let actions = match interruption.main {
             MainState::Working => {
                 let mut input = self.continuation_input();
@@ -140,9 +146,8 @@ impl App {
                 input.preamble.extend(nudge);
                 self.start_run(input, String::new(), StartedBy::Resume)
             }
-            MainState::AwaitingBackground if !jobs.is_empty() => {
+            _ if held_back => {
                 self.state.session_mut().meta.open_run = None;
-                self.resume_preamble = nudge;
                 Vec::new()
             }
             MainState::AwaitingBackground | MainState::Idle => {
@@ -170,7 +175,6 @@ impl App {
         self.state.session_mut().meta.open_run = Some(run);
         if !resumed {
             self.interrupted = None;
-            self.resume_due = false;
         }
     }
 
@@ -349,7 +353,7 @@ mod tests {
     use caudra_providers::TokenUsage;
     use caudra_storage::background::{JobKind, JobOwner};
     use caudra_storage::now_epoch;
-    use caudra_storage::sessions::{SessionMeta, StoredOpenRun, StoredQueuedPrompt};
+    use caudra_storage::sessions::{SessionMeta, StoredOpenRun};
     use test_case::test_case;
 
     use super::super::App;
@@ -358,15 +362,13 @@ mod tests {
     };
     use super::super::tests::{agent_msg, streaming_app, test_app};
     use super::RESUMED_NOTICE;
-    use crate::components::{Action, DisplayRole};
+    use crate::components::DisplayRole;
 
     const MAX_AGE_HOURS: u64 = 24;
-    const RESUME_HEADING: &str = "Resumed after interruption";
     const SHELL_TASK: &str = "shell-1";
     const MAIN_TASK: &str = "brave-otter";
     const QUEUED_PROMPT: &str = "queued before the restart";
     const QUEUED_RUN_OPENS: &str = "a run the queue starts must be open, so a crash resumes it";
-    const HELD_LEAVES_RESUME: &str = "held prompts must not hold back the resume";
 
     fn reopened(open_run: Option<u32>, work: RestoredWork, configured: ResumeInterrupted) -> App {
         let mut app = test_app();
@@ -408,49 +410,6 @@ mod tests {
         }
     }
 
-    fn reminded_run(actions: &[Action]) -> bool {
-        actions.iter().any(|action| match action {
-            Action::SendMessage(input) => input.preamble.iter().any(|message| {
-                message
-                    .first_text_content()
-                    .is_some_and(|text| text.contains(RESUME_HEADING))
-            }),
-            _ => false,
-        })
-    }
-
-    #[test_case(ResumeInterrupted::Auto, 0 => true; "auto_resumes")]
-    #[test_case(ResumeInterrupted::Auto, 1 => false; "a_crashed_resume_asks")]
-    #[test_case(ResumeInterrupted::Ask, 0 => false; "ask_waits")]
-    #[test_case(ResumeInterrupted::Off, 0 => false; "off_does_nothing")]
-    fn a_cut_off_turn_resumes_on_its_own_only_under_auto(
-        configured: ResumeInterrupted,
-        attempts: u32,
-    ) -> bool {
-        reopened(Some(attempts), RestoredWork::default(), configured).interrupted_resume_due()
-    }
-
-    #[test]
-    fn the_resumed_turn_reads_the_reminder_and_counts_the_attempt() {
-        let mut app = reopened(Some(0), RestoredWork::default(), ResumeInterrupted::Auto);
-        let actions = app.resume_interrupted();
-        assert!(reminded_run(&actions));
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::SendMessage(input) if input.resume))
-        );
-        let attempts = app
-            .state
-            .session
-            .meta
-            .open_run
-            .as_ref()
-            .map(|run| run.resume_attempts);
-        assert_eq!(attempts, Some(1));
-        assert!(!app.interrupted_resume_due());
-    }
-
     fn resumed_notices(app: &mut App) -> usize {
         let chat = app.main_chat();
         (0..chat.message_count())
@@ -472,26 +431,7 @@ mod tests {
             ..RestoredWork::default()
         };
         let mut app = reopened(open_run, work, ResumeInterrupted::Auto);
-        app.resume_interrupted();
         resumed_notices(&mut app)
-    }
-
-    #[test]
-    fn off_holds_the_reminder_for_the_next_turn() {
-        let app = reopened(Some(0), RestoredWork::default(), ResumeInterrupted::Off);
-        assert!(app.resume_preamble.is_some());
-        assert!(app.state.session.meta.open_run.is_none());
-    }
-
-    #[test]
-    fn waiting_on_nothing_resumable_wakes_the_main_chat() {
-        let work = RestoredWork {
-            jobs: vec![shell_job()],
-            ..RestoredWork::default()
-        };
-        let mut app = reopened(None, work, ResumeInterrupted::Auto);
-        assert!(app.interrupted_resume_due());
-        assert!(reminded_run(&app.resume_interrupted()));
     }
 
     #[test_case(true, None => false; "legacy_suppression_after_a_recovery")]
@@ -591,34 +531,5 @@ mod tests {
             app.state.session.meta.open_run.is_some(),
             "{QUEUED_RUN_OPENS}"
         );
-    }
-
-    #[test]
-    fn held_prompts_leave_the_resume_due() {
-        let mut app = test_app();
-        app.state.session_mut().meta.queued_messages = vec![StoredQueuedPrompt {
-            text: QUEUED_PROMPT.into(),
-            mode: None,
-            images: Vec::new(),
-            paste_ranges: Vec::new(),
-        }];
-        app.restore_resumed_session();
-        let session = app.state.session_mut();
-        session.updated_at = now_epoch();
-        session.meta.open_run = Some(StoredOpenRun {
-            started_at: 0,
-            resume_attempts: 0,
-            shut_down_at: None,
-        });
-        app.restore_interruption(
-            RestoredWork::default(),
-            Vec::new(),
-            ResumeInterrupted::Auto,
-            MAX_AGE_HOURS,
-        );
-
-        assert_eq!(app.queue.held_prompts().count(), 1);
-        assert!(app.queue.is_empty());
-        assert!(app.interrupted_resume_due(), "{HELD_LEAVES_RESUME}");
     }
 }

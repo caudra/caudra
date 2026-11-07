@@ -13,7 +13,7 @@ use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore};
-use caudra_agent::headless::{Duty, InteractiveRun, SessionShares, SubmissionRefusal};
+use caudra_agent::headless::{Duty, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal};
 use caudra_agent::restart::RestoredInterruption;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
@@ -219,6 +219,8 @@ impl AgentHandles {
         });
         let cut_at_ceiling = tab.runtime.persistence == Duty::Runtime;
         let runtime_counts_side_spend = tab.runtime.persistence == Duty::Runtime;
+        tab.runtime.run_starts = RunStarts::default();
+        let run_starts = tab.runtime.run_starts.subscribe();
         let NativeAttachment {
             control,
             events: agent_rx,
@@ -229,7 +231,6 @@ impl AgentHandles {
             events,
             queue: session_queue,
             cancels,
-            run_starts,
             subagent_cancels,
             answers,
             goal,
@@ -244,7 +245,6 @@ impl AgentHandles {
             shares,
             ..
         } = reads;
-        let run_starts = run_starts.subscribe();
         let session_id = agent_rx
             .snapshot
             .session_id
@@ -504,6 +504,7 @@ impl AgentHandles {
         app.session_selection = self.events.snapshot().state.selection;
         app.run_control = Some(Arc::clone(&self.control) as Arc<dyn RunControl>);
         app.run_starts = Some(self.run_starts.clone());
+        app.session_reminder = Some(self.restored.clone());
         app.last_run_start = None;
         app.shared_history = Some(Arc::clone(&self.history));
         app.agent_rewrite_generation = self.history.load().rewrite_generation;

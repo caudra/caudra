@@ -202,6 +202,7 @@ use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::{
     ControlError, ControlReply, GoalRequest, RunControl, SessionCommand, SessionControl,
 };
@@ -742,13 +743,12 @@ pub struct App {
     /// The tab's session runtime, which continues a stopped task for it.
     pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
     task_continuation: Option<tasks::TaskContinuation>,
-    /// Work Caudra stopping cut off, until it is resumed or a new turn
+    /// Work Caudra stopping cut off that `/continue` resumes, until it is resumed or a new turn
     /// supersedes it.
     interrupted: Option<caudra_agent::restart::Interruption>,
-    /// Resume [`Self::interrupted`] once the session settles.
-    resume_due: bool,
-    /// The reminder a reopened main chat reads with its next run.
-    resume_preamble: Option<caudra_providers::Message>,
+    /// Where the session holds the reminder a reopened main chat reads with its next run, which
+    /// a resume the app runs replaces with its own.
+    pub(crate) session_reminder: Option<RestoredInterruption>,
     /// The foreground shell tracker's last snapshot, polled every tick for the
     /// footer chip and the `/shells` modal.
     shell_snapshot: Watch<ShellSnapshot>,
@@ -1160,8 +1160,7 @@ impl App {
             session_runtime: None,
             task_continuation: None,
             interrupted: None,
-            resume_due: false,
-            resume_preamble: None,
+            session_reminder: None,
             shell_snapshot: Watch::default(),
             task_interactions: tasks::TaskInteractions::default(),
             task_controls: tasks::TaskControls::default(),

@@ -2216,16 +2216,13 @@ impl App {
 
     fn start_admitted_run_effects(
         &mut self,
-        mut input: AgentInput,
+        input: AgentInput,
         display: String,
         started_by: StartedBy,
         controller: Option<Controller>,
     ) -> Vec<SubmissionEffect> {
         if !mem::take(&mut self.run_id_issued) {
             self.run_id += 1;
-        }
-        if let Some(nudge) = self.resume_preamble.take() {
-            input.preamble.insert(0, nudge);
         }
         self.begin_run(
             started_by,

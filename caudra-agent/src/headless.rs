@@ -122,7 +122,7 @@ use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
 use crate::restart::{
-    self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
+    self, HeldNotice, HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState,
     RestoredInterruption, RestoredWork,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -2314,6 +2314,9 @@ pub struct TabRuntime {
     /// Where the front end's readers find the session's history, answers and runtimes, which
     /// the session fills as it starts, in place of a slot of its own.
     pub resources: Option<SessionResourceSlot>,
+    /// Where the session announces its run starts, which the front end subscribed to before the
+    /// session opened, so it hears of a run the session starts as it opens.
+    pub run_starts: RunStarts,
     /// The front end owns the MCP servers the session runs with, also those a local cd moves
     /// it to, so the session never shuts one down.
     pub shares_mcp: bool,
@@ -3531,13 +3534,6 @@ fn record_subagent_goal_usage(goal: &GoalHandle, envelope: &Envelope) {
     }
 }
 
-/// The main chat's reminder after a restart, held for its next run.
-struct HeldResume {
-    nudge: Message,
-    /// Whether that run picks the cut-off turn back up.
-    resume: bool,
-}
-
 /// What restarts the tasks the main chat started, and the `code` runs its open calls left running.
 struct TaskRestarter {
     background: BackgroundTasks,
@@ -3613,11 +3609,15 @@ impl TaskRestarter {
 /// What a session reopened with interrupted work does as it starts. Under
 /// `auto` the tasks the main chat started restart at once, and the cut-off
 /// turn resumes on its own; otherwise the next run only reads what was cut off.
+/// A front end that `handed_resume` to the session, as a TUI tab does, has it start the run it
+/// started itself: the cut-off turn even without background tasks, and a main chat that waited
+/// on work none of which restarts.
 fn start_interrupted(
     interruption: &Interruption,
     config: &AgentConfig,
     restarter: Option<TaskRestarter>,
     wakes_suppressed: bool,
+    handed_resume: bool,
 ) -> (Option<HeldResume>, InterruptedNotice) {
     let choice = interruption.choice(
         config.resume_interrupted,
@@ -3653,10 +3653,15 @@ fn start_interrupted(
             restarter.restart(job, interruption.task_nudge(job));
         }
     }
-    let resuming = restarter.is_some();
+    let working = interruption.main == MainState::Working;
+    let waits_on_nothing = interruption.main == MainState::AwaitingBackground
+        && interruption.work.resumable().next().is_none();
+    let handed = auto && handed_resume && (working || waits_on_nothing);
+    let resuming = restarter.is_some() || handed;
     let held = interruption.main_nudge(resuming).map(|nudge| HeldResume {
         nudge: Message::synthetic(nudge),
-        resume: resuming && interruption.main == MainState::Working,
+        starts: (restarter.is_some() && working) || handed,
+        resume: resuming && working,
     });
     (held, InterruptedNotice::new(interruption, resuming))
 }
@@ -6670,7 +6675,7 @@ async fn spawn_prepared_session(
     let run_end = Arc::new(RunEndHold::default());
 
     let (run_tx, run_rx) = flume::unbounded();
-    let run_starts = RunStarts::default();
+    let run_starts = params.tab.run_starts.clone();
     let host_run_starts = run_starts.clone();
     let (agent_tx, agent_rx) = flume::unbounded::<Envelope>();
     let host_events = agent_tx.downgrade();
@@ -7090,7 +7095,7 @@ async fn spawn_prepared_session(
         ))
         .detach();
     }
-    let (mut held_resume, interrupted) = match interruption {
+    let (held, interrupted) = match interruption {
         Some(interruption) => {
             let restarter = background.as_ref().map(|background| TaskRestarter {
                 background: background.clone(),
@@ -7113,11 +7118,13 @@ async fn spawn_prepared_session(
                 &params.config,
                 restarter,
                 held_wakes.suppressed(),
+                params.tab.runtime_starts.contains(&AutomaticInput::Resume),
             );
             (held, HeldNotice::new(notice))
         }
         None => (None, HeldNotice::default()),
     };
+    restored_interruption.hold(held);
     let aside_source = AsideSource::new(
         Arc::new(WorkflowHostContext::from_agent_params(
             assembler.base(),
@@ -7269,6 +7276,7 @@ async fn spawn_prepared_session(
         let autopilot = autopilot.clone();
         let host_events = host_events.clone();
         let run_notice = interrupted.clone();
+        let held_resume = restored_interruption.clone();
         async move {
             let _answers = CloseAnswers(Arc::clone(&answer_rx));
             let _render_host = render_host;
@@ -7502,10 +7510,7 @@ async fn spawn_prepared_session(
                     mailbox.as_ref().is_some_and(SessionMailbox::wake_pending)
                         && admitted(AutomaticInput::Wake)
                 };
-                let resume_due = || {
-                    held_resume.as_ref().is_some_and(|held| held.resume)
-                        && admitted(AutomaticInput::Resume)
-                };
+                let resume_due = || held_resume.resume_owed() && admitted(AutomaticInput::Resume);
                 let peer_pending = || peer.current().is_some_and(|peer| peer.has_pending());
                 let peer_due = || {
                     peer.steward().is_some_and(|steward| {
@@ -7657,7 +7662,7 @@ async fn spawn_prepared_session(
                     }
                 };
                 let resume = async {
-                    if !held_resume.as_ref().is_some_and(|held| held.resume) {
+                    if !held_resume.resume_owed() {
                         return futures_lite::future::pending().await;
                     }
                     until_due(
@@ -8814,10 +8819,10 @@ async fn spawn_prepared_session(
                 }
                 input.preamble.extend(workflow_delivery.iter().cloned());
                 let closes_interruption = run_notice.close();
-                let resumed = held_resume.take().is_some_and(|held| {
-                    input.preamble.insert(0, held.nudge);
-                    input.resume |= held.resume;
-                    held.resume
+                let resumed = held_resume.take_reminder().is_some_and(|(nudge, resume)| {
+                    input.preamble.insert(0, nudge);
+                    input.resume |= resume;
+                    resume
                 });
                 let opened = match &mut *store.lock().await {
                     Some(store) => {
@@ -9655,6 +9660,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::thread;
 
+    use crate::restart::StopCause;
     use async_lock::MutexGuard as AsyncMutexGuard;
     use caudra_automation::event::{
         ArmedReason, Event as FiredEvent, EventDetail, GoalVerdict as FinishedVerdict,
@@ -9671,7 +9677,9 @@ mod tests {
         StandingReminderKind, StopReason, StreamResponse, TaskEventOrigin, expand_message,
     };
     use caudra_storage::autopilot::{AutopilotBudget, StoredAutopilot};
-    use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
+    use caudra_storage::background::{
+        JobKind, JobOwner, StoredTranscript, TaskRecord, TranscriptWrite,
+    };
     use caudra_storage::engine_decisions::StoredDecisionAnchor;
     use caudra_storage::goal_log::{GoalEnd, GoalEvaluationOutcome};
     use caudra_storage::permission_state::PermissionRuleRecord;
@@ -13752,6 +13760,8 @@ return { report: first.output };
     const PROMPT_BEFORE_WAKE: &str = "a queued prompt must start before a wake that has not";
     const HELD_UNTIL_PROMPT: &str = "a suppressed session must hold wakes until a prompt";
     const RESUMED_ONCE: &str = "a cut-off turn must resume on its own, once";
+    const SHELL_TASK: &str = "cut-off-shell";
+    const WAKES_ONLY_HANDED: &str = "a main chat waiting on nothing that restarts wakes only for a tab that hands its resume over";
     const LEFT_FOR_A_PROMPT: &str =
         "without automatic resuming, what was cut off waits for a client's prompt";
     const STOP_HOLDS_WAKES: &str = "a stop must hold wakes and save why, at rest or mid-run";
@@ -14005,6 +14015,46 @@ return { report: first.output };
                 .meta;
             assert_eq!(meta.open_run, None, "{RESUMED_ONCE}");
         });
+    }
+
+    /// A main chat that was only waiting on work none of which restarts is woken under `auto`
+    /// only for a front end that hands its resume to the session, as a TUI tab woke it.
+    #[test]
+    fn waiting_on_nothing_resumable_wakes_the_main_chat_only_for_a_tab_that_hands_it_over() {
+        let shell = InterruptedJob {
+            task_id: SHELL_TASK.into(),
+            invocation_id: SHELL_TASK.into(),
+            call_id: SHELL_TASK.into(),
+            kind: JobKind::Shell,
+            owner: JobOwner::Main,
+            background: true,
+            label: SHELL_TASK.into(),
+            cause: StopCause::Shutdown,
+            restarts: 0,
+            stopped_at: now_epoch(),
+        };
+        let work = RestoredWork {
+            jobs: vec![shell],
+            ..RestoredWork::default()
+        };
+        let interruption = Interruption::new(work, Vec::new(), None, now_epoch()).unwrap();
+        let config = AgentConfig {
+            resume_interrupted: ResumeInterrupted::Auto,
+            ..AgentConfig::default()
+        };
+        let owed = [false, true].map(|handed| {
+            let (held, _) = start_interrupted(&interruption, &config, None, false, handed);
+            let restored = RestoredInterruption::default();
+            restored.hold(held);
+            let owed = restored.resume_owed();
+            (owed, restored.take_reminder().map(|(_, resume)| resume))
+        });
+
+        assert_eq!(
+            owed,
+            [(false, Some(false)), (true, Some(false))],
+            "{WAKES_ONLY_HANDED}"
+        );
     }
 
     /// With no person to ask, `ask` and `off` leave what was cut off open
@@ -21945,6 +21995,8 @@ return { report: first.output };
     const STOP_LATCH_IGNORED: &str = "after the session's work failed to stop, runs fail as session_stop until a stop goes through";
     const RUN_STARTS_MISSED: &str =
         "every subscribed reader sees each run start, beside the one consumer of run_rx";
+    const OPENING_RUN_MISSED: &str =
+        "a front end that subscribed before the session opened hears the resume it opens with";
     const INTERRUPT_MISCOUNTED: &str =
         "a failed run counts the interrupts behind it from the run id its client queued it under";
     const CLIENT_QUEUED_RUN: u64 = 5;
@@ -22110,6 +22162,26 @@ return { report: first.output };
             let seen = readers.map(|reader| reader.try_iter().count());
             assert_eq!(seen, [1, 1], "{RUN_STARTS_MISSED}");
             assert_eq!(consumed, usize::from(background), "{RUN_STARTS_MISSED}");
+        });
+    }
+
+    #[test]
+    fn a_reader_of_the_tabs_run_starts_hears_the_resume_the_session_opens_with() {
+        smol::block_on(async {
+            let tab = TabRuntime::default();
+            let reader = tab.run_starts.subscribe();
+            let session = WorkflowSession {
+                history: vec![Message::user(PROMPT.into())],
+                tab,
+                ..WorkflowSession::new(false)
+            };
+            store_interrupted(&session);
+            let handle = session.spawn_session(false, None, true).await;
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            let started: Vec<_> = reader.try_iter().map(|run| run.started_by).collect();
+            assert_eq!(started, [Some(StartedBy::Resume)], "{OPENING_RUN_MISSED}");
         });
     }
 

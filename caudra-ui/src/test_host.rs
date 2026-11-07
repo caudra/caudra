@@ -123,7 +123,11 @@ impl Tab {
                 user_config_dir: None,
             },
             persistence: Duty::Client,
-            runtime_starts: &[AutomaticInput::Peer, AutomaticInput::Wake],
+            runtime_starts: &[
+                AutomaticInput::Peer,
+                AutomaticInput::Wake,
+                AutomaticInput::Resume,
+            ],
             pick_hold: None,
         }
     }
