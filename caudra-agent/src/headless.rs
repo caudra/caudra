@@ -328,7 +328,36 @@ struct SessionStore {
     /// What a controller last asked every save to keep; `None` leaves the stored draft and
     /// unsent work as they are.
     client: Option<ClientState>,
+    /// What the runtime serving the session holds live, which every save keeps; `None` leaves
+    /// the stored permission mode, modes and peer controls as they are.
+    live: Option<LiveMeta>,
     persistence: Duty,
+}
+
+/// The session's permission mode, the mode it is in and runs in, and its peer's controls, as
+/// the runtime serving it holds them.
+struct LiveMeta {
+    permissions: Arc<PermissionManager>,
+    mode_route: Arc<InteractiveModeRoute>,
+    execution_mode: Arc<ArcSwap<AgentMode>>,
+    peer: PeerSlot,
+}
+
+impl LiveMeta {
+    fn keep(&self, meta: &mut SessionMeta) {
+        meta.permission_mode = self.permissions.persisted_mode();
+        if let Some(mode) = self.mode_route.mode.load().as_deref().and_then(stored_mode) {
+            meta.mode = Some(mode);
+        }
+        meta.execution_mode = Some(if self.execution_mode.load().is_planning() {
+            StoredMode::Plan
+        } else {
+            StoredMode::Build
+        });
+        if let Some(controls) = self.peer.controls() {
+            meta.peer_controls = Some(controls);
+        }
+    }
 }
 
 impl SessionStore {
@@ -493,6 +522,7 @@ impl SessionStore {
             autopilot: None,
             queue: None,
             client: None,
+            live: None,
             persistence,
         }
     }
@@ -533,6 +563,9 @@ impl SessionStore {
         }
         if let Some(client) = &self.client {
             client.apply(meta);
+        }
+        if let Some(live) = &self.live {
+            live.keep(meta);
         }
         let database = self.database()?;
         database
@@ -7156,6 +7189,14 @@ async fn spawn_prepared_session(
         }
         _ => PeerSlot::default(),
     };
+    if let Some(stored) = &mut *store.lock().await {
+        stored.live = Some(LiveMeta {
+            permissions: Arc::clone(&permissions),
+            mode_route: Arc::clone(&mode_route),
+            execution_mode: assembler.shared_mode(),
+            peer: peer.clone(),
+        });
+    }
     let live_mcp = Live::from(params.mcp_handle.clone());
     let (automation_wake_tx, automation_wake_rx) = flume::bounded::<()>(1);
     let automation_rewake = automation_wake_tx.clone();
@@ -15732,6 +15773,83 @@ return { report: first.output };
             assert_eq!(handle.permissions.mode(), PermissionMode::Yolo);
             assert_eq!(tasks.active_count(), 1, "{ONLY_PLAN_STOPS_WORK}");
             child.send(text_answer()).unwrap();
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    const KEPT_LIVE: &str =
+        "every save keeps what the runtime holds live, not only the next run or the end";
+
+    /// A mode and permission mode set between runs reach the record with the next save, beside
+    /// the mode the session runs in until its next run adopts the new one.
+    #[test]
+    fn a_save_keeps_the_modes_the_session_was_set_to() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE_NAME));
+            handle.set_mode(plan, PermissionMode::Yolo).await.unwrap();
+
+            handle
+                .save_client_state(ClientState::default())
+                .await
+                .unwrap();
+
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            assert_eq!(
+                (meta.mode, meta.execution_mode, meta.permission_mode),
+                (
+                    Some(StoredMode::Plan),
+                    Some(StoredMode::Build),
+                    Some(PermissionMode::Yolo)
+                ),
+                "{KEPT_LIVE}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// The controls a session's peer took while it runs reach the record with the next save.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_the_controls_the_sessions_peer_took() {
+        smol::block_on(async {
+            let directory = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
+                .tempdir()
+                .unwrap();
+            let cwd = directory.path().canonicalize().unwrap();
+            let host = Arc::new(PeerHost::start_in(cwd, Arc::default()).unwrap());
+            let inbound = caudra_config::InboundPolicy::Accept;
+            let session = WorkflowSession {
+                peer_host: Some(host),
+                messaging: MessagingConfig {
+                    inbound: inbound.clone(),
+                    ..MessagingConfig::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let peer = handle.peer().current().unwrap();
+            peer.set_inbound(inbound).unwrap();
+
+            handle
+                .save_client_state(ClientState::default())
+                .await
+                .unwrap();
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(
+                stored.meta.peer_controls,
+                Some(peer.controls()),
+                "{KEPT_LIVE}"
+            );
             shutdown_interactive(handle).await;
         });
     }

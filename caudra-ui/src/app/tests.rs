@@ -1372,7 +1372,7 @@ mod background_runtime {
     use caudra_storage::now_epoch;
     use caudra_storage::sessions::{
         PermissionMode, SessionDatabase, SessionError, StoredActiveGoal, StoredGoalVerdict,
-        StoredGoalWait, StoredOpenRun, StoredQueuedPrompt, StoredTokenUsage,
+        StoredGoalWait, StoredMode, StoredOpenRun, StoredQueuedPrompt, StoredTokenUsage,
     };
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workflow::{
@@ -2136,6 +2136,45 @@ mod background_runtime {
         }));
     }
 
+    const KEPT_AS_THE_TAB_KEEPS: &str =
+        "the runtime's record must keep the modes the tab would keep";
+
+    /// A permission mode the tab set between runs reaches the record the runtime writes with its
+    /// next save, beside the mode the tab is in and the one its session runs in, as the tab
+    /// would write them.
+    #[test]
+    fn a_runtime_record_keeps_the_modes_as_the_tab_does() {
+        smol::block_on(bounded(async {
+            let (app, handles, _tab, ()) =
+                ledgered_once::announced_run(Duty::Runtime, Vec::new(), |_| ()).await;
+            app.permissions.set_session_mode(Some(PermissionMode::Ask));
+            let (reply, saved) = ControlReply::channel();
+            handles.forward(SessionCommand::SaveClientState {
+                state: Box::new(app.client_state()),
+                reply,
+            });
+            saved.recv_async().await.unwrap().unwrap();
+
+            let meta = AppSession::load(app.state.session.id, &app.storage)
+                .unwrap()
+                .meta;
+            let execution_mode = if app.execution_agent_mode().is_planning() {
+                StoredMode::Plan
+            } else {
+                StoredMode::Build
+            };
+            assert_eq!(
+                (meta.permission_mode, meta.mode, meta.execution_mode),
+                (
+                    app.permissions.persisted_mode(),
+                    Some(app.state.mode.into()),
+                    Some(execution_mode)
+                ),
+                "{KEPT_AS_THE_TAB_KEEPS}"
+            );
+        }));
+    }
+
     /// Each ledger keeps one row for what a tab's session did, whoever writes the session: the
     /// app while the tab writes it, and the runtime once it does, the app then keeping only the
     /// rows of what it does itself.
@@ -2242,7 +2281,7 @@ mod background_runtime {
         /// A tab whose session `duty` writes, after one run that calls [`Announces`] with
         /// `events` and ends, the app having read all of it. What `before` makes of the app
         /// before the run is handed back with it.
-        async fn announced_run<T>(
+        pub(super) async fn announced_run<T>(
             duty: Duty,
             events: Vec<AgentEvent>,
             before: impl FnOnce(&mut App) -> T,
