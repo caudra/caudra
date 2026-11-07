@@ -2537,6 +2537,8 @@ pub struct InteractiveRun {
     pub run_id: u64,
     pub started: Instant,
     pub automatic: bool,
+    /// What started the run, as the session's automations hear it.
+    pub started_by: Option<StartedBy>,
     /// Whether the run closed what the session opened on cut off.
     pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
@@ -6493,10 +6495,10 @@ impl Drop for QueuedRun<'_> {
     }
 }
 
-/// Waits for what the queue lets the session start next, for a controller to lift its pause
-/// or its turn hold, or for every host to let go of the session while nothing it can claim
-/// waits. It claims nothing queued below `floor`, and calls `unclaimed` when a `floor` it got
-/// found nothing.
+/// Waits for what the queue lets the session start next, for a controller to lift its pause,
+/// its turn hold or its hold on runs nobody prompted, or for every host to let go of the session
+/// while nothing it can claim waits. It claims nothing queued below `floor`, and calls
+/// `unclaimed` when a `floor` it got found nothing.
 async fn next_claim(
     queue: &QueueReceiver,
     session_queue: &SessionQueue,
@@ -6506,7 +6508,8 @@ async fn next_claim(
     unclaimed: impl Fn(),
 ) -> NextInput {
     let held = || paused() || session_queue.turn_held();
-    let held_before = held();
+    let automatic_held = || session_queue.automatic_held();
+    let held_before = (held(), automatic_held());
     loop {
         if let Some(input) = queue.claim_adoption() {
             return NextInput::Adopt(Box::new(input));
@@ -6522,7 +6525,7 @@ async fn next_claim(
         if closed.is_disconnected() {
             return NextInput::Closed;
         }
-        if held_before && !held() {
+        if (held_before.0 && !held()) || (held_before.1 && !automatic_held()) {
             return NextInput::PauseLifted;
         }
         futures_lite::future::or(
@@ -7365,7 +7368,8 @@ async fn spawn_prepared_session(
                     let facts = SessionFacts {
                         prompt_waiting: !queue_rx.is_empty(),
                         quiescent: !work.pending(),
-                        admission_blocked: session_queue.turn_held() || run_refusal().is_some(),
+                        admission_blocked: session_queue.automatic_held()
+                            || run_refusal().is_some(),
                         paused: queue_tx.controller_paused(),
                         suppressed: held_wakes.suppressed(),
                         retry_pending: owed_save.is_some(),
@@ -7664,6 +7668,9 @@ async fn spawn_prepared_session(
                             Poll::Ready(next) if next.starts_run() => {
                                 #[cfg(any(test, feature = "test-support"))]
                                 pick_hold.hold();
+                                if next.is_automatic() {
+                                    session_queue.hold_automatic_runs();
+                                }
                                 let armed = cancels
                                     .arm_as(reserved.load(Ordering::Relaxed), next.is_automatic());
                                 Poll::Ready((next, Some(armed)))
@@ -8690,10 +8697,24 @@ async fn spawn_prepared_session(
                 {
                     warn!(%error, "open run not recorded");
                 }
+                let started_by = match claim {
+                    Some(OutboxClaim {
+                        automation,
+                        fire_id,
+                        ..
+                    }) => StartedBy::Automation {
+                        automation,
+                        fire_id,
+                    },
+                    None => origin.unwrap_or_else(|| {
+                        wake_origin(woken, workflow_delivery.len(), background_messages)
+                    }),
+                };
                 let started_run = InteractiveRun {
                     run_id,
                     started,
                     automatic,
+                    started_by: Some(started_by.clone()),
                     closes_interruption,
                     task_event_ids: input
                         .preamble
@@ -8720,19 +8741,6 @@ async fn spawn_prepared_session(
                     let _ = run_tx.send(started_run);
                 }
                 if let Some(automations) = &automations {
-                    let started_by = match claim {
-                        Some(OutboxClaim {
-                            automation,
-                            fire_id,
-                            ..
-                        }) => StartedBy::Automation {
-                            automation,
-                            fire_id,
-                        },
-                        None => origin.unwrap_or_else(|| {
-                            wake_origin(woken, workflow_delivery.len(), background_messages)
-                        }),
-                    };
                     let title = session_title(&store).await;
                     automations.run_started(run_id, started_by, &title, &goal);
                 }
@@ -13308,6 +13316,41 @@ return { report: first.output };
             assert!(
                 database
                     .background_event_accepted(session_id(), &second.task_event_ids[0])
+                    .unwrap()
+            );
+        });
+    }
+
+    /// A background task that fails reports back as one that finishes does, so its idle parent
+    /// wakes on the failure without a prompt and the report is accepted once.
+    #[test]
+    fn a_failed_background_task_wakes_its_idle_parent() {
+        const CHILD: &str = "failing-child";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let first = handle.run_rx.recv_async().await.unwrap();
+            let task_id =
+                admit_background_child(tasks, CHILD, AgentMode::Build, Arc::new(FailingChild))
+                    .await;
+            let (_, origin) = wait_for_task_injection(&handle.event_rx).await;
+            wait_for_turn(&handle.event_rx).await;
+            let woken = handle.run_rx.recv_async().await.unwrap();
+            assert!(woken.automatic);
+            assert_eq!(woken.started_by, Some(StartedBy::Background));
+            assert!(woken.run_id > first.run_id);
+            assert_eq!(woken.task_event_ids, [origin.event_id.as_str()]);
+            assert_eq!(origin.task_id, task_id);
+            assert_eq!(tasks.resident_status(&task_id).unwrap().state, FAILED_STATE);
+            assert_eq!(session.provider.user_prompts(), vec![PROMPT, PROMPT]);
+            shutdown_interactive(handle).await;
+            let database = SessionDatabase::open(&session.state_dir).unwrap();
+            assert!(
+                database
+                    .background_event_accepted(session_id(), &origin.event_id)
                     .unwrap()
             );
         });
@@ -20836,6 +20879,7 @@ return { report: first.output };
 
     const TURN_HOLD_IGNORED: &str =
         "a wake waits while a controller holds the next turn, and runs once it lets go";
+    const AUTOMATIC_READINESS_IGNORED: &str = "a wake waits until its controller lets it go, then runs while that controller still holds the queued turn";
     const MOVED_SOURCE_IGNORED: &str =
         "under a client scheduler the runtime starts the sources it was handed, and only those";
     const STOP_LATCH_IGNORED: &str = "after the session's work failed to stop, runs fail as session_stop until a stop goes through";
@@ -20867,6 +20911,42 @@ return { report: first.output };
 
             assert_eq!(held, 0, "{TURN_HOLD_IGNORED}");
             assert_eq!(released, [true], "{TURN_HOLD_IGNORED}");
+        });
+    }
+
+    /// A front end that holds its queued turns while session work settles still lets the wake
+    /// that delivers that work go, once it says so of the runs nobody prompted.
+    #[test]
+    fn a_wake_runs_once_its_controller_lets_it_go_while_the_queued_turn_stays_held() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let controller = CaudraId::generate();
+            handle.queue.allow_next_turn(controller, false);
+            handle.queue.allow_automatic_runs(controller, false);
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            // The loop answers a rewind only once nothing it may claim waits.
+            for _ in 0..2 {
+                let _ = handle.rewind(None).await;
+            }
+            let held = handle.run_rx.try_iter().count();
+            handle.queue.allow_automatic_runs(controller, true);
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let runs: Vec<_> = handle
+                .run_rx
+                .try_iter()
+                .map(|run| (run.automatic, run.started_by))
+                .collect();
+            let turn_held = handle.queue.turn_held();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(held, 0, "{AUTOMATIC_READINESS_IGNORED}");
+            assert_eq!(
+                runs,
+                [(true, Some(StartedBy::Mailbox))],
+                "{AUTOMATIC_READINESS_IGNORED}"
+            );
+            assert!(turn_held, "{AUTOMATIC_READINESS_IGNORED}");
         });
     }
 

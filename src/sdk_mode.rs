@@ -4196,6 +4196,7 @@ mod tests {
             run_id: RUN,
             started: Instant::now(),
             automatic: false,
+            started_by: None,
             closes_interruption: false,
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
@@ -4383,6 +4384,7 @@ mod tests {
             run_id: RUN,
             started: Instant::now(),
             automatic,
+            started_by: None,
             closes_interruption: false,
             task_event_ids: vec![EVENT.into()],
             workflow_events: vec![WorkflowEventOrigin {
@@ -6850,6 +6852,7 @@ mod tests {
                 run_id: RUN,
                 started: Instant::now(),
                 automatic: true,
+                started_by: None,
                 closes_interruption: false,
                 task_event_ids: Vec::new(),
                 workflow_events: Vec::new(),

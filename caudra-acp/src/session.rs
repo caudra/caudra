@@ -3194,6 +3194,7 @@ mod tests {
             run_id,
             started: Instant::now(),
             automatic,
+            started_by: None,
             closes_interruption: false,
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
