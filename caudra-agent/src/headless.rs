@@ -21165,6 +21165,36 @@ return { report: first.output };
         });
     }
 
+    /// Runs a prompt under a goal while a background child defers its check, and lets the run's
+    /// end reach the automations through a pick that runs nothing but hands out an id, which a
+    /// boundary opened later moves past. Returns the child, which keeps the check deferred.
+    async fn defer_goal_check_past_an_empty_pick(
+        session: &AutomatedSession,
+        handle: &InteractiveHandle,
+        responses: &flume::Sender<StreamResponse>,
+        child: &str,
+    ) -> (flume::Sender<StreamResponse>, Receiver<()>, String) {
+        const NEWS_NEVER_PICKED: &str =
+            "the run's end never reached the automations through a pick that runs nothing";
+        let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+        handle.goal.set(GOAL).unwrap();
+        handle.queue.prompt(prompt(PROMPT)).unwrap();
+        session.session.started.recv_async().await.unwrap();
+        let child = background_child(tasks, child).await;
+        let (held, release) = handle.pick_hold.arm();
+        responses.send(text_answer()).unwrap();
+        wait_for_turn(&handle.event_rx).await;
+        within(NEWS_NEVER_PICKED, held.recv_async()).await.unwrap();
+        let finished = handle.queue.sender().run_finished();
+        finished.drain();
+        release.send(()).unwrap();
+        within(NEWS_NEVER_PICKED, finished.recv_async())
+            .await
+            .unwrap();
+        handle.run_rx.drain();
+        child
+    }
+
     /// What a session owes on its own account while a removal decides whether it leaves.
     #[derive(Clone, Copy, Debug)]
     enum OwedStart {
@@ -21197,8 +21227,6 @@ return { report: first.output };
     fn a_start_owed_while_the_session_vacates_runs_once_it_stays(owed: OwedStart) {
         const VACATE_HOLD_IGNORED: &str = "a start owed while a removal decides whether the session leaves must wait, then run once after it stays";
         const CHILD: &str = "vacate-child";
-        const NEWS_NEVER_PICKED: &str =
-            "the run's end never reached the automations through a pick that runs nothing";
         smol::block_on(async {
             let session = AutomatedSession::new();
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
@@ -21208,24 +21236,9 @@ return { report: first.output };
             let automations = handle.automations.current().expect(NO_AUTOMATIONS);
             let tasks = handle.background.as_ref().expect(NO_RUNTIME);
             let _child = if let OwedStart::Checkin = owed {
-                handle.goal.set(GOAL).unwrap();
-                handle.queue.prompt(prompt(PROMPT)).unwrap();
-                session.session.started.recv_async().await.unwrap();
-                let child = background_child(tasks, CHILD).await;
-                // The run's end reaches the automations through a pick that runs nothing but
-                // hands out an id, and a rewind's boundary later moves past that id.
-                let (held, release) = handle.pick_hold.arm();
-                responses.send(text_answer()).unwrap();
-                wait_for_turn(&handle.event_rx).await;
-                within(NEWS_NEVER_PICKED, held.recv_async()).await.unwrap();
-                let finished = handle.queue.sender().run_finished();
-                finished.drain();
-                release.send(()).unwrap();
-                within(NEWS_NEVER_PICKED, finished.recv_async())
-                    .await
-                    .unwrap();
-                handle.run_rx.drain();
-                Some(child)
+                Some(
+                    defer_goal_check_past_an_empty_pick(&session, &handle, &responses, CHILD).await,
+                )
             } else {
                 None
             };
@@ -21270,6 +21283,50 @@ return { report: first.output };
                 matches!(&released[..], [run] if owed.started(run)),
                 "{VACATE_HOLD_IGNORED}: {:?}",
                 released
+                    .iter()
+                    .map(|run| run.started_by.clone())
+                    .collect::<Vec<_>>()
+            );
+        });
+    }
+
+    /// A goal check deferred behind background work stays owed across a boundary that opens
+    /// after a pick that ran nothing, and the check-in runs once the work settles.
+    #[test]
+    fn a_deferred_goal_checkin_survives_a_boundary_after_a_pick_that_ran_nothing() {
+        const CHECKIN_LOST: &str =
+            "a goal check deferred behind background work must run once the work settles";
+        const CHILD: &str = "deferring-child";
+        smol::block_on(async {
+            let session = AutomatedSession::new();
+            session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
+            let (responses, rx) = flume::unbounded();
+            *session.session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+            let _child =
+                defer_goal_check_past_an_empty_pick(&session, &handle, &responses, CHILD).await;
+
+            transition(
+                &handle,
+                Transition::Profile {
+                    name: BUILTIN_PROFILE_NAME.into(),
+                    profile: None,
+                },
+            )
+            .await
+            .unwrap();
+            tasks.stop().await.unwrap();
+            responses.send(text_answer()).unwrap();
+            responses.send(goal_met()).unwrap();
+            within(CHECKIN_LOST, wait_for_turn(&handle.event_rx)).await;
+            let started: Vec<_> = handle.run_rx.drain().collect();
+            eof(handle).await;
+
+            assert!(
+                matches!(&started[..], [run] if run.started_by == Some(StartedBy::Goal)),
+                "{CHECKIN_LOST}: {:?}",
+                started
                     .iter()
                     .map(|run| run.started_by.clone())
                     .collect::<Vec<_>>()
