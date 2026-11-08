@@ -8165,6 +8165,9 @@ async fn spawn_prepared_session(
                 let mut queued_run = next
                     .starts_run()
                     .then(|| QueuedRun::start(&queue_rx, &next, generations.run_started()));
+                // Bound after `queued_run`, so it is dropped first: a pick that runs nothing lets
+                // its run go before the queue shows the session idle.
+                let armed = armed;
                 let _pass = match &run_gate {
                     Some(gate)
                         if next.starts_run() && !matches!(next, NextInput::Compact { .. }) =>
