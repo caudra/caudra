@@ -164,7 +164,9 @@ impl App {
     }
 
     pub(super) fn save_reverted_state(&mut self) {
-        if let Err(error) = self.save_session_barrier() {
+        if !self.runtime_records_events
+            && let Err(error) = self.save_session_barrier()
+        {
             self.status_bar.flash(format!(
                 "Files were reverted, but saving the session failed: {error}"
             ));
@@ -256,7 +258,7 @@ pub(crate) mod tests {
     use crate::components::{Action, RestoreMode};
 
     const MODEL: &str = "test-model";
-    const PROMPT: &str = "change the files";
+    pub(crate) const PROMPT: &str = "change the files";
     const REPLY: &str = "changed";
     const NEW_WORK: &str = "keep going";
     const FIRST_CALL: &str = "call-1";

@@ -1,5 +1,4 @@
 use std::path::Path;
-#[cfg(test)]
 use std::slice;
 use std::sync::Arc;
 
@@ -22,7 +21,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::normalize_title;
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
-use flume::{Receiver, TryRecvError};
+use flume::{Receiver, Selector, TryRecvError};
 
 use crate::agent::{AgentHandles, ModelSlot};
 use crate::app::queue::{
@@ -32,7 +31,7 @@ use crate::app::step::{Finish, Landed, Restore, Restoring, Step};
 use crate::app::{App, Msg};
 use crate::components::{Action, LoadedSession, Status};
 
-use super::restore_hold::RuntimeRestoreHold;
+use super::restore_hold::{RestoreHoldRequest, RuntimeRestoreHold};
 use super::{
     EventLoop, SessionRuntime, SessionTransition, SpawnCtx, canonical_cwd, cwd_change_blocker,
     matching_remote_workspace_quiescent, matching_workspace_quiescent, prepend_preamble,
@@ -108,10 +107,35 @@ impl SessionControls<'_> {
     /// Applies `request`, landing the step it starts before it returns.
     fn apply(&mut self, index: usize, request: SessionRequest) {
         self.start(index, request);
-        let runtime = &mut self.sessions[index];
-        if let Err(error) = runtime.finish_step(self.ctx) {
-            runtime.app.flash(error.to_string());
+        if let Err(error) = self.finish_step(index) {
+            self.sessions[index].app.flash(error.to_string());
         }
+    }
+
+    /// Waits session `index`'s step out, holding the tabs of a workspace for a restore a
+    /// runtime runs meanwhile.
+    fn finish_step(&mut self, index: usize) -> Result<Option<TransitionReceipt>, ControlError> {
+        while let Some(step) = &self.sessions[index].app.step {
+            let waited = step
+                .select(Selector::new(), Ok)
+                .recv(
+                    &self.ctx.restore_holds.received,
+                    |request| Err(request.ok()),
+                )
+                .wait();
+            match waited {
+                Ok(landed) => {
+                    if let Some(receipt) = self.sessions[index].land_step(landed, self.ctx)? {
+                        return Ok(Some(receipt));
+                    }
+                }
+                Err(Some(RestoreHoldRequest::Hold { session, reply })) => {
+                    let _ = reply.send(self.hold_for_runtime_restore(session));
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Applies `request`. A revert, unrevert or rewind holds the session's controls until
@@ -145,14 +169,22 @@ impl SessionControls<'_> {
             Err(error) => finish.answer(Err(error), &mut self.sessions[index].app),
         }
         let runtime = &mut self.sessions[index];
-        runtime.handling_control = matches!(runtime.app.step, Some(Step::Restore { .. }));
+        runtime.handling_control = matches!(
+            runtime.app.step,
+            Some(Step::Restore { .. } | Step::RuntimeRestore { .. })
+        );
     }
 
+    /// Applies what the other tabs were asked first, then holds the tabs sharing session
+    /// `index`'s workspace still, unless the runtime that restores the session holds them.
     fn reserve_workspace_restore(&mut self, index: usize) -> Result<(), ControlError> {
         for sibling in 0..self.sessions.len() {
             if sibling != index && !self.sessions[sibling].handling_control {
                 self.drain_pending(sibling)?;
             }
+        }
+        if self.sessions[index].app.runtime_records_events {
+            return Ok(());
         }
         self.sessions[index].restore_transitions = self.hold_workspace(index)?;
         self.reinstall_peers();
@@ -161,13 +193,21 @@ impl SessionControls<'_> {
 
     /// Holds the tabs sharing session `index`'s workspace still for a restore its runtime
     /// runs, as a restore the tab runs holds them, until the runtime lets go of the hold.
-    /// `None` while one of them works.
+    /// `None` while one of them works, the tab's wait on this very restore aside.
     fn hold_for_runtime_restore(&mut self, session: CaudraId) -> Option<SiblingHold> {
         let index = self
             .sessions
             .iter()
             .position(|runtime| runtime.id() == session)?;
-        let transitions = self.hold_workspace(index).ok()?;
+        let restoring = self.sessions[index]
+            .app
+            .step
+            .take_if(|step| matches!(step, Step::RuntimeRestore { .. }));
+        let held = self.hold_workspace(index);
+        if restoring.is_some() {
+            self.sessions[index].app.step = restoring;
+        }
+        let transitions = held.ok()?;
         let (hold, holding) =
             RuntimeRestoreHold::new(transitions, self.ctx.restore_holds.requests.clone());
         self.sessions[index].runtime_restore = holding;
@@ -1049,8 +1089,9 @@ impl SessionRuntime {
 
     /// Starts `restore` as the session's step, answering `finish` once it lands.
     fn start_restore(&mut self, restore: Restore, finish: Finish, ctx: &SpawnCtx) {
-        if let Some(restoring) = self.app.start_restore(restore, finish) {
-            self.finish_restore(restoring, ctx);
+        match self.app.start_restore(restore, finish) {
+            Some(restoring) => self.finish_restore(restoring, ctx),
+            None => self.handles.allow_next_turn(self.next_turn_ready()),
         }
     }
 
@@ -1062,7 +1103,11 @@ impl SessionRuntime {
         ctx: &SpawnCtx,
     ) {
         self.start_restore(restore, Finish::Controller(reply), ctx);
-        if let Err(error) = self.finish_step(ctx) {
+        let mut controls = SessionControls {
+            sessions: slice::from_mut(self),
+            ctx,
+        };
+        if let Err(error) = controls.finish_step(0) {
             self.app.flash(error.to_string());
         }
     }
@@ -1308,6 +1353,22 @@ impl SessionRuntime {
             }
             return Ok(None);
         }
+        if let Landed::RuntimeRestored(answered) = landed {
+            let report = self.handles.take_restore_report();
+            let moved = report
+                .as_ref()
+                .is_some_and(|report| report.conversation.is_some());
+            if let Some(restoring) = self.app.runtime_restore_landed(answered, report) {
+                if moved {
+                    self.reset_run_notifications();
+                    let receipt = self.handles.runtime_boundary();
+                    self.handles.follow_boundary(&receipt, &mut self.app);
+                }
+                self.finish_restore(restoring, ctx);
+                self.handling_control = false;
+            }
+            return Ok(None);
+        }
         let receipt = self.app.land_step(landed)?;
         if let Some(receipt) = &receipt {
             self.handles.follow_boundary(receipt, &mut self.app);
@@ -1389,7 +1450,7 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
-    use caudra_agent::session::changes::REPEAT_TO_CONFIRM;
+    use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM};
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
@@ -1421,14 +1482,15 @@ mod tests {
     use caudra_storage::background::TaskRecord;
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
-    use caudra_storage::sessions::{MAX_TITLE_BYTES, SessionLease, StoredMode};
+    use caudra_storage::projects::workspace_key;
+    use caudra_storage::sessions::{MAX_TITLE_BYTES, RecordCoverage, SessionLease, StoredMode};
     use caudra_storage::thinking::{self, StoredThinking};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_storage::{StateDir, model, state};
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
-        CwdHandle, WorkspaceCapabilities, WorkspaceCursor, WorkspaceHandle, WorkspaceServices,
-        WorkspaceSession,
+        CwdHandle, WorkspaceCapabilities, WorkspaceChangeService, WorkspaceCursor, WorkspaceHandle,
+        WorkspaceServices, WorkspaceSession,
     };
     use crossterm::event::KeyCode;
     use flume::TryRecvError;
@@ -1443,11 +1505,11 @@ mod tests {
         WORKSPACE_CURSOR_CHANGED, prepare_workspace_rebind,
     };
     use crate::agent::{ModelSlot, shared_queue};
-    use crate::app::file_revert::tests::{ScriptedChanges, Turns, script, two_turns};
+    use crate::app::file_revert::tests::{Call, PROMPT, ScriptedChanges, Turns, script, two_turns};
     use crate::app::mode::{Mode, PlanState};
     use crate::app::prefs::Prefs;
     use crate::app::shell::ShellEvent;
-    use crate::app::step::Step;
+    use crate::app::step::{Restore, Step};
     use crate::app::tests::{EmptyRemoteAssets, private_tempdir, remote_workspace_session};
     use crate::app::{
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
@@ -1460,7 +1522,8 @@ mod tests {
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        idle_runtime_saved_by, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
+        idle_runtime_saved_by, idle_runtime_with_context, quiet_event_loop,
+        stored_runtime_prepared, undrawn_terminal,
     };
     use crate::event_loop::{EventLoop, SessionRuntime, SpawnCtx, Wake};
     use crate::loading_screen::LoadProgress;
@@ -1478,6 +1541,13 @@ mod tests {
     const STEP_NEVER_LANDED: &str = "the tab's step never landed";
     const RESTORE_STALLED: &str = "a restore must not wait on the change service";
     const RESTORE_UNANSWERED: &str = "the restore answered before its step landed";
+    const RESTORE_HELD_AMISS: &str = "a tab's session must be held from its next turn by \
+        the restore its runtime runs for the tab, and by no hold the tab took itself";
+    const PREVIEW_KEPT: &str = "a runtime closed with a file revert previewed must let it go";
+    const TAB_STORED_RESTORE: &str =
+        "a tab stored a restore that the runtime writing its session already stored";
+    const TAB_RELOADED_RESTORE: &str =
+        "a tab moved its runtime to a conversation that runtime had restored itself";
     #[cfg(unix)]
     const REMOVED_ROOT: &str = "/projects/removed";
     #[cfg(unix)]
@@ -3043,9 +3113,47 @@ mod tests {
         (runtime, ctx, turns, changes)
     }
 
-    /// Lets the change service answer once the test signals or the deadline passes, and
-    /// answers whether it passed.
-    fn release_after(release: flume::Sender<()>) -> (flume::Sender<()>, thread::JoinHandle<bool>) {
+    /// [`scripted_runtime`] for a tab whose session `persistence` writes: a runtime that writes
+    /// it restores the session through the scripted store itself.
+    fn scripted_tab(persistence: Duty) -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
+        if persistence == Duty::Client {
+            return scripted_runtime(idle_runtime_with_context());
+        }
+        let turns = two_turns();
+        let mut scripted = None;
+        let (runtime, ctx) = stored_runtime_prepared(|app, ctx| {
+            let changes = script(app, &turns);
+            let session = app.state.session_mut();
+            session.meta.record_coverage = Some(RecordCoverage {
+                store: workspace_key(Path::new(&session.cwd)).unwrap(),
+                since: None,
+            });
+            let service: Arc<dyn WorkspaceChangeService> = changes.clone();
+            ctx.change_stores =
+                ChangeStores::new(Some(Arc::new(move |_: &Path| Some(Arc::clone(&service)))));
+            ctx.persistence = Duty::Runtime;
+            scripted = Some(changes);
+        });
+        (runtime, ctx, turns, scripted.unwrap())
+    }
+
+    /// Starts `restore` on the first tab and lands it, answering whether the session was held
+    /// from its next turn while its runtime restored it, with no hold the tab took itself.
+    fn restore_first(event_loop: &mut EventLoop<'_>, restore: Restore) -> bool {
+        event_loop.start_restore(0, restore);
+        let runtime = &event_loop.sessions[0];
+        let held = matches!(runtime.app.step, Some(Step::RuntimeRestore { .. }))
+            && runtime.handles.queue.turn_held()
+            && runtime.restore_transitions.is_empty();
+        land_step(event_loop);
+        held
+    }
+
+    /// Lets `release` go once the test signals or the deadline passes, and answers whether it
+    /// passed.
+    fn release_after(
+        release: impl Send + 'static,
+    ) -> (flume::Sender<()>, thread::JoinHandle<bool>) {
         let (returned, done) = flume::bounded(1);
         let watchdog = thread::spawn(move || {
             let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
@@ -3130,9 +3238,10 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
-    #[test]
-    fn a_tui_revert_never_waits_on_the_change_service() {
-        let (runtime, ctx, turns, changes) = scripted_runtime(idle_runtime_with_context());
+    #[test_case(Duty::Client ; "client_writes")]
+    #[test_case(Duty::Runtime ; "runtime_writes")]
+    fn a_tui_revert_never_waits_on_the_change_service(persistence: Duty) {
+        let (runtime, ctx, turns, changes) = scripted_tab(persistence);
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -3155,6 +3264,139 @@ mod tests {
         assert!(flashed.unwrap_or_default().ends_with(REPEAT_TO_CONFIRM));
         assert!(!event_loop.sessions[0].handling_control);
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_tab_whose_runtime_writes_it_rewinds_and_unreverts_through_that_runtime() {
+        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let id = runtime.id();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let whole = active_items(&event_loop.sessions[0]);
+
+        let rewind_held = restore_first(&mut event_loop, Restore::Rewind { message: None });
+        let rewound = AppSession::load(id, &event_loop.ctx.storage).unwrap();
+        let tab = &event_loop.sessions[0];
+        let drafted = tab.app.input_box.expanded_text();
+        let rewound_head = tab.app.state.session.meta.history_head;
+        let followed = (tab.app.run_id, tab.handles.cancels.boundary());
+        let kept = active_items(tab);
+        let unrevert_held = restore_first(&mut event_loop, Restore::Unrevert);
+        let unreverted = AppSession::load(id, &event_loop.ctx.storage).unwrap();
+        let tab = &event_loop.sessions[0];
+
+        assert!(rewind_held && unrevert_held, "{RESTORE_HELD_AMISS}");
+        assert_eq!(drafted, PROMPT);
+        assert_eq!(followed.0, followed.1);
+        assert!(kept.0 < whole.0);
+        assert_eq!(kept.0, kept.1);
+        assert_eq!(rewound.meta.history_head, rewound_head);
+        assert!(rewound.meta.pending_revert.is_some());
+        assert_eq!(active_items(tab), whole);
+        assert_eq!(
+            unreverted.meta.history_head,
+            tab.app.state.session.meta.history_head
+        );
+        assert!(unreverted.meta.pending_revert.is_none());
+        assert!(tab.app.state.session.meta.pending_revert.is_none());
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_tab_whose_runtime_writes_it_never_stores_a_restore_itself() {
+        let (runtime, ctx, turns, _) = scripted_tab(Duty::Runtime);
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let stored = event_loop.ctx.storage_writer.generation();
+        let (restored, watchdog) = release_after(event_loop.ctx.storage_writer.pause());
+        let mut boundaries = vec![event_loop.sessions[0].handles.cancels.boundary()];
+
+        for restore in [
+            Restore::Revert {
+                item_id: turns.second_prompt,
+                mode: RestoreMode::Files,
+            },
+            Restore::Revert {
+                item_id: turns.second_prompt,
+                mode: RestoreMode::Files,
+            },
+            Restore::Unrevert,
+            Restore::Rewind { message: None },
+            Restore::Unrevert,
+        ] {
+            restore_first(&mut event_loop, restore);
+            boundaries.push(event_loop.sessions[0].handles.cancels.boundary());
+        }
+        let _ = restored.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TAB_STORED_RESTORE}");
+        event_loop
+            .ctx
+            .storage_writer
+            .flushed()
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event_loop.ctx.storage_writer.generation(),
+            stored,
+            "{TAB_STORED_RESTORE}"
+        );
+        assert!(
+            boundaries.windows(2).all(|moved| moved[1] - moved[0] <= 1),
+            "{TAB_RELOADED_RESTORE}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_controller_rewind_waited_out_holds_the_workspace_its_runtime_asks_for() {
+        let (mut runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+
+        let rewound = runtime.control(
+            |reply| SessionCommand::Rewind {
+                message: None,
+                reply,
+            },
+            &ctx,
+        );
+
+        assert!(
+            matches!(rewound, Ok(RestoreOutcome::Rewound(_))),
+            "{RUNTIME_RESTORE_UNHELD}: {rewound:?}"
+        );
+        runtime.handles.cancel();
+    }
+
+    /// How many items of the conversation the tab's session runs on, and how many the tab shows.
+    fn active_items(runtime: &SessionRuntime) -> (usize, usize) {
+        (
+            runtime.handles.history.load().messages.len(),
+            crate::active_session_history(&runtime.app.state.session)
+                .unwrap()
+                .len(),
+        )
+    }
+
+    #[test]
+    fn a_runtime_closed_with_a_file_revert_previewed_lets_it_go() {
+        let (runtime, ctx, turns, changes) = scripted_tab(Duty::Runtime);
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        restore_first(
+            &mut event_loop,
+            Restore::Revert {
+                item_id: turns.second_prompt,
+                mode: RestoreMode::Files,
+            },
+        );
+
+        event_loop.sessions.remove(0).handles.close();
+
+        assert!(changes.calls().contains(&Call::Release), "{PREVIEW_KEPT}");
     }
 
     #[test]

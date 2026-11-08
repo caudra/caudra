@@ -47,6 +47,14 @@ pub(crate) enum Step {
         finish: Finish,
         restored: Receiver<Box<Restored>>,
     },
+    /// The runtime that writes the session's record reverts, unreverts or rewinds it, and the
+    /// tab follows once it answered. The session takes no next turn meanwhile.
+    RuntimeRestore {
+        previous_head: Option<CaudraId>,
+        unrevert: bool,
+        finish: Finish,
+        answered: Receiver<Result<RestoreOutcome, ControlError>>,
+    },
 }
 
 /// Where a revert, unrevert or rewind goes.
@@ -90,6 +98,7 @@ pub(crate) enum Landed {
     Saved(bool),
     /// `None` when the restore stopped before it answered.
     Restored(Option<Box<Restored>>),
+    RuntimeRestored(Result<RestoreOutcome, ControlError>),
 }
 
 impl Step {
@@ -109,6 +118,9 @@ impl Step {
             Self::Restore { restored, .. } => {
                 selector.recv(restored, move |answer| wake(Landed::Restored(answer.ok())))
             }
+            Self::RuntimeRestore { answered, .. } => selector.recv(answered, move |answer| {
+                wake(Landed::runtime_restored(answer))
+            }),
         }
     }
 
@@ -118,6 +130,7 @@ impl Step {
             Self::RemoteCdMoving { moved, .. } => Landed::moved(moved.recv()),
             Self::RemoteCdSaving { saved, .. } => Landed::saved(saved.recv()),
             Self::Restore { restored, .. } => Landed::Restored(restored.recv().ok()),
+            Self::RuntimeRestore { answered, .. } => Landed::runtime_restored(answered.recv()),
         }
     }
 }
@@ -138,6 +151,10 @@ impl Finish {
 impl Landed {
     fn moved(answer: Result<Result<TransitionReceipt, ControlError>, RecvError>) -> Self {
         Self::Moved(answer.unwrap_or(Err(ControlError::Closed)))
+    }
+
+    fn runtime_restored(answer: Result<Result<RestoreOutcome, ControlError>, RecvError>) -> Self {
+        Self::RuntimeRestored(answer.unwrap_or(Err(ControlError::Closed)))
     }
 
     fn saved(answer: Result<Result<(), SessionError>, RecvError>) -> Self {

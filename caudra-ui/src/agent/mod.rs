@@ -17,6 +17,7 @@ use caudra_agent::headless::{
     ClientImplement, Duty, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
 };
 use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::session::changes::RestoreReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlCapabilities, ControlError, ControlReply,
@@ -146,6 +147,8 @@ pub(crate) struct AgentHandles {
     /// The close [`Self::begin_close`] started, which exit joins, and what stands until the
     /// session's runtime has stopped.
     closing: Option<(smol::Task<()>, StopFence)>,
+    /// What each restore the session's runtime stored left, for the tab to follow.
+    restore_reports: flume::Receiver<RestoreReport>,
     /// What the tab last put in force for the runs it prompts, once it did.
     committed_selection: Option<SessionModel>,
 }
@@ -237,6 +240,8 @@ impl AgentHandles {
         let runtime_records_events = tab.runtime.persistence == Duty::Runtime;
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
+        let (reports, restore_reports) = flume::unbounded();
+        tab.runtime.restore_reports = Some(reports);
         let NativeAttachment {
             control,
             events: agent_rx,
@@ -314,6 +319,7 @@ impl AgentHandles {
             session_id,
             background_wake,
             closing: None,
+            restore_reports,
             committed_selection: None,
         };
         handles.bound(&TAB_BACKLOG);
@@ -727,6 +733,19 @@ impl AgentHandles {
         wrap: impl FnOnce(Arc<dyn SessionControl>) -> Arc<dyn SessionControl>,
     ) {
         self.control = wrap(Arc::clone(&self.control));
+    }
+
+    /// What the last restore the session's runtime stored left, once it answered.
+    pub(crate) fn take_restore_report(&self) -> Option<RestoreReport> {
+        self.restore_reports.try_iter().last()
+    }
+
+    /// The boundary the session's runtime last opened, which a restore it ran opens.
+    pub(crate) fn runtime_boundary(&self) -> TransitionReceipt {
+        TransitionReceipt {
+            boundary_run_id: self.cancels.boundary(),
+            rewrite_generation: self.history.load().rewrite_generation,
+        }
     }
 
     /// Has the app follow the boundary `receipt` names at once.

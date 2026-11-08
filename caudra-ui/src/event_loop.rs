@@ -8283,6 +8283,33 @@ mod tests {
         (runtime, ctx)
     }
 
+    /// A tab over the session `prepare` leaves in the app, stored first, as a runtime that
+    /// writes the session opens it from the store.
+    pub(super) fn stored_runtime_prepared(
+        prepare: impl FnOnce(&mut App, &mut SpawnCtx),
+    ) -> (SessionRuntime, SpawnCtx) {
+        estimate_tokens("");
+        let mut source = plan_app();
+        let mut ctx = plan_spawn_context(&mut source);
+        prepare(&mut source, &mut ctx);
+        let session = AppSession::clone(&source.state.session);
+        ctx.storage_writer
+            .save_sync(Arc::new(session.clone()))
+            .unwrap();
+        let lease = SessionLease::acquire(&ctx.storage, session.id).unwrap();
+        let tab = SessionTab {
+            session,
+            lease: Arc::new(lease),
+            link_private: false,
+            cursor: None,
+            stopping: None,
+        };
+        let runtime = ctx
+            .spawn_runtime(tab, Vec::new(), LoadProgress::SILENT)
+            .unwrap();
+        (runtime, ctx)
+    }
+
     /// A terminal of no size that writes nothing until it draws, which a test
     /// never asks it to.
     pub(super) fn undrawn_terminal() -> DefaultTerminal {

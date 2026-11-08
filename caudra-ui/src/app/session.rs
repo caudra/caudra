@@ -35,7 +35,9 @@ use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
 use caudra_agent::session::SessionSnapshot;
-use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
+use caudra_agent::session::changes::{
+    RestoreReport, RestoreStep, files_pending, resolve_revert_target,
+};
 use caudra_agent::session::control::{
     BEING_REMOVED, ClientState, ControlError, ControlReply, ForkInto, RecoveredQueue,
     RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
@@ -1615,15 +1617,13 @@ impl App {
         }
     }
 
-    /// Starts `restore` on the change service off this thread, as the tab's step. Answers at
-    /// once when it is refused before it starts.
+    /// Starts `restore` on the change service off this thread, as the tab's step, or on the
+    /// runtime that writes the session's record. Answers at once when it is refused before it
+    /// starts.
     pub(crate) fn start_restore(&mut self, restore: Restore, finish: Finish) -> Option<Restoring> {
-        let (target, rewound) = match restore {
+        let rewound = match restore {
             Restore::Rewind { message } => match self.rewind_prompt(message) {
-                Ok(prompt) => (
-                    Some((prompt.first, RestoreMode::Conversation)),
-                    Some(Box::new(prompt)),
-                ),
+                Ok(prompt) => Some(Box::new(prompt)),
                 Err(error) => {
                     return Some(Restoring {
                         finish,
@@ -1631,8 +1631,7 @@ impl App {
                     });
                 }
             },
-            Restore::Revert { item_id, mode } => (Some((item_id, mode)), None),
-            Restore::Unrevert => (None, None),
+            Restore::Revert { .. } | Restore::Unrevert => None,
         };
         if self.is_reverting_blocked() {
             self.status_bar.flash(REVERT_BUSY_MSG.into());
@@ -1641,11 +1640,21 @@ impl App {
                 ended: Ok((RestoreOutcome::Refused(RestoreRefusal::Busy), Vec::new())),
             });
         }
-        let unrevert = target.is_none();
+        let unrevert = matches!(restore, Restore::Unrevert);
         if !unrevert {
             self.checkpoint_now();
         }
         let previous_head = crate::session_history_head(&self.state.session);
+        if self.runtime_records_events {
+            return self.ask_runtime_to_restore(restore, previous_head, finish);
+        }
+        let target = match restore {
+            Restore::Rewind { .. } => rewound
+                .as_ref()
+                .map(|prompt| (prompt.first, RestoreMode::Conversation)),
+            Restore::Revert { item_id, mode } => Some((item_id, mode)),
+            Restore::Unrevert => None,
+        };
         let mut changes = self.changes.detach();
         let mut session = AppSession::clone(&self.state.session);
         let workspace = self.workspace_session.clone();
@@ -1724,6 +1733,85 @@ impl App {
         })
     }
 
+    /// Has the session's runtime run `restore` and store what it moved, as the tab's step.
+    fn ask_runtime_to_restore(
+        &mut self,
+        restore: Restore,
+        previous_head: Option<CaudraId>,
+        finish: Finish,
+    ) -> Option<Restoring> {
+        let unrevert = matches!(restore, Restore::Unrevert);
+        let (reply, answered) = ControlReply::channel();
+        let command = match restore {
+            Restore::Rewind { message } => SessionCommand::Rewind { message, reply },
+            Restore::Revert { item_id, mode } => SessionCommand::Revert {
+                item_id,
+                mode,
+                reply,
+            },
+            Restore::Unrevert => SessionCommand::Unrevert { reply },
+        };
+        let asked = self
+            .session_runtime
+            .as_ref()
+            .ok_or(ControlError::Closed)
+            .and_then(|runtime| runtime.request(command.into()));
+        if let Err(error) = asked {
+            return Some(Restoring {
+                finish,
+                ended: Err(error),
+            });
+        }
+        self.step = Some(Step::RuntimeRestore {
+            previous_head,
+            unrevert,
+            finish,
+            answered,
+        });
+        None
+    }
+
+    /// Takes up the restore the session's runtime answered, following the conversation where
+    /// its `report` says the runtime left it. `None` while no such restore waits.
+    pub(crate) fn runtime_restore_landed(
+        &mut self,
+        answered: Result<RestoreOutcome, ControlError>,
+        report: Option<RestoreReport>,
+    ) -> Option<Restoring> {
+        let Some(Step::RuntimeRestore {
+            previous_head,
+            unrevert,
+            finish,
+            ..
+        }) = self
+            .step
+            .take_if(|step| matches!(step, Step::RuntimeRestore { .. }))
+        else {
+            return None;
+        };
+        let ended = answered.map(|outcome| match report {
+            Some(report) => {
+                self.state
+                    .session_mut()
+                    .set_conversation_state(report.history_head, report.pending_revert);
+                let step = RestoreStep {
+                    outcome,
+                    notice: report.notice,
+                    files_moved: report.files_moved,
+                    conversation: report.conversation,
+                };
+                self.finish_restore(step, previous_head, unrevert)
+            }
+            None => {
+                if outcome == RestoreOutcome::Refused(RestoreRefusal::Busy) {
+                    self.status_bar.flash(REVERT_BUSY_MSG.into());
+                }
+                (outcome, Vec::new())
+            }
+        });
+        Some(Restoring { finish, ended })
+    }
+
     fn is_reverting_blocked(&self) -> bool {
         self.status == Status::Streaming || self.awaiting_input() || self.cancelling_run.is_some()
     }
@@ -1746,7 +1834,9 @@ impl App {
                 .set_conversation_state(conversation.head, conversation.pending);
             if save_conversation {
                 self.update_context_for_head(previous_head);
-                if let Err(error) = self.save_session_barrier() {
+                if !self.runtime_records_events
+                    && let Err(error) = self.save_session_barrier()
+                {
                     self.status_bar
                         .flash(format!("Failed to save the unreverted session: {error}"));
                 }
@@ -1754,9 +1844,7 @@ impl App {
                 self.reset_ui_chrome();
                 self.restore_display();
                 self.input_box.discard();
-                let loaded = self.install_local_history();
-                self.checkpoint_now();
-                vec![Action::LoadSession(Box::new(loaded))]
+                self.load_restored_history()
             } else {
                 self.finish_conversation_restore(previous_head, conversation.draft)
             }
@@ -1787,7 +1875,16 @@ impl App {
             }
             self.input_box.buffer.move_to_end();
         }
+        self.load_restored_history()
+    }
 
+    /// Hands the restored conversation to the session's runtime to take up, unless the
+    /// runtime restored and stored it itself.
+    fn load_restored_history(&mut self) -> Vec<Action> {
+        if self.runtime_records_events {
+            self.checkpoint_now();
+            return Vec::new();
+        }
         let loaded = self.install_local_history();
         self.checkpoint_now();
         vec![Action::LoadSession(Box::new(loaded))]
