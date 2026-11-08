@@ -175,13 +175,8 @@ impl SessionQueue {
         input: AgentInput,
         controller: Option<Controller>,
     ) -> Result<QueueItemId, ControlError> {
-        let item = QueueItem::prepared(
-            self.routed(input),
-            self.generations.current(),
-            PromptAdmission::Interrupt,
-            controller,
-        );
-        self.replace_running(item).map(|(id, _)| id)
+        self.replace_running(self.interrupt_item(input, controller)?)
+            .map(|(id, _)| id)
     }
 
     /// Queues `item`, built in full by its host, to replace the running run,
@@ -193,6 +188,22 @@ impl SessionQueue {
         let replaced = self.sender.replace(generation, generation + 1, item);
         self.generations.advance_to(generation + 1);
         Ok(replaced)
+    }
+
+    /// The item [`Self::interrupt`] queues for `input`, for a host that puts it
+    /// in the running run's place itself.
+    pub fn interrupt_item(
+        &self,
+        input: AgentInput,
+        controller: Option<Controller>,
+    ) -> Result<QueueItem, ControlError> {
+        self.ensure_open()?;
+        Ok(QueueItem::prepared(
+            self.routed(input),
+            self.generations.current(),
+            PromptAdmission::Interrupt,
+            controller,
+        ))
     }
 
     /// Puts `item` in the place of the interrupt still waiting, or hands it

@@ -5113,13 +5113,16 @@ impl InteractiveHandle {
                     PromptAdmission::Steer => queue
                         .submit(input, admission, controller)
                         .map(|id| QueueOutcome::Steered(self.receipt(id))),
-                    PromptAdmission::Interrupt => queue.interrupt(input, controller).map(|id| {
-                        self.cancels.cancel(CancelTarget::Current);
-                        QueueOutcome::Replaced {
+                    PromptAdmission::Interrupt => queue
+                        .interrupt_item(input, controller)
+                        .and_then(|item| match queue.update_interrupt(item) {
+                            Ok(id) => Ok(id),
+                            Err(item) => self.interrupt_running(*item),
+                        })
+                        .map(|id| QueueOutcome::Replaced {
                             id,
                             run_id: next_run,
-                        }
-                    }),
+                        }),
                 };
                 let outcome = match outcome {
                     Err(ControlError::Closed) => Ok(QueueOutcome::Refused(QueueRefusal::Closed)),
@@ -5643,6 +5646,28 @@ impl InteractiveHandle {
             let _ = self.stop_work();
         }
         outcome
+    }
+
+    /// Puts `item` in the running run's place and stops what the TUI stops when a person
+    /// interrupts: that run, with the group work it took in paused, the session's subagents
+    /// and the questions waiting for an answer. With no run going, the session's background
+    /// work stops first, so the stop never reaches the run `item` starts.
+    fn interrupt_running(&self, item: QueueItem) -> Result<QueueItemId, ControlError> {
+        let running = self.cancels.current();
+        if running.is_none() {
+            self.stop_work()?;
+        }
+        let (id, _) = self.queue.replace_running(item)?;
+        if let Some(run_id) = running {
+            cancel_session_run(
+                &self.cancels,
+                self.shares.peer.current().as_ref(),
+                CancelTarget::Run(run_id),
+            );
+        }
+        self.subagent_cancels.cancel_all();
+        self.answers.withdraw_pending();
+        Ok(id)
     }
 
     /// Answers at once, unless the runtime still has to save the retarget.
@@ -16359,6 +16384,117 @@ return { report: first.output };
         });
     }
 
+    const INTERRUPT_STOPS_LESS: &str =
+        "a controller's interrupt must stop the session work a person's interrupt stops";
+    const SECOND_INTERRUPT_STOPS_AGAIN: &str =
+        "an interrupt that replaces one still waiting must leave the session work alone";
+
+    fn submit_interrupt(handle: &InteractiveHandle, text: &str) -> QueueOutcome {
+        queue_request(handle, |reply| QueueRequest::Submit {
+            prompt: QueuePrompt::Prepared(Box::new(prompt(text))),
+            admission: PromptAdmission::Interrupt,
+            controller: None,
+            reply,
+        })
+        .unwrap()
+        .outcome
+    }
+
+    /// Session work a person's interrupt stops besides the run.
+    #[derive(Clone, Copy, Debug)]
+    enum InterruptStops {
+        Subagent,
+        Question,
+    }
+
+    #[test_case(InterruptStops::Subagent ; "a_live_subagent")]
+    #[test_case(InterruptStops::Question ; "a_pending_question")]
+    fn a_controller_interrupt_stops_the_session_work_the_tui_stops(stops: InterruptStops) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            let (trigger, subagent) = CancelToken::new();
+            handle
+                .subagent_cancels
+                .insert(CHILD_TASK.to_owned(), trigger);
+            let (events, _questions) = flume::unbounded();
+            let question = handle
+                .answers
+                .ask(&EventSender::new(events, 0), QuestionEvent::default())
+                .await;
+
+            submit_interrupt(&handle, RETRIED_PROMPT);
+            let stopped = match stops {
+                InterruptStops::Subagent => subagent.is_cancelled(),
+                InterruptStops::Question => !handle.answers.is_pending(question.request_id()),
+            };
+            wait_for_turn(&handle.event_rx).await;
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert!(stopped, "{INTERRUPT_STOPS_LESS}");
+        });
+    }
+
+    #[test]
+    fn a_second_interrupt_replaces_the_first_before_it_runs() {
+        const FIRST_INTERRUPT: &str = "the interrupt a second one replaces";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+
+            submit_interrupt(&handle, FIRST_INTERRUPT);
+            let (trigger, subagent) = CancelToken::new();
+            handle
+                .subagent_cancels
+                .insert(CHILD_TASK.to_owned(), trigger);
+            submit_interrupt(&handle, RETRIED_PROMPT);
+            let second_cancelled = subagent.is_cancelled();
+            handle.subagent_cancels.cancel_all();
+            wait_for_turn(&handle.event_rx).await;
+            for _ in 0..2 {
+                responses.send(text_answer()).unwrap();
+                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            }
+            shutdown_interactive(handle).await;
+
+            assert!(!second_cancelled, "{SECOND_INTERRUPT_STOPS_AGAIN}");
+            assert_eq!(
+                session.provider.user_prompts(),
+                [PROMPT, RETRIED_PROMPT, SECOND_PROMPT]
+            );
+        });
+    }
+
+    #[test]
+    fn an_interrupt_while_idle_stops_background_work() {
+        const CHILD: &str = "idle-interrupt-child";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+            let _child = background_child(tasks, CHILD).await;
+
+            submit_interrupt(&handle, PROMPT);
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let active = tasks.active_count();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(active, 0, "{INTERRUPT_STOPS_LESS}");
+            assert_eq!(session.provider.user_prompts(), [PROMPT]);
+        });
+    }
+
     #[test]
     fn a_steer_reaches_the_running_turn_only_in_its_mode() {
         smol::block_on(async {
@@ -26084,6 +26220,31 @@ return { report: first.output };
                 .await;
             }
             shutdown_interactive(handle).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_controller_interrupt_pauses_the_group_work_its_run_took_in() {
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let session = group_member(&source, true);
+            let handle = session.spawn(false).await;
+            let peer = handle.peer().current().expect(GROUP_WORK_TAKEN);
+            source.publish().await;
+            within(GROUP_WORK_TAKEN, session.started.recv_async())
+                .await
+                .unwrap();
+
+            submit_interrupt(&handle, PROMPT);
+            let owned = peer.owned_work().await.unwrap();
+            within(TURN_NEVER_ENDED, session.started.recv_async())
+                .await
+                .unwrap();
+            handle.cancel_run(CancelTarget::Current);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(owned[0].state, PAUSING, "{CANCEL_PAUSES}");
         });
     }
 
