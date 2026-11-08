@@ -7273,6 +7273,8 @@ mod tests {
     #[test]
     fn a_failed_runtime_stop_reaches_the_tab() {
         const STOP_FAILURE_UNSHOWN: &str = "the tab never heard that its runtime's stop failed";
+        const QUEUE_DISPATCHED_PAST_FAILED_STOP: &str =
+            "queued work would dispatch while the runtime's last stop failed";
         const STOP_DEADLINE: Duration = Duration::from_secs(5);
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
@@ -7321,6 +7323,13 @@ mod tests {
         assert_eq!(
             app.background_delivery.stop_latch.refusal(),
             Some(STOP_FAILED_REFUSAL)
+        );
+        assert!(
+            !app.queue
+                .sender()
+                .expect(STOP_FAILURE_UNSHOWN)
+                .dispatch_guard_allows(),
+            "{QUEUE_DISPATCHED_PAST_FAILED_STOP}"
         );
         event_loop.sessions.remove(0).handles.cancel();
     }
