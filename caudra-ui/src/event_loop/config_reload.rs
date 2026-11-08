@@ -1198,14 +1198,23 @@ pub(super) mod tests {
 
     use caudra_agent::config_watch::{ConfigSource, WatchRoots};
     use caudra_agent::prompt::profile::{PROFILE_DIR, PROFILE_EXTENSION, PromptProfileCatalog};
+    use caudra_agent::session::turn::ModelSlot;
+    use caudra_agent::{AgentConfig, PromptAdmission};
+    use caudra_config::CacheWarmingMode;
     use caudra_config::files::PERMISSIONS;
     use caudra_config::own_writes;
     use caudra_config::websearch::{
         SearxngSettings, SecretValue, WebsearchBackendName, WebsearchConfig,
     };
     use caudra_config::{Effect, PROJECT_DIR, RawConfig};
+    use caudra_providers::provider::{BoxFuture, CacheWarm, Provider};
+    use caudra_providers::{
+        AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent,
+        RequestOptions, Role, StopReason, StreamResponse,
+    };
     use caudra_workcell::{WebsearchControl, WorkcellHost};
     use ratatui::DefaultTerminal;
+    use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1217,6 +1226,7 @@ pub(super) mod tests {
         canonical_cwd, profile_problem, settings_note, websearch_env_changed, websearch_saved,
     };
     use crate::AppSession;
+    use crate::components::test_model;
 
     const PROBLEM: &str = "providers.toml: expected `=`";
     const FIRST: &str = "skills";
@@ -1251,6 +1261,10 @@ pub(super) mod tests {
     const DENYING_POLICY: &str =
         "version = 2\n\n[shell]\ndeny = [\"touch reload-routing-probe\"]\n";
     const GLOBAL_POLICY: &str = "version = 2\n";
+    const PROMPT: &str = "Warm the cache.";
+    const ANSWER: &str = "Warmed.";
+    const WARMER_UNREACHED: &str =
+        "the tab's next turn must warm as the reloaded settings say, never as it opened";
 
     fn roots(global: &Path) -> WatchRoots {
         WatchRoots {
@@ -1429,6 +1443,112 @@ pub(super) mod tests {
 
         assert_eq!(denying_tabs(&event_loop), [false, true]);
         cancel_tabs(&mut event_loop);
+    }
+
+    /// Answers every request at once, then says whether the run asked it for a warm it would
+    /// send rather than for the lifetime of one it would only simulate.
+    struct WarmProbe(flume::Sender<bool>);
+
+    impl Provider for WarmProbe {
+        fn stream_message<'a>(
+            &'a self,
+            _model: &'a Model,
+            _messages: &'a [Message],
+            _system: &'a str,
+            _tools: &'a Value,
+            _event_tx: &'a flume::Sender<ProviderEvent>,
+            _opts: RequestOptions,
+            _cache_key: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async {
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: ANSWER.into(),
+                        }],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn cache_warmer(
+            &self,
+            _model: &Model,
+            _messages: &[Message],
+            _system: &str,
+            _tools: &Value,
+            _opts: &RequestOptions,
+            _cache_key: Option<&CacheKey>,
+        ) -> Option<Box<dyn CacheWarm>> {
+            let _ = self.0.send(true);
+            None
+        }
+
+        fn cache_warm_ttl(
+            &self,
+            _model: &Model,
+            _opts: &RequestOptions,
+            _cache_key: Option<&CacheKey>,
+        ) -> Option<Duration> {
+            let _ = self.0.send(false);
+            None
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// Settings that keep `agent` but warm the cache as `mode` says.
+    fn warming(agent: AgentConfig, mode: CacheWarmingMode) -> SettingsReloader {
+        Arc::new(move |_| {
+            let mut config = RawConfig::default()
+                .into_config(false)
+                .map_err(|error| error.to_string())?;
+            config.agent = AgentConfig {
+                cache_warming: mode,
+                ..agent.clone()
+            };
+            Ok(config)
+        })
+    }
+
+    /// A tab's session opens with warming off. The settings saved while it runs reach the
+    /// warmer of the runtime on the host, so its next turn sends warms only once they turn it on.
+    #[test_case(CacheWarmingMode::Idle, true ; "turned_on")]
+    #[test_case(CacheWarmingMode::Off, false ; "left_off")]
+    fn a_tabs_settings_change_reaches_its_runtime_warmer(mode: CacheWarmingMode, sends: bool) {
+        let global = TempDir::new().unwrap();
+        let mut terminal = undrawn_terminal();
+        let (first_tab, ctx) = idle_runtime_with_context();
+        let session = AppSession::clone(&first_tab.app.state.session);
+        first_tab.handles.cancel();
+        let (asked, asks) = flume::unbounded();
+        ctx.model_slot.store(Arc::new(ModelSlot {
+            model: test_model(),
+            provider: Arc::new(WarmProbe(asked)),
+            home: None,
+        }));
+        let tab = ctx.spawn_fresh_runtime(&session, None).unwrap();
+        let mut reload = unwatched(&ctx.permissions.project_cwd(), roots(global.path()));
+        reload.reloader = warming(ctx.config.clone(), mode);
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![tab], ctx, reload);
+
+        fs::write(global.path().join(SETTINGS_FILE), SETTINGS).unwrap();
+        event_loop.apply_config_change(ConfigChange {
+            root: None,
+            sources: BTreeSet::from([ConfigSource::Settings]),
+        });
+        let started = event_loop.submit_text(0, PROMPT.into(), PromptAdmission::Queue);
+        let warm_sent = asks.recv_timeout(DELIVERY_DEADLINE);
+        cancel_tabs(&mut event_loop);
+
+        assert!(started.is_ok(), "{started:?}");
+        assert_eq!(warm_sent, Ok(sends), "{WARMER_UNREACHED}");
     }
 
     #[test]
