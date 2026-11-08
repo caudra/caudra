@@ -17,6 +17,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ mod linked;
 mod peers;
 mod restore_hold;
 mod root_mcp;
+mod tab_saves;
 mod worktree_removal;
 
 pub use config_reload::SettingsReloader;
@@ -36,6 +38,7 @@ pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
 use restore_hold::{RestoreHoldRequest, RestoreHolds, TabRestoreGuard};
 use root_mcp::{RootMcp, RootMcps};
+use tab_saves::{CdSaves, Landing, TabSaves};
 use worktree_removal::{
     LocalRemoval, Progress as RemovalProgress, REMOVAL_UNDER_WAY, refuse_open_elsewhere, works_in,
 };
@@ -221,6 +224,8 @@ const PROVIDER_INIT_ERR: &str = "Failed to create provider";
 const NOT_LIVE_ERR: &str = "session not live";
 const CWD_BUSY_ERR: &str = "Wait for all sessions to become idle before changing directory";
 const CWD_REVERT_ERR: &str = "Resolve pending reverts before changing directory";
+const CD_SAVE_FAILED: &str = "cd: changed working directory but failed to persist every session";
+const SANDBOX_SAVE_FAILED: &str = "Session save failed; workspace unchanged";
 const NOTHING_TO_NAME_ERR: &str = "Nothing said yet, so there is nothing to name";
 const NO_TITLE_ERR: &str = "The model returned nothing usable";
 const NAMING_SESSION: &str = "Naming the session…";
@@ -2342,6 +2347,11 @@ pub(crate) struct EventLoop<'t> {
     _model_fetch_task: smol::Task<()>,
     models_discovered: flume::Receiver<()>,
     relocation: Option<PendingRelocation>,
+    /// A relocation asked for, prepared once every tab is stored.
+    relocating: Option<AskedRelocation>,
+    /// The saves a workspace change waits on, holding every tab's next turn meanwhile.
+    tab_saves: Option<TabSaves>,
+    cd_saves: Option<CdSaves>,
     sandbox: Option<SandboxAttachment>,
     sandbox_control: Option<SandboxControl>,
     sandbox_workflows: Vec<SessionTransition>,
@@ -2403,6 +2413,12 @@ impl SessionTransition {
 pub(crate) enum Handoff {
     Relocation(SessionRelocationHandoff),
     Worktree(WorktreeRequest),
+}
+
+struct AskedRelocation {
+    asker: CaudraId,
+    request: SessionRelocation,
+    donor: Option<(CaudraId, String)>,
 }
 
 struct PendingRelocation {
@@ -2921,6 +2937,9 @@ impl<'t> EventLoop<'t> {
             _model_fetch_task: bg.task,
             models_discovered,
             relocation: None,
+            relocating: None,
+            tab_saves: None,
+            cd_saves: None,
             sandbox: None,
             sandbox_control: None,
             sandbox_workflows: Vec::new(),
@@ -3083,7 +3102,7 @@ impl<'t> EventLoop<'t> {
                 break Ok(());
             }
             dirty |= self.tick();
-            if self.sandbox_control.is_some() {
+            if self.sandbox_control.is_some() || self.relocation.is_some() {
                 break Ok(());
             }
             match self.drain_channels() {
@@ -3435,7 +3454,10 @@ impl<'t> EventLoop<'t> {
                 dirty |= rt.app.poll_sandbox();
             }
         }
+        self.drop_unasked_tab_saves();
         dirty |= self.poll_sandbox_actions();
+        dirty |= self.advance_relocation();
+        dirty |= self.land_cd_saves();
         let settings_stale = self.sessions.iter_mut().fold(false, |stale, runtime| {
             runtime.app.take_settings_stale() | stale
         });
@@ -3460,8 +3482,19 @@ impl<'t> EventLoop<'t> {
         dirty
     }
 
-    fn sandbox_gate(&mut self, transition: bool) -> Result<Vec<SessionTransition>, String> {
-        self.sandbox_admission(transition, None)
+    /// [`Self::sandbox_admission`], which a transition asks for once every tab is stored:
+    /// `None` while their saves land.
+    fn sandbox_gate(&mut self, transition: bool) -> Result<Option<Vec<SessionTransition>>, String> {
+        if transition {
+            match self.tabs_stored() {
+                Landing::Waiting => return Ok(None),
+                Landing::Failed { error, .. } => {
+                    return Err(format!("{SANDBOX_SAVE_FAILED}: {error}"));
+                }
+                Landing::Stored => {}
+            }
+        }
+        self.sandbox_admission(transition, None).map(Some)
     }
 
     fn sandbox_work_idle(&self) -> Result<(), String> {
@@ -3520,21 +3553,35 @@ impl<'t> EventLoop<'t> {
                 return Err("Finish or explicitly cancel active/pending workflows before changing sandbox authority".into());
             }
         }
-        if transition {
-            for runtime in &mut self.sessions {
-                runtime.app.checkpoint_now();
-                self.ctx
-                    .storage_writer
-                    .save_sync_timeout(
-                        Arc::clone(&runtime.app.state.session),
-                        AGENT_SHUTDOWN_TIMEOUT,
-                    )
-                    .map_err(|error| {
-                        format!("Session save failed; workspace unchanged: {error}")
-                    })?;
+        Ok(workflows)
+    }
+
+    /// Whether every tab is stored as it stands, starting their saves when none are under way.
+    fn tabs_stored(&mut self) -> Landing {
+        let saves = self
+            .tab_saves
+            .get_or_insert_with(|| TabSaves::start(&mut self.sessions, AGENT_SHUTDOWN_TIMEOUT));
+        match saves.poll(&mut self.sessions) {
+            Some(Landing::Waiting) => Landing::Waiting,
+            Some(landed) => {
+                self.tab_saves = None;
+                landed
+            }
+            None => {
+                self.tab_saves = None;
+                Landing::Waiting
             }
         }
-        Ok(workflows)
+    }
+
+    /// Lets go of the tab saves no workspace change asked after since the last call.
+    fn drop_unasked_tab_saves(&mut self) {
+        if self.tab_saves.as_ref().is_some_and(|saves| !saves.asked()) {
+            self.tab_saves = None;
+        }
+        if let Some(saves) = &mut self.tab_saves {
+            saves.unask();
+        }
     }
 
     fn poll_sandbox_actions(&mut self) -> Dirty {
@@ -3638,7 +3685,10 @@ impl<'t> EventLoop<'t> {
                                 self.sandbox_gate(true)
                             };
                             match admitted {
-                                Ok(workflows) => {
+                                Ok(None) => {
+                                    self.sessions[index].app.sandbox_live.queued = Some(request);
+                                }
+                                Ok(Some(workflows)) => {
                                     self.sandbox_workflows = workflows;
                                     self.sandbox_control = Some(control);
                                     return Dirty::YES;
@@ -3687,12 +3737,13 @@ impl<'t> EventLoop<'t> {
                         | LiveOperation::Credential { .. }
                 );
                 let admitted = if readonly {
-                    Ok(Vec::new())
+                    Ok(Some(Vec::new()))
                 } else {
                     self.sandbox_gate(transition)
                 };
                 match admitted {
-                    Ok(workflows) => {
+                    Ok(None) => self.sessions[index].app.sandbox_live.queued = Some(request),
+                    Ok(Some(workflows)) => {
                         if transition {
                             self.sandbox_workflows = workflows;
                         }
@@ -3706,13 +3757,14 @@ impl<'t> EventLoop<'t> {
                 let reserved = if self.sandbox_workflows.is_empty() {
                     self.sandbox_gate(true)
                 } else if self.sessions.iter().all(SessionRuntime::quiescent) {
-                    Ok(std::mem::take(&mut self.sandbox_workflows))
+                    Ok(Some(std::mem::take(&mut self.sandbox_workflows)))
                 } else {
                     self.sandbox_workflows.clear();
                     Err(CWD_BUSY_ERR.into())
                 };
                 match reserved {
-                    Ok(workflows) => {
+                    Ok(None) => self.sessions[index].app.sandbox_live.attachment = Some(attachment),
+                    Ok(Some(workflows)) => {
                         self.sandbox_workflows = workflows;
                         self.sandbox = Some(attachment);
                     }
@@ -3854,8 +3906,11 @@ impl<'t> EventLoop<'t> {
             dirty |= Dirty::from(runtime.app.observe_terminal_saves());
             runtime.commit_selection();
         }
+        let storing = self.tab_saves.is_some();
         for runtime in &self.sessions {
-            runtime.handles.allow_next_turn(runtime.next_turn_ready());
+            runtime
+                .handles
+                .allow_next_turn(!storing && runtime.next_turn_ready());
             runtime.handles.allow_automatic_runs(&runtime.app);
         }
         for runtime in &mut self.sessions {
@@ -5244,6 +5299,51 @@ impl<'t> EventLoop<'t> {
         }
     }
 
+    /// Prepares the relocation a tab asked for once every tab is stored.
+    fn advance_relocation(&mut self) -> Dirty {
+        let Some(asked) = self.relocating.take() else {
+            return Dirty::NO;
+        };
+        let prepared = match self.tabs_stored() {
+            Landing::Waiting => {
+                self.relocating = Some(asked);
+                return Dirty::NO;
+            }
+            Landing::Failed { id, error } => Err(format!("Failed to save session {id}: {error}")),
+            Landing::Stored => self.prepare_relocation(asked.request, asked.donor),
+        };
+        let idx = self.position(asked.asker).unwrap_or(self.focused);
+        match prepared {
+            Ok(relocation) => {
+                self.focused = idx;
+                self.relocation = Some(relocation);
+            }
+            Err(error) => self.sessions[idx].app.flash(error),
+        }
+        Dirty::YES
+    }
+
+    /// Flashes a failed save of a tab a `/cd` moved, once every one of them answered.
+    fn land_cd_saves(&mut self) -> Dirty {
+        let Some(saves) = &mut self.cd_saves else {
+            return Dirty::NO;
+        };
+        let failed = match saves.poll() {
+            Poll::Pending => return Dirty::NO,
+            Poll::Ready(stored) => stored.err(),
+        };
+        let asker = saves.asker;
+        self.cd_saves = None;
+        let Some(error) = failed else {
+            return Dirty::NO;
+        };
+        let idx = self.position(asker).unwrap_or(self.focused);
+        self.sessions[idx]
+            .app
+            .flash(format!("{CD_SAVE_FAILED}: {error}"));
+        Dirty::YES
+    }
+
     fn prepare_relocation(
         &mut self,
         mut request: SessionRelocation,
@@ -5301,16 +5401,6 @@ impl<'t> EventLoop<'t> {
             SessionDatabase::open_state(&self.ctx.storage).map_err(|error| error.to_string())?;
         for expected in &request.sessions {
             refuse_resumable_workflows(&database, expected.id)?;
-        }
-        for runtime in &mut self.sessions {
-            runtime.app.checkpoint_now();
-            self.ctx
-                .storage_writer
-                .save_sync_timeout(
-                    Arc::clone(&runtime.app.state.session),
-                    AGENT_SHUTDOWN_TIMEOUT,
-                )
-                .map_err(|error| format!("Failed to save session {}: {error}", runtime.id()))?;
         }
         let current = database
             .local_session_locations()
@@ -5387,28 +5477,19 @@ impl<'t> EventLoop<'t> {
         self.sessions[idx]
             .app
             .open_awaiting_permission_config_trust(false);
-        let mut save_error = None;
+        let mut saves = Vec::new();
         for &index in &moving {
-            let runtime = &self.sessions[index];
-            if runtime.app.has_content()
-                && let Err(error) = self
-                    .ctx
-                    .storage_writer
-                    .save_sync(Arc::clone(&runtime.app.state.session))
-                && save_error.is_none()
-            {
-                save_error = Some(error);
+            let app = &mut self.sessions[index].app;
+            if app.has_content() {
+                saves.push(app.save_answered());
             }
         }
         if let Some(error) = rebind_error {
             self.sessions[idx].app.flash(format!(
                 "cd: changed working directory but failed to rebind every session: {error}"
             ));
-        } else if let Some(error) = save_error {
-            self.sessions[idx].app.flash(format!(
-                "cd: changed working directory but failed to persist every session: {error}"
-            ));
         } else {
+            self.cd_saves = Some(CdSaves::new(self.sessions[idx].id(), saves));
             self.sessions[idx]
                 .app
                 .flash(format!("cd {}", cwd.display()));
@@ -5793,13 +5874,11 @@ impl<'t> EventLoop<'t> {
                 self.open_session_relocation(idx, bulk, destination);
             }
             Action::RelocateSessions { request, donor } => {
-                match self.prepare_relocation(request, donor) {
-                    Ok(relocation) => {
-                        self.focused = idx;
-                        self.relocation = Some(relocation);
-                    }
-                    Err(error) => self.sessions[idx].app.flash(error),
-                }
+                self.relocating = Some(AskedRelocation {
+                    asker: self.sessions[idx].id(),
+                    request,
+                    donor,
+                });
             }
             Action::OpenWorktrees(view) => self.open_worktrees(idx, view),
             Action::OpenWorktree(root) => self.open_worktree(idx, &root),
@@ -8384,6 +8463,9 @@ mod tests {
             _model_fetch_task: smol::spawn(async {}),
             models_discovered: flume::bounded(1).1,
             relocation: None,
+            relocating: None,
+            tab_saves: None,
+            cd_saves: None,
             sandbox: None,
             sandbox_control: None,
             sandbox_workflows: Vec::new(),

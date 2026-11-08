@@ -1486,7 +1486,7 @@ mod tests {
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::projects::workspace_key;
     use caudra_storage::sessions::{
-        MAX_TITLE_BYTES, RecordCoverage, SessionLease, SessionMeta, StoredMode,
+        MAX_TITLE_BYTES, RecordCoverage, SessionLease, SessionMeta, SessionRelocation, StoredMode,
     };
     use caudra_storage::thinking::{self, StoredThinking};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -1500,6 +1500,7 @@ mod tests {
     use crossterm::event::KeyCode;
     use flume::TryRecvError;
     use futures_lite::future;
+    use ratatui::DefaultTerminal;
     use serde_json::Value;
     use smol::Timer;
     use tempfile::TempDir;
@@ -1531,7 +1532,7 @@ mod tests {
         stored_runtime_prepared, undrawn_terminal,
     };
     use crate::event_loop::{
-        EventLoop, Handoff, PendingRelocation, SessionRuntime, SpawnCtx, Wake,
+        EventLoop, Handoff, PendingRelocation, SessionRuntime, SpawnCtx, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
@@ -1559,6 +1560,14 @@ mod tests {
         "a tab moving on from a session its runtime writes saved the session itself";
     const TAB_SAVED_AT_EXIT: &str =
         "a tab exiting for a relocation saved a session its runtime writes itself";
+    const TAB_SAVED_ITSELF: &str =
+        "a workspace change saved a session its runtime writes through the tab's own writer";
+    const TURN_TAKEN_WHILE_STORING: &str =
+        "a tab let its next turn go while a workspace change waited on its save";
+    const TAB_SAVES_NEVER_LANDED: &str = "the saves a workspace change waits on never landed";
+    const UNASKED_SAVES_KEPT: &str =
+        "tab saves no workspace change waits on any more kept holding the tabs' turns";
+    const SAVE_POLL: Duration = Duration::from_millis(20);
     const TAB_STORED_RESTORE: &str =
         "a tab stored a restore that the runtime writing its session already stored";
     const TAB_RELOADED_RESTORE: &str =
@@ -3140,6 +3149,163 @@ mod tests {
 
         // The tab's save would race the row its runtime stored, so it fails the relocation.
         assert!(exited.is_ok(), "{TAB_SAVED_AT_EXIT}: {:?}", exited.err());
+    }
+
+    #[test]
+    fn a_local_cd_saves_a_tab_through_the_runtime_writing_it() {
+        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (stored, watchdog) = release_after(ctx.storage_writer.pause());
+        let destination = tempfile::tempdir().unwrap();
+        let cwd = canonical_cwd(destination.path()).unwrap();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let moved = event_loop.change_working_directory(0, cwd.clone());
+        land_tab_saves(&mut event_loop);
+        let _ = stored.send(());
+
+        assert!(moved);
+        assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
+        let flashed = format!("cd {}", cwd.display());
+        assert_eq!(
+            event_loop.sessions[0].app.status_bar.flash_text(),
+            Some(flashed.as_str())
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_relocation_saves_a_tab_through_the_runtime_writing_it() {
+        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (stored, watchdog) = release_after(ctx.storage_writer.pause());
+        let mut terminal = undrawn_terminal();
+        let destination = tempfile::tempdir().unwrap();
+        let mut event_loop = relocating_loop(&mut terminal, runtime, ctx, destination.path());
+
+        land_tab_saves(&mut event_loop);
+        let _ = stored.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
+        assert!(
+            event_loop.relocation.is_some(),
+            "{:?}",
+            event_loop.sessions[0].app.status_bar.flash_text()
+        );
+        event_loop.relocation = None;
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_sandbox_transition_saves_a_tab_through_the_runtime_writing_it() {
+        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (stored, watchdog) = release_after(ctx.storage_writer.pause());
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        let admitted = loop {
+            match event_loop.sandbox_gate(true) {
+                Ok(None) => assert!(Instant::now() < deadline, "{TAB_SAVES_NEVER_LANDED}"),
+                gated => break gated,
+            }
+            if let Some(wake) = event_loop.next_wake(SAVE_POLL) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+        };
+        let _ = stored.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
+        assert_eq!(admitted.err(), None);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_tab_holds_its_next_turn_while_a_workspace_change_waits_on_its_save() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let (stored, watchdog) = release_after(ctx.storage_writer.pause());
+        let mut terminal = undrawn_terminal();
+        let destination = tempfile::tempdir().unwrap();
+        let mut event_loop = relocating_loop(&mut terminal, runtime, ctx, destination.path());
+
+        let _ = event_loop.tick();
+        let _ = event_loop.drain_channels().unwrap();
+        let held = event_loop.sessions[0].handles.queue.turn_held();
+        let _ = stored.send(());
+        land_tab_saves(&mut event_loop);
+
+        assert!(!watchdog.join().unwrap());
+        assert!(held, "{TURN_TAKEN_WHILE_STORING}");
+        assert!(event_loop.relocation.is_some());
+        event_loop.relocation = None;
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn saves_no_workspace_change_waits_on_any_more_let_the_tabs_turns_go() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let (stored, watchdog) = release_after(ctx.storage_writer.pause());
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let gated = event_loop.sandbox_gate(true);
+        let waited = matches!(gated, Ok(None));
+        for _ in 0..2 {
+            let _ = event_loop.tick();
+        }
+        let _ = stored.send(());
+
+        assert!(!watchdog.join().unwrap());
+        assert!(waited);
+        assert!(event_loop.tab_saves.is_none(), "{UNASKED_SAVES_KEPT}");
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// A loop over `runtime` whose tab just asked to move its session to `destination`.
+    fn relocating_loop<'a>(
+        terminal: &'a mut DefaultTerminal,
+        runtime: SessionRuntime,
+        ctx: SpawnCtx,
+        destination: &Path,
+    ) -> EventLoop<'a> {
+        let cwd = runtime.app.state.session.cwd.clone();
+        let reload = tab_roots_only(Path::new(&cwd));
+        let mut event_loop = quiet_event_loop(terminal, vec![runtime], ctx, reload);
+        let request = SessionRelocation {
+            sessions: event_loop.relocation_inventory().unwrap(),
+            source_cwd: Some(cwd),
+            destination: canonical_cwd(destination)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            include_project_usage: false,
+            keep_plan: false,
+        };
+        event_loop.handle_action(
+            0,
+            Action::RelocateSessions {
+                request,
+                donor: None,
+            },
+        );
+        event_loop
+    }
+
+    /// Runs the loop until the saves its workspace changes wait on have landed.
+    fn land_tab_saves(event_loop: &mut EventLoop<'_>) {
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while event_loop.relocating.is_some()
+            || event_loop.tab_saves.is_some()
+            || event_loop.cd_saves.is_some()
+        {
+            assert!(Instant::now() < deadline, "{TAB_SAVES_NEVER_LANDED}");
+            if let Some(wake) = event_loop.next_wake(SAVE_POLL) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+            let _ = event_loop.tick();
+        }
     }
 
     #[test]
