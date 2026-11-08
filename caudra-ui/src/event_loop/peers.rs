@@ -2422,7 +2422,8 @@ mod tests {
         use test_case::test_case;
 
         use super::super::super::tests::{
-            idle_runtime, idle_runtime_with_context, open_a_permission_prompt, start_a_run,
+            idle_runtime, idle_runtime_with_context, idle_runtime_written,
+            open_a_permission_prompt, start_a_run,
         };
         use super::super::super::{SessionRuntime, SpawnCtx};
         use super::super::{
@@ -2666,13 +2667,9 @@ mod tests {
 
         #[test]
         fn a_session_let_go_is_stored_with_its_last_change() {
-            let mut runtime = idle_runtime();
+            let (mut runtime, _ctx) = idle_runtime_written();
             let storage = runtime.app.storage.clone();
-            runtime
-                .app
-                .state
-                .session_mut()
-                .replace_messages(crate::history_items(&[Message::user(SAID.into())]));
+            runtime.app.input_box.set_input(SAID.into());
             let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
 
             let (mut release, _) = pending(runtime.advance_release(release, None, false));
@@ -2681,7 +2678,7 @@ mod tests {
 
             assert!(matches!(progress, ReleaseProgress::Close(..)));
             let stored = load_app_session(runtime.id(), &storage).unwrap();
-            assert_eq!(stored.messages().len(), 1);
+            assert_eq!(stored.meta.input_draft.as_deref(), Some(SAID));
             assert!(
                 stored_write_version(&storage, runtime.id())
                     .unwrap()
