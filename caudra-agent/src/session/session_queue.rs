@@ -72,6 +72,8 @@ pub struct SessionQueue {
     held: Arc<Mutex<Vec<HeldPrompt>>>,
     /// Set while a removal holds the session's worktree.
     removing: Arc<AtomicBool>,
+    /// Set once its host began stopping the session.
+    stopping: Arc<AtomicBool>,
     /// How many times a removal began or ended holding the runs the session starts on its own
     /// account: odd while one holds them.
     vacates: Arc<AtomicU64>,
@@ -111,6 +113,7 @@ impl SessionQueue {
             route,
             held: Arc::default(),
             removing: Arc::default(),
+            stopping: Arc::default(),
             vacates: Arc::default(),
             turn_gates: Arc::default(),
             automatic_gates: Arc::default(),
@@ -249,7 +252,7 @@ impl SessionQueue {
     }
 
     fn ensure_open(&self) -> Result<(), ControlError> {
-        if self.sender.is_closed() {
+        if self.sender.is_closed() || self.stopping.load(Ordering::Acquire) {
             return Err(ControlError::Closed);
         }
         if self.removing.load(Ordering::Acquire) {
@@ -258,11 +261,21 @@ impl SessionQueue {
         Ok(())
     }
 
-    /// Why the session takes no work from a controller now: a removal holds its worktree or
-    /// decides whether the session leaves.
+    /// Why the session takes no work from a controller now: it is stopping, as a session that
+    /// stopped answers, or a removal holds its worktree or decides whether the session leaves.
     pub fn refusal(&self) -> Option<ControlError> {
-        (self.removing.load(Ordering::Acquire) || self.vacating())
-            .then_some(ControlError::BeingRemoved)
+        if self.stopping.load(Ordering::Acquire) {
+            Some(ControlError::Closed)
+        } else if self.removing.load(Ordering::Acquire) || self.vacating() {
+            Some(ControlError::BeingRemoved)
+        } else {
+            None
+        }
+    }
+
+    /// Refuses every prompt from now on as a stopped session does, its host stopping it.
+    pub fn fence_for_stop(&self) {
+        self.stopping.store(true, Ordering::Release);
     }
 
     /// Refuses every prompt from now on with [`ControlError::BeingRemoved`].

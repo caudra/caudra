@@ -2410,6 +2410,7 @@ mod tests {
             RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseRequest, ReleaseStep, ReleaseWhen,
             UNKNOWN_SESSION, release_session_in,
         };
+        use caudra_agent::session::control::ControlError;
         use caudra_providers::Message;
         use caudra_storage::StateDir;
         use caudra_storage::id::CaudraId;
@@ -2444,6 +2445,10 @@ mod tests {
         const SLOW_SAVE: Duration = Duration::from_secs(4);
         const PRIVATE: u32 = 0o700;
         const NOT_HEARD: &str = "the terminal never heard the take-over";
+        const CLOSE_UNFENCED: &str =
+            "a tab closing for a take-over must refuse work as closed before its runtime stops";
+        const EXIT_UNFENCED: &str =
+            "a tab exit closes must refuse work as closed before its runtime stops";
         const NOT_SAVED: &str = "the session's save never landed";
         const NOT_PAUSED: &str = "the storage writer never paused";
         const STILL_SAVING: &str = "the take-over did not wait on the save it started";
@@ -3150,6 +3155,45 @@ mod tests {
 
             assert!(retired_within < LET_GO_PROMPTLY, "{BLOCKED_ON_RETIRING}");
             assert!(freed(&storage, retiring), "{RETIRING_KEPT}");
+        }
+
+        /// Work reaching a tab's session once the tab closed for a take-over, while its
+        /// runtime still stops, gets what a closed tab answers and queues nothing.
+        #[test]
+        fn a_prompt_sent_at_the_close_point_gets_what_a_closed_tab_answers() {
+            let (runtime, _ctx) = idle_runtime_with_context();
+            let queue = runtime.handles.queue.clone();
+
+            runtime.retire();
+            let compacted = queue.compact(None, None);
+
+            assert!(
+                matches!(compacted, Err(ControlError::Closed)),
+                "{compacted:?}"
+            );
+            assert!(
+                matches!(queue.refusal(), Some(ControlError::Closed)),
+                "{CLOSE_UNFENCED}"
+            );
+            assert!(queue.entries().is_empty());
+        }
+
+        /// Work reaching a tab's session once exit began closing it, while its runtime still
+        /// stops, gets what a closed tab answers and queues nothing.
+        #[test]
+        fn a_prompt_sent_as_exit_closes_a_tab_gets_what_a_closed_tab_answers() {
+            let (runtime, _ctx) = idle_runtime_with_context();
+            let queue = runtime.handles.queue.clone();
+
+            let (closing, _fence, _events) = runtime.handles.into_task_and_events();
+            let compacted = queue.compact(None, None);
+            smol::block_on(closing);
+
+            assert!(
+                matches!(compacted, Err(ControlError::Closed)),
+                "{EXIT_UNFENCED}: {compacted:?}"
+            );
+            assert!(queue.entries().is_empty());
         }
 
         /// How a take-over ends whose fresh session's lease came but was

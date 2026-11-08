@@ -498,7 +498,10 @@ impl AgentHandles {
         }
     }
 
+    /// Takes the session to stop it, which takes no work from then on, answering as a stopped
+    /// session does.
     fn take_session(&mut self) -> Option<AttachedSession> {
+        self.queue.fence_for_stop();
         self.session
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
@@ -632,6 +635,7 @@ impl AgentHandles {
 
     /// Cancels every run, and lets the session stop off the caller's thread.
     pub(crate) fn cancel(self) {
+        self.queue.fence_for_stop();
         let _ = self.run_command(AgentCommand::CancelAll);
     }
 
