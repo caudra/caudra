@@ -207,7 +207,7 @@ use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
-    ClientSpend, ControlError, ControlReply, GoalRequest, RunControl, SessionCommand,
+    CancelTarget, ClientSpend, ControlError, ControlReply, GoalRequest, RunControl, SessionCommand,
     SessionControl, UnsupportedControl,
 };
 use caudra_agent::tools::ToolAudience;
@@ -5276,17 +5276,36 @@ impl App {
         if let Err(error) = self.poll_background_delivery() {
             self.flash(error.to_string());
         }
+        let runtime_latched = self.background_delivery.stop_latch.refusal().is_some();
+        if runtime_latched {
+            self.retry_runtime_stop();
+        }
         if self.background_delivery.fence.admission_error().is_some() {
             self.stop_background_work();
             return Vec::new();
         }
-        if self.cancelling_run.is_some() {
+        if runtime_latched || self.cancelling_run.is_some() {
             return Vec::new();
         }
         let cancelled_run = self.cancel_main_run();
         vec![Action::CancelAgent {
             run_id: cancelled_run,
         }]
+    }
+
+    /// Asks the session's runtime to stop its work again, as a cancel with no run going does.
+    fn retry_runtime_stop(&mut self) {
+        let Some(runtime) = self.session_runtime.clone() else {
+            return;
+        };
+        let (reply, _outcome) = ControlReply::channel();
+        let request = SessionCommand::CancelRun {
+            target: CancelTarget::Current,
+            reply,
+        };
+        if let Err(error) = runtime.request(request.into()) {
+            self.flash(error.to_string());
+        }
     }
 
     pub(super) fn begin_main_cancel(&mut self, preserve_queue: bool, await_terminal: bool) -> u64 {

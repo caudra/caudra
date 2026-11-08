@@ -50,6 +50,11 @@ impl StopLatch {
     pub(crate) fn settle(&self, stopped: bool) {
         self.0.store(!stopped, Ordering::Release);
     }
+
+    #[cfg(debug_assertions)]
+    pub fn fail_for_test(&self) {
+        self.settle(false);
+    }
 }
 
 /// What a run holds from the moment its [`RunGate`] lets it start until it ends.

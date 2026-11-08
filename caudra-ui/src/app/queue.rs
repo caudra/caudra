@@ -1501,7 +1501,12 @@ impl App {
                 return Some(MODE_DECISION_PENDING);
             }
         }
-        if let Some(error) = self.background_delivery.fence.admission_error() {
+        if let Some(error) = self
+            .background_delivery
+            .fence
+            .admission_error()
+            .or_else(|| self.background_delivery.stop_latch.refusal())
+        {
             return Some(error);
         }
         if let Some(reason) = self.sandbox_network_dispatch_blocker() {
@@ -2322,7 +2327,8 @@ mod tests {
     use std::time::Duration;
 
     use caudra_agent::session::control::{
-        ControlCapabilities, Controller, SessionCommand, SessionController, SessionRequest,
+        CancelTarget, ControlCapabilities, Controller, SessionCommand, SessionController,
+        SessionRequest,
     };
     use caudra_agent::{AgentMode, McpPromptRef, PromptAdmission};
     use caudra_providers::{DocumentSource, Message};
@@ -2332,6 +2338,7 @@ mod tests {
 
     use super::{PendingPrompt, QueueItem, QueuedMessage, SubmitOutcome};
     use crate::agent::shared_queue;
+    use crate::app::background_delivery::STOP_FAILED_ERR;
     use crate::app::session::ClientStateSink;
     use crate::app::tests::test_app;
     use crate::app::{Mode, Status};
@@ -2345,6 +2352,54 @@ mod tests {
     const PROMPT: &str = "test:held";
     const EXPECTED_QUEUED: &str = "prepared input was not queued";
     const EXPECTED_MESSAGE: &str = "held input was not delivered";
+    const RUNTIME_LATCH_IGNORED: &str =
+        "while the runtime's last stop failed, a submission is refused and Esc retries the stop";
+
+    fn typed(text: &str) -> QueuedMessage {
+        QueuedMessage {
+            text: text.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }
+    }
+
+    #[test_case(false; "a_stop_that_went_through")]
+    #[test_case(true; "a_failed_stop")]
+    fn the_runtimes_failed_stop_refuses_a_submission_until_esc_retries_it(latched: bool) {
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
+        let mut app = test_app();
+        app.state.mode = Mode::Build;
+        app.session_runtime = Some(Arc::new(control));
+        if latched {
+            app.background_delivery.stop_latch.fail_for_test();
+        }
+
+        let outcome = app.submit_prompt(typed(TEXT));
+        let cancelled = app.handle_cancel();
+
+        let refused = matches!(outcome, SubmitOutcome::Rejected(STOP_FAILED_ERR));
+        let stops_retried = requests
+            .try_iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    SessionRequest::Command(SessionCommand::CancelRun {
+                        target: CancelTarget::Current,
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert_eq!(refused, latched, "{RUNTIME_LATCH_IGNORED}");
+        assert_eq!(
+            stops_retried,
+            usize::from(latched),
+            "{RUNTIME_LATCH_IGNORED}"
+        );
+        assert_eq!(cancelled.is_empty(), latched, "{RUNTIME_LATCH_IGNORED}");
+    }
 
     #[test_case(false; "accepted")]
     #[test_case(true; "rejected")]
