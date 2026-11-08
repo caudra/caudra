@@ -461,6 +461,7 @@ impl WebToolGroup {
             input,
             self.dependencies.webfetch_policy,
             &self.dependencies.private_allowlist.current(),
+            self.dependencies.webfetch_user_agent.current(),
         )?;
         Ok(PreparedWebfetch {
             permission_url: input.url.to_string(),

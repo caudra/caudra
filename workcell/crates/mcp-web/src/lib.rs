@@ -44,7 +44,7 @@ pub use environment::{
     WEB_CONFIGURATION_VARIABLES, WEBSEARCH_BACKEND_VARIABLE, WEBSEARCH_MODE_VARIABLE,
     resolve_web_configuration_with,
 };
-pub use fetch::WebfetchError;
+pub use fetch::{InvalidUserAgent, SharedWebfetchUserAgent, WebfetchError, WebfetchUserAgent};
 pub use group::{
     BACKEND_OUTSIDE_ALL_MODE_ERROR, PreparedWebOperation, PreparedWebfetch,
     PreparedWebfetchOperation, PreparedWebsearch, PreparedWebsearchOperation,

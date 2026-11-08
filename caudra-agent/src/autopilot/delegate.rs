@@ -550,8 +550,8 @@ pub(crate) mod tests {
     const NOT_FOUND: u16 = 404;
     const OVERFLOW: &str = "prompt is too long";
     const PAYLOAD_TOO_LARGE: u16 = 413;
-    const INPUT_TOKENS: u32 = 1_000;
-    const OUTPUT_TOKENS: u32 = 40;
+    const INPUT_TOKENS: u64 = 1_000;
+    const OUTPUT_TOKENS: u64 = 40;
     const SEQ: u32 = 5;
     const AT_MS: u64 = 1_790_000_000_500;
     const HISTORY_LEN: usize = 3;
@@ -1150,7 +1150,7 @@ pub(crate) mod tests {
             answer,
             model: Some(CHAT_SPEC.into()),
             usage: usage(),
-            cost: Some(f64::from(OUTPUT_TOKENS)),
+            cost: Some(OUTPUT_TOKENS as f64),
             ..DelegateOutcome::escalated(DecisionKind::Permission, String::new())
         };
 

@@ -144,7 +144,7 @@ mod tests {
     const CATALOG_MODEL: &str = "catalog-model";
     const CATALOG_KEY_ENV: &str = "CAUDRA_SNAPSHOT_TEST_KEY";
     const CATALOG_API: &str = "https://snapshot.example/v1";
-    const MILLION: u32 = 1_000_000;
+    const MILLION: u64 = 1_000_000;
     const CATALOG: &str = r#"{
         "future-provider": {
             "name": "Future provider", "npm": "@ai-sdk/openai-compatible",

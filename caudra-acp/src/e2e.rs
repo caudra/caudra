@@ -71,8 +71,8 @@ const FAKE_API_KEY: &str = "sk-e2e-never-sent";
 const ONE_PASSED: &str = "1 passed";
 /// Caudra writes plans only below directories no one else can write to.
 const PRIVATE_DIR_MODE: u32 = 0o700;
-const INPUT_TOKENS: u32 = 120;
-const OUTPUT_TOKENS: u32 = 8;
+const INPUT_TOKENS: u64 = 120;
+const OUTPUT_TOKENS: u64 = 8;
 const PROTOCOL_VERSION: u64 = 1;
 const SUBAGENT_DESCRIPTION: &str = "Find the callers";
 const SUBAGENT_PROMPT: &str = "List every caller of foo.";
@@ -2772,7 +2772,7 @@ mod tests {
             assert_eq!(unwritten, None);
             let spend = btw_spend(&storage).unwrap();
             assert_eq!(spend.turns, 2);
-            assert_eq!(spend.input, 2 * u64::from(INPUT_TOKENS));
+            assert_eq!(spend.input, 2 * INPUT_TOKENS);
         });
     }
 

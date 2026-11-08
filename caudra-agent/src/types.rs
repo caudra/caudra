@@ -4011,6 +4011,15 @@ pub struct TurnCompleteEvent {
     pub context_window: u32,
 }
 
+impl TurnCompleteEvent {
+    /// The tokens the request held: `context_size` when the turn measured it,
+    /// else what its usage counted, saturating at the gauge's `u32`.
+    pub fn context_used(&self) -> u32 {
+        self.context_size
+            .unwrap_or_else(|| u32::try_from(self.usage.context_tokens()).unwrap_or(u32::MAX))
+    }
+}
+
 /// A reasoning block that opens with a bold line names itself; everything
 /// after that line is the thought proper. A block that does not follow the
 /// shape is all body, so a stray `**` in prose is never mistaken for a title.

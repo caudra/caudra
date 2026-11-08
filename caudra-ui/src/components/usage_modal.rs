@@ -10,7 +10,7 @@ use caudra_grab::grab_scope;
 use caudra_providers::accounts::AccountStatus;
 use caudra_providers::{
     AgentError, Billing, Model, ModelSpend, NOT_BILLED_MARK, ProviderUsage, TokenUsage, add_cost,
-    format_hit_rate, format_tokens, format_tokens_u64, model_cost,
+    format_hit_rate, format_tokens, model_cost,
 };
 use caudra_storage::cache_warming::{EpisodeKind, EpisodeOutcome, WarmingSummary};
 use caudra_storage::sessions::StoredTokenUsage;
@@ -69,7 +69,8 @@ const CACHE_WRITE_COL: usize = 11;
 const COST_COL: usize = 6;
 const LIFETIME_COST_COL: usize = 8;
 const TURNS_COL: usize = 6;
-const TOKEN_INTEGER_PADDING: &str = "   ";
+/// The longest tail after a count's integer digits: `.95k`.
+const TOKEN_TAIL_WIDTH: usize = 4;
 /// Wide enough for `100%`, and for the dash that says a provider reported no
 /// prompt tokens to score.
 const RATE_COL: usize = 4;
@@ -1012,20 +1013,20 @@ fn build_lifetime_lines(
         [
             (
                 "base in",
-                format_tokens_u64(lifetime.input),
+                format_tokens(lifetime.input),
                 NUM_COL,
                 TIP_BASE_IN,
             ),
-            ("out", format_tokens_u64(lifetime.output), NUM_COL, TIP_OUT),
+            ("out", format_tokens(lifetime.output), NUM_COL, TIP_OUT),
             (
                 "cache",
-                format_tokens_u64(lifetime.cache_read + lifetime.cache_creation),
+                format_tokens(lifetime.cache_read + lifetime.cache_creation),
                 NUM_COL,
                 TIP_CACHE,
             ),
             (
                 "total",
-                format_tokens_u64(lifetime.total_tokens()),
+                format_tokens(lifetime.total_tokens()),
                 NUM_COL,
                 TIP_TOTAL,
             ),
@@ -1430,16 +1431,17 @@ fn headline<const N: usize>(
     line
 }
 
+/// Pads the tail after a count's integer digits to one width, so the digits
+/// line up down a right-aligned column.
 fn table_tokens(tokens: u64) -> String {
-    let mut text = format_tokens_u64(tokens);
-    if text.ends_with(['k', 'm']) {
-        if !text.contains('.') {
-            text.insert_str(text.len() - 1, ".0");
-        }
-    } else {
-        text.push_str(TOKEN_INTEGER_PADDING);
-    }
-    text
+    let text = format_tokens(tokens);
+    let digits = integer_digits(&text);
+    format!("{text:<width$}", width = digits + TOKEN_TAIL_WIDTH)
+}
+
+fn integer_digits(text: &str) -> usize {
+    text.find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len())
 }
 
 fn table_cost(cost: Option<f64>, subscription: bool) -> String {
@@ -1464,11 +1466,11 @@ fn column_widths<const N: usize>(rows: &[[String; N]], minimums: [usize; N]) -> 
 fn breakdown_cells(row: &BreakdownRow) -> [String; 6] {
     let usage = &row.usage;
     [
-        table_tokens(u64::from(usage.input)),
-        table_tokens(u64::from(usage.output)),
-        table_tokens(u64::from(usage.cache_read)),
-        table_tokens(u64::from(usage.cache_creation)),
-        table_tokens(u64::from(usage.total())),
+        table_tokens(usage.input),
+        table_tokens(usage.output),
+        table_tokens(usage.cache_read),
+        table_tokens(usage.cache_creation),
+        table_tokens(usage.total()),
         table_cost(row.spend.usd, row.spend.billing.is_subscription()),
     ]
 }
@@ -1793,7 +1795,7 @@ mod tests {
     /// 1M input tokens at the test model's $3/1M: what the modal would print if
     /// it re-priced the counters.
     const REPRICED_TEXT: &str = "3.000";
-    const ONE_MILLION: u32 = 1_000_000;
+    const ONE_MILLION: u64 = 1_000_000;
     const ONE_MILLION_TEXT: &str = "1m";
     const UNKNOWN_MODEL: &str = "a-model-no-table-has-ever-heard-of";
     const NO_COST_TEXT: &str = "—";
@@ -1807,9 +1809,9 @@ mod tests {
         no_cost_estimate: false,
     };
     const BUCKET_HEADERS: &str = "base in      out  cache read  cache write    total   hit    cost";
-    const BUCKET_VALUES: &str = " 101       37         211           53      402      58%   0.123";
+    const BUCKET_VALUES: &str = "101       37         211           53      402       58%   0.123";
     const FOLDED_BUCKET_VALUES: &str =
-        " 124       56         254           70      504      57%   0.246";
+        "124       56         254           70      504       57%   0.246";
     const BASE_INPUT_PREFIX: &str = "  base in 101 ";
     const BASE_INPUT_LABEL: &str = "base in";
     const LIFETIME_MODEL: &str = "anthropic/claude-opus-5";
@@ -1827,7 +1829,7 @@ mod tests {
     const COLD_RATE: &str = "0%";
     /// Two models of 1M input and 1M cached reads each, summed: the fold scores
     /// 2M of 4M prompt tokens.
-    const FOLDED_TOKENS: &str = "4.0m";
+    const FOLDED_TOKENS: &str = "4m";
     const FOLDED_RATE: &str = "50%";
     const UNKNOWN_IS_NOT_ZERO: &str =
         "a provider that reported no prompt tokens has no rate, which is not a rate of zero";
@@ -1961,17 +1963,17 @@ mod tests {
         );
     }
 
-    #[test_case(0, "0   " ; "zero")]
-    #[test_case(999, "999   " ; "raw_integer")]
-    #[test_case(3_000, "3.0k" ; "whole_thousands")]
-    #[test_case(7_700, "7.7k" ; "fractional_thousands")]
-    #[test_case(7_000_000, "7.0m" ; "whole_millions")]
-    #[test_case(246_100_000, "246.1m" ; "fractional_millions")]
-    #[test_case(999_949, "999.9k" ; "below_suffix_rounding")]
-    #[test_case(999_950, "1.0m" ; "suffix_rounding")]
-    #[test_case(u32::MAX as u64, "4295.0m" ; "maximum_session_counter")]
-    #[test_case(u64::MAX, "18446744073709.6m" ; "maximum_lifetime_counter")]
-    fn table_tokens_reserve_fraction_and_suffix(tokens: u64, expected: &str) {
+    #[test_case(0, "0    " ; "zero")]
+    #[test_case(999, "999    " ; "raw_integer")]
+    #[test_case(3_000, "3k   " ; "whole_thousands")]
+    #[test_case(7_700, "7.7k " ; "fractional_thousands")]
+    #[test_case(7_000_000, "7m   " ; "whole_millions")]
+    #[test_case(246_100_000, "246m   " ; "hundreds_of_millions")]
+    #[test_case(999_949, "999.95k" ; "near_the_next_unit")]
+    #[test_case(999_999, "1m   " ; "rounds_into_the_next_unit")]
+    #[test_case(u64::from(u32::MAX), "4.3b " ; "past_the_old_session_counter")]
+    #[test_case(u64::MAX, "18446744073.71b" ; "maximum_lifetime_counter")]
+    fn table_tokens_reserve_the_tail_after_the_digits(tokens: u64, expected: &str) {
         assert_eq!(table_tokens(tokens), expected);
     }
 
@@ -1979,7 +1981,7 @@ mod tests {
     #[test_case(true ; "per_provider")]
     fn breakdown_decimals_align_across_every_numeric_column(providers: bool) {
         let theme = crate::theme::current();
-        let tokens = [3_000, 7_000_000, 4_700, 0, 15_500, u32::MAX];
+        let tokens = [3_000, 7_000_000, 4_700, 0, 15_500, u64::from(u32::MAX)];
         let mut rows: Vec<_> = TABLE_COST_CASES
             .iter()
             .zip(tokens)
@@ -2008,11 +2010,10 @@ mod tests {
             assert_eq!(line.width(), header.width(), "{DECIMAL_ALIGNMENT}");
             for index in TOKEN_SPANS {
                 let text = line.spans[index].content.as_ref();
-                let decimal = text.find('.').unwrap_or_else(|| text.trim_end().len());
                 assert_eq!(text.len(), header.spans[index].width());
                 assert_eq!(
-                    decimal,
-                    text.len() - TOKEN_INTEGER_PADDING.len(),
+                    integer_digits(text.trim_start()) + text.len() - text.trim_start().len(),
+                    text.len() - TOKEN_TAIL_WIDTH,
                     "{DECIMAL_ALIGNMENT}"
                 );
             }
@@ -2068,9 +2069,9 @@ mod tests {
             [" 120.646", "   0.002", "1000.000"]
         };
         let expected_tokens = [
-            "18446744073709.6m",
-            "             7.0m",
-            "             0   ",
+            "18446744073.71b",
+            "          7m   ",
+            "          0    ",
         ];
         let expected_turns = [
             "18446744073709551615",
@@ -2143,9 +2144,9 @@ mod tests {
         UsageSlice {
             label: label.to_string(),
             cost,
-            input: ONE_MILLION as u64 / 2,
-            cache_read: ONE_MILLION as u64 / 2,
-            tokens: ONE_MILLION as u64,
+            input: ONE_MILLION / 2,
+            cache_read: ONE_MILLION / 2,
+            tokens: ONE_MILLION,
             turns: 1,
             ..UsageSlice::default()
         }
@@ -2153,7 +2154,7 @@ mod tests {
 
     fn lifetime() -> LifetimeUsage {
         LifetimeUsage {
-            input: ONE_MILLION as u64,
+            input: ONE_MILLION,
             cost: RECORDED_COST,
             priced_turns: 1,
             by_model: vec![slice(LIFETIME_MODEL, RECORDED_COST)],
@@ -2283,8 +2284,8 @@ mod tests {
     #[test]
     fn lifetime_rows_carry_a_cache_rate() {
         let usage = LifetimeUsage {
-            input: ONE_MILLION as u64,
-            cache_read: ONE_MILLION as u64,
+            input: ONE_MILLION,
+            cache_read: ONE_MILLION,
             ..lifetime()
         };
         let texts = lifetime_texts(Some(&usage));
@@ -3084,10 +3085,10 @@ mod tests {
         let rows = match scope {
             UsageScope::Session => line_texts(&[Line::from(totals_row(&total, &theme).spans)]),
             UsageScope::Lifetime => lifetime_texts(Some(&LifetimeUsage {
-                input: u64::from(total.input),
-                output: u64::from(total.output),
-                cache_read: u64::from(total.cache_read),
-                cache_creation: u64::from(total.cache_creation),
+                input: total.input,
+                output: total.output,
+                cache_read: total.cache_read,
+                cache_creation: total.cache_creation,
                 ..lifetime()
             })),
         };
@@ -3130,7 +3131,7 @@ mod tests {
         assert!(!unknown_row.contains(REPRICED_TEXT), "{unknown_row}");
     }
 
-    fn cached(cache_read: u32, cache_creation: u32) -> StoredTokenUsage {
+    fn cached(cache_read: u64, cache_creation: u64) -> StoredTokenUsage {
         StoredTokenUsage {
             input: ONE_MILLION,
             cache_read,

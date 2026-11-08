@@ -697,7 +697,7 @@ mod tests {
 
     #[test_case(
         switch(SwitchReason::Spent { window: WindowKind::Weekly, used_percent: 96 }, 84_000),
-        "Switched Anthropic account personal → work: personal weekly 96% used. Prompt cache rebuilds (~84k tokens)."
+        "Switched Anthropic account personal → work: personal weekly 96% used. Prompt cache rebuilds (~84K tokens)."
         ; "spent_names_the_window_and_the_cache_cost"
     )]
     #[test_case(
@@ -717,7 +717,7 @@ mod tests {
     )]
     #[test_case(
         switch(SwitchReason::Selected, 12_000),
-        "Switched Anthropic account personal → work: you selected work. Prompt cache rebuilds (~12k tokens)."
+        "Switched Anthropic account personal → work: you selected work. Prompt cache rebuilds (~12K tokens)."
         ; "a_selection_names_the_new_account"
     )]
     fn a_switch_row_says_why_and_what_it_cost(switch: AccountSwitch, expected: &str) {
@@ -735,7 +735,7 @@ mod tests {
 
     #[test_case(
         reroute(RerouteReason::Spent { window: Some(WindowKind::FiveHour), used_percent: Some(97) }, 84_000),
-        "Switched to OpenAI gpt-6-astra: every Anthropic subscription is spent (5h 97% used). Prompt cache rebuilds (~84k tokens)."
+        "Switched to OpenAI gpt-6-astra: every Anthropic subscription is spent (5h 97% used). Prompt cache rebuilds (~84K tokens)."
         ; "spent_names_the_window_and_the_cache_cost"
     )]
     #[test_case(

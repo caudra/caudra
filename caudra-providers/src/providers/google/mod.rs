@@ -535,14 +535,14 @@ struct SseFunctionCall {
 struct SseUsageMetadata {
     /// The whole prompt, cached tokens included.
     #[serde(default)]
-    prompt_token_count: u32,
+    prompt_token_count: u64,
     /// The reply alone. Thinking is counted apart and bills as output too.
     #[serde(default)]
-    candidates_token_count: u32,
+    candidates_token_count: u64,
     #[serde(default)]
-    cached_content_token_count: u32,
+    cached_content_token_count: u64,
     #[serde(default)]
-    thoughts_token_count: u32,
+    thoughts_token_count: u64,
 }
 
 #[derive(Deserialize)]

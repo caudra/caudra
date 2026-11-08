@@ -13,10 +13,10 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use caudra_proxy::ProxyEnv;
+use caudra_proxy::{ProxyEnv, user_agent};
 use isahc::Request;
 use isahc::config::{Configurable, VersionNegotiation};
-use isahc::http::header::AUTHORIZATION;
+use isahc::http::header::{AUTHORIZATION, USER_AGENT};
 use isahc::http::{HeaderValue, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -365,7 +365,7 @@ fn fetch_page(
 ) -> Result<Vec<u8>, VersionError> {
     let mut request = Request::get(url)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "caudra")
+        .header(USER_AGENT, user_agent())
         .timeout(timeout.min(REQUEST_TIMEOUT));
     if let Some(authorization) = authorization {
         request = request.header(AUTHORIZATION, authorization);
@@ -427,7 +427,7 @@ fn curl_command(url: &str, timeout: Duration, authorized: bool, proxies: &ProxyE
             "--proto-redir",
             "=https",
         ])
-        .args(["--max-redirs", "3", "-A", "caudra"])
+        .args(["--max-redirs", "3", "-A", user_agent()])
         .args(["-H", "Accept: application/vnd.github+json"])
         .arg("--connect-timeout")
         .arg(CONNECT_TIMEOUT.min(timeout).as_secs_f64().to_string())
@@ -602,7 +602,7 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use caudra_proxy::ProxyEnv;
+    use caudra_proxy::{ProxyEnv, user_agent};
     use isahc::HttpClient;
     use isahc::config::Configurable;
     use isahc::http::HeaderValue;
@@ -642,6 +642,8 @@ mod tests {
     const EMPTY_PAGE: &[u8] = b"[]";
     const REQUEST_END: &[u8] = b"\r\n\r\n";
     const AUTHORIZATION_HEADER: &str = "\r\nauthorization:";
+    const USER_AGENT_HEADER: &str = "\r\nuser-agent:";
+    const CURL_USER_AGENT_FLAG: &str = "-A";
 
     fn environment(variables: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let variables: Vec<(String, OsString)> = variables
@@ -1436,6 +1438,24 @@ mod tests {
         if let Some(token) = token {
             assert!(head.contains(&format!("{AUTHORIZATION_HEADER} bearer {token}\r\n")));
         }
+    }
+
+    #[test]
+    fn page_request_sends_caudras_user_agent() {
+        let (_, head) = serve_once(OK, None);
+        let expected = format!("{USER_AGENT_HEADER} {}\r\n", user_agent().to_lowercase());
+        assert!(head.contains(&expected), "{head}");
+    }
+
+    #[test]
+    fn curl_sends_caudras_user_agent() {
+        let command = curl_command(RELEASES_URL, REQUEST_TIMEOUT, false, &ProxyEnv::direct());
+        let sends = command
+            .get_args()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair == [CURL_USER_AGENT_FLAG, user_agent()]);
+        assert!(sends);
     }
 
     #[test_case(FORBIDDEN, false => matches Err(VersionError::RateLimited(FORBIDDEN)); "forbidden_anonymous")]

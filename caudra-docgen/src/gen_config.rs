@@ -439,9 +439,11 @@ fn write_update_check_section(out: &mut String) {
     .unwrap();
     writeln!(
         out,
-        "GitHub receives your source IP address and normal request metadata, \
-         including a `caudra` user agent. The check sends no session data, \
-         machine identifier, or current version.\n"
+        "GitHub receives your source IP address and normal request metadata. \
+         The user agent names Caudra's version, your operating system and \
+         architecture, and the commit Caudra was built from, such as \
+         `caudra/0.2.0 (linux; x86_64; 1a2b3c4)`. The check sends no session \
+         data or machine identifier.\n"
     )
     .unwrap();
     writeln!(
@@ -634,16 +636,24 @@ fn write_web_section(out: &mut String) {
     write_section(out, "[web]", WebConfig::FIELDS);
     out.push_str(
         "`webfetch` reaches only the public internet unless this table names private targets \
-         as well. It applies to local sessions. A [remote workspace](/docs/remote-workspaces/) \
+         as well. This table applies to local sessions. A [remote workspace](/docs/remote-workspaces/) \
          or a [sandbox](/docs/sandboxes/) keeps the public-internet rule. Only the global \
          `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that \
          contains it, even an empty one, so a repository cannot point the model at your \
          network.\n\n\
          ```toml\n\
          [web]\n\
+         user_agent = \"auto\"\n\
          allow_private_hosts = [\"100.64.0.2:8787\", \"localhost:3000\", \"[fd7a::1]:80\"]\n\
          allow_private_networks = [\"tailscale\", \"10.20.0.0/16\"]\n\
          ```\n\n\
+         With `user_agent = \"auto\"`, `webfetch` sends the `User-Agent` of a current desktop \
+         Chrome. When Cloudflare answers with status 403 and a `cf-mitigated: challenge` header, \
+         it retries the page once with Caudra's own, such as \
+         `caudra/0.2.0 (linux; x86_64; abc1234)`. Any other value is sent as written, with no \
+         retry. The value must be printable ASCII. Sites with their own rule, such as Reddit, \
+         keep the `User-Agent` that site requires. A remote workspace or a sandbox sends its own \
+         Workcell's `User-Agent`.\n\n\
          An `allow_private_hosts` entry admits one host name or address on one port, whatever \
          the name resolves to. An `allow_private_networks` entry admits any port, and a name \
          only when every address it resolves to is public or inside a listed network. It takes \

@@ -6,10 +6,11 @@ use std::io::Write;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use caudra_config::ProxyRoute;
+use caudra_config::{ProxyRoute, user_agent};
 use flate2::Compression as GzipLevel;
 use flate2::write::GzEncoder;
 use isahc::config::{Configurable, VersionNegotiation};
+use isahc::http::header::USER_AGENT;
 use isahc::{AsyncReadResponseExt, HttpClient, ResponseExt};
 use thiserror::Error;
 use url::Url;
@@ -104,7 +105,10 @@ impl OtlpTransport {
             |_| ProxyRoute::direct(),
             |url| caudra_config::proxy_route(&url),
         );
-        let mut builder = proxy.apply(HttpClient::builder()).timeout(settings.timeout);
+        let mut builder = proxy
+            .apply(HttpClient::builder())
+            .default_header(USER_AGENT, user_agent())
+            .timeout(settings.timeout);
         if settings.protocol == Protocol::Grpc {
             // Cleartext h2c needs prior knowledge; curl will not upgrade for us.
             builder = builder.version_negotiation(VersionNegotiation::http2());
@@ -492,6 +496,7 @@ mod http_tests {
         assert!(captured.headers[0].starts_with("POST"));
         assert!(has_header(&captured, CONTENT_TYPE_PROTOBUF));
         assert!(has_header(&captured, HEADER_VALUE));
+        assert!(has_header(&captured, &user_agent().to_ascii_lowercase()));
         assert!(!captured.body.is_empty());
     }
 

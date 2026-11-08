@@ -5,7 +5,7 @@ use std::thread;
 
 use tiktoken_rs::{CoreBPE, Rank};
 
-use crate::model::{format_tokens, format_tokens_wide};
+use crate::model::format_tokens;
 
 /// Cleared wholesale on overflow rather than evicted one by one. Tool results
 /// are stable within a turn, so the worst a clear costs is re-counting them
@@ -223,13 +223,10 @@ pub fn token_label(tokens: u32) -> String {
         1 => TOKEN_SUFFIX_SINGULAR,
         _ => TOKEN_SUFFIX,
     };
-    format!("{TOKEN_ESTIMATE_MARKER}{}{suffix}", format_tokens(tokens))
-}
-
-/// [`format_tokens`] takes the `u32` a session counts in; a lifetime total
-/// needs the wider one.
-pub fn format_tokens_u64(value: u64) -> String {
-    format_tokens_wide(value)
+    format!(
+        "{TOKEN_ESTIMATE_MARKER}{}{suffix}",
+        format_tokens(u64::from(tokens))
+    )
 }
 
 /// Renders a cache hit rate for a table column. `None` is a provider that
@@ -251,7 +248,7 @@ mod tests {
 
     use super::{
         CACHE_CAPACITY, NO_RATE, Preloaded, TokenScale, cut_middle, estimate_tokens,
-        estimate_tokens_cached, format_hit_rate, format_tokens_u64, token_label,
+        estimate_tokens_cached, format_hit_rate, token_label,
     };
 
     const HEAD: u32 = 8;
@@ -311,14 +308,6 @@ mod tests {
     #[test_case(Some(1.0), "100%" ; "wholly_cached")]
     fn hit_rates_tell_unknown_apart_from_zero(rate: Option<f64>, expected: &str) {
         assert_eq!(format_hit_rate(rate), expected);
-    }
-
-    #[test_case(u64::from(u32::MAX), "4295m" ; "largest_session_count")]
-    #[test_case(u64::from(u32::MAX) + 1, "4295m" ; "past_session_count")]
-    #[test_case(10_000_000_000, "10000m" ; "lifetime_total_is_not_capped")]
-    #[test_case(u64::MAX, "18446744073709.6m" ; "largest_lifetime_total")]
-    fn wide_token_counts_keep_their_value(value: u64, expected: &str) {
-        assert_eq!(format_tokens_u64(value), expected);
     }
 
     #[test_case(0, "~0 tokens" ; "none")]

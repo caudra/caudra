@@ -72,6 +72,7 @@ pub enum DocsTopic {
     ConfigWorktrees,
     ConfigAutopilot,
     ConfigAutomations,
+    ConfigWeb,
 }
 
 impl DocsTopic {
@@ -131,6 +132,7 @@ impl DocsTopic {
             Self::ConfigWorktrees => "configuration#worktrees",
             Self::ConfigAutopilot => "configuration#autopilot",
             Self::ConfigAutomations => "configuration#automations",
+            Self::ConfigWeb => "configuration#web",
         }
     }
 

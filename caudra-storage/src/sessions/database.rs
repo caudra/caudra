@@ -6106,10 +6106,10 @@ fn insert_usage(connection: &Connection, entry: &LedgerEntry) -> Result<(), Sess
             entry.purpose.storage_name(),
             i64::from(entry.ephemeral),
             i64::from(entry.subscription),
-            i64::from(entry.usage.input),
-            i64::from(entry.usage.output),
-            i64::from(entry.usage.cache_creation),
-            i64::from(entry.usage.cache_read),
+            to_i64(entry.usage.input, "usage_ledger.input_tokens")?,
+            to_i64(entry.usage.output, "usage_ledger.output_tokens")?,
+            to_i64(entry.usage.cache_creation, "usage_ledger.cache_creation")?,
+            to_i64(entry.usage.cache_read, "usage_ledger.cache_read")?,
             cost,
             priced,
             unpriced,
@@ -7756,7 +7756,8 @@ fn replace_usage(
     id: CaudraId,
     usage: &HashMap<String, StoredTokenUsage>,
 ) -> Result<(), SessionError> {
-    let UsageTable { name, key, .. } = table;
+    let UsageTable { name, key, fields } = table;
+    let [input, output, cache_creation, cache_read] = fields;
     transaction.execute(
         &format!("DELETE FROM {name} WHERE session_id = ?1"),
         params![id.as_bytes().as_slice()],
@@ -7773,10 +7774,10 @@ fn replace_usage(
             params![
                 id.as_bytes().as_slice(),
                 label,
-                i64::from(usage.input),
-                i64::from(usage.output),
-                i64::from(usage.cache_creation),
-                i64::from(usage.cache_read),
+                to_i64(usage.input, input)?,
+                to_i64(usage.output, output)?,
+                to_i64(usage.cache_creation, cache_creation)?,
+                to_i64(usage.cache_read, cache_read)?,
                 usage.cost,
                 usage.subscription_cost,
                 usage.no_cost_estimate,
@@ -7804,10 +7805,10 @@ fn query_usage(
         values.insert(
             row.get(0)?,
             StoredTokenUsage {
-                input: from_i64_u32(row.get(1)?, input)?,
-                output: from_i64_u32(row.get(2)?, output)?,
-                cache_creation: from_i64_u32(row.get(3)?, cache_creation)?,
-                cache_read: from_i64_u32(row.get(4)?, cache_read)?,
+                input: from_i64(row.get(1)?, input)?,
+                output: from_i64(row.get(2)?, output)?,
+                cache_creation: from_i64(row.get(3)?, cache_creation)?,
+                cache_read: from_i64(row.get(4)?, cache_read)?,
                 cost: row.get(5)?,
                 subscription_cost: row.get(6)?,
                 no_cost_estimate: row.get(7)?,
@@ -7953,13 +7954,6 @@ pub(crate) fn from_i64(value: i64, field: &'static str) -> Result<u64, SessionEr
 
 pub(crate) fn from_i64_usize(value: i64, field: &'static str) -> Result<usize, SessionError> {
     usize::try_from(value).map_err(|_| SessionError::CorruptDatabaseValue {
-        field,
-        reason: value.to_string(),
-    })
-}
-
-fn from_i64_u32(value: i64, field: &'static str) -> Result<u32, SessionError> {
-    u32::try_from(value).map_err(|_| SessionError::CorruptDatabaseValue {
         field,
         reason: value.to_string(),
     })
@@ -11615,7 +11609,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let after = database.usage_buckets(None).unwrap();
         assert_eq!(
             after[0].input,
-            u64::from(entry.usage.input) * (1 + u64::from(existing))
+            entry.usage.input * (1 + u64::from(existing))
         );
         assert_eq!(after[0].priced_turns, 1 + u64::from(existing));
     }
@@ -14488,6 +14482,31 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let rows = migrated.load_engine_decisions(session.id).unwrap();
         assert_eq!(rows.len(), 1, "{MIGRATION_KEEPS_DECISIONS}");
         assert_eq!(rows[0].screening, None);
+    }
+
+    #[test]
+    fn session_usage_past_u32_survives_a_reload() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let turn = StoredTokenUsage {
+            cache_read: u64::from(u32::MAX),
+            ..StoredTokenUsage::default()
+        };
+        session.add_model_usage(MODEL, LedgerPurpose::Chat, turn);
+        session.add_model_usage(MODEL, LedgerPurpose::Chat, turn);
+        database.save(&session, None).unwrap();
+
+        let kept: TestSession = database.load(session.id).unwrap();
+
+        assert_eq!(
+            kept.usage_by_model()[MODEL].cache_read,
+            2 * u64::from(u32::MAX)
+        );
+        assert_eq!(
+            kept.usage_by_purpose()[LedgerPurpose::Chat.storage_name()],
+            session.usage_by_purpose()[LedgerPurpose::Chat.storage_name()]
+        );
     }
 
     #[test]

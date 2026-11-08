@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_config::user_agent;
 use caudra_storage::StateDir;
 use caudra_storage::auth::{McpAuthData, load_mcp_auth, save_mcp_auth};
 use futures_lite::future;
 use isahc::HttpClient;
 use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
-use isahc::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use isahc::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT, WWW_AUTHENTICATE};
 use isahc::http::{Request, StatusCode};
 use isahc::net::dns::ResolveMap;
 use tracing::{debug, info, warn};
@@ -539,6 +540,7 @@ fn build_http_client(
     }
     let mut builder = caudra_config::proxy_route(&endpoint_url)
         .apply(HttpClient::builder())
+        .default_header(USER_AGENT, user_agent())
         .redirect_policy(RedirectPolicy::None)
         // Same pin as mcp::http, so oauth and data traffic match.
         .version_negotiation(VersionNegotiation::http11())

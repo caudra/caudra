@@ -10,6 +10,7 @@ use std::time::Duration;
 use caudra_config::decisions::DECISION_PRESETS;
 use caudra_config::models::{ModelsConfig, ModelsConfigError};
 use caudra_config::providers::{ProvidersConfig, all_builtins, resolve_api_key_env};
+use caudra_config::user_agent;
 use caudra_config::websearch::WebsearchBackendName;
 use caudra_models::sign::{Signature, SignatureError, verify};
 use caudra_models::{
@@ -28,7 +29,7 @@ use tracing::warn;
 use url::Url;
 
 use super::{bundled, current, current::install_newer};
-use crate::providers::{catalog::OPENCODE_FAMILY_SLUGS, user_agent};
+use crate::providers::catalog::OPENCODE_FAMILY_SLUGS;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -618,6 +619,7 @@ mod tests {
     use std::time::Duration;
 
     use base64::{Engine, engine::general_purpose::STANDARD};
+    use caudra_config::user_agent;
     use caudra_models::sign::sign;
     use caudra_models::{Payload, Snapshot, to_pretty_bytes};
     use flate2::{Compression, write::GzEncoder};
@@ -1283,10 +1285,7 @@ mod tests {
         assert!(request.contains(&format!("if-none-match: {ETAG}")));
         assert!(request.contains(&format!("if-modified-since: {}", MODIFIED.to_lowercase())));
         assert!(request.contains("accept-encoding: gzip"));
-        assert!(request.contains(&format!(
-            "user-agent: {}",
-            crate::providers::user_agent().to_lowercase()
-        )));
+        assert!(request.contains(&format!("user-agent: {}", user_agent().to_lowercase())));
     }
 
     #[test_case(false, false; "pair_missing")]

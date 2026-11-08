@@ -194,7 +194,7 @@ const PROGRAM_STATUS_AUTOMATIC: &str = "Automatic work must not request user int
 const PROGRAM_STATUS_SAVE: &str = "Sandbox save must await durable acknowledgment";
 const QUESTION_BTW_MAIN_DRAFT: &str = "Keep the main composer draft";
 const QUESTION_BTW_REPLACEMENT: &str = "Which replacement?";
-const QUESTION_BTW_INPUT_TOKENS: u32 = 100;
+const QUESTION_BTW_INPUT_TOKENS: u64 = 100;
 const QUESTION_BTW_INVOCATION: &str = "question-btw-invocation";
 const QUESTION_BTW_BACK_CONTROL: usize = 0;
 const LONG_FLASH_DURATION: Duration = Duration::from_secs(60);
@@ -347,8 +347,8 @@ const LEDGER_COST: f64 = 0.25;
 const LIFETIME_IS_NOT_READ_UNTIL_ASKED_FOR: &str =
     "opening the session view must not touch the ledger";
 const GOAL_REASON: &str = "lint has not run";
-const GOAL_INPUT: u32 = 400;
-const GOAL_OUTPUT: u32 = 90;
+const GOAL_INPUT: u64 = 400;
+const GOAL_OUTPUT: u64 = 90;
 const GOAL_COST: f64 = 0.125;
 const GOAL_EVALUATIONS: u32 = 3;
 const GOAL_ELAPSED_MS: u64 = 90_000;
@@ -2003,7 +2003,7 @@ mod background_runtime {
             let ledgered = super::btw_ledgered(&app.storage).expect(LEDGERED_ONCE);
             assert_eq!(
                 (ledgered.turns, ledgered.input),
-                (1, u64::from(SIDE_USAGE.input)),
+                (1, SIDE_USAGE.input),
                 "{LEDGERED_ONCE}"
             );
         }));
@@ -8591,8 +8591,14 @@ fn turn_complete_tracks_usage_and_context_per_chat() {
 
     assert_eq!(app.state.token_usage.input, 300);
     assert_eq!(app.state.token_usage.output, 125);
-    assert_eq!(app.chats[0].context_size, main_usage.context_tokens());
-    assert_eq!(app.chats[1].context_size, sub_usage.context_tokens());
+    assert_eq!(
+        u64::from(app.chats[0].context_size),
+        main_usage.context_tokens()
+    );
+    assert_eq!(
+        u64::from(app.chats[1].context_size),
+        sub_usage.context_tokens()
+    );
 }
 
 #[test]
@@ -18636,7 +18642,7 @@ fn repair_accounting_persists_once_without_changing_context(subagent: bool, stal
     );
     assert_eq!(rows[0].provider, OTHER_PROVIDER);
     assert_eq!(rows[0].model, LEDGER_MODEL);
-    assert_eq!(rows[0].input, u64::from(GOAL_INPUT));
+    assert_eq!(rows[0].input, GOAL_INPUT);
     assert_eq!(rows[0].cost, GOAL_COST);
 }
 
@@ -23756,7 +23762,7 @@ fn a_btw_answer_is_ledgered_once_and_its_follow_up_never_waits_on_it(remote: boo
     assert_eq!(unwritten, None);
     let ledgered = btw_ledgered(&dir).unwrap();
     assert_eq!(ledgered.turns, 1);
-    assert_eq!(ledgered.input, u64::from(QUESTION_BTW_INPUT_TOKENS));
+    assert_eq!(ledgered.input, QUESTION_BTW_INPUT_TOKENS);
 }
 
 #[test]
@@ -26377,8 +26383,8 @@ const EXTRACT_SPEC: &str = "fast/extract-model";
 const EXTRACT_LIST: &str = "- ship it on friday";
 const EXTRACT_FAILED: &str = "the extractor is down";
 const EXTRACT_COST: f64 = 0.05;
-const EXTRACT_INPUT_TOKENS: u32 = 300;
-const EXTRACT_OUTPUT_TOKENS: u32 = 60;
+const EXTRACT_INPUT_TOKENS: u64 = 300;
+const EXTRACT_OUTPUT_TOKENS: u64 = 60;
 const EXTRACT_REQUESTS: u32 = 1;
 const EXTRACT_STILL_RUNNING: &str = "the extraction must have stopped";
 

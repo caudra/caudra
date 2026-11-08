@@ -83,10 +83,10 @@ const EPHEMERAL: CacheControl = CacheControl {
 
 #[derive(Deserialize)]
 struct Usage {
-    input_tokens: Option<u32>,
-    output_tokens: Option<u32>,
-    cache_creation_input_tokens: Option<u32>,
-    cache_read_input_tokens: Option<u32>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
 }
 
 impl Usage {
@@ -974,8 +974,8 @@ mod tests {
         cache_creation: 30,
         cache_read: 150,
     };
-    const REVISED_PROMPT_TOKENS: u32 = 200;
-    const REVISED_TOTAL_TOKENS: u32 = 210;
+    const REVISED_PROMPT_TOKENS: u64 = 200;
+    const REVISED_TOTAL_TOKENS: u64 = 210;
     const REVISED_HIT_RATE: f64 = 0.75;
     const REVISED_COST: f64 = 0.000205;
 

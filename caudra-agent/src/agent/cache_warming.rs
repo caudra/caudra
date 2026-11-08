@@ -47,7 +47,7 @@ const LIFETIME_EDGE: Duration = Duration::from_secs(30);
 /// How likely an idle conversation is to be picked up before the cap.
 const IDLE_CONTINUATION: f64 = 0.15;
 /// The largest minimum prompt Anthropic caches.
-const MIN_CACHEABLE_TOKENS: u32 = 4_096;
+const MIN_CACHEABLE_TOKENS: u64 = 4_096;
 const BAD_REQUEST: u16 = 400;
 const DEFAULT_LEAD: Duration = Duration::from_secs(10);
 const DEFAULT_CAP: Duration = Duration::from_secs(30 * 60);
@@ -226,7 +226,7 @@ struct Prices {
 }
 
 impl Prices {
-    fn of(model: &Model, prompt: u32, fast: bool) -> Option<Self> {
+    fn of(model: &Model, prompt: u64, fast: bool) -> Option<Self> {
         let read = model.billed_cost(
             &TokenUsage {
                 cache_read: prompt,
@@ -247,8 +247,8 @@ impl Prices {
         })
     }
 
-    fn miss_of(self, tokens: u32, prompt: u32) -> f64 {
-        self.miss * f64::from(tokens) / f64::from(prompt.max(1))
+    fn miss_of(self, tokens: u64, prompt: u64) -> f64 {
+        self.miss * tokens as f64 / prompt.max(1) as f64
     }
 }
 
@@ -334,34 +334,39 @@ fn simulate(
     }
 }
 
-fn is_hit(read: u32, prompt: u32) -> bool {
-    f64::from(read) >= HIT_SHARE * f64::from(prompt)
+/// Episode rows keep per-request counts in `u32`, so a count past it saturates.
+fn stored_tokens(count: u64) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+fn is_hit(read: u64, prompt: u64) -> bool {
+    read as f64 >= HIT_SHARE * prompt as f64
 }
 
 /// How a warm's reply reads: a refresh reads nearly the whole prompt and
 /// writes next to nothing.
-fn refreshed(usage: &TokenUsage, prompt: u32) -> bool {
+fn refreshed(usage: &TokenUsage, prompt: u64) -> bool {
     is_hit(usage.cache_read, prompt)
-        && f64::from(usage.cache_creation) <= MAX_WRITE_SHARE * f64::from(prompt)
+        && usage.cache_creation as f64 <= MAX_WRITE_SHARE * prompt as f64
 }
 
 /// The request that ended an episode on the same prefix.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct NextRequest {
     gap: Duration,
-    cache_read: u32,
-    prompt: u32,
+    cache_read: u64,
+    prompt: u64,
 }
 
 /// The outcome of an episode with at least one warm, and the tokens it saved.
 fn classify(
     kind: EpisodeKind,
     ttl: Duration,
-    prompt: u32,
+    prompt: u64,
     progress: &Progress,
     wrote: bool,
     next: Option<&NextRequest>,
-) -> (EpisodeOutcome, u32) {
+) -> (EpisodeOutcome, u64) {
     let Some(next) = next.filter(|_| !wrote) else {
         let outcome = if wrote {
             EpisodeOutcome::Wrote
@@ -395,7 +400,7 @@ struct Episode {
     started_ms: u64,
     epoch: u64,
     prefix: u64,
-    prompt: u32,
+    prompt: u64,
     model: Arc<Model>,
     fast: bool,
     account: Option<String>,
@@ -439,7 +444,7 @@ struct Shot {
     fast: bool,
     billing: Billing,
     account: Option<String>,
-    prompt: u32,
+    prompt: u64,
     phase: &'static str,
     events: EventSender,
 }
@@ -974,7 +979,7 @@ impl Inner {
             EpisodeKind::Real => (episode.usage, episode.cost),
             EpisodeKind::Shadow => (
                 TokenUsage {
-                    cache_read: episode.prompt.saturating_mul(progress.warms),
+                    cache_read: episode.prompt.saturating_mul(u64::from(progress.warms)),
                     ..TokenUsage::default()
                 },
                 progress.spent,
@@ -993,16 +998,16 @@ impl Inner {
             ended_at: now_millis(),
             gap_ms: next.map(|next| u64::try_from(next.gap.as_millis()).unwrap_or(u64::MAX)),
             boundary: next.and(boundary),
-            prompt_tokens: episode.prompt,
+            prompt_tokens: stored_tokens(episode.prompt),
             warms: progress.warms,
-            input_tokens: usage.input,
-            cache_read: usage.cache_read,
-            cache_creation: usage.cache_creation,
+            input_tokens: stored_tokens(usage.input),
+            cache_read: stored_tokens(usage.cache_read),
+            cache_creation: stored_tokens(usage.cache_creation),
             warm_cost,
             subscription: episode.billing == Billing::Subscription,
             outcome,
-            next_cache_read: next.map(|next| next.cache_read),
-            saved_tokens,
+            next_cache_read: next.map(|next| stored_tokens(next.cache_read)),
+            saved_tokens: stored_tokens(saved_tokens),
             saved_cost: episode.prices.miss_of(saved_tokens, episode.prompt),
             stop_reason: stop_reason.as_str().to_owned(),
         })
@@ -1123,7 +1128,7 @@ mod tests {
 
     const TTL: Duration = Duration::from_secs(300);
     const WARM_AT: Duration = Duration::from_secs(270);
-    const PROMPT: u32 = 200_000;
+    const PROMPT: u64 = 200_000;
     const MODEL_SPEC: &str = "anthropic/claude-opus-4-8";
     const SESSION: &str = "session";
     const PREFIX: u64 = 1;
@@ -1220,7 +1225,7 @@ mod tests {
         assert!(elapsed_since(Instant::now(), started_ms) >= asleep);
     }
 
-    fn next(gap_secs: u64, cache_read: u32) -> NextRequest {
+    fn next(gap_secs: u64, cache_read: u64) -> NextRequest {
         NextRequest {
             gap: Duration::from_secs(gap_secs),
             cache_read,
@@ -1240,7 +1245,7 @@ mod tests {
         kind: EpisodeKind,
         wrote: bool,
         next: Option<NextRequest>,
-        expected: (EpisodeOutcome, u32),
+        expected: (EpisodeOutcome, u64),
     ) {
         assert_eq!(
             classify(kind, TTL, PROMPT, &timeline(2), wrote, next.as_ref()),
@@ -1354,14 +1359,14 @@ mod tests {
         }
     }
 
-    fn cached(tokens: u32) -> TokenUsage {
+    fn cached(tokens: u64) -> TokenUsage {
         TokenUsage {
             cache_read: tokens,
             ..TokenUsage::default()
         }
     }
 
-    fn written(tokens: u32) -> TokenUsage {
+    fn written(tokens: u64) -> TokenUsage {
         TokenUsage {
             cache_creation: tokens,
             ..TokenUsage::default()

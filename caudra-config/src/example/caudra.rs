@@ -62,9 +62,10 @@ const WEBSEARCH_ABOUT: &str = "Backends of the websearch tool. Only the global c
      out. Changes apply at once.";
 const AUTOPILOT_ABOUT: &str =
     "Limits for autopilot. Only the global caudra.toml may hold this table.";
-const WEB_ABOUT: &str = "Private targets `webfetch` may reach in local sessions, besides the \
-     public internet. A redirect may lead to a listed target only from another one. Only the \
-     global caudra.toml may hold this table, and a change applies at once.";
+const WEB_ABOUT: &str = "How `webfetch` reaches the web in local sessions: the private targets \
+     it may reach besides the public internet, and the User-Agent it sends. A redirect may lead \
+     to a listed target only from another one. Only the global caudra.toml may hold this table, \
+     and a change applies at once.";
 const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, besides \
      localhost and the addresses it listens on. The web server needs `serve = true` under \
      [experimental]. Only the global caudra.toml may hold this table, \

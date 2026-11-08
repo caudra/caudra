@@ -482,8 +482,8 @@ mod tests {
     const COST_USD: f64 = 1.75;
     const SUBSCRIPTION_COST_USD: f64 = 0.5;
     const PASS_PROBABILITY: f64 = 0.25;
-    const INPUT_TOKENS: u32 = 900;
-    const OUTPUT_TOKENS: u32 = 40;
+    const INPUT_TOKENS: u64 = 900;
+    const OUTPUT_TOKENS: u64 = 40;
     const PAGED_EVALUATIONS: u64 = 6;
     const EXTRA_EVALUATIONS: usize = 3;
     const OTHER_SESSION_ROWS: usize = 2;

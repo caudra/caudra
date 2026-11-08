@@ -300,13 +300,17 @@ fn summary_lines(snapshot: &ContextSnapshot, width: u16, theme: &Theme) -> Vec<L
             escape_terminal_controls(&snapshot.model.provider_display_name),
             theme,
         ),
-        labeled_line("Window", format!("{} tokens", format_tokens(window)), theme),
+        labeled_line(
+            "Window",
+            format!("{} tokens", format_tokens(u64::from(window))),
+            theme,
+        ),
         labeled_line(
             "Used",
             format!(
                 "{} / {} tokens ({})",
                 token_label(used),
-                format_tokens(window),
+                format_tokens(u64::from(window)),
                 share_text(used, &snapshot.window)
             ),
             theme,
@@ -322,8 +326,8 @@ fn summary_lines(snapshot: &ContextSnapshot, width: u16, theme: &Theme) -> Vec<L
             "Measured",
             format!(
                 "{} / {} tokens ({})",
-                format_tokens(measured),
-                format_tokens(window),
+                format_tokens(u64::from(measured)),
+                format_tokens(u64::from(window)),
                 share_text(measured, &snapshot.window)
             ),
             theme,

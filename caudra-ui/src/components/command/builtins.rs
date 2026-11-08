@@ -657,7 +657,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     ),
     BuiltinCommand::new(
         "/settings",
-        "Choose web search backends and pstack's model roles, and change plain settings in the global caudra.toml",
+        "Choose web search backends, webfetch's user agent and private targets, and pstack's model roles, and change plain settings in the global caudra.toml",
         LEAF,
     ),
     BuiltinCommand::new(

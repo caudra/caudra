@@ -10,7 +10,7 @@ use crate::transfer::PrivateStaging;
 use async_trait::async_trait;
 use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::workcell::{RemoteWorkcellSelection, WorkcellEndpoint};
-use caudra_proxy::numeric_loopback;
+use caudra_proxy::{numeric_loopback, user_agent};
 use caudra_storage::auth::{WorkcellCredential, WorkcellCredentialName};
 use caudra_storage::id::CaudraId;
 use caudra_storage::remote_operation_journal::{
@@ -49,7 +49,7 @@ use flume::{Receiver, Sender};
 use futures_lite::future;
 use futures_lite::io::{AsyncReadExt, Cursor};
 use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
-use isahc::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use isahc::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use isahc::http::{Method, Request, StatusCode};
 use isahc::{AsyncBody, HttpClient, ResponseExt};
 use serde::de::DeserializeOwned;
@@ -427,6 +427,7 @@ impl RemoteTransport {
         }
         let client = caudra_config::proxy_route(endpoint_url)
             .apply(HttpClient::builder())
+            .default_header(USER_AGENT, user_agent())
             .redirect_policy(RedirectPolicy::None)
             .version_negotiation(VersionNegotiation::http11())
             .timeout(DEFAULT_TIMEOUT)

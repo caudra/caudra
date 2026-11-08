@@ -209,7 +209,7 @@ mod tests {
     const PROVIDER: &str = "typesafe";
     const OTHER_PROVIDER: &str = "custom";
 
-    fn usage(input: u32) -> TokenUsage {
+    fn usage(input: u64) -> TokenUsage {
         TokenUsage {
             input,
             ..TokenUsage::default()

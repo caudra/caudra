@@ -500,10 +500,8 @@ impl<'a> Booking<'a> {
         );
         self.ctx.json_repair.record_spend(ToolSpend {
             usage: TokenUsage {
-                input: usage
-                    .text_input_tokens
-                    .saturating_add(usage.image_input_tokens),
-                output: usage.output_tokens,
+                input: u64::from(usage.text_input_tokens) + u64::from(usage.image_input_tokens),
+                output: u64::from(usage.output_tokens),
                 ..TokenUsage::default()
             },
             cost: cost.usd(),

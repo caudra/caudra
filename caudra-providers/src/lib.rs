@@ -32,9 +32,9 @@ pub use history::{
     resolve_history_head, transcript_history_items, validate_history_items,
 };
 pub use model::{
-    Billing, FastPricing, Model, ModelEntry, ModelError, ModelFacts, ModelFamily, ModelGeneration,
-    ModelInfo, ModelMarker, ModelPricing, ModelPurpose, PricingTier, StaticReasoningOption,
-    ThinkingSupport, TokenUsage, format_tokens,
+    Billing, COUNT_SUFFIXES, FastPricing, Model, ModelEntry, ModelError, ModelFacts, ModelFamily,
+    ModelGeneration, ModelInfo, ModelMarker, ModelPricing, ModelPurpose, PricingTier,
+    StaticReasoningOption, ThinkingSupport, TokenUsage, compact_count, format_tokens,
 };
 pub use pricing::{ModelSpend, NOT_BILLED_MARK, SessionSpend, model_cost, settle_session};
 pub use provider::WireRequest;
@@ -45,11 +45,9 @@ pub use providers::catalog::{catalog_provider, catalog_providers, model_ids, mod
 pub use providers::copilot::auth as copilot_auth;
 pub use providers::dynamic;
 pub use providers::openai::auth as openai_auth;
-pub use providers::user_agent;
 pub use providers::xai::auth as xai_auth;
 pub use tokens::{
-    TokenScale, estimate_tokens, estimate_tokens_cached, format_hit_rate, format_tokens_u64,
-    token_label,
+    TokenScale, estimate_tokens, estimate_tokens_cached, format_hit_rate, token_label,
 };
 pub use types::{
     AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, ContentBlock,

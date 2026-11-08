@@ -444,12 +444,10 @@ impl ChildWork {
             }
             AgentEvent::TurnComplete(turn) => {
                 child.turns += 1;
-                child.tokens += u64::from(turn.usage.total_input()) + u64::from(turn.usage.output);
-                let used = turn
-                    .context_size
-                    .unwrap_or_else(|| turn.usage.context_tokens());
-                child.context_pct = (turn.context_window > 0)
-                    .then(|| u64::from(used) * PERCENT / u64::from(turn.context_window));
+                child.tokens += turn.usage.total_input() + turn.usage.output;
+                child.context_pct = (turn.context_window > 0).then(|| {
+                    u64::from(turn.context_used()) * PERCENT / u64::from(turn.context_window)
+                });
                 route.progress(ctx, info, child, now);
             }
             AgentEvent::MessageStarted { id, .. } if standard => {
@@ -950,7 +948,7 @@ mod tests {
     const OUTPUT: &str = "The panic is in parse()";
     const FAILURE: &str = "provider refused";
     const SESSION_UPDATE: &str = "session/update";
-    const OUTPUT_TOKENS: u32 = 40;
+    const OUTPUT_TOKENS: u64 = 40;
     const CONTEXT_SIZE: u32 = 50_000;
     const CONTEXT_WINDOW: u32 = 200_000;
     const TASK: &str = "shell-cargo";
@@ -1388,7 +1386,7 @@ mod tests {
         );
         let interval = u64::try_from(PROGRESS_INTERVAL.as_millis()).unwrap();
         let activity = format!("{TOOL}{TITLE_SEPARATOR}{SUMMARY}");
-        let tokens = u64::from(OUTPUT_TOKENS);
+        let tokens = OUTPUT_TOKENS;
         let pct = u64::from(CONTEXT_SIZE) * PERCENT / u64::from(CONTEXT_WINDOW);
         assert_eq!(
             frames[0]["params"],
