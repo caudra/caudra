@@ -24,6 +24,8 @@ use caudra_config::{Feature, InboundPolicy};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionDatabase, SessionLease};
+#[cfg(test)]
+use flume::RecvTimeoutError;
 use flume::{Receiver, TryRecvError};
 use smol::Task;
 use tracing::{debug, warn};
@@ -1942,6 +1944,43 @@ impl EventLoop<'_> {
     pub(super) fn advance_vacates(&mut self) -> Dirty {
         vacate_tabs(&mut self.sessions, &mut self.focused, &self.ctx)
     }
+
+    /// Waits for the save every release and every removal departure started, keeping each
+    /// result for its machine to read. Answers whether each was stored within `within`.
+    #[cfg(test)]
+    pub(super) fn departure_saves_landed(&mut self, within: Duration) -> bool {
+        let releases = self
+            .releases
+            .iter_mut()
+            .filter_map(|release| match &mut release.stage {
+                Stage::Saving(save) => Some(save),
+                _ => None,
+            });
+        let vacates = self
+            .sessions
+            .iter_mut()
+            .filter_map(|runtime| runtime.vacating.as_mut())
+            .map(|vacating| &mut vacating.saving.save);
+        releases.chain(vacates).all(|save| save.landed(within))
+    }
+}
+
+#[cfg(test)]
+impl ReleaseSave {
+    /// Waits until this save is stored, keeping its result for the machine to read. Answers
+    /// whether it was stored within `within`, or was already read.
+    fn landed(&mut self, within: Duration) -> bool {
+        let result = match self.done.recv_timeout(within) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) => return false,
+        };
+        let stored = result.is_ok();
+        let (done, kept) = flume::bounded(1);
+        let _ = done.send(result);
+        self.done = kept.into();
+        stored
+    }
 }
 
 /// Moves each of `sessions` leaving a worktree being removed one step, as
@@ -2953,7 +2992,6 @@ mod tests {
                 panic!("{NOT_CLOSED}");
             };
             runtime.app.update(Msg::Paste(UNSAVED.into()));
-            let resume = pause(&ctx.storage_writer);
 
             let Some(Action::NewSession(fresh)) =
                 runtime.give_way(replacement, &ctx).unwrap().pop()
@@ -2961,6 +2999,7 @@ mod tests {
                 panic!("{NOT_RESET}");
             };
             runtime.start_new_session(fresh, &ctx);
+            let resume = pause(&ctx.storage_writer);
             answer_once_stored(request, &ctx);
             assert!(answer.is_empty(), "{ANSWERED_BEFORE_STORED}");
             resume.send(()).unwrap();
@@ -3245,9 +3284,15 @@ mod tests {
             let (reply, agreed) = ControlReply::channel();
             let deadline = Instant::now() + CLOSING_WITHIN;
             sessions[0].vacate(PathBuf::from(ROOT), destination, deadline, leave, reply);
-            let stored = ctx.storage_writer.flushed().recv_timeout(WAIT);
-            assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
+            vacate_landed(&mut sessions[0]);
             (sessions, ctx, order, agreed)
+        }
+
+        /// Waits until the save `runtime` started to leave is stored, keeping its result for
+        /// the tab to read.
+        fn vacate_landed(runtime: &mut SessionRuntime) {
+            let saving = &mut runtime.vacating.as_mut().expect(NOT_STORED).saving.save;
+            assert!(saving.landed(WAIT), "{NOT_STORED}");
         }
 
         fn stop(sessions: Vec<SessionRuntime>) {
@@ -3286,8 +3331,7 @@ mod tests {
             );
             assert!(agreed.is_empty(), "{AGREED_EARLY}");
             resume.send(()).unwrap();
-            let stored = ctx.storage_writer.flushed().recv_timeout(WAIT);
-            assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
+            vacate_landed(&mut runtime);
             assert!(
                 runtime
                     .settled_vacate(false, asked_at + SLOW_SAVE)

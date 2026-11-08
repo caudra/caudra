@@ -7029,10 +7029,7 @@ mod tests {
             })),
             available_models: Arc::new(ArcSwapOption::empty()),
             models_listed: Arc::new(|_| {}),
-            storage_writer: Arc::new(SessionWriter::new(
-                source.storage.clone(),
-                flume::unbounded().0,
-            )),
+            storage_writer: SessionWriter::shared(&source.storage),
             model_policy: Arc::default(),
             prompt_profiles: Arc::default(),
             default_prompt_profile: None,
@@ -8359,12 +8356,34 @@ mod tests {
         idle_runtime_configured(|ctx| ctx.persistence = persistence)
     }
 
+    /// [`idle_runtime_with_context`] for a session its runtime writes, as every tab's is.
+    pub(super) fn idle_runtime_written() -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_saved_by(Duty::Runtime)
+    }
+
     /// [`idle_runtime_with_context`] running background tasks, as a tab of an interactive
     /// TUI does.
     pub(super) fn idle_runtime_with_background() -> (SessionRuntime, SpawnCtx) {
         let (runtime, ctx) = idle_runtime_configured(|ctx| ctx.background_enabled = true);
         assert!(runtime.handles.background().is_some(), "{NO_BACKGROUND}");
         (runtime, ctx)
+    }
+
+    /// [`idle_runtime_saved_by`] with [`tripwire_writer`] in the tab.
+    pub(super) fn idle_runtime_tripwired(persistence: Duty) -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_configured(|ctx| {
+            ctx.persistence = persistence;
+            tripwire_writer(ctx);
+        })
+    }
+
+    /// Gives the tab a writer apart from the one the process shares with its runtime, so a pin
+    /// sees a write or a wait of the tab's own: the shared writer cannot tell whose it was.
+    pub(super) fn tripwire_writer(ctx: &mut SpawnCtx) {
+        ctx.storage_writer = Arc::new(SessionWriter::new(
+            ctx.storage.clone(),
+            flume::unbounded().0,
+        ));
     }
 
     fn idle_runtime_configured(
@@ -8378,6 +8397,16 @@ mod tests {
             .spawn_fresh_runtime(&source.state.session, None)
             .unwrap();
         (runtime, ctx)
+    }
+
+    /// [`stored_runtime_prepared`] for a session its runtime writes, as every tab's is.
+    pub(super) fn stored_runtime_written(
+        prepare: impl FnOnce(&mut App, &mut SpawnCtx),
+    ) -> (SessionRuntime, SpawnCtx) {
+        stored_runtime_prepared(|app, ctx| {
+            ctx.persistence = Duty::Runtime;
+            prepare(app, ctx);
+        })
     }
 
     /// A tab over the session `prepare` leaves in the app, stored first, as a runtime that
@@ -8874,7 +8903,7 @@ mod tests {
         before: fn(&mut SessionRuntime),
         gap: fn(&SessionRuntime),
     ) -> [TabState; 2] {
-        let (runtime, ctx) = idle_runtime_saved_by(Duty::Runtime);
+        let (runtime, ctx) = idle_runtime_written();
         let reload =
             config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();

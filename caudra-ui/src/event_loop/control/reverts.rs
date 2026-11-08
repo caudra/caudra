@@ -8,13 +8,12 @@ use std::time::Duration;
 
 use caudra_agent::PromptAdmission;
 use caudra_agent::agent::change_recording::{ChangeRecorder, ChangeSource, RecordClient};
-use caudra_agent::headless::Duty;
 use caudra_agent::session::changes::{
     ChangeStores, NO_RECORDED_CHANGES, PREVIEW_OUTRUN, holder_of,
 };
 use caudra_agent::session::control::{
-    ControlReply, QueueControl, QueueItem, QueuedMessage, RestoreMode, RestoreOutcome,
-    RestoreRefusal, SessionCommand, Transition,
+    QueueControl, QueueItem, QueuedMessage, RestoreMode, RestoreOutcome, RestoreRefusal,
+    SessionCommand, Transition,
 };
 use caudra_providers::{HistoryItem, Message};
 use caudra_storage::StateDir;
@@ -29,8 +28,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::SessionControls;
-use crate::app::step::{Finish, Step};
-use crate::event_loop::tests::stored_runtime_prepared;
+use crate::event_loop::tests::stored_runtime_written;
 use crate::event_loop::{SessionRuntime, SpawnCtx};
 
 const PROMPT: &str = "change the file";
@@ -43,7 +41,6 @@ const STATE: &str = "state";
 const QUEUED: &str = "and then the next thing";
 const RUN_DEADLINE: Duration = Duration::from_secs(30);
 const RUN_NOT_FINISHED: &str = "the queued run never finished";
-const NO_RUNTIME_RESTORE: &str = "the tab started no restore its runtime runs";
 const LIMITS: RecordLimits = RecordLimits {
     max_files: 1_000,
     max_file_bytes: 1024 * 1024,
@@ -74,8 +71,7 @@ impl Recorded {
             .unwrap()
             .change_service(&workspace, &StateDir::from_path(state));
         let items = crate::history_items(&[Message::user(PROMPT.into())]);
-        let (runtime, ctx) = stored_runtime_prepared(|app, ctx| {
-            ctx.persistence = Duty::Runtime;
+        let (runtime, ctx) = stored_runtime_written(|app, ctx| {
             let request = RecordRequest {
                 scope: RecordScope::Paths([WorkspacePath::new(CHANGED).unwrap()].into()),
                 holder: holder_of(app.state.session.id).unwrap(),
@@ -138,15 +134,8 @@ impl Recorded {
     /// it ended as a controller would.
     fn tui_reverts(&mut self) -> RestoreOutcome {
         let item_id = self.prompt();
-        let app = &mut self.sessions[0].app;
-        app.revert_to(item_id, RestoreMode::Files);
-        let Some(Step::RuntimeRestore { finish, .. }) = &mut app.step else {
-            panic!("{NO_RUNTIME_RESTORE}");
-        };
-        let (reply, answer) = ControlReply::channel();
-        *finish = Finish::Controller(reply);
-        self.controls().finish_step(0).unwrap();
-        answer.try_recv().unwrap().unwrap()
+        self.sessions[0].app.revert_to(item_id, RestoreMode::Files);
+        self.controls().land_own_restore(0).unwrap()
     }
 
     fn file(&self) -> String {

@@ -45,6 +45,8 @@ const WORKSPACE_CURSOR_CHANGED: &str = "cd: workspace cursor changed while resol
 const WORKSPACE_ACQUIRED_WORK: &str =
     "cd: session acquired active or queued work while resolving the directory";
 const RESTORE_EFFECT_INVALID: &str = "History restore returned an unsupported action";
+#[cfg(test)]
+const NO_RUNTIME_RESTORE: &str = "the tab started no restore its runtime runs";
 
 struct SessionControls<'a> {
     sessions: &'a mut [SessionRuntime],
@@ -136,6 +138,19 @@ impl SessionControls<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// Lands the restore the tab at `index` asked its runtime for itself, answering how it
+    /// ended as the tab's own restore ends, which a controller would have heard.
+    #[cfg(test)]
+    fn land_own_restore(&mut self, index: usize) -> Result<RestoreOutcome, ControlError> {
+        let (reply, answer) = ControlReply::channel();
+        let Some(Step::RuntimeRestore { finish, .. }) = &mut self.sessions[index].app.step else {
+            panic!("{NO_RUNTIME_RESTORE}");
+        };
+        *finish = Finish::Controller(reply);
+        self.finish_step(index)?;
+        answer.try_recv().unwrap_or(Err(ControlError::Closed))
     }
 
     /// Applies `request`. A revert, unrevert or rewind holds the session's controls until
@@ -1529,8 +1544,8 @@ mod tests {
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        idle_runtime_saved_by, idle_runtime_with_context, quiet_event_loop,
-        stored_runtime_prepared, undrawn_terminal,
+        idle_runtime_tripwired, idle_runtime_with_context, idle_runtime_written, quiet_event_loop,
+        stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
         EventLoop, Handoff, PendingRelocation, SessionRuntime, SessionTransition, SpawnCtx, Wake,
@@ -3092,7 +3107,7 @@ mod tests {
     #[test_case(Duty::Client; "client_writes")]
     #[test_case(Duty::Runtime; "runtime_writes")]
     fn a_remote_cd_is_stored_by_whoever_writes_the_session(persistence: Duty) {
-        let (mut runtime, mut ctx) = idle_runtime_saved_by(persistence);
+        let (mut runtime, mut ctx) = idle_runtime_tripwired(persistence);
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         // The tab's own writer shares the runtime's lineage, so a write of its own would land
         // unnoticed: held, it shows the tab never waits on it.
@@ -3112,7 +3127,7 @@ mod tests {
     /// so the tab's thread neither saves nor waits on a save, even one its writer holds.
     #[test]
     fn a_first_run_leaves_publishing_permissions_to_the_runtime_writing_it() {
-        let (mut runtime, ctx) = idle_runtime_saved_by(Duty::Runtime);
+        let (mut runtime, ctx) = idle_runtime_tripwired(Duty::Runtime);
         let stored = ctx.storage_writer.generation();
         let (released, watchdog) = release_after(ctx.storage_writer.pause());
 
@@ -3135,7 +3150,7 @@ mod tests {
 
     #[test]
     fn a_runtime_tab_without_client_state_admits_its_first_run() {
-        let (mut runtime, _ctx) = idle_runtime_saved_by(Duty::Runtime);
+        let (mut runtime, _ctx) = idle_runtime_written();
         runtime.app.client_state_sink = None;
 
         let admitted = runtime.app.admit_run();
@@ -3146,7 +3161,7 @@ mod tests {
 
     #[test]
     fn a_tab_moving_on_leaves_the_session_it_retires_to_the_runtime_writing_it() {
-        let (mut runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (mut runtime, ctx, _, _) = tripwired_tab();
         let stored = ctx.storage_writer.generation();
 
         let reset = runtime.app.try_reset_session();
@@ -3185,7 +3200,7 @@ mod tests {
 
     #[test]
     fn a_local_cd_saves_a_tab_through_the_runtime_writing_it() {
-        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (runtime, ctx, _, _) = tripwired_tab();
         let (stored, watchdog) = release_after(ctx.storage_writer.pause());
         let destination = tempfile::tempdir().unwrap();
         let cwd = canonical_cwd(destination.path()).unwrap();
@@ -3257,7 +3272,7 @@ mod tests {
 
     #[test]
     fn a_relocation_saves_a_tab_through_the_runtime_writing_it() {
-        let (mut runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (mut runtime, ctx, _, _) = tripwired_tab();
         runtime.app.input_box.set_input(GUARDED_DRAFT.into());
         let id = runtime.id();
         let (stored, watchdog) = release_after(ctx.storage_writer.pause());
@@ -3286,7 +3301,7 @@ mod tests {
 
     #[test]
     fn a_sandbox_transition_saves_a_tab_through_the_runtime_writing_it() {
-        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (runtime, ctx, _, _) = tripwired_tab();
         let (stored, watchdog) = release_after(ctx.storage_writer.pause());
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
@@ -3447,10 +3462,16 @@ mod tests {
         runtime_scripted_tab(|_, _, _| {})
     }
 
+    /// [`scripted_tab`] for a runtime that writes the session, with [`tripwire_writer`] in
+    /// the tab.
+    fn tripwired_tab() -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
+        runtime_scripted_tab(|_, _, ctx| tripwire_writer(ctx))
+    }
+
     /// The tab [`scripted_tab`] opens for a runtime that writes its session, over a store
     /// `leave` leaves as it was found, before the tab opens with `ctx`.
     fn runtime_scripted_tab(
-        leave: impl FnOnce(&ScriptedChanges, &Turns, &SpawnCtx),
+        leave: impl FnOnce(&ScriptedChanges, &Turns, &mut SpawnCtx),
     ) -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
         let turns = two_turns();
         let mut scripted = None;
@@ -3654,7 +3675,7 @@ mod tests {
     /// remote cd waits on reach the record through the runtime.
     #[test]
     fn a_tab_whose_runtime_writes_its_session_has_no_way_to_write_it() {
-        let (runtime, ctx) = stored_runtime_prepared(|_, _| {});
+        let (runtime, ctx) = stored_runtime_prepared(|_, ctx| tripwire_writer(ctx));
         assert!(
             runtime.app.record_writer.is_none(),
             "{TAB_HOLDS_A_RECORD_WRITER}"
@@ -3722,7 +3743,7 @@ mod tests {
 
     #[test]
     fn a_tab_whose_runtime_writes_it_never_stores_a_restore_itself() {
-        let (runtime, ctx, turns, _) = scripted_tab(Duty::Runtime);
+        let (runtime, ctx, turns, _) = tripwired_tab();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -3793,6 +3814,7 @@ mod tests {
         let mut opening = None;
         let (runtime, ctx, _, changes) = runtime_scripted_tab(|changes, turns, ctx| {
             interrupted = Some(changes.left_unsettled(turns));
+            tripwire_writer(ctx);
             opening = Some(release_after(ctx.storage_writer.pause()));
         });
         let (opened, watchdog) = opening.unwrap();
@@ -3893,12 +3915,8 @@ mod tests {
     fn advance_departures(event_loop: &mut EventLoop<'_>) {
         let _ = event_loop.advance_releases();
         let _ = event_loop.advance_vacates();
-        let stored = event_loop
-            .ctx
-            .storage_writer
-            .flushed()
-            .recv_timeout(REPLY_DEADLINE);
-        assert!(matches!(stored, Ok(Ok(()))), "{DEPARTURE_UNSAVED}");
+        let stored = event_loop.departure_saves_landed(REPLY_DEADLINE);
+        assert!(stored, "{DEPARTURE_UNSAVED}");
         let _ = event_loop.advance_releases();
         let _ = event_loop.advance_vacates();
     }
