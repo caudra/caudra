@@ -4423,7 +4423,8 @@ impl TaskControl for InteractiveHandle {
         let Some(tasks) = &self.background else {
             return Box::pin(async { Err(ControlError::Failed(TASK_UNAVAILABLE.into())) });
         };
-        tasks.task_control(target, operation)
+        self.cancels
+            .fence_task(tasks.task_control(target, operation))
     }
 }
 
@@ -10581,6 +10582,36 @@ mod tests {
             Err(ControlError::Failed(message)) if message == TASK_UNAVAILABLE
         ));
         assert!(cancel.is_empty());
+    }
+
+    /// A task request asked before the session stopped, started a run or opened a boundary is
+    /// stale by the time it would act, as the TUI's delivery fence made it.
+    #[test_case(|cancels| { cancels.cancel(CancelTarget::Current); }; "stopped")]
+    #[test_case(|cancels| drop(cancels.arm(CONTROL_RUN_ID)); "started_a_run")]
+    #[test_case(|cancels| { cancels.open_boundary(); }; "opened_a_boundary")]
+    fn a_task_request_after_the_session_stopped_is_stale(move_on: fn(&Arc<RunCancels>)) {
+        let (temp, mut handle, _cancel) = control_handle();
+        let tasks = smol::block_on(BackgroundTasks::spawn(
+            StateDir::from_path(temp.path().to_path_buf()),
+            session_id(),
+        ))
+        .unwrap();
+        handle.background = Some(tasks.clone());
+        let target = TaskTarget {
+            task_id: CONTROL_TASK_ID.into(),
+            invocation_id: CONTROL_TASK_ID.into(),
+            generation: tasks.generation(),
+        };
+        let unmoved = smol::block_on(handle.task_control(target.clone(), TaskOperation::Kill));
+        let asked = handle.task_control(target, TaskOperation::Kill);
+        move_on(&handle.cancels);
+
+        assert!(matches!(
+            smol::block_on(asked),
+            Err(ControlError::StaleTask)
+        ));
+        assert!(!matches!(unmoved, Err(ControlError::StaleTask)));
+        smol::block_on(tasks.shutdown()).unwrap();
     }
 
     #[test_case(false; "empty_guidance_delegates_validation")]
