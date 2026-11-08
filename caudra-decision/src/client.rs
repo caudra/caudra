@@ -3,7 +3,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_io::Timer;
 use async_trait::async_trait;
-use caudra_proxy::ProxyRoute;
+use caudra_proxy::{ProxyRoute, user_agent};
 use futures_lite::{future, io::AsyncReadExt};
 use isahc::config::{Configurable, RedirectPolicy};
 use isahc::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -97,7 +97,9 @@ impl HttpDecisionClient {
             })
             .transpose()?;
         let client = proxy
-            .apply(HttpClient::builder().redirect_policy(RedirectPolicy::None))
+            .apply(HttpClient::builder())
+            .redirect_policy(RedirectPolicy::None)
+            .default_header(header::USER_AGENT, user_agent())
             .build()
             .map_err(|_| DecisionError::Unreachable)?;
         Ok(Self {

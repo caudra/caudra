@@ -756,8 +756,8 @@ impl SpendText {
         Self {
             counts: format!(
                 "{}/{}",
-                format_tokens(stats.context_size),
-                format_tokens(stats.context_window),
+                format_tokens(u64::from(stats.context_size)),
+                format_tokens(u64::from(stats.context_window)),
             ),
             percent: format!("{pct}%"),
             border: stats
@@ -2216,14 +2216,14 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
 fn context_tip(stats: &UsageStats) -> String {
     let used = format!(
         "{TIP_CONTEXT}{} / {} ({}%)",
-        format_tokens(stats.context_size),
-        format_tokens(stats.context_window),
+        format_tokens(u64::from(stats.context_size)),
+        format_tokens(u64::from(stats.context_window)),
         context_share(stats.context_size, stats.context_window)
     );
     match stats.compaction_border {
         Some(border) => format!(
             "{used}\n{TIP_COMPACTS}{} ({}%)",
-            format_tokens(border),
+            format_tokens(u64::from(border)),
             context_share(border, stats.context_window)
         ),
         None => used,

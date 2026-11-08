@@ -1,6 +1,6 @@
 [package]
 name = "caudra-proxy"
-description = "Explicit outbound proxy selection for Caudra's own HTTP clients"
+description = "Outbound proxy selection and User-Agent for Caudra's own HTTP clients"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

@@ -53,7 +53,7 @@ pub(crate) fn summary(card: &WorkflowRunCard) -> String {
     )
 }
 
-/// `active · Research · 3/128 agents · 41k tokens`, and how long a settled
+/// `active · Research · 3/128 agents · 41K tokens`, and how long a settled
 /// run took.
 pub(crate) fn annotation(card: &WorkflowRunCard) -> String {
     let mut text = format!(
@@ -298,8 +298,8 @@ mod tests {
             .join("\n")
     }
 
-    #[test_case(RunStatus::Active => "active · Research · 3/8 agents · 41k tokens" ; "live")]
-    #[test_case(RunStatus::Completed => "completed · Research · 3/8 agents · 41k tokens · 2m14s" ; "settled_adds_its_duration")]
+    #[test_case(RunStatus::Active => "active · Research · 3/8 agents · 41K tokens" ; "live")]
+    #[test_case(RunStatus::Completed => "completed · Research · 3/8 agents · 41K tokens · 2m14s" ; "settled_adds_its_duration")]
     fn the_annotation_reads_the_headline_and_usage(status: RunStatus) -> String {
         annotation(&WorkflowRunCard::from(&run(status)))
     }

@@ -1,11 +1,12 @@
 use std::fmt::Display;
+use std::sync::Arc;
 
 use http::{HeaderMap, Method};
 use url::Url;
 use workcell_net::{PrivateAllowlist, UrlPolicy, UrlPolicyError};
 
 use super::sites::{self, SitePlan};
-use super::{MAX_PDF_RESPONSE_BYTES, MAX_REDIRECTS, WebfetchError, content};
+use super::{MAX_PDF_RESPONSE_BYTES, MAX_REDIRECTS, WebfetchError, WebfetchUserAgent, content};
 use crate::WebHttpRequestKind;
 use crate::types::{WebfetchFormat, WebfetchInput, WebfetchPdfMode};
 
@@ -25,6 +26,8 @@ pub(crate) struct NormalizedWebfetchInput {
     pub request_kind: WebHttpRequestKind,
     pub method: Method,
     pub headers: HeaderMap,
+    /// The agent `headers` carries, read once when the fetch is prepared.
+    pub user_agent: Arc<WebfetchUserAgent>,
     pub max_redirects: usize,
     pub max_body_bytes: usize,
     /// Host-set page limit for PDF attachments. `None` attaches any PDF that
@@ -41,6 +44,7 @@ pub(crate) fn normalize_input(
     input: WebfetchInput,
     policy: UrlPolicy,
     private: &PrivateAllowlist,
+    user_agent: Arc<WebfetchUserAgent>,
 ) -> Result<NormalizedWebfetchInput, WebfetchError> {
     if input.url.trim().is_empty() {
         return Err(WebfetchError::InvalidInput(
@@ -87,7 +91,8 @@ pub(crate) fn normalize_input(
         policy,
         request_kind: WebHttpRequestKind::PublicGet,
         method: Method::GET,
-        headers: content::headers(input.format),
+        headers: content::headers(input.format, user_agent.primary()),
+        user_agent,
         max_redirects: MAX_REDIRECTS,
         max_body_bytes: MAX_PDF_RESPONSE_BYTES,
         pdf_attachment_page_limit: None,

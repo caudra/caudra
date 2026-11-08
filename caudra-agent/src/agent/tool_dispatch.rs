@@ -3,9 +3,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use futures_lite::future;
 use serde_json::Value;
 use tracing::{Instrument, debug, error, info_span, warn};
 
@@ -24,6 +26,7 @@ use crate::permissions::{
     PermissionAuthorityProfile, PermissionError, RemotePermissionIdentity, canonical_json,
 };
 use crate::shell_eta::{Forecast, ShellEta, eta_label};
+use crate::shell_slots::{self, ShellSlot};
 use crate::task_set::TaskSet;
 use crate::tools::json_repair::RepairError;
 use crate::tools::native::plan::{self, PlanAccess, PlanTarget};
@@ -33,9 +36,9 @@ use crate::tools::registry::{
     TrustedToolSource,
 };
 use crate::tools::{
-    CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, LocalToolEntry, LockKey, PLAN_WRITE_RESTRICTED, PathGuards,
-    READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect, ToolError,
-    ToolExecResult, ToolFailure, ToolSource, humanize_duration, output_so_far,
+    CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey, PLAN_WRITE_RESTRICTED,
+    PathGuards, READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect,
+    ToolError, ToolExecResult, ToolFailure, ToolSource, humanize_duration, output_so_far,
 };
 use crate::{
     AgentError, AgentEvent, AgentMode, CancelToken, LuaToolProvenance, ToolAccounting,
@@ -108,6 +111,7 @@ const SHELL_BACKGROUND_FIELD: &str = "background";
 const SHELL_BACKGROUND_INVALID: &str = "background must be a boolean";
 const PROMOTION_NOTICE: &str = "This command was still running when it reached the {limit} foreground limit, so it moved to the background as task {task_id}. It was not restarted or stopped. It keeps running until it exits or reaches its timeoutSec deadline. Its terminal result arrives automatically, including after you end this turn. Continue independent work, or tell the user what is pending and return control. Do not re-run it, poll it, or sleep waiting for it.";
 const PROMOTED_ANNOTATION: &str = "moved to background after";
+const SHELL_SLOT_WAIT: &str = "waiting for a shell slot";
 const LIMIT_PLACEHOLDER: &str = "{limit}";
 const TASK_ID_PLACEHOLDER: &str = "{task_id}";
 
@@ -1125,7 +1129,7 @@ async fn run_inner(
             effect: call_effect,
             summary: header_result.text(),
             render_header: header_result.snapshot(),
-            annotation,
+            annotation: annotation.clone(),
             input: invocation.start_input(),
             raw_input: Some(input.clone()),
             output: invocation.start_output(ctx),
@@ -1258,6 +1262,7 @@ async fn run_inner(
                         metadata,
                         timeout,
                         estimate,
+                        start_annotation: annotation,
                         own_annotation,
                         shows_eta,
                         forecast,
@@ -1374,6 +1379,30 @@ async fn run_inner(
         };
         let tracked_ctx = tracked.as_ref().map(|tracked| tracked.context(ctx));
         let execution_ctx = tracked_ctx.as_ref().unwrap_or(ctx);
+        let _slot = match invocation.shell_timeout() {
+            Some(_) => match admit_shell(
+                execution_ctx,
+                &id,
+                annotation.as_deref(),
+                invocation.runs_remotely(),
+                future::pending(),
+            )
+            .await
+            {
+                Ok(slot) => slot,
+                Err((failure, message)) => {
+                    invocation.abandon(execution_ctx).await;
+                    let result = ToolExecResult::failed(failure, message);
+                    let done =
+                        finish_invocation(id, tool_id, &entry.source, result, started.elapsed());
+                    if let Some(tracked) = tracked {
+                        tracked.finish(&done);
+                    }
+                    return DispatchResult::Completed(done, output_label);
+                }
+            },
+            None => None,
+        };
         let observation = forecast.map(Forecast::begin);
         let result = recording
             .around(ctx, invocation.execute(execution_ctx))
@@ -1425,6 +1454,78 @@ async fn execute_owned_shell(
     result
 }
 
+/// Holds a local foreground shell until `[agent] shell_max_concurrent` has room for it. Its card
+/// says so while it waits and shows `resumed` again once it starts. A remote command counts
+/// against its own host, and one `released` while it waits runs without a slot.
+async fn admit_shell(
+    ctx: &ToolContext,
+    id: &str,
+    resumed: Option<&str>,
+    remote: bool,
+    released: impl Future<Output = ()>,
+) -> Result<Option<ShellSlot<'static>>, (ToolFailure, String)> {
+    if remote {
+        return Ok(None);
+    }
+    let waited = AtomicBool::new(false);
+    let stop = future::or(
+        released,
+        future::or(ctx.cancel.cancelled(), deadline_passed(ctx.deadline)),
+    );
+    let slot = shell_slots::slots()
+        .acquire(ctx.config.shell_max_concurrent, stop, |running| {
+            waited.store(true, Ordering::Relaxed);
+            ctx.event_tx.try_send(AgentEvent::ToolAnnotation {
+                id: id.to_owned(),
+                annotation: format!("{SHELL_SLOT_WAIT} ({running} running)"),
+            });
+        })
+        .await;
+    let Some(slot) = slot else {
+        if ctx.cancel.is_cancelled() {
+            return Err((ToolFailure::Cancelled, ERROR_CANCELLED.into()));
+        }
+        ctx.deadline
+            .check()
+            .map_err(|message| (ToolFailure::Timeout, message))?;
+        return Ok(None);
+    };
+    if waited.load(Ordering::Relaxed) {
+        ctx.event_tx.try_send(AgentEvent::ToolAnnotation {
+            id: id.to_owned(),
+            annotation: resumed.unwrap_or_default().to_owned(),
+        });
+    }
+    Ok(Some(slot))
+}
+
+async fn deadline_passed(deadline: Deadline) {
+    match deadline.remaining() {
+        Ok(Some(left)) => {
+            smol::Timer::after(left).await;
+        }
+        Ok(None) => future::pending().await,
+        Err(_) => {}
+    }
+}
+
+/// Runs `execute` holding `slot`, given back the moment `released` fires.
+async fn holding_slot<T>(
+    execute: impl Future<Output = T>,
+    slot: Option<ShellSlot<'static>>,
+    released: impl Future<Output = ()>,
+) -> T {
+    let Some(slot) = slot else {
+        return execute.await;
+    };
+    future::or(execute, async move {
+        released.await;
+        drop(slot);
+        future::pending().await
+    })
+    .await
+}
+
 /// What a shell job does with its command's result: bound it, account for
 /// it, and leave its telemetry to whichever side lets go last.
 struct ShellSettlement {
@@ -1466,6 +1567,8 @@ struct ForegroundShell {
     metadata: ShellJobMetadata,
     timeout: Duration,
     estimate: Option<String>,
+    /// What the card showed when it started, shown again once a queued command starts.
+    start_annotation: Option<String>,
     /// What the card shows once its estimate is no longer worth showing.
     own_annotation: Option<String>,
     shows_eta: bool,
@@ -1493,6 +1596,7 @@ async fn promote_at_limit(
         metadata,
         timeout,
         estimate,
+        start_annotation,
         own_annotation,
         shows_eta,
         forecast,
@@ -1526,15 +1630,38 @@ async fn promote_at_limit(
     let call_tool = Arc::clone(&tool);
     let call_source = source.clone();
     let started = settlement.started;
+    // A promoted command stops counting against the foreground cap. Dropping the trigger fires it
+    // too, which only happens once the command has settled or is being torn down.
+    let (promote, promoted) = CancelToken::new();
     let task = smol::spawn(async move {
         let _guards = guards;
-        let observation = forecast.map(Forecast::begin);
-        let result = recording
-            .around(&owned, invocation.execute(&execution))
-            .await;
-        if let Some(observation) = observation {
-            observation.finish(&result, execution.cancel.is_cancelled());
-        }
+        let admitted = admit_shell(
+            &execution,
+            &call_id,
+            start_annotation.as_deref(),
+            invocation.runs_remotely(),
+            promoted.cancelled(),
+        )
+        .await;
+        let result = match admitted {
+            Ok(slot) => {
+                let observation = forecast.map(Forecast::begin);
+                let result = holding_slot(
+                    recording.around(&owned, invocation.execute(&execution)),
+                    slot,
+                    promoted.cancelled(),
+                )
+                .await;
+                if let Some(observation) = observation {
+                    observation.finish(&result, execution.cancel.is_cancelled());
+                }
+                result
+            }
+            Err((failure, message)) => {
+                invocation.abandon(&execution).await;
+                ToolExecResult::failed(failure, message)
+            }
+        };
         let done = finish_invocation(call_id, call_tool, &call_source, result, started.elapsed());
         tracked.finish(&done);
         done
@@ -1558,6 +1685,7 @@ async fn promote_at_limit(
             .await
         {
             Ok(card) => {
+                promote.cancel();
                 ctx.event_tx
                     .try_send(AgentEvent::TaskAdmitted(card.clone()));
                 let notice = promotion_notice(limit, &card.task_id, &live, reduce.as_ref());
@@ -2425,6 +2553,7 @@ mod tests {
         prepared: AtomicUsize,
         executed: AtomicUsize,
         abandoned: AtomicUsize,
+        remote: AtomicBool,
         display_root: Mutex<Option<String>>,
         cleanup: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
         prepared_input: Mutex<Option<Value>>,
@@ -2468,6 +2597,9 @@ mod tests {
     impl ToolInvocation for ControlledShellInvocation {
         fn shell_timeout(&self) -> Option<Duration> {
             self.tool.timeout
+        }
+        fn runs_remotely(&self) -> bool {
+            self.tool.trace.remote.load(Ordering::SeqCst)
         }
         fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(CONTROLLED_SHELL.into()))
@@ -3702,6 +3834,138 @@ mod tests {
                     .unwrap()
                     .contains(SHELL_RESULT)
             );
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// Takes the one slot `shell_max_concurrent = 1` allows, as another command would.
+    async fn hold_the_only_slot(fixture: &mut ShellDispatchFixture) -> ShellSlot<'static> {
+        fixture.ctx.config.shell_max_concurrent = 1;
+        shell_slots::slots()
+            .acquire(1, future::pending(), |_| {})
+            .await
+            .unwrap()
+    }
+
+    impl ShellDispatchFixture {
+        async fn slot_wait(&self) -> String {
+            loop {
+                if let AgentEvent::ToolAnnotation { annotation, .. } =
+                    self.events.recv_async().await.unwrap().event
+                    && annotation.starts_with(SHELL_SLOT_WAIT)
+                {
+                    return annotation;
+                }
+            }
+        }
+    }
+
+    #[test_case(true; "promotable")]
+    #[test_case(false; "without_scope")]
+    fn a_foreground_shell_waits_for_a_free_slot(scoped: bool) {
+        smol::block_on(async {
+            let mut fixture =
+                ShellDispatchFixture::new(Some(DURATION_DEFAULT), Effect::Allow).await;
+            if !scoped {
+                fixture.ctx.jobs = None;
+                fixture.ctx.background = None;
+            }
+            let held = hold_the_only_slot(&mut fixture).await;
+            let release = async {
+                assert_eq!(
+                    fixture.slot_wait().await,
+                    format!("{SHELL_SLOT_WAIT} (1 running)")
+                );
+                assert_eq!(fixture.trace.executed.load(Ordering::SeqCst), 0);
+                drop(held);
+                assert!(!fixture.started.recv_async().await.unwrap());
+                fixture
+                    .results
+                    .send(ToolExecResult::from(Ok(shell_result(Some(0), None, false))))
+                    .unwrap();
+            };
+            let (done, ()) = future::zip(fixture.dispatch(), release).await;
+            assert!(!done.is_error, "{}", done.output.as_text());
+            assert_eq!(fixture.trace.executed.load(Ordering::SeqCst), 1);
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn cancelling_a_queued_shell_never_runs_it() {
+        smol::block_on(async {
+            let mut fixture =
+                ShellDispatchFixture::new(Some(DURATION_DEFAULT), Effect::Allow).await;
+            let (turn, cancel) = CancelToken::new();
+            fixture.ctx.cancel = cancel;
+            let _held = hold_the_only_slot(&mut fixture).await;
+            let stop = async {
+                fixture.slot_wait().await;
+                turn.cancel();
+            };
+            let (done, ()) = future::zip(fixture.dispatch(), stop).await;
+            assert!(done.is_error);
+            assert_eq!(done.output.as_text(), ERROR_CANCELLED);
+            assert_eq!(fixture.trace.executed.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.trace.abandoned.load(Ordering::SeqCst), 1);
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test_case(true, false, false; "background_request")]
+    #[test_case(false, true, false; "remote_command")]
+    #[test_case(false, false, true; "promoted_while_queued")]
+    fn a_full_cap_never_holds_back_an_uncounted_shell(
+        background: bool,
+        remote: bool,
+        promoted: bool,
+    ) {
+        smol::block_on(async {
+            let mut fixture =
+                ShellDispatchFixture::new(Some(DURATION_DEFAULT), Effect::Allow).await;
+            fixture.background = background;
+            fixture.trace.remote.store(remote, Ordering::SeqCst);
+            if promoted {
+                fixture.ctx.config.shell_foreground_limit_secs = 0;
+            }
+            let _held = hold_the_only_slot(&mut fixture).await;
+            let finish = async {
+                assert_eq!(fixture.started.recv_async().await.unwrap(), background);
+                fixture
+                    .results
+                    .send(ToolExecResult::from(Ok(shell_result(Some(0), None, false))))
+                    .unwrap();
+            };
+            let (done, ()) = future::zip(fixture.dispatch(), finish).await;
+            assert!(!done.is_error, "{}", done.output.as_text());
+            if let ToolOutput::Tasks(cards) = &done.output {
+                assert_eq!(fixture.settled(&cards[0]).await.state, SHELL_SUCCEEDED);
+            }
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_promoted_shell_frees_its_slot() {
+        smol::block_on(async {
+            let mut fixture =
+                ShellDispatchFixture::new(Some(DURATION_DEFAULT), Effect::Allow).await;
+            fixture.ctx.config.shell_max_concurrent = 1;
+            fixture.ctx.config.shell_foreground_limit_secs = 0;
+            let done = fixture.dispatch().await;
+            let ToolOutput::Tasks(cards) = &done.output else {
+                panic!("expected a promotion receipt: {}", done.output.as_text());
+            };
+            assert!(!fixture.started.recv_async().await.unwrap());
+            let next = shell_slots::slots()
+                .acquire(1, future::pending(), |_| {})
+                .await;
+            assert!(next.is_some());
+            fixture
+                .results
+                .send(ToolExecResult::from(Ok(shell_result(Some(0), None, false))))
+                .unwrap();
+            assert_eq!(fixture.settled(&cards[0]).await.state, SHELL_SUCCEEDED);
             fixture.tasks.shutdown().await.unwrap();
         });
     }

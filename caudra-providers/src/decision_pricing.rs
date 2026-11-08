@@ -54,14 +54,14 @@ mod tests {
     use crate::model::{TokenUsage, lookup_entry};
 
     const TOLERANCE: f64 = 1e-12;
-    const MILLION: u32 = 1_000_000;
-    const SHORT_PROMPT: u32 = 50_000;
-    const LONG_PROMPT: u32 = 300_000;
+    const MILLION: u64 = 1_000_000;
+    const SHORT_PROMPT: u64 = 50_000;
+    const LONG_PROMPT: u64 = 300_000;
     const LUNA: &str = "gpt-6-luna";
     const CACHE_RATES_DRIFTED: &str =
         "OpenAI bills Decisions cache tokens at gpt-6-luna's standard cache rates";
 
-    fn usage(input: u32, cache_read: u32, cache_creation: u32, output: u32) -> TokenUsage {
+    fn usage(input: u64, cache_read: u64, cache_creation: u64, output: u64) -> TokenUsage {
         TokenUsage {
             input,
             output,

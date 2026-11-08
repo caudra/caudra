@@ -9,6 +9,7 @@ use workcell_net::{
 };
 use workcell_source_icons::SourceIconResolver;
 
+use crate::fetch::SharedWebfetchUserAgent;
 use crate::pdf::{NativePdfExtractor, PdfExtractor};
 
 pub use clock::{Clock, SystemClock};
@@ -27,6 +28,7 @@ pub struct WebToolDependencies {
     pub(crate) pdf: Arc<dyn PdfExtractor>,
     pub(crate) webfetch_policy: UrlPolicy,
     pub(crate) private_allowlist: SharedAllowlist,
+    pub(crate) webfetch_user_agent: SharedWebfetchUserAgent,
     pub(crate) source_icons_enabled: bool,
 }
 
@@ -63,6 +65,7 @@ impl WebToolDependencies {
             pdf: Arc::new(NativePdfExtractor),
             webfetch_policy: UrlPolicy::PublicInternet,
             private_allowlist: SharedAllowlist::default(),
+            webfetch_user_agent: SharedWebfetchUserAgent::default(),
             source_icons_enabled,
         }
     }
@@ -81,6 +84,7 @@ impl WebToolDependencies {
             pdf,
             webfetch_policy: UrlPolicy::PublicInternet,
             private_allowlist: SharedAllowlist::default(),
+            webfetch_user_agent: SharedWebfetchUserAgent::default(),
             // Supplying an icon provider is an explicit opt-in for alternate hosts and tests.
             source_icons_enabled: true,
         }
@@ -103,6 +107,14 @@ impl WebToolDependencies {
     #[must_use]
     pub fn with_private_allowlist(mut self, allowlist: SharedAllowlist) -> Self {
         self.private_allowlist = allowlist;
+        self
+    }
+
+    /// Let `webfetch` send the user agent `user_agent` holds when each fetch is
+    /// prepared. The host replaces it as its configuration changes.
+    #[must_use]
+    pub fn with_webfetch_user_agent(mut self, user_agent: SharedWebfetchUserAgent) -> Self {
+        self.webfetch_user_agent = user_agent;
         self
     }
 

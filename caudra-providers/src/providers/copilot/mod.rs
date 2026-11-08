@@ -1098,7 +1098,7 @@ mod tests {
     #[test_case("copilot/gpt-6.1-sol", 1_000_000, 1_000_000, 2.00 + 10.00; "gpt 6.1 sol has its own rates")]
     #[test_case("copilot/gpt-6.1-terra", 100_000, 100_000, 0.10 + 0.50; "terra has its own rates")]
     #[test_case("copilot-enterprise/gpt-6.1-terra", 100_000, 100_000, 0.10 + 0.50; "enterprise shares terra rates")]
-    fn manifest_models_report_cost(spec: &str, input: u32, output: u32, expected: f64) {
+    fn manifest_models_report_cost(spec: &str, input: u64, output: u64, expected: f64) {
         let usage = TokenUsage {
             input,
             output,

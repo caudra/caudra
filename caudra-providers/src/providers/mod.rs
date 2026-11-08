@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use caudra_config::ProxyRoute;
+use caudra_config::{ProxyRoute, user_agent};
 use futures_lite::StreamExt;
 use futures_lite::io::AsyncBufRead;
 use isahc::config::{Configurable, VersionNegotiation};
@@ -34,16 +34,6 @@ pub(crate) mod xai;
 pub(crate) mod zai;
 
 const LOW_SPEED_BYTES_PER_SEC: u32 = 1;
-
-/// What Caudra sends as `User-Agent`: its version and the commit it was built from.
-pub fn user_agent() -> &'static str {
-    concat!(
-        "caudra/v",
-        env!("CARGO_PKG_VERSION"),
-        "-g",
-        env!("GIT_SHORT_HASH")
-    )
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {

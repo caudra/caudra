@@ -646,7 +646,7 @@ mod tests {
     const REPLY: &str = "{\"a\":1}";
     const TOOL: &str = "test_tool";
     const SLOT: &str = "slot";
-    const USAGE_TOKENS: u32 = 19;
+    const USAGE_TOKENS: u64 = 19;
     const EXECUTION_ERROR: &str = "execution failed";
     const SCHEMA_ERROR: &str = "expected string parameter";
     const LOCAL_RAW: &str = "{a:1}";

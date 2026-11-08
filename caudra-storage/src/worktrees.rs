@@ -703,7 +703,7 @@ mod tests {
 
     const MODEL: &str = "test-model";
     const PROVIDER: &str = "test-provider";
-    const TOKENS: u32 = 1;
+    const TOKENS: u64 = 1;
     const PERSISTENT_DIR: &str = "persistent";
     const VOLATILE_DIR: &str = "volatile";
     const NESTED: &str = "crates/app";

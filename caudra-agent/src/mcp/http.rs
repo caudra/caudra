@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use async_lock::Mutex;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use caudra_config::ProxyRoute;
+use caudra_config::{ProxyRoute, user_agent};
 use caudra_storage::StateDir;
 use caudra_storage::auth::load_mcp_auth;
 use futures_lite::io::BufReader;
@@ -16,6 +16,7 @@ use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, future};
 use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
 use isahc::http::header::{
     ACCEPT, AUTHORIZATION, AsHeaderName, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    USER_AGENT,
 };
 use isahc::http::{Method, Request, StatusCode};
 use isahc::net::dns::ResolveMap;
@@ -148,6 +149,7 @@ impl HttpTransport {
             .as_ref()
             .map_or_else(|_| ProxyRoute::direct(), caudra_config::proxy_route)
             .apply(HttpClient::builder())
+            .default_header(USER_AGENT, user_agent())
             // A trusted public endpoint must not redirect MCP traffic or
             // credentials into a private network target that was never reviewed.
             .redirect_policy(RedirectPolicy::None)

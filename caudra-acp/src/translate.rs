@@ -528,10 +528,10 @@ impl TurnSpend {
     /// stable extensibility any client can read. Both carry the same numbers,
     /// which `_meta.caudra` repeats beside the prompt's id and duration.
     pub(crate) fn into_response(self, stop: StopReason, prompt: &PromptIdentity) -> PromptResponse {
-        let input = u64::from(self.usage.input);
-        let output = u64::from(self.usage.output);
-        let cached_read = u64::from(self.usage.cache_read);
-        let cached_write = u64::from(self.usage.cache_creation);
+        let input = self.usage.input;
+        let output = self.usage.output;
+        let cached_read = self.usage.cache_read;
+        let cached_write = self.usage.cache_creation;
         let total = input + output + cached_read + cached_write;
 
         let mut meta = Meta::new();
@@ -591,10 +591,7 @@ pub(crate) fn plan(items: &[TodoItem]) -> SessionUpdate {
 /// session's cumulative cost. Each turn's event only carries its own turn's
 /// share, so the caller tracks the running total across turns.
 pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> SessionUpdate {
-    let used = event
-        .context_size
-        .unwrap_or_else(|| event.usage.context_tokens());
-    context_usage(used, event.context_window, cost_total)
+    context_usage(event.context_used(), event.context_window, cost_total)
 }
 
 /// The gauge and spend as they stand, `used` of a `size` token window.

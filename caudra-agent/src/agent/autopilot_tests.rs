@@ -28,8 +28,8 @@ mod autopilot_tests {
 
     const BIG_TURN_BYTES: usize = 8 * 1024;
     const BIG_TURNS: usize = 64;
-    const PRICED_INPUT_TOKENS: u32 = 100_000;
-    const PRICED_OUTPUT_TOKENS: u32 = 10_000;
+    const PRICED_INPUT_TOKENS: u64 = 100_000;
+    const PRICED_OUTPUT_TOKENS: u64 = 10_000;
     const MAX_COST: f64 = 1e-9;
     const LOWERED_LIMIT: u32 = 1;
     const PAYMENT_REQUIRED_STATUS: u16 = 402;

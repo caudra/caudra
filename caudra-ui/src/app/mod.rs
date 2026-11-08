@@ -6057,7 +6057,7 @@ impl App {
                 cost: tc.cost,
                 billing: tc.billing,
             });
-            let ctx_size = tc.context_size.unwrap_or_else(|| tc.usage.context_tokens());
+            let ctx_size = tc.context_used();
             self.chats[chat_idx].context_size = ctx_size;
             if matches!(tc.purpose, LedgerPurpose::Chat) {
                 self.chats[chat_idx].context_window = tc.context_window;

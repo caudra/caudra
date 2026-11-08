@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{StorageConfig, load_env_files};
-use caudra_providers::{NOT_BILLED_MARK, format_hit_rate, format_tokens_u64};
+use caudra_providers::{NOT_BILLED_MARK, format_hit_rate, format_tokens};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::{MediaCheckReport, MediaHash};
@@ -911,9 +911,9 @@ fn render_usage(rows: &[UsageRow], group_by: UsageGrouping) -> String {
             out,
             "{:GROUP_WIDTH$} {:>TOKEN_WIDTH$} {:>TOKEN_WIDTH$} {:>TOKEN_WIDTH$} {:>RATE_WIDTH$} {:>COST_WIDTH$} {:>8}",
             truncate(&row.group, GROUP_WIDTH),
-            format_tokens_u64(row.input),
-            format_tokens_u64(row.output),
-            format_tokens_u64(row.cache_read + row.cache_creation),
+            format_tokens(row.input),
+            format_tokens(row.output),
+            format_tokens(row.cache_read + row.cache_creation),
             format_hit_rate(row.cache_hit_rate),
             // One column, so a row a plan covered says so with the mark rather
             // than reporting zero next to real tokens.

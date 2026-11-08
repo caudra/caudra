@@ -404,7 +404,7 @@ Click the banner's text or run `/update` to install the release. Caudra asks fir
 
 Click the banner's `×` or run `/update dismiss` to hide it in every session until Caudra exits. The dismissal is not saved, so the next start shows the banner again while the release is still newer.
 
-GitHub receives your source IP address and normal request metadata, including a `caudra` user agent. The check sends no session data, machine identifier, or current version.
+GitHub receives your source IP address and normal request metadata. The user agent names Caudra's version, your operating system and architecture, and the commit Caudra was built from, such as `caudra/0.2.0 (linux; x86_64; 1a2b3c4)`. The check sends no session data or machine identifier.
 
 Set `ui.update_check = false` to disable startup checks. `CAUDRA_ENABLE_UPDATE_CHECK=0` disables them for one run. `CAUDRA_ENABLE_UPDATE_CHECK=1` checks even when the config says false, and it asks GitHub instead of reading the cache, so a release published since the last check shows at once. Its answer refreshes the cache for later starts. An empty value leaves the config in effect. A normal run still contacts your model provider and sends web searches to Exa when the agent uses `websearch`. Long-running sessions also check `models.caudra.ai` daily for a newer [model list](/docs/providers/#model-list) unless `models.refresh` is false.
 
@@ -456,6 +456,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `task_model_choice` | bool | `true` | - | Let the main agent choose a model and reasoning level for each `task` call, such as when you ask it to run work on a named model. When off, `task` has no `model` or `thinking` argument and tasks run on the Subagent model or a profile's pin |
 | `deferred_questions` | bool | `true` | - | Let the main agent ask a `question` without waiting for the answer, so it keeps working while the form waits for you. The answer reaches it later, and you can also put a waiting question off with F4. When off, every question waits for its answer |
 | `shell_foreground_limit_secs` | u64 | `600` | 1 | How long a shell call waits for its command before a command still running moves to the background and the call returns a receipt; the command keeps running until it exits or reaches its own timeout |
+| `shell_max_concurrent` | usize | `32` | 1 | Most foreground shell commands this Caudra process runs at once, across every session, subagent, and workflow. Another call waits, and its card says so, until one finishes or moves to the background. Background commands do not count |
 | `shell_eta` | bool | `true` | - | Show an ETA on a shell card and in `/shells`, from a small model trained on this machine's past shell runs. It only labels the command: timeouts and delivery never change. When off, nothing is predicted or recorded |
 | `generate_titles` | bool | `true` | - | Name a new session by summarizing its first prompt with the Title model |
 | `summarize_memory` | bool | `true` | - | Summarize memory notes in the background with the Memory model, so the memory view in the system prompt stays within its budget. When off, new notes reach the view only as titles and `memory search` still finds them |
@@ -887,14 +888,18 @@ Limits for [autopilot](/docs/autopilot/). Only the global `caudra.toml` may hold
 |-------|------|---------|-------------|
 | `allow_private_hosts` | string[] | `[]` | Exact `HOST:PORT` targets on loopback or private networks that `webfetch` may reach, such as `"localhost:3000"` or `"[fd7a::1]:80"`. The port is required |
 | `allow_private_networks` | string[] | `[]` | Networks `webfetch` may reach on any port: `loopback`, `private`, `cgnat`, `tailscale`, or a CIDR such as `"10.20.0.0/16"`. Every private address a name resolves to must be inside one |
+| `user_agent` | string | `auto` | The `User-Agent` header `webfetch` sends. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires |
 
-`webfetch` reaches only the public internet unless this table names private targets as well. It applies to local sessions. A [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/) keeps the public-internet rule. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point the model at your network.
+`webfetch` reaches only the public internet unless this table names private targets as well. This table applies to local sessions. A [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/) keeps the public-internet rule. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point the model at your network.
 
 ```toml
 [web]
+user_agent = "auto"
 allow_private_hosts = ["100.64.0.2:8787", "localhost:3000", "[fd7a::1]:80"]
 allow_private_networks = ["tailscale", "10.20.0.0/16"]
 ```
+
+With `user_agent = "auto"`, `webfetch` sends the `User-Agent` of a current desktop Chrome. When Cloudflare answers with status 403 and a `cf-mitigated: challenge` header, it retries the page once with Caudra's own, such as `caudra/0.2.0 (linux; x86_64; abc1234)`. Any other value is sent as written, with no retry. The value must be printable ASCII. Sites with their own rule, such as Reddit, keep the `User-Agent` that site requires. A remote workspace or a sandbox sends its own Workcell's `User-Agent`.
 
 An `allow_private_hosts` entry admits one host name or address on one port, whatever the name resolves to. An `allow_private_networks` entry admits any port, and a name only when every address it resolves to is public or inside a listed network. It takes a CIDR or one of these names:
 

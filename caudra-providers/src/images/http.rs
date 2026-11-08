@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use caudra_config::user_agent;
 use caudra_storage::media::dimensions;
 use futures_lite::AsyncReadExt;
 use isahc::http::HeaderMap;
@@ -16,7 +17,7 @@ use tracing::debug;
 
 use super::{GeneratedImage, ImageEndpoint, ImageUsage, sniff_media_type};
 use crate::AgentError;
-use crate::providers::{Timeouts, http_client, proxy_route, user_agent};
+use crate::providers::{Timeouts, http_client, proxy_route};
 use crate::types::ImageSource;
 
 /// A download larger than this is not an image anyone asked for.

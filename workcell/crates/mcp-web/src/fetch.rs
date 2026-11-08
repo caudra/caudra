@@ -4,6 +4,7 @@ mod input;
 mod output;
 mod pdf_response;
 mod sites;
+mod user_agent;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +24,8 @@ use crate::types::{WebfetchFormat, WebfetchOutput};
 
 pub(crate) use input::{NormalizedWebfetchInput, normalize_input};
 pub(crate) use output::utf8_prefix;
-use sites::{Render, RenderContext, SiteAttempt, SitePage, SiteRenderError};
+use sites::{Fallback, Render, RenderContext, SiteAttempt, SitePage, SiteRenderError};
+pub use user_agent::{InvalidUserAgent, SharedWebfetchUserAgent, WebfetchUserAgent};
 
 const MIB: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 5 * MIB;
@@ -101,13 +103,7 @@ pub(crate) async fn execute(
         .map_err(|error| input::policy_error(error, &input.requested, false))?;
     let (attempts, site_icon) = match input.site.take() {
         Some(site) => (site.attempts, site.icon),
-        None => (
-            vec![SiteAttempt::direct(
-                input.url.clone(),
-                input.headers.clone(),
-            )],
-            None,
-        ),
+        None => (direct_attempts(&input), None),
     };
     let last = attempts.len().saturating_sub(1);
     for (index, attempt) in attempts.into_iter().enumerate() {
@@ -126,7 +122,7 @@ pub(crate) async fn execute(
         )
         .await?;
         if !response.status.is_success() {
-            if index < last && attempt.fallback_on.contains(&response.status) {
+            if index < last && attempt.fallback.applies(response.status, &response.headers) {
                 continue;
             }
             return Err(status_error(response.status, &response.headers));
@@ -157,6 +153,24 @@ pub(crate) async fn execute(
         }
     }
     Err(WebfetchError::Operation(REQUEST_FAILED.to_owned()))
+}
+
+/// The page itself, then once more under the challenge-retry agent when a bot
+/// challenge refuses the first.
+fn direct_attempts(input: &input::NormalizedWebfetchInput) -> Vec<SiteAttempt> {
+    let first = SiteAttempt::direct(input.url.clone(), input.headers.clone());
+    let Some(retry) = input.user_agent.challenge_retry() else {
+        return vec![first];
+    };
+    let mut headers = input.headers.clone();
+    headers.insert(http::header::USER_AGENT, retry);
+    vec![
+        SiteAttempt {
+            fallback: Fallback::Challenge,
+            ..first
+        },
+        SiteAttempt::direct(input.url.clone(), headers),
+    ]
 }
 
 async fn send(

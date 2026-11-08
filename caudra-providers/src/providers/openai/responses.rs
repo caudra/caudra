@@ -935,12 +935,12 @@ pub(crate) async fn parse_sse(
 }
 
 fn parse_usage(u: &Value) -> TokenUsage {
-    let input_tokens = u["input_tokens"].as_u64().unwrap_or(0) as u32;
-    let output_tokens = u["output_tokens"].as_u64().unwrap_or(0) as u32;
+    let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+    let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
 
     let details = &u["input_tokens_details"];
-    let cached = details["cached_tokens"].as_u64().unwrap_or(0) as u32;
-    let written = details["cache_write_tokens"].as_u64().unwrap_or(0) as u32;
+    let cached = details["cached_tokens"].as_u64().unwrap_or(0);
+    let written = details["cache_write_tokens"].as_u64().unwrap_or(0);
 
     TokenUsage {
         input: input_tokens.saturating_sub(cached).saturating_sub(written),
@@ -1451,9 +1451,9 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
     #[test_case(json!({}), 100, 0, 0 ; "no_details")]
     fn usage_splits_cache_reads_and_writes_out_of_input(
         details: Value,
-        input: u32,
-        cache_read: u32,
-        cache_creation: u32,
+        input: u64,
+        cache_read: u64,
+        cache_creation: u64,
     ) {
         let usage = parse_usage(&json!({
             "input_tokens": 100,

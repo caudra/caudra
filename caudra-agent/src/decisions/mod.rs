@@ -1110,16 +1110,15 @@ fn ledger_cwd(context: &DecisionContext) -> String {
 /// The ledger counts uncached input apart from cache reads and writes, where
 /// a decision reply counts all three in `input_tokens`.
 fn token_usage(usage: &Usage) -> TokenUsage {
-    let tokens = |count: u64| u32::try_from(count).unwrap_or(u32::MAX);
     let uncached = usage
         .input_tokens
         .saturating_sub(usage.cache_read_tokens)
         .saturating_sub(usage.cache_write_tokens);
     TokenUsage {
-        input: tokens(uncached),
-        output: tokens(usage.output_tokens),
-        cache_creation: tokens(usage.cache_write_tokens),
-        cache_read: tokens(usage.cache_read_tokens),
+        input: uncached,
+        output: usage.output_tokens,
+        cache_creation: usage.cache_write_tokens,
+        cache_read: usage.cache_read_tokens,
     }
 }
 
@@ -2451,7 +2450,7 @@ mod tests {
     fn gated_spend() -> Spent {
         Spent {
             usage: TokenUsage {
-                input: GATED_INPUT_TOKENS as u32,
+                input: GATED_INPUT_TOKENS,
                 ..TokenUsage::default()
             },
             cost: Some(GATED_INPUT_TOKENS as f64 * JEV_INPUT_RATE / TOKENS_PER_MILLION),
@@ -2606,7 +2605,7 @@ mod tests {
             let spent = service.take_spend();
             assert_eq!(spent.len(), 1);
             let spent = &spent[&(provider.into(), model.clone())];
-            assert_eq!(spent.usage.input, GATED_INPUT_TOKENS as u32);
+            assert_eq!(spent.usage.input, GATED_INPUT_TOKENS);
             let buckets = UsageLedger::open(&state_dir)
                 .unwrap()
                 .buckets(None)

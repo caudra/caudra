@@ -1,10 +1,12 @@
 use std::thread;
 use std::time::Duration;
 
+use caudra_config::user_agent;
 use caudra_storage::accounts::{AccountIdentity, StoredSecret};
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use isahc::ReadResponseExt;
 use isahc::config::{Configurable, VersionNegotiation};
+use isahc::http::header::USER_AGENT;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, error};
@@ -56,6 +58,7 @@ struct TokenResponse {
 fn http_client(timeout: Duration) -> Result<isahc::HttpClient, AgentError> {
     caudra_config::https_proxy_route()
         .apply(isahc::HttpClient::builder())
+        .default_header(USER_AGENT, user_agent())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         // curl carries http2 for OTLP.

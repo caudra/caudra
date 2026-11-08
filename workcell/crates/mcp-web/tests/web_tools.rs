@@ -10,19 +10,19 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use bytes::Bytes;
-use http::StatusCode;
+use http::{HeaderValue, StatusCode};
 use serde_json::{Map, Value, json};
 use test_case::test_case;
 use tokio_util::sync::CancellationToken;
 use workcell_mcp_web::{
     BACKEND_OUTSIDE_ALL_MODE_ERROR, NativePdfExtractor, OperatorConfiguredPolicy, PdfExtraction,
     PdfExtractionError, PdfExtractor, PreparedWebOperation, PrivateAllowlist, PrivateHost,
-    PrivateNetwork, STALE_WEBSEARCH_CONFIGURATION_ERROR, SerpApiEngine, SharedAllowlist, UrlPolicy,
-    WebExecution, WebHttpError, WebHttpRequestKind, WebOperationError, WebOperationExecution,
-    WebToolGroup, WebfetchError, WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfMode,
-    WebsearchBackend, WebsearchConfigurationIssue, WebsearchConfigurationSource,
-    WebsearchExecutionConfiguration, WebsearchInput, WebsearchMode, catalog,
-    resolve_web_configuration_with, specs,
+    PrivateNetwork, STALE_WEBSEARCH_CONFIGURATION_ERROR, SerpApiEngine, SharedAllowlist,
+    SharedWebfetchUserAgent, UrlPolicy, WebExecution, WebHttpError, WebHttpRequestKind,
+    WebOperationError, WebOperationExecution, WebToolGroup, WebfetchError, WebfetchFormat,
+    WebfetchInput, WebfetchOutput, WebfetchPdfMode, WebfetchUserAgent, WebsearchBackend,
+    WebsearchConfigurationIssue, WebsearchConfigurationSource, WebsearchExecutionConfiguration,
+    WebsearchInput, WebsearchMode, catalog, resolve_web_configuration_with, specs,
 };
 
 use support::*;
@@ -2893,4 +2893,135 @@ fn the_default_catalog_matches_the_committed_fixture() {
     ))
     .unwrap();
     assert_eq!(actual, fixture["expected"]["tools"]);
+}
+
+const AGENT_PAGE_URL: &str = "https://example.com/agent";
+const AGENT_PAGE_TEXT: &str = "fetched as asked";
+const IDENTITY_AGENT: &str = "caudra/0.2.0 (linux; x86_64)";
+const CUSTOM_AGENT: &str = "my-agent/1.0";
+const BROWSER_AGENT_PREFIX: &str = "Mozilla/5.0 ";
+const CF_MITIGATED: &str = "cf-mitigated";
+const CF_CHALLENGE: &str = "challenge";
+
+fn agent_group(
+    user_agent: WebfetchUserAgent,
+    responses: Vec<Result<workcell_mcp_web::WebHttpResponse, WebHttpError>>,
+) -> (WebToolGroup, Arc<FakeHttp>) {
+    let http = Arc::new(FakeHttp::with_responses(responses));
+    let group = WebToolGroup::with_dependencies(
+        WebsearchExecutionConfiguration::unconfigured(),
+        dependencies(http.clone(), Arc::new(FakeIcons::default()), default_pdf())
+            .with_webfetch_user_agent(SharedWebfetchUserAgent::new(user_agent)),
+    );
+    (group, http)
+}
+
+fn refused_page(challenged: bool) -> Result<workcell_mcp_web::WebHttpResponse, WebHttpError> {
+    let mut refusal = response(
+        AGENT_PAGE_URL,
+        StatusCode::FORBIDDEN,
+        Some("text/html"),
+        Bytes::from_static(b"<p>blocked</p>"),
+    );
+    if challenged {
+        refusal
+            .headers
+            .insert(CF_MITIGATED, HeaderValue::from_static(CF_CHALLENGE));
+    }
+    Ok(refusal)
+}
+
+fn agent_page() -> Result<workcell_mcp_web::WebHttpResponse, WebHttpError> {
+    Ok(response(
+        AGENT_PAGE_URL,
+        StatusCode::OK,
+        Some("text/plain"),
+        AGENT_PAGE_TEXT,
+    ))
+}
+
+async fn fetch_as(
+    group: &WebToolGroup,
+    url: &str,
+) -> Result<WebExecution<WebfetchOutput>, WebfetchError> {
+    group
+        .webfetch(
+            WebfetchInput {
+                url: url.into(),
+                format: WebfetchFormat::Text,
+                pdf_mode: WebfetchPdfMode::Extract,
+                timeout: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+}
+
+fn sent_agents(http: &FakeHttp) -> Vec<String> {
+    http.requests()
+        .iter()
+        .map(|request| {
+            request.headers[http::header::USER_AGENT]
+                .to_str()
+                .expect("user agent")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn auto_retries_a_bot_challenge_as_its_identity() {
+    let (group, http) = agent_group(
+        WebfetchUserAgent::auto(IDENTITY_AGENT).unwrap(),
+        vec![refused_page(true), agent_page()],
+    );
+    let execution = fetch_as(&group, AGENT_PAGE_URL)
+        .await
+        .expect("retried page");
+    assert!(execution.model_text.contains(AGENT_PAGE_TEXT));
+    let agents = sent_agents(&http);
+    assert_eq!(agents.len(), 2);
+    assert!(agents[0].starts_with(BROWSER_AGENT_PREFIX));
+    assert_eq!(agents[1], IDENTITY_AGENT);
+}
+
+#[tokio::test]
+async fn auto_fails_a_plain_refusal_without_retrying() {
+    let (group, http) = agent_group(
+        WebfetchUserAgent::auto(IDENTITY_AGENT).unwrap(),
+        vec![refused_page(false)],
+    );
+    let error = fetch_as(&group, AGENT_PAGE_URL).await.unwrap_err();
+    assert_eq!(error.to_string(), FORBIDDEN_MESSAGE);
+    assert_eq!(http.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_fixed_agent_is_sent_once_even_when_challenged() {
+    let (group, http) = agent_group(
+        WebfetchUserAgent::fixed(CUSTOM_AGENT).unwrap(),
+        vec![refused_page(true)],
+    );
+    let error = fetch_as(&group, AGENT_PAGE_URL).await.unwrap_err();
+    assert_eq!(error.to_string(), FORBIDDEN_MESSAGE);
+    assert_eq!(sent_agents(&http), [CUSTOM_AGENT]);
+}
+
+#[tokio::test]
+async fn a_site_rule_keeps_its_own_agent() {
+    let (group, http) = agent_group(
+        WebfetchUserAgent::fixed(CUSTOM_AGENT).unwrap(),
+        vec![Ok(response(
+            REDDIT_THREAD_RSS_URL,
+            StatusCode::OK,
+            Some("application/atom+xml; charset=UTF-8"),
+            REDDIT_THREAD_RSS,
+        ))],
+    );
+    fetch_as(&group, REDDIT_THREAD_URL)
+        .await
+        .expect("reddit thread");
+    let agents = sent_agents(&http);
+    assert_eq!(agents.len(), 1);
+    assert!(agents[0].starts_with(REDDIT_USER_AGENT_PREFIX));
 }

@@ -4823,7 +4823,7 @@ mod tests {
         const PNG_MIME: &str = "image/png";
         const SIDE_CALL: &str = "side-call";
         const MISSING_TOOL: &str = "missing_tool";
-        const STREAMED_INPUT: u32 = 40;
+        const STREAMED_INPUT: u64 = 40;
         const RETIRING_BILLED: &str =
             "the retiring session keeps what its side question spent before the switch";
         const REPLACEMENT_UNBILLED: &str =

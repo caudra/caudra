@@ -588,9 +588,9 @@ mod tests {
     const AT_MS: u64 = 1_767_225_600_000;
     const HISTORY_LEN: usize = 12;
     const COST: f64 = 0.0125;
-    const INPUT_TOKENS: u32 = 900;
-    const OUTPUT_TOKENS: u32 = 40;
-    const CACHE_READ_TOKENS: u32 = 600;
+    const INPUT_TOKENS: u64 = 900;
+    const OUTPUT_TOKENS: u64 = 40;
+    const CACHE_READ_TOKENS: u64 = 600;
     const ENGAGED_AT_MS: u64 = 1_767_225_000_000;
     const ENDED_AT_MS: u64 = 1_767_226_000_000;
     const ENGAGED_HISTORY_LEN: usize = 4;

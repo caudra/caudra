@@ -11,7 +11,6 @@ use crate::blocking::{self, BlockingError};
 use crate::html::{add_title_context, extract_html_for_prompt};
 use crate::types::WebfetchFormat;
 
-const USER_AGENT: &str = "Workcell-ToolRuntime/0.1";
 /// How far into an HTML document a `<meta>` charset declaration is honored,
 /// matching the prescan length browsers use.
 const META_PRESCAN_BYTES: usize = 1024;
@@ -101,12 +100,9 @@ pub(super) async fn format(
     })
 }
 
-pub(super) fn headers(format: WebfetchFormat) -> HeaderMap {
+pub(super) fn headers(format: WebfetchFormat, user_agent: HeaderValue) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::USER_AGENT,
-        HeaderValue::from_static(USER_AGENT),
-    );
+    headers.insert(http::header::USER_AGENT, user_agent);
     headers.insert(
         http::header::ACCEPT,
         HeaderValue::from_static(if format == WebfetchFormat::Html {

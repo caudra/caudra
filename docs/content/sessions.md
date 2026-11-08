@@ -56,6 +56,8 @@ A shell command waits for up to 10 minutes. A command still running then moves t
 shell_foreground_limit_secs = 600
 ```
 
+One Caudra process runs at most 32 foreground shell commands at once, across every session, subagent, and workflow. A command past the limit waits, and its card reads `waiting for a shell slot (N running)` until a slot frees. Its `timeoutSec` deadline counts from when it starts, not from when it queued. Background commands do not count, and a foreground command stops counting once it moves to the background. Change the limit with `agent.shell_max_concurrent`.
+
 A moved command keeps its row in `/shells`, and `/tasks cancel <task_id>` stops it. Every 30 minutes a background shell runs, the agent waiting on it is asked whether the command [still deserves the wait](/docs/context/#long-running-background-shells).
 
 One-shot `--print` always waits: tasks and shell commands have no `background` argument, and every shell command waits for termination with no limit. Use the TUI, [ACP](/docs/acp/#subagents-and-background-tasks), or the persistent stream-JSON SDK for background work.
@@ -223,7 +225,7 @@ The session picker lists pinned sessions right after the current one, in their p
 
 Click `⋮` in the gutter beside a prompt, a reply, reasoning, or a tool call to open Message Actions. Right-clicking the message also works when the terminal forwards it. Clicks in the message body still select text, expand reasoning, and interact with tool output.
 
-The first line of the menu says when the message was sent, or when the tool call started, with its date when that was not today. A tool call that ended a model request also shows the request's tokens and cost, such as `135.9k↑ 872↓ $0.055`. Card headers do not show either. A restored session reads each time from the message's saved ID. Usage shows only for requests made since the session was opened.
+The first line of the menu says when the message was sent, or when the tool call started, with its date when that was not today. A tool call that ended a model request also shows the request's tokens and cost, such as `136k↑ 872↓ $0.055`. Card headers do not show either. A restored session reads each time from the message's saved ID. Usage shows only for requests made since the session was opened.
 
 For a reply, reasoning, or tool call, the next line names the model that wrote it and the thinking level its request carried, such as `anthropic/claude-opus-5-5 · thinking high`. A model without thinking levels shows only its name. Messages saved before Caudra recorded the model have no model line. See [Switch models while work runs](/docs/commands/#switch-models-while-work-runs) for the rows that mark a change.
 

@@ -176,7 +176,7 @@ fn task_card_buffer_has_aligned_facts_and_one_identity(width: u16, state: &str, 
     for (label, value) in [
         ("Mode", TASK_MODE),
         ("Duration", "2.0s"),
-        ("Usage", "1k tokens"),
+        ("Usage", "1.2K tokens"),
     ] {
         let line = shown.lines().find(|line| line.contains(label)).unwrap();
         assert_eq!(line.find(value), Some(column), "{shown}");

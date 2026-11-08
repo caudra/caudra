@@ -312,8 +312,8 @@ mod tests {
 
     const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const WINDOW: u32 = 50_000;
-    const NEAR_FULL: u32 = WINDOW - 1;
-    const OVER_BUDGET: u32 = 200_001;
+    const NEAR_FULL: u64 = WINDOW as u64 - 1;
+    const OVER_BUDGET: u64 = 200_001;
     const PROJECT: &str = "/tmp";
     const PROJECT_FILE: &str = "aside.rs";
     const SYSTEM: &str = "the main conversation's system prompt";
@@ -343,7 +343,7 @@ mod tests {
     const AUTH_ERROR_MESSAGE: &str = "expired";
     const DECISION_PROVIDER: &str = "decider";
     const DECISION_MODEL: &str = "decider-1";
-    const DECISION_TOKENS: u32 = 12;
+    const DECISION_TOKENS: u64 = 12;
     const ONE_TURN: u32 = 1;
     const IMAGE_DATA: &str = "aGVsbG8=";
     const PDF_URL: &str = "https://example.com/paper.pdf";
@@ -658,7 +658,7 @@ mod tests {
         }
     }
 
-    fn response(content: Vec<ContentBlock>, stop: StopReason, input: u32) -> StreamResponse {
+    fn response(content: Vec<ContentBlock>, stop: StopReason, input: u64) -> StreamResponse {
         StreamResponse {
             message: assistant(content),
             usage: TokenUsage {
@@ -680,7 +680,7 @@ mod tests {
         )
     }
 
-    fn calling(tool: &str, input: Value, usage: u32) -> Vec<StreamResponse> {
+    fn calling(tool: &str, input: Value, usage: u64) -> Vec<StreamResponse> {
         vec![
             response(
                 vec![ContentBlock::tool_use(CALL_ID, tool, input)],
@@ -1038,7 +1038,7 @@ mod tests {
         fixture.ask(&mut history, QUESTION).unwrap();
 
         let events = fixture.events();
-        let billed: Vec<(LedgerPurpose, u32)> = events
+        let billed: Vec<(LedgerPurpose, u64)> = events
             .iter()
             .filter_map(|event| match event {
                 AgentEvent::ModelUsage { purpose, usage, .. } => Some((*purpose, usage.input)),

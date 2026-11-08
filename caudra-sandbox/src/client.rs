@@ -1,11 +1,12 @@
 use caudra_config::sandbox::{LeaseSeconds, Revision, SandboxName, SandboxOrigin};
+use caudra_config::user_agent;
 use caudra_storage::sandbox_auth::SandboxApiKey;
 use futures_lite::io::AsyncReadExt;
 use isahc::{
     HttpClient, Request,
     config::{Configurable, RedirectPolicy, VersionNegotiation},
     error::ErrorKind,
-    http::{HeaderValue, Method},
+    http::{HeaderValue, Method, header::USER_AGENT},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
@@ -95,6 +96,7 @@ impl LifecycleClient {
         let url = Url::parse(origin.as_str()).map_err(|_| Error::Protocol)?;
         let builder = caudra_config::proxy_route(&url)
             .apply(HttpClient::builder())
+            .default_header(USER_AGENT, user_agent())
             .redirect_policy(RedirectPolicy::None)
             .version_negotiation(VersionNegotiation::http11())
             .connect_timeout(CONNECT_TIMEOUT)

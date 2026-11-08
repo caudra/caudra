@@ -130,7 +130,7 @@ pub mod websearch;
 pub mod workcell;
 
 pub use browser::BrowserConfig;
-pub use caudra_proxy::{ProxyEnv, ProxyRoute};
+pub use caudra_proxy::{ProxyEnv, ProxyRoute, user_agent};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
 pub use link::{LinkConfig, LinkFileConfig, LinkService};
@@ -140,7 +140,7 @@ pub use profile_tools::{
 };
 pub use serve::{ServeConfig, ServeFileConfig};
 pub use steering::SteeringConfig;
-pub use web::{WebConfig, WebFileConfig, WebHost, WebNetwork};
+pub use web::{WebConfig, WebFileConfig, WebHost, WebNetwork, WebUserAgent};
 
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2000;
@@ -165,6 +165,8 @@ pub const DEFAULT_SHELL_FOREGROUND_LIMIT_SECS: u64 = 600;
 pub const DEFAULT_RESUME_MAX_AGE_HOURS: u64 = 24;
 const MIN_RESUME_MAX_AGE_HOURS: u64 = 1;
 pub const MIN_SHELL_FOREGROUND_LIMIT_SECS: u64 = 1;
+pub const DEFAULT_SHELL_MAX_CONCURRENT: usize = 32;
+const MIN_SHELL_MAX_CONCURRENT: usize = 1;
 const TASK_SYNC_REQUIRED: &str =
     "this session cannot run background tasks; omit background or set it to false";
 pub const SHELL_SYNC_REQUIRED: &str =
@@ -1702,6 +1704,7 @@ pub struct AgentFileConfig {
     pub task_model_choice: Option<bool>,
     pub deferred_questions: Option<bool>,
     pub shell_foreground_limit_secs: Option<u64>,
+    pub shell_max_concurrent: Option<usize>,
     pub shell_eta: Option<bool>,
     pub generate_titles: Option<bool>,
     pub summarize_memory: Option<bool>,
@@ -1750,6 +1753,7 @@ impl AgentFileConfig {
             task_model_choice,
             deferred_questions,
             shell_foreground_limit_secs,
+            shell_max_concurrent,
             shell_eta,
             generate_titles,
             summarize_memory,
@@ -3037,6 +3041,13 @@ pub struct AgentConfig {
     pub shell_foreground_limit_secs: u64,
 
     #[config(
+        default = DEFAULT_SHELL_MAX_CONCURRENT,
+        min = MIN_SHELL_MAX_CONCURRENT,
+        desc = "Most foreground shell commands this Caudra process runs at once, across every session, subagent, and workflow. Another call waits, and its card says so, until one finishes or moves to the background. Background commands do not count"
+    )]
+    pub shell_max_concurrent: usize,
+
+    #[config(
         default = true,
         desc = "Show an ETA on a shell card and in `/shells`, from a small model trained on this machine's past shell runs. It only labels the command: timeouts and delivery never change. When off, nothing is predicted or recorded"
     )]
@@ -3227,6 +3238,9 @@ impl AgentConfig {
             shell_foreground_limit_secs: file
                 .shell_foreground_limit_secs
                 .unwrap_or(DEFAULT_SHELL_FOREGROUND_LIMIT_SECS),
+            shell_max_concurrent: file
+                .shell_max_concurrent
+                .unwrap_or(DEFAULT_SHELL_MAX_CONCURRENT),
             shell_eta: file.shell_eta.unwrap_or(true),
             background_reminder_turns: file
                 .background_reminder_turns
@@ -4969,6 +4983,7 @@ mod tests {
     const BOOLEAN_EXPECTED_ERROR: &str = "expected a boolean";
     const SHELL_LIMIT_FIELD: &str = "shell_foreground_limit_secs";
     const CUSTOM_SHELL_LIMIT: u64 = 31;
+    const SHELL_MAX_CONCURRENT_FIELD: &str = "shell_max_concurrent";
     const SHELL_WORKDIR_REDIRECT_FIELD: &str = "shell_workdir_redirect";
     const EMPTY_SOURCE_DIGEST: &str =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -5414,6 +5429,7 @@ mod tests {
                     port: 3000,
                 }],
                 allow_private_networks: vec![WebNetwork::Loopback],
+                user_agent: WebUserAgent::Auto,
             }
         );
     }
@@ -5631,15 +5647,19 @@ mod tests {
     #[test_case("shell_foreground_limit_secs = -1")]
     #[test_case("shell_foreground_limit_secs = 1.5")]
     #[test_case("shell_foreground_limit_secs = '600'")]
+    #[test_case("shell_max_concurrent = -1")]
+    #[test_case("shell_max_concurrent = 1.5")]
+    #[test_case("shell_max_concurrent = '32'")]
     fn invalid_execution_config_is_rejected(source: &str) {
         assert!(toml::from_str::<RawConfig>(&format!("[agent]\n{source}")).is_err());
     }
 
-    #[test_case(0, false)]
-    #[test_case(1, true)]
-    fn shell_foreground_limit_requires_positive_value(value: u64, valid: bool) {
-        let raw: RawConfig =
-            toml::from_str(&format!("[agent]\n{SHELL_LIMIT_FIELD} = {value}")).unwrap();
+    #[test_case(SHELL_LIMIT_FIELD, 0, false)]
+    #[test_case(SHELL_LIMIT_FIELD, 1, true)]
+    #[test_case(SHELL_MAX_CONCURRENT_FIELD, 0, false)]
+    #[test_case(SHELL_MAX_CONCURRENT_FIELD, 1, true)]
+    fn execution_limits_require_positive_values(field: &str, value: u64, valid: bool) {
+        let raw: RawConfig = toml::from_str(&format!("[agent]\n{field} = {value}")).unwrap();
         let config = raw.into_config(false).unwrap();
         assert_eq!(config.validate().is_ok(), valid);
     }
@@ -5669,11 +5689,16 @@ mod tests {
     }
 
     #[test_case(SHELL_LIMIT_FIELD, "600", Some(1))]
+    #[test_case(SHELL_MAX_CONCURRENT_FIELD, "32", Some(1))]
     fn execution_defaults_and_metadata(name: &str, default: &str, min: Option<u64>) {
         let config = RawConfig::default().into_config(false).unwrap();
         assert_eq!(
             config.agent.shell_foreground_limit_secs,
             DEFAULT_SHELL_FOREGROUND_LIMIT_SECS
+        );
+        assert_eq!(
+            config.agent.shell_max_concurrent,
+            DEFAULT_SHELL_MAX_CONCURRENT
         );
         let field = AgentConfig::FIELDS
             .iter()

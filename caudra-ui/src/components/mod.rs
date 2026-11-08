@@ -126,7 +126,8 @@ use caudra_providers::accounts::Reroute;
 use caudra_providers::copilot_auth::CopilotIdentity;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::{
-    AutomationEventOrigin, CaudraId, HistoryItem, ModelPurpose, PeerMessageOrigin, TaskEventOrigin,
+    AutomationEventOrigin, COUNT_SUFFIXES, CaudraId, HistoryItem, ModelPurpose, PeerMessageOrigin,
+    TaskEventOrigin, compact_count,
 };
 use caudra_storage::accounts::AccountName;
 use caudra_storage::sessions::SessionRelocation;
@@ -803,17 +804,9 @@ pub(crate) fn counted(count: usize, noun: &str) -> String {
     }
 }
 
-/// `41k`, `1.2M`: a count at the width a chip or a card row can spare.
+/// `41K`, `1.2M`, `4.3B`: a count at the width a chip or a card row can spare.
 pub(crate) fn format_compact(value: u64) -> String {
-    const THOUSAND: u64 = 1_000;
-    const MILLION: u64 = 1_000_000;
-    if value >= MILLION {
-        format!("{:.1}M", value as f64 / MILLION as f64)
-    } else if value >= THOUSAND {
-        format!("{}k", value / THOUSAND)
-    } else {
-        value.to_string()
-    }
+    compact_count(value, &COUNT_SUFFIXES)
 }
 
 /// `2m14s`, `1h03m`, `41s`: a span of seconds as a run card reads it.
