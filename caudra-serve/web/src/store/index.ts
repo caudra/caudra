@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react"
 import { useStore } from "zustand"
+import { devtools } from "zustand/middleware"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
@@ -16,6 +17,8 @@ import { createSessionsSlice, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
+
+const DEVTOOLS_NAME = "caudra"
 
 export * from "@/store/chat"
 export * from "@/store/browser"
@@ -54,7 +57,7 @@ export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket">>
 
 export function createAppStore(deps: StoreDeps): AppStore {
-  const store = createStore<AppState>()((...slice) => ({
+  const store = createStore<AppState>()(devtools((...slice) => ({
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
     ...createBtwSlice()(...slice),
@@ -69,7 +72,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
-  }))
+  }), { enabled: import.meta.env?.DEV ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()

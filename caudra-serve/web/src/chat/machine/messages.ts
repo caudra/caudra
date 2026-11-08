@@ -1,0 +1,110 @@
+import type { ContentBlock, SessionConfigOption, SessionUpdate } from "@agentclientprotocol/sdk"
+
+import type { AskAnswer } from "@/acp/connection"
+import type { CancelOutcome, QueuedDelivery, QuestionResolved } from "@/acp/controls"
+import type { SubagentReport } from "@/acp/meta"
+import type { StructuredNotification } from "@/acp/structured"
+import type { TaskReport } from "@/acp/tasks"
+import type { Ask, RequestId } from "@/chat/types"
+import type { ModelCatalog } from "@/composer/catalog"
+import type { NodeId } from "@/lib/node"
+import type { InstanceTarget } from "@/nodes/routing"
+
+/** What went wrong, as plain data: the message names the server's reason,
+ * and `code` is the JSON-RPC code when the server refused. */
+export interface Failure {
+  message: string
+  code?: number
+  signedOut?: boolean
+}
+
+/** A session to show, as a list or the address names it. */
+export type OpenTarget = { id: string; title: string | null; cwd: string | null } & Partial<InstanceTarget>
+
+export interface ListedEntry {
+  sessionId: string
+  cwd: string
+  title?: string | null
+}
+
+/** Names the socket a message came over. */
+interface Over {
+  key: string
+  channel: number
+}
+
+/** What the page asks of the chat. */
+export type Intent =
+  | { type: "OpenedSession"; listed: OpenTarget }
+  | { type: "Resumed"; sessionId: string | null }
+  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; instance?: string }
+  | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[] }
+  | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery }
+  | { type: "ClickedStop"; sessionId: string }
+  | { type: "AnsweredAsk"; requestId: RequestId; answer: AskAnswer }
+  | { type: "ClickedReopen" }
+  | { type: "PickedDirectory"; cwd: string }
+  | { type: "ClickedReconnectNode"; target: InstanceTarget }
+  | { type: "ReleasedSession"; request: string; sessionId: string }
+  | { type: "ChangedOption"; sessionId: string; configId: string; value: string }
+  | { type: "TookLease"; lease: string; target: InstanceTarget }
+  | { type: "ReleasedLease"; lease: string }
+  | { type: "WorldChanged" }
+
+/** What a socket tells of itself. */
+export type SocketMsg =
+  | { type: "SocketOpened"; key: string; channel: number; features: string[]; models: ModelCatalog | null }
+  | { type: "SocketFailed"; key: string; channel: number; error: Failure }
+  | { type: "SocketClosed"; key: string; channel: number; code: number }
+  | { type: "RetryElapsed"; key: string }
+  | { type: "FlushDue" }
+
+/** What an instance says unasked. */
+export type Inbound = Over &
+  (
+    | { type: "ReceivedUpdate"; sessionId: string; update: SessionUpdate; meta?: unknown }
+    | { type: "ReceivedStructured"; notification: StructuredNotification }
+    | { type: "ReceivedTask"; report: TaskReport }
+    | { type: "ReceivedSubagent"; report: SubagentReport }
+    | { type: "AskArrived"; sessionId: string; ask: Ask }
+    | { type: "AskAborted"; requestId: RequestId }
+    | { type: "RequestResolved"; requestId: RequestId }
+    | { type: "RequestRefused"; sessionId: string; requestId: RequestId; message: string }
+    | { type: "QuestionResolved"; resolved: QuestionResolved }
+    | { type: "PermissionResolved"; resolved: Omit<QuestionResolved, "status"> }
+    | { type: "TurnStarted"; sessionId: string; promptId: string | null }
+    | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null }
+    | { type: "RunSeen"; sessionId: string; runId: number }
+    | { type: "BoundaryCrossed"; sessionId: string; runId: number | null; cwd?: string }
+    | { type: "Rewound"; sessionId: string; messageId: string }
+    | { type: "SessionClosed"; sessionId: string; worktree: string }
+    | { type: "Unshown"; sessionId: string }
+    | { type: "InterruptionEnded"; sessionId: string }
+    | { type: "ModelsChanged"; models: ModelCatalog }
+  )
+
+/** What an effect came back with. */
+export type Result =
+  | { type: "Listed"; restoration: number; sessions: ListedEntry[]; nextCursor: string | null }
+  | { type: "ListFailed"; restoration: number; error: Failure }
+  | { type: "DirectoryAnswered"; restoration: number; cwd: string | null }
+  | { type: "DirectoryFailed"; restoration: number; error: Failure }
+  | { type: "LoadAnswered"; restoration: number; configOptions: SessionConfigOption[]; meta: unknown }
+  | { type: "LoadFailed"; restoration: number; error: Failure }
+  | { type: "HolderFound"; restoration: number; holder: { pid: number | null; takeOver: boolean } | null }
+  | { type: "BackoffElapsed"; restoration: number }
+  | (Over & { type: "PromptAnswered"; sessionId: string; promptId: string; steer: boolean; queued: boolean; stopReason: string })
+  | (Over & { type: "PromptFailed"; sessionId: string; promptId: string; steer: boolean; queued: boolean; error: Failure })
+  | (Over & { type: "CancelAnswered"; sessionId: string; outcome: CancelOutcome | null })
+  | (Over & { type: "CancelFailed"; sessionId: string; error: Failure })
+  | { type: "NewSessionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }
+  | { type: "NewSessionFailed"; request: string; channel: number; error: Failure }
+  | { type: "NewSessionRetry"; request: string }
+  | { type: "CloseAnswered"; request: string; sessionId: string }
+  | { type: "CloseFailed"; request: string; error: string }
+  | { type: "OptionAnswered"; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }
+  | { type: "OptionFailed"; error: Failure }
+  | { type: "ReopenPlaced"; sessionId: string; cwd: string | null }
+  | { type: "ReopenFailed"; sessionId: string; error: Failure }
+
+export type Msg = Intent | SocketMsg | Inbound | Result
