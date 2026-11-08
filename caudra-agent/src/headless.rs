@@ -1148,6 +1148,26 @@ impl SessionStore {
             .with_rewrite_generation(self.session.meta.rewrite_generation))
     }
 
+    /// Moves the session's record to the local directory `cwd`, covering the change records
+    /// kept there, and resolves once stored. On failure the record stays where it was.
+    async fn move_local(
+        &mut self,
+        cwd: &Path,
+        stores: &ChangeStores,
+        snapshots: &SnapshotsConfig,
+    ) -> Result<SessionChanges, SessionError> {
+        let previous = self.session.clone();
+        self.session.set_cwd(cwd.to_string_lossy().into_owned());
+        let moved = SessionChanges::open(&mut self.session, None, stores, snapshots);
+        match self.record_kept().await {
+            Ok(()) => Ok(moved),
+            Err(error) => {
+                self.session = previous;
+                Err(error)
+            }
+        }
+    }
+
     /// Saves `name` as the session's system prompt profile. On failure the
     /// record stays as it was.
     async fn save_profile(&mut self, name: &str) -> Result<(), SessionError> {
@@ -4237,18 +4257,74 @@ pub struct SessionSwaps {
     requests: flume::Sender<TransitionRequest>,
     /// Where the session's MCP commands go.
     mcp: Live<McpHandle>,
+    ledger: Arc<SwapLedger>,
 }
 
 impl SessionSwaps {
+    fn new(requests: flume::Sender<TransitionRequest>, mcp: Live<McpHandle>) -> Self {
+        Self {
+            requests,
+            mcp,
+            ledger: Arc::default(),
+        }
+    }
+
     /// Never waits for the loop: it takes `swap` up before it starts another run. The servers
     /// a local swap names take the session's MCP commands at once, as the client's own did.
     pub fn send(&self, swap: BoundarySwap) -> Result<(), ControlError> {
         if let Swap::Local { mcp: Some(mcp), .. } = &swap.swap {
             self.mcp.replace(mcp.clone());
         }
+        self.ledger.handed.fetch_add(1, Ordering::SeqCst);
         self.requests
             .send(TransitionRequest::Swap(Box::new(swap)))
             .map_err(|_| ControlError::Closed)
+    }
+}
+
+/// How many swaps the client handed the session's loop and how many the loop took up, the
+/// record keeping what each moved. The loop takes swaps up only between runs, while the
+/// client's state is saved mid-run too, so the two cannot share the loop's channel: a save of
+/// that state waits here instead for every swap handed before it.
+#[derive(Default)]
+struct SwapLedger {
+    handed: AtomicU64,
+    taken: AtomicU64,
+    took: Event,
+}
+
+impl SwapLedger {
+    fn took_up(&self) {
+        self.taken.fetch_add(1, Ordering::SeqCst);
+        self.took.notify(usize::MAX);
+    }
+
+    /// Resolves once the loop took up every swap handed so far, or ended.
+    fn caught_up(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let ledger = Arc::clone(self);
+        let handed = ledger.handed.load(Ordering::SeqCst);
+        async move {
+            loop {
+                if ledger.taken.load(Ordering::SeqCst) >= handed {
+                    return;
+                }
+                let listener = ledger.took.listen();
+                if ledger.taken.load(Ordering::SeqCst) >= handed {
+                    return;
+                }
+                listener.await;
+            }
+        }
+    }
+}
+
+/// Counts every swap the loop will never take up as taken, so no save waits on it.
+struct SwapsEnded(Arc<SwapLedger>);
+
+impl Drop for SwapsEnded {
+    fn drop(&mut self) {
+        self.0.taken.store(u64::MAX, Ordering::SeqCst);
+        self.0.took.notify(usize::MAX);
     }
 }
 
@@ -4997,10 +5073,7 @@ impl InteractiveHandle {
             mailbox: None,
             learner: Arc::default(),
             task_host: None,
-            swaps: SessionSwaps {
-                requests: transition_tx.clone(),
-                mcp: mcp.clone(),
-            },
+            swaps: SessionSwaps::new(transition_tx.clone(), mcp.clone()),
             peer: PeerSlot::default(),
             settings: LiveSettings::default(),
             cache_warmer: WarmerRef::default(),
@@ -5604,7 +5677,12 @@ impl InteractiveHandle {
         &self,
         state: ClientState,
     ) -> impl Future<Output = Result<(), ControlError>> + Send + 'static + use<> {
-        self.save_with(move |store| store.client = Some(state))
+        let swapped = self.shares.swaps.ledger.caught_up();
+        let saving = self.save_with(move |store| store.client = Some(state));
+        async move {
+            swapped.await;
+            saving.await
+        }
     }
 
     /// Applies `change` to the session's record and resolves once a save holding it, and what
@@ -7452,10 +7530,7 @@ async fn spawn_prepared_session(
         mailbox: assembler.base().mailbox.clone(),
         learner,
         task_host,
-        swaps: SessionSwaps {
-            requests: transition_tx.clone(),
-            mcp: live_mcp.clone(),
-        },
+        swaps: SessionSwaps::new(transition_tx.clone(), live_mcp.clone()),
         peer: peer.clone(),
         settings,
         cache_warmer: sidecars.warmer_ref(),
@@ -7523,8 +7598,10 @@ async fn spawn_prepared_session(
         let host_events = host_events.clone();
         let run_notice = interrupted.clone();
         let held_resume = restored_interruption.clone();
+        let swap_ledger = Arc::clone(&shares.swaps.ledger);
         async move {
             let _answers = CloseAnswers(Arc::clone(&answer_rx));
+            let _swaps_ended = SwapsEnded(Arc::clone(&swap_ledger));
             let _render_host = render_host;
             let queue_rx = Arc::new(queue_rx);
             let event_forwarder = smol::spawn({
@@ -8572,6 +8649,38 @@ async fn spawn_prepared_session(
                         }
                     }
                     NextInput::Transition(request) => {
+                        let moved_to = match &request {
+                            TransitionRequest::Swap(handed) => match &handed.swap {
+                                Swap::Local { cwd, .. } => Some(cwd.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        // A client that moved the session itself leaves its record to the runtime.
+                        if let Some(cwd) = moved_to {
+                            let moved = match &mut *store.lock().await {
+                                Some(store) => Some(
+                                    store
+                                        .move_local(&cwd, &params.change_stores, &params.snapshots)
+                                        .await,
+                                ),
+                                None => None,
+                            };
+                            match moved {
+                                Some(Ok(moved)) => {
+                                    changes.release_preview().await;
+                                    changes = moved;
+                                }
+                                Some(Err(error)) => {
+                                    let _ = EventSender::new(agent_tx.clone(), run_id).send(
+                                        AgentEvent::Error {
+                                            message: format!("{PERSIST_FAILED}: {error}"),
+                                        },
+                                    );
+                                }
+                                None => {}
+                            }
+                        }
                         let owed_at = match &request {
                             TransitionRequest::Swap(handed) => {
                                 let relocated = match &handed.swap {
@@ -8692,6 +8801,7 @@ async fn spawn_prepared_session(
                             TransitionRequest::Apply { transition, reply } => (transition, reply),
                             TransitionRequest::Swap(swap) => {
                                 Box::pin(live.take_up(*swap)).await;
+                                swap_ledger.took_up();
                                 continue;
                             }
                         };
@@ -8808,27 +8918,16 @@ async fn spawn_prepared_session(
                                                 {
                                                     Err(LOCAL_CD_REVERT_PENDING.to_owned())
                                                 }
-                                                Some(store) => {
-                                                    let previous = store.session.clone();
-                                                    store.session.set_cwd(
-                                                        cwd.to_string_lossy().into_owned(),
-                                                    );
-                                                    let moved = SessionChanges::open(
-                                                        &mut store.session,
-                                                        None,
+                                                Some(store) => store
+                                                    .move_local(
+                                                        &cwd,
                                                         &params.change_stores,
                                                         &params.snapshots,
-                                                    );
-                                                    match store.record_kept().await {
-                                                        Ok(()) => Ok(moved),
-                                                        Err(error) => {
-                                                            store.session = previous;
-                                                            Err(format!(
-                                                                "{PERSIST_FAILED}: {error}"
-                                                            ))
-                                                        }
-                                                    }
-                                                }
+                                                    )
+                                                    .await
+                                                    .map_err(|error| {
+                                                        format!("{PERSIST_FAILED}: {error}")
+                                                    }),
                                                 None => {
                                                     Err(SESSION_DATABASE_UNAVAILABLE.to_owned())
                                                 }
@@ -23599,6 +23698,8 @@ return { report: first.output };
     const SWAPPED_PROFILE_BODY: &str = "Review every change twice.";
     const SWAPPED_INSTRUCTIONS: &str = "Instructions of the other root.";
     const SWAPPED_ROOT: &str = "other";
+    const SAVED_BEFORE_THE_MOVE: &str = "a save of a tab's state asked after it handed a move over answered before the loop took the move up";
+    const MOVE_UNANSWERED: &str = "a save of a tab's state asked after a move never answered";
     const NESTED: &str = "nested";
 
     #[test]
@@ -24056,6 +24157,57 @@ return { report: first.output };
             assert!(!retired_serves, "{WORKFLOW_RESTARTED}");
             assert!(restarted_serves, "{WORKFLOW_RESTARTED}");
             assert!(read_serves, "{WORKFLOW_RESTARTED}");
+        });
+    }
+
+    /// A tab that moved its session itself hands the move over and leaves the record to the
+    /// runtime: the record moves with it, and a save of the tab's state asked after the move
+    /// answers only once the loop took the move up, however long it runs first.
+    #[test]
+    fn a_local_cd_stores_where_the_tab_moved() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let moved_to = session.project.with_file_name(SWAPPED_ROOT);
+            std::fs::create_dir_all(&moved_to).unwrap();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle
+                .shares()
+                .swaps
+                .send(BoundarySwap {
+                    boundary: handle.cancels.open_boundary(),
+                    swap: Swap::Local {
+                        cwd: moved_to.clone(),
+                        mcp: None,
+                    },
+                    changes: None,
+                    runtimes: None,
+                })
+                .unwrap();
+
+            let mut saving = Box::pin(handle.save_client_state(ClientState::default()));
+            let early = future::poll_once(&mut saving).await;
+            SessionWriter::shared(&session.state_dir)
+                .flushed()
+                .recv_async()
+                .await
+                .unwrap()
+                .unwrap();
+            let flushed = future::poll_once(&mut saving).await;
+            responses.send(text_answer()).unwrap();
+            let saved = within(MOVE_UNANSWERED, saving).await;
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            shutdown_interactive(handle).await;
+
+            assert!(
+                early.is_none() && flushed.is_none(),
+                "{SAVED_BEFORE_THE_MOVE}"
+            );
+            assert!(saved.is_ok(), "{saved:?}");
+            assert_eq!(stored.cwd, moved_to.to_string_lossy());
         });
     }
 

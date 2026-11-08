@@ -1562,6 +1562,7 @@ mod tests {
         "a tab moving on from a session its runtime writes saved the session itself";
     const TAB_SAVED_AT_EXIT: &str =
         "a tab exiting for a relocation saved a session its runtime writes itself";
+    const CD_NOT_STORED: &str = "a session a local cd moved must be stored where it moved";
     const TAB_SAVED_ITSELF: &str =
         "a workspace change saved a session its runtime writes through the tab's own writer";
     const TURN_TAKEN_WHILE_STORING: &str =
@@ -3167,8 +3168,13 @@ mod tests {
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
 
+        let id = event_loop.sessions[0].id();
         let moved = event_loop.change_working_directory(0, cwd.clone());
         land_tab_saves(&mut event_loop);
+        let recorded = SessionDatabase::open_state(&event_loop.ctx.storage)
+            .unwrap()
+            .local_session_cwd(id)
+            .unwrap();
         let _ = stored.send(());
 
         assert!(moved);
@@ -3177,6 +3183,11 @@ mod tests {
         assert_eq!(
             event_loop.sessions[0].app.status_bar.flash_text(),
             Some(flashed.as_str())
+        );
+        assert_eq!(
+            recorded.as_deref(),
+            Some(cwd.to_string_lossy().as_ref()),
+            "{CD_NOT_STORED}"
         );
         event_loop.sessions.remove(0).handles.cancel();
     }
