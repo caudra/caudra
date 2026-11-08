@@ -205,6 +205,7 @@ use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
     ClientSpend, ControlError, ControlReply, GoalRequest, RunControl, SessionCommand,
     SessionControl, UnsupportedControl,
@@ -878,6 +879,9 @@ pub struct App {
     pub(crate) effective_model_slot: Option<Arc<ArcSwap<ModelSlot>>>,
     /// The main run's picks and backoff wake, while an agent loop serves it.
     pub(crate) main_control: Option<caudra_agent::ConversationControl>,
+    /// The tab's runtime runs, whose start, boundary or stop leaves a task request asked before
+    /// it stale.
+    pub(crate) run_cancels: Option<Arc<RunCancels>>,
     /// Each running task's picks and backoff wake, by task id.
     pub(crate) subagent_controls: HashMap<String, caudra_agent::ConversationControl>,
     /// The task the spent-account card came up for, `None` for the main chat.
@@ -1243,6 +1247,7 @@ impl App {
             main_context_pending: false,
             effective_model_slot: None,
             main_control: None,
+            run_cancels: None,
             subagent_controls: HashMap::new(),
             exhausted_task: None,
             execution_mode: None,

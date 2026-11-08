@@ -262,14 +262,10 @@ impl App {
             return Box::pin(async { Err(ControlError::Failed(TASK_UNAVAILABLE.into())) });
         };
         let future = tasks.task_control(target, operation);
-        let fence = Arc::clone(&self.background_delivery.fence);
-        let epoch = fence.epoch();
-        Box::pin(async move {
-            if fence.epoch() != epoch {
-                return Err(ControlError::StaleTask);
-            }
-            future.await
-        })
+        match &self.run_cancels {
+            Some(cancels) => cancels.fence_task(future),
+            None => future,
+        }
     }
 
     pub(super) fn task_continuation_target(&self, task_id: &str) -> Option<TaskCard> {

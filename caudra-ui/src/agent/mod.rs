@@ -603,6 +603,7 @@ impl AgentHandles {
             .set_execution_mode(AgentMode::clone(&self.execution_mode.load()));
         app.effective_model_slot = Some(Arc::clone(&self.effective_model_slot));
         app.main_control = Some(self.cancels.control().clone());
+        app.run_cancels = Some(Arc::clone(&self.cancels));
         app.queue.set_shared(self.queue.clone());
         if self.goal.status().is_none() {
             self.goal.adopt(&app.state.goal);
