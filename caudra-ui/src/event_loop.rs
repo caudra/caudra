@@ -6570,7 +6570,7 @@ impl<'t> EventLoop<'t> {
             };
             app.checkpoint_now();
             if relocating
-                && !app.runtime_records_events
+                && !app.runtime_records_events()
                 && let Err(error) = self
                     .ctx
                     .storage_writer

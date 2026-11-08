@@ -867,11 +867,6 @@ pub struct App {
     /// remain valid until a replacement starts at a later run.
     pub(crate) agent_first_run_id: u64,
     pub(crate) btw_prompt: Option<crate::agent::SharedBtwPrompt>,
-    /// Whether the session's runtime writes the session, and so ledgers what its events spent
-    /// and did and counts the side and title spend toward the goal and autopilot. The tab still
-    /// ledgers what it does itself, such as `/extract` and the autopilot changes it makes.
-    /// RT5-10 deletes this along with [`Duty::Client`](caudra_agent::headless::Duty::Client).
-    pub(crate) runtime_records_events: bool,
     /// Every finished task's transcript, which a `/btw` over a task reads once
     /// the task is no longer open.
     pub(crate) subagent_history: Option<SubagentHistoryStore>,
@@ -889,7 +884,13 @@ pub struct App {
     exhausted_task: Option<String>,
     pub(crate) execution_mode: Option<SharedMode>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
+    /// The writer this tab shares with every session in its state directory. It writes no
+    /// record or ledger row of this tab's session: those go through [`Self::record_writer`].
     storage_writer: Arc<SessionWriter>,
+    /// What the tab stores its own record and ledgers through, `None` once the session's
+    /// runtime writes them, so the tab has no way to write over the runtime.
+    /// RT5-10 deletes this along with [`Duty::Client`](caudra_agent::headless::Duty::Client).
+    pub(crate) record_writer: Option<Arc<SessionWriter>>,
     last_sent: Option<Sent>,
     /// Where the composer's state goes besides the record this app writes, while the session's
     /// runtime keeps it there too.
@@ -1237,7 +1238,6 @@ impl App {
             agent_rewrite_generation: 0,
             agent_first_run_id: 0,
             btw_prompt: None,
-            runtime_records_events: false,
             subagent_history: None,
             btw: btw::Btw::default(),
             context_store: None,
@@ -1248,6 +1248,7 @@ impl App {
             exhausted_task: None,
             execution_mode: None,
             image_paste_rx: vec![],
+            record_writer: Some(Arc::clone(&storage_writer)),
             storage_writer,
             last_sent: None,
             client_state_sink: None,
@@ -1938,6 +1939,12 @@ impl App {
             "supports_thinking": model.supports_thinking(),
             "supports_fast": model.supports_fast(),
         })
+    }
+
+    /// Whether the session's runtime writes the session, and so ledgers what its events spent
+    /// and did.
+    pub(crate) fn runtime_records_events(&self) -> bool {
+        self.record_writer.is_none()
     }
 
     /// Follows what the session's runtime put in force. A quota measured on another model's
@@ -5620,9 +5627,6 @@ impl App {
                 cost,
                 billing,
             });
-            if !self.runtime_records_events {
-                self.record_external_spend(usage, cost, billing, LedgerPurpose::Title);
-            }
             if let Some(title) = title {
                 self.state.session_mut().set_title_if_auto(title);
             }
@@ -6115,30 +6119,23 @@ impl App {
                     billing,
                 };
                 self.record_model_usage(spend);
-                let side = matches!(purpose, LedgerPurpose::Btw | LedgerPurpose::Extract)
-                    && envelope.run_id == HOST_EVENT_RUN_ID;
-                if side && !self.runtime_records_events {
-                    self.record_external_spend(usage, cost, billing, purpose);
-                }
                 return vec![];
             }
             AgentEvent::CacheWarmEpisode(episode) => {
-                if !self.runtime_records_events {
-                    self.storage_writer
-                        .record_cache_warm(WarmingWrite::Episode(episode));
+                if let Some(writer) = &self.record_writer {
+                    writer.record_cache_warm(WarmingWrite::Episode(episode));
                 }
                 return vec![];
             }
             AgentEvent::CacheHitSamples(samples) => {
-                if !self.runtime_records_events {
-                    self.storage_writer
-                        .record_cache_warm(WarmingWrite::Samples(samples));
+                if let Some(writer) = &self.record_writer {
+                    writer.record_cache_warm(WarmingWrite::Samples(samples));
                 }
                 return vec![];
             }
             AgentEvent::TokenCalibration(calibration) => {
-                if !self.runtime_records_events {
-                    self.storage_writer.record_calibration(calibration);
+                if let Some(writer) = &self.record_writer {
+                    writer.record_calibration(calibration);
                 }
                 return vec![];
             }
@@ -8189,8 +8186,8 @@ impl App {
     fn record_tool_call(&mut self, done: &caudra_agent::ToolDoneEvent) {
         for call in tool_calls(done, &self.state.session.cwd) {
             file_tool_call(self.state.session_mut(), &call);
-            if !self.runtime_records_events {
-                self.storage_writer.record_tool_call(call);
+            if let Some(writer) = &self.record_writer {
+                writer.record_tool_call(call);
             }
         }
     }
@@ -8208,14 +8205,15 @@ impl App {
     /// records it itself.
     fn record_model_usage(&mut self, spend: Spend<'_>) {
         self.fold_model_usage(&spend);
-        if !self.runtime_records_events {
-            self.ledger_usage(&spend);
-        }
+        self.ledger_usage(&spend);
     }
 
+    /// A runtime that writes the session ledgers the spend itself.
     fn ledger_usage(&self, spend: &Spend<'_>) {
-        if let Some(turn) = spend.ledger_row(&self.state.session.cwd) {
-            self.storage_writer.record_usage(turn);
+        if let Some(writer) = &self.record_writer
+            && let Some(turn) = spend.ledger_row(&self.state.session.cwd)
+        {
+            writer.record_usage(turn);
         }
     }
 

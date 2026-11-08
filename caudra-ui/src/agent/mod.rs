@@ -102,7 +102,7 @@ pub(crate) struct AgentHandles {
     /// from the session. Off for every tab until a tab replays more than one run from its
     /// session, and a tab whose client writes the session keeps every event.
     cut_at_ceiling: bool,
-    /// See [`App::runtime_records_events`].
+    /// Whether the session's runtime writes the session, so the tab keeps no record writer.
     runtime_records_events: bool,
     pub(crate) agent_tx: EnvelopeSender,
     pub(crate) events: SessionEvents,
@@ -583,7 +583,9 @@ impl AgentHandles {
         app.agent_first_run_id = app.run_id;
         app.forget_merged_history();
         app.btw_prompt = Some(Arc::clone(&self.btw_prompt));
-        app.runtime_records_events = self.runtime_records_events;
+        if self.runtime_records_events {
+            app.record_writer = None;
+        }
         app.client_state_sink = self.client_state_runtime().map(ClientStateSink::new);
         app.subagent_history = Some(self.shares.subagent_history.clone());
         app.learner = Some(Arc::clone(&self.shares.learner));

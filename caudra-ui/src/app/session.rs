@@ -409,7 +409,7 @@ impl App {
                 };
             let actual_work_added = added && !sanitizer_only;
             let settles_file_revert = actual_work_added
-                && !self.runtime_records_events
+                && !self.runtime_records_events()
                 && meta.pending_revert.as_ref().is_some_and(files_pending);
             if settles_file_revert && let Err(error) = self.acknowledge_reverts() {
                 self.status_bar.flash(format!("{SETTLE_FAILED}: {error}"));
@@ -462,9 +462,9 @@ impl App {
             return;
         }
         // A runtime that writes the record saves it, and the client state offered with it.
-        if self.runtime_records_events {
+        let Some(writer) = &self.record_writer else {
             return;
-        }
+        };
         let session = &self.state.session;
         let sent = Sent {
             id: session.id,
@@ -487,7 +487,7 @@ impl App {
             }
         }
 
-        self.storage_writer.send(Arc::clone(&self.state.session));
+        writer.send(Arc::clone(&self.state.session));
         self.last_sent = Some(sent);
     }
 
@@ -822,13 +822,14 @@ impl App {
     /// [`Self::save_answered`], with `session` what the tab's own writer saves. A runtime that
     /// writes the record saves its own, which took the change `session` holds already.
     pub(crate) fn save_answered_as(&mut self, session: Arc<AppSession>) -> SaveAcknowledgment {
-        if self.runtime_records_events && self.client_state_sink.is_some() {
-            let state = self.client_state();
-            if let Some(sink) = &mut self.client_state_sink {
-                return sink.save(state);
-            }
+        if let Some(writer) = &self.record_writer {
+            return writer.save_acked(session);
         }
-        self.storage_writer.save_acked(session)
+        let state = self.client_state();
+        match &mut self.client_state_sink {
+            Some(sink) => sink.save(state),
+            None => flume::bounded(1).1,
+        }
     }
 
     /// Hands the session's runtime this tab's client state once it changed, when the runtime
@@ -1645,7 +1646,7 @@ impl App {
             self.checkpoint_now();
         }
         let previous_head = crate::session_history_head(&self.state.session);
-        if self.runtime_records_events {
+        if self.runtime_records_events() {
             return self.ask_runtime_to_restore(restore, previous_head, finish);
         }
         let target = match restore {
@@ -1834,9 +1835,7 @@ impl App {
                 .set_conversation_state(conversation.head, conversation.pending);
             if save_conversation {
                 self.update_context_for_head(previous_head);
-                if !self.runtime_records_events
-                    && let Err(error) = self.save_session_barrier()
-                {
+                if let Err(error) = self.save_session_barrier() {
                     self.status_bar
                         .flash(format!("Failed to save the unreverted session: {error}"));
                 }
@@ -1881,7 +1880,7 @@ impl App {
     /// Hands the restored conversation to the session's runtime to take up, unless the
     /// runtime restored and stored it itself.
     fn load_restored_history(&mut self) -> Vec<Action> {
-        if self.runtime_records_events {
+        if self.runtime_records_events() {
             self.checkpoint_now();
             return Vec::new();
         }
@@ -1890,8 +1889,12 @@ impl App {
         vec![Action::LoadSession(Box::new(loaded))]
     }
 
+    /// Stores the session before the caller goes on, unless its runtime writes it.
     pub(super) fn save_session_barrier(&mut self) -> Result<(), String> {
-        self.storage_writer
+        let Some(writer) = &self.record_writer else {
+            return Ok(());
+        };
+        writer
             .save_sync(Arc::clone(&self.state.session))
             .map_err(|error| error.to_string())?;
         let session = &self.state.session;
@@ -2335,7 +2338,7 @@ impl App {
         let coverage = self.state.session.meta.record_coverage.clone();
         let first = self.bind_change_recorder();
         let covered_anew = self.state.session.meta.record_coverage != coverage;
-        if !self.runtime_records_events {
+        if !self.runtime_records_events() {
             self.reconcile_loaded_session(first, covered_anew);
         }
         self.refresh_record_index();
@@ -2355,11 +2358,9 @@ impl App {
 
     fn retire_current_session(&mut self) -> Result<(), caudra_storage::sessions::SessionError> {
         self.close_current_session();
-        match (self.has_content(), self.runtime_records_events) {
-            (true, true) => Ok(()),
-            (true, false) => self
-                .storage_writer
-                .save_sync(Arc::clone(&self.state.session)),
+        match (self.has_content(), &self.record_writer) {
+            (true, None) => Ok(()),
+            (true, Some(writer)) => writer.save_sync(Arc::clone(&self.state.session)),
             (false, _) => self.storage_writer.delete_sync(self.state.session.id),
         }
     }

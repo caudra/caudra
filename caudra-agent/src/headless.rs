@@ -3458,8 +3458,7 @@ fn record_subagent_autopilot_spend(
 }
 
 /// What a side question, a controller's extraction or the session's title spent, which the
-/// goal and an engaged autopilot count as spend outside the agent's turns. A tab whose client
-/// writes the session counts it there instead.
+/// goal and an engaged autopilot count as spend outside the agent's turns.
 fn record_aside_spend(
     goal: &GoalHandle,
     autopilot: Option<&AutopilotHandle>,
@@ -7561,9 +7560,7 @@ async fn spawn_prepared_session(
                         if let Some(autopilot) = &autopilot {
                             record_subagent_autopilot_spend(autopilot, &envelope, &host_events);
                         }
-                        if host_persistence == Duty::Runtime {
-                            record_aside_spend(&goal, autopilot.as_ref(), &envelope, &host_events);
-                        }
+                        record_aside_spend(&goal, autopilot.as_ref(), &envelope, &host_events);
                         // Before the deferral wakes the implement watch, so it sees the choice.
                         if let Some(plan) = plan_handoff.observe(&envelope) {
                             announce_host(&host_events, SessionStateChange::Plan { plan });

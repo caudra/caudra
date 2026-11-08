@@ -328,13 +328,12 @@ impl App {
     /// first, so the decision has one to reference. A runtime that writes
     /// the session keeps the row itself.
     pub(super) fn record_engine_decision(&mut self, note: &DecisionNote, agent: Option<String>) {
-        if self.runtime_records_events {
+        let Some(writer) = self.record_writer.clone() else {
             return;
-        }
+        };
         self.checkpoint_now();
         let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
-        self.storage_writer
-            .record_engine_decision(self.state.session.id, note.stored(at_ms, agent));
+        writer.record_engine_decision(self.state.session.id, note.stored(at_ms, agent));
     }
 
     /// The session's rows a restore draws, none while `show_decisions` is off.

@@ -36,7 +36,7 @@ impl App {
     /// Answers whether this process records for the session for the first
     /// time. A runtime that writes the session claims its records itself as it opens it.
     pub(crate) fn bind_change_recorder(&mut self) -> bool {
-        let bind = if self.runtime_records_events {
+        let bind = if self.runtime_records_events() {
             SessionChanges::attach
         } else {
             SessionChanges::open
@@ -179,9 +179,7 @@ impl App {
     }
 
     pub(super) fn save_reverted_state(&mut self) {
-        if !self.runtime_records_events
-            && let Err(error) = self.save_session_barrier()
-        {
+        if let Err(error) = self.save_session_barrier() {
             self.status_bar.flash(format!(
                 "Files were reverted, but saving the session failed: {error}"
             ));
@@ -1299,7 +1297,7 @@ pub(crate) mod tests {
         let service: Arc<dyn WorkspaceChangeService> = changes.clone();
         app.change_stores =
             ChangeStores::new(Some(Arc::new(move |_: &Path| Some(Arc::clone(&service)))));
-        app.runtime_records_events = true;
+        app.record_writer = None;
         let mut loaded = AppSession::new(MODEL, &app.state.session.cwd);
         loaded.replace_messages(turns.items.clone());
         loaded.meta.record_coverage = everything();
@@ -1336,7 +1334,7 @@ pub(crate) mod tests {
                 .with_mirror(Arc::clone(&mirror));
         app.shared_history = Some(mirror);
         app.checkpoint();
-        app.runtime_records_events = true;
+        app.record_writer = None;
 
         history.push(Message::user(NEW_WORK.into()));
         app.checkpoint();

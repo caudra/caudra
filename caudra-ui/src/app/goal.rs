@@ -40,8 +40,11 @@ impl App {
     /// session's row so the log has one to reference. A goal's start or end
     /// is placed at the history the session holds now, and never before a
     /// check drained with it, which the agent placed itself. An open panel's
-    /// Log takes each write too.
+    /// Log takes each write too. A runtime that writes the session takes the journal itself.
     pub(super) fn flush_goal_log(&mut self) {
+        let Some(writer) = self.record_writer.clone() else {
+            return;
+        };
         if !self.state.goal.has_unlogged() {
             return;
         }
@@ -51,7 +54,7 @@ impl App {
         let session_id = self.state.session.id;
         for write in writes {
             self.goal_panel.note(&write);
-            self.storage_writer.record_goal_log(session_id, write);
+            writer.record_goal_log(session_id, write);
         }
     }
 

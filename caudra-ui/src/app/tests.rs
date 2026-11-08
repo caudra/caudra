@@ -67,6 +67,7 @@ use caudra_agent::context::{
     ContextUsage, ContextWindow, RequestPrefix,
 };
 use caudra_agent::decisions::Decisions;
+use caudra_agent::headless::Duty;
 use caudra_agent::mcp::config::{McpConfigSource, McpReviewSummary};
 use caudra_agent::permissions::pattern_recognition::{
     CandidateEvidence, InvocationOutcome, ObservationProvenance, PatternCandidate, SupportCount,
@@ -2198,7 +2199,7 @@ mod background_runtime {
         };
         use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
         use caudra_agent::headless::Duty;
-        use caudra_agent::session::control::ClientSpend;
+        use caudra_agent::session::control::{ClientSpend, GoalRequest, SessionCommand};
         use caudra_agent::session::persist::AutopilotWrite;
         use caudra_agent::tools::registry::{
             ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult,
@@ -2206,7 +2207,7 @@ mod background_runtime {
         };
         use caudra_agent::tools::test_support::NamedMock;
         use caudra_agent::tools::{DescriptionContext, ToolContext, ToolEffect, ToolRegistry};
-        use caudra_agent::types::AutopilotEvent;
+        use caudra_agent::types::{AutopilotEvent, Envelope};
         use caudra_agent::{AgentEvent, ToolOutput};
         use caudra_config::AutopilotConfig;
         use caudra_config::decisions::FeatureMode;
@@ -2249,6 +2250,8 @@ mod background_runtime {
         const DECISION_SUBJECT: &str = "the plan";
         const DECISION_REASON: &str = "it needs a human";
         const LEDGERED_ONCE: &str = "a ledger keeps one row for what the session did";
+        const TITLE_COUNTED_ONCE: &str =
+            "the title's spend counts toward the goal and an engaged autopilot once";
         const LOGGED_ONCE: &str =
             "the autopilot log keeps one row for each change, written by whoever saw it";
 
@@ -2296,6 +2299,20 @@ mod background_runtime {
             duty: Duty,
             events: Vec<AgentEvent>,
             before: impl FnOnce(&mut App) -> T,
+        ) -> (Box<App>, AgentHandles, Tab, T) {
+            announced_until(duty, events, before, |envelope| {
+                envelope.subagent.is_none() && matches!(envelope.event, AgentEvent::Done { .. })
+            })
+            .await
+        }
+
+        /// [`announced_run`], the app having read what its session sent up to what `until`
+        /// matches.
+        async fn announced_until<T>(
+            duty: Duty,
+            events: Vec<AgentEvent>,
+            before: impl FnOnce(&mut App) -> T,
+            until: impl Fn(&Envelope) -> bool,
         ) -> (Box<App>, AgentHandles, Tab, T) {
             let (mut app, handles, _history, requests, tab) = live_app_with(
                 true,
@@ -2355,10 +2372,9 @@ mod background_runtime {
             }
             loop {
                 let envelope = handles.agent_rx.recv_async().await.unwrap();
-                let done = envelope.subagent.is_none()
-                    && matches!(envelope.event, AgentEvent::Done { .. });
+                let reached = until(&envelope);
                 app.update(Msg::Agent(Box::new(envelope)));
-                if done {
+                if reached {
                     break;
                 }
             }
@@ -2412,7 +2428,14 @@ mod background_runtime {
 
             fn act(self, app: &mut App) {
                 if let Self::GoalLog = self {
-                    app.state.goal.set(LEDGER_GOAL).unwrap();
+                    app.ask_runtime(|reply| {
+                        SessionCommand::Goal(GoalRequest::Set {
+                            condition: LEDGER_GOAL.into(),
+                            reply,
+                        })
+                    })
+                    .unwrap()
+                    .unwrap();
                     app.flush_goal_log();
                 }
             }
@@ -2522,6 +2545,43 @@ mod background_runtime {
                     ledger.rows(&app.storage, app.state.session.id),
                     1,
                     "{LEDGERED_ONCE}: {ledger:?}"
+                );
+            }));
+        }
+
+        /// The session's runtime counts what the title spent toward the goal and an engaged
+        /// autopilot, whoever writes the session, and the app reads the same two handles. A
+        /// subscription pays for the title alone, so its share is told apart from the run's.
+        #[test_case(Duty::Client; "client_writes")]
+        #[test_case(Duty::Runtime; "runtime_writes")]
+        fn a_tabs_title_adds_its_spend_to_the_goal_and_autopilot_once(duty: Duty) {
+            smol::block_on(bounded(async {
+                let titled = AgentEvent::SessionTitle {
+                    title: None,
+                    usage: LEDGER_USAGE,
+                    cost: Some(LEDGER_COST),
+                    billing: Billing::Subscription,
+                    model: LEDGER_MODEL.into(),
+                    provider: LEDGER_PROVIDER.into(),
+                };
+                // Read up to the title alone: the goal's evaluation would hold the run's end.
+                let (app, _handles, _tab, ()) = announced_until(
+                    duty,
+                    vec![titled],
+                    |app| {
+                        app.state.goal.set(LEDGER_GOAL).unwrap();
+                        app.state.autopilot.engage(false, None);
+                    },
+                    |envelope| matches!(envelope.event, AgentEvent::SessionTitle { .. }),
+                )
+                .await;
+
+                let goal = app.state.goal.snapshot().unwrap();
+                let autopilot = app.state.autopilot.stored().unwrap();
+                assert_eq!(
+                    (goal.subscription_cost, autopilot.subscription_cost_usd),
+                    (Some(LEDGER_COST), LEDGER_COST),
+                    "{TITLE_COUNTED_ONCE}"
                 );
             }));
         }
@@ -19350,7 +19410,9 @@ fn remote_cd_persistence_failure_preserves_live_state() {
     let temp = TempDir::new().unwrap();
     let blocked = temp.path().join("not-a-directory");
     std::fs::write(&blocked, b"blocked").unwrap();
-    app.storage_writer = Arc::new(test_writer(StateDir::from_path(blocked)));
+    let blocked_writer = Arc::new(test_writer(StateDir::from_path(blocked)));
+    app.storage_writer = Arc::clone(&blocked_writer);
+    app.record_writer = Some(blocked_writer);
     let candidate_cursor = WorkspaceCursor::new(
         workspace.binding(),
         workspace.cursor().scope().clone(),
@@ -23727,11 +23789,17 @@ fn btw_with_question_returns_action() {
     assert!(matches!(&actions[..], [Action::Btw(q)] if q == "what is rust?"));
 }
 
-#[test]
-fn btw_usage_settles_into_the_session_ledger() {
+/// Whoever writes the session, the app leaves a side question's spend to the goal for the
+/// session's runtime, which counts it once.
+#[test_case(Duty::Client; "client_writes")]
+#[test_case(Duty::Runtime; "runtime_writes")]
+fn btw_usage_settles_into_the_session_ledger(duty: Duty) {
     const BTW_MODEL: &str = "btw-model";
     const BTW_COST: f64 = 0.25;
     let mut app = test_app();
+    if duty == Duty::Runtime {
+        app.record_writer = None;
+    }
     app.state.goal.set("ship it").unwrap();
     app.chats[0].context_size = 1000;
 
@@ -23772,9 +23840,9 @@ fn btw_usage_settles_into_the_session_ledger() {
         "the session files the side request under its purpose for /usage"
     );
     assert_eq!(
-        app.state.goal.snapshot().unwrap().usage.input,
-        100,
-        "btw spends inside the goal window, so the goal is charged"
+        app.state.goal.snapshot().unwrap().usage,
+        TokenUsage::default(),
+        "the session's runtime charges the goal for a side question, so the app alone leaves it"
     );
     assert_eq!(
         app.chats[0].context_size, 1000,

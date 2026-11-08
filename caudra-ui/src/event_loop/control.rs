@@ -183,7 +183,7 @@ impl SessionControls<'_> {
                 self.drain_pending(sibling)?;
             }
         }
-        if self.sessions[index].app.runtime_records_events {
+        if self.sessions[index].app.runtime_records_events() {
             return Ok(());
         }
         self.sessions[index].restore_transitions = self.hold_workspace(index)?;
@@ -1486,7 +1486,8 @@ mod tests {
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::projects::workspace_key;
     use caudra_storage::sessions::{
-        MAX_TITLE_BYTES, RecordCoverage, SessionLease, SessionMeta, SessionRelocation, StoredMode,
+        MAX_TITLE_BYTES, RecordCoverage, SessionDatabase, SessionLease, SessionMeta,
+        SessionRelocation, StoredMode,
     };
     use caudra_storage::thinking::{self, StoredThinking};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -1532,7 +1533,8 @@ mod tests {
         stored_runtime_prepared, undrawn_terminal,
     };
     use crate::event_loop::{
-        EventLoop, Handoff, PendingRelocation, SessionRuntime, SpawnCtx, Wake, canonical_cwd,
+        EventLoop, Handoff, PendingRelocation, SessionRuntime, SessionTransition, SpawnCtx, Wake,
+        canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
@@ -1568,6 +1570,10 @@ mod tests {
     const UNASKED_SAVES_KEPT: &str =
         "tab saves no workspace change waits on any more kept holding the tabs' turns";
     const SAVE_POLL: Duration = Duration::from_millis(20);
+    const TAB_HOLDS_A_RECORD_WRITER: &str =
+        "a tab whose runtime writes its session must hold no writer for that record";
+    const TAB_WROTE_ITS_RECORD: &str = "a tab wrote the record of a session its runtime writes";
+    const GUARDED_DRAFT: &str = "draft only the runtime saves";
     const TAB_STORED_RESTORE: &str =
         "a tab stored a restore that the runtime writing its session already stored";
     const TAB_RELOADED_RESTORE: &str =
@@ -3546,6 +3552,89 @@ mod tests {
         );
         assert!(unreverted.meta.pending_revert.is_none());
         assert!(tab.app.state.session.meta.pending_revert.is_none());
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// The record's write version and the saves of the runtime's writer, which the record has
+    /// moved with only while no other writer touched it.
+    fn record_writes(storage: &StateDir, id: CaudraId, runtime: &SessionWriter) -> (i64, u64) {
+        runtime.flushed().recv().unwrap().unwrap();
+        let version = SessionDatabase::open_read_only(storage)
+            .unwrap()
+            .write_version(id)
+            .unwrap()
+            .unwrap();
+        (version, runtime.generation())
+    }
+
+    /// A tab whose runtime writes its session has no writer of its own for the record: its
+    /// checkpoints, the restores it lets go, and the save every Release, Vacate, move out and
+    /// remote cd waits on reach the record through the runtime.
+    #[test]
+    fn a_tab_whose_runtime_writes_its_session_has_no_way_to_write_it() {
+        let (runtime, ctx) = stored_runtime_prepared(|_, _| {});
+        assert!(
+            runtime.app.record_writer.is_none(),
+            "{TAB_HOLDS_A_RECORD_WRITER}"
+        );
+        let id = runtime.id();
+        let storage = ctx.storage.clone();
+        let runtime_writer = SessionWriter::shared(&storage);
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let tab_writes = event_loop.ctx.storage_writer.generation();
+        let (notices, noticed) = flume::unbounded();
+        event_loop.ctx.storage_writer.listen(notices);
+        let (resumed, watchdog) = release_after(event_loop.ctx.storage_writer.pause());
+        let before = record_writes(&storage, id, &runtime_writer);
+
+        event_loop.sessions[0]
+            .app
+            .input_box
+            .set_input(GUARDED_DRAFT.into());
+        let reserved = SessionTransition::reserve(&event_loop.sessions[0].handles).unwrap();
+        event_loop.sessions[0].restore_transitions.push(reserved);
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while !event_loop.sessions[0].restore_transitions.is_empty() {
+            assert!(Instant::now() < deadline, "{TAB_SAVES_NEVER_LANDED}");
+            event_loop.checkpoint_all();
+            thread::sleep(SAVE_POLL);
+        }
+        let answered = event_loop.sessions[0]
+            .app
+            .save_answered()
+            .recv_timeout(REPLY_DEADLINE);
+        let _ = resumed.send(());
+
+        assert!(matches!(answered, Ok(Ok(()))), "{answered:?}");
+        assert!(!watchdog.join().unwrap(), "{TAB_WROTE_ITS_RECORD}");
+        event_loop
+            .ctx
+            .storage_writer
+            .flushed()
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            noticed.try_recv(),
+            Err(TryRecvError::Empty),
+            "{TAB_WROTE_ITS_RECORD}"
+        );
+        assert_eq!(
+            event_loop.ctx.storage_writer.generation(),
+            tab_writes,
+            "{TAB_WROTE_ITS_RECORD}"
+        );
+        let after = record_writes(&storage, id, &runtime_writer);
+        assert!(after.0 > before.0, "{TAB_SAVES_NEVER_LANDED}");
+        assert_eq!(
+            after.0 - before.0,
+            i64::try_from(after.1 - before.1).unwrap(),
+            "{TAB_WROTE_ITS_RECORD}"
+        );
+        let stored = crate::load_app_session(id, &storage).unwrap();
+        assert_eq!(stored.meta.input_draft.as_deref(), Some(GUARDED_DRAFT));
         event_loop.sessions.remove(0).handles.cancel();
     }
 
