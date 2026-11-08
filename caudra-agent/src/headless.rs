@@ -4831,35 +4831,38 @@ impl InteractiveHandle {
             }
             SessionCommand::SetModel { spec, reply } => {
                 let selecting = self.select_model(&spec);
+                let keeping = self.keep_pick();
                 smol::spawn(async move {
-                    reply.send(selecting.await.map_err(ControlError::Failed));
+                    let picked = selecting.await.map_err(ControlError::Failed);
+                    reply.send(kept(picked, keeping).await);
                 })
                 .detach();
             }
             SessionCommand::SetMode { mode, reply } => {
                 let selecting = self.select_mode(mode, None);
                 let choices = self.choices.clone();
+                let keeping = self.keep_pick();
                 smol::spawn(async move {
-                    reply.send(
-                        selecting
-                            .await
-                            .map(|mode| ModeSelected {
-                                mode,
-                                model: choices.selected().session_model(),
-                            })
-                            .map_err(ControlError::Failed),
-                    );
+                    let picked = selecting
+                        .await
+                        .map(|mode| ModeSelected {
+                            mode,
+                            model: choices.selected().session_model(),
+                        })
+                        .map_err(ControlError::Failed);
+                    reply.send(kept(picked, keeping).await);
                 })
                 .detach();
             }
             SessionCommand::SetThinking { thinking, reply } => {
-                reply.send(
-                    self.select_thinking(&thinking)
-                        .map_err(ControlError::Failed),
-                );
+                let picked = self
+                    .select_thinking(&thinking)
+                    .map_err(ControlError::Failed);
+                self.reply_picked(picked, reply);
             }
             SessionCommand::SetFast { fast, reply } => {
-                reply.send(self.select_fast(fast).map_err(ControlError::Failed));
+                let picked = self.select_fast(fast).map_err(ControlError::Failed);
+                self.reply_picked(picked, reply);
             }
             SessionCommand::Revert {
                 item_id,
@@ -5520,6 +5523,35 @@ impl InteractiveHandle {
             reasoning: Reasoning { thinking, fast },
         };
         news.announce_change(&before);
+    }
+
+    /// Keeps the pick in force in every save of a session whose client commits its picks, so a
+    /// save never puts the client's older pick back over a controller's. A session no client
+    /// commits picks for stores its pick with its next run.
+    fn keep_pick(
+        &self,
+    ) -> Option<impl Future<Output = Result<(), ControlError>> + Send + 'static + use<>> {
+        self.selection.load().is_some().then(|| {
+            let selection = Arc::clone(&self.selection);
+            let choices = self.choices.clone();
+            self.save_with(move |_| {
+                selection.store(Some(Arc::new(choices.selected().session_model())));
+            })
+        })
+    }
+
+    /// Answers a controller's pick once the session keeps it; see [`Self::keep_pick`].
+    fn reply_picked<T: Send + 'static>(
+        &self,
+        picked: Result<T, ControlError>,
+        reply: ControlReply<T>,
+    ) {
+        match self.keep_pick() {
+            Some(keeping) => {
+                smol::spawn(async move { reply.send(kept(picked, Some(keeping)).await) }).detach();
+            }
+            None => reply.send(picked),
+        }
     }
 
     /// The model `mode` was last left on, as the TUI's mode switch asks for it: none while a
@@ -6341,6 +6373,17 @@ async fn hold_siblings(
             .map(Some)
             .ok_or(RewindError::Busy),
         None => Ok(None),
+    }
+}
+
+/// What a controller's pick answers once `keeping` stored it, when the session keeps picks.
+async fn kept<T>(
+    picked: Result<T, ControlError>,
+    keeping: Option<impl Future<Output = Result<(), ControlError>>>,
+) -> Result<T, ControlError> {
+    match keeping {
+        Some(keeping) if picked.is_ok() => keeping.await.and(picked),
+        _ => picked,
     }
 }
 
@@ -23872,6 +23915,115 @@ return { report: first.output };
                 Some(LATER_PICKED_MODEL_SPEC),
                 "{PICK_ORDER_LOST}"
             );
+        });
+    }
+
+    const CONTROLLER_PICK_LOST: &str =
+        "a session whose client commits its picks reopens on a controller's later pick";
+    const PICK_STORED_WITHOUT_A_RUN: &str =
+        "a session no client commits picks for stores a controller's pick with its next run";
+    const PICKED_LEVEL: &str = "off";
+
+    #[derive(Debug)]
+    enum ControllerPick {
+        Model,
+        Thinking,
+        Fast,
+        #[cfg(unix)]
+        Mode,
+    }
+
+    async fn controller_pick(
+        handle: &InteractiveHandle,
+        pick: &ControllerPick,
+    ) -> Result<(), ControlError> {
+        match pick {
+            ControllerPick::Model => command(handle, |reply| SessionCommand::SetModel {
+                spec: LATER_PICKED_MODEL_SPEC.into(),
+                reply,
+            })
+            .await
+            .map(drop),
+            ControllerPick::Thinking => command(handle, |reply| SessionCommand::SetThinking {
+                thinking: PICKED_LEVEL.into(),
+                reply,
+            })
+            .await
+            .map(drop),
+            ControllerPick::Fast => {
+                command(handle, |reply| SessionCommand::SetFast {
+                    fast: false,
+                    reply,
+                })
+                .await
+            }
+            #[cfg(unix)]
+            ControllerPick::Mode => command(handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Plan,
+                reply,
+            })
+            .await
+            .map(drop),
+        }
+    }
+
+    /// The model, thinking and speed `selection` stores.
+    fn stored_as(selection: SessionModel) -> Option<(String, Option<StoredThinking>, bool)> {
+        Some((
+            selection.model.spec(),
+            Some(selection.thinking.into()),
+            selection.fast,
+        ))
+    }
+
+    /// Every save keeps the pick the session's client committed last, so a controller's pick
+    /// after it must replace it there, or the session reopens on the client's.
+    #[test_case(ControllerPick::Model ; "model")]
+    #[test_case(ControllerPick::Thinking ; "thinking")]
+    #[test_case(ControllerPick::Fast ; "fast")]
+    #[cfg_attr(unix, test_case(ControllerPick::Mode ; "a_mode_moving_the_model"))]
+    fn a_controller_pick_after_the_client_pick_is_what_the_session_reopens_on(
+        pick: ControllerPick,
+    ) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            #[cfg(unix)]
+            if matches!(pick, ControllerPick::Mode) {
+                plan_ready(&session);
+                caudra_storage::model::persist_model(
+                    &session.state_dir,
+                    StoredMode::Plan,
+                    LATER_PICKED_MODEL_SPEC,
+                );
+            }
+            let handle = session.spawn(false).await;
+            commit_pick(&handle).await.unwrap();
+
+            let answered = controller_pick(&handle, &pick).await;
+            let in_force = stored_as(handle.session_model());
+            let after = stored_selection(&session);
+            shutdown_interactive(handle).await;
+
+            assert!(answered.is_ok(), "{answered:?}");
+            assert_ne!(in_force, stored_as(picked_selection(PICKED_MODEL_SPEC)));
+            assert_eq!(after, in_force, "{CONTROLLER_PICK_LOST}");
+        });
+    }
+
+    /// A native session's client commits no picks, so its picks wait for a run to be stored.
+    #[test]
+    fn a_controller_pick_on_a_session_no_client_commits_picks_for_waits_for_a_run() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let handle = session.spawn(false).await;
+            let before = stored_selection(&session);
+
+            let answered = controller_pick(&handle, &ControllerPick::Model).await;
+            let after = stored_selection(&session);
+            shutdown_interactive(handle).await;
+
+            assert!(answered.is_ok(), "{answered:?}");
+            assert_eq!(after, before, "{PICK_STORED_WITHOUT_A_RUN}");
         });
     }
 
