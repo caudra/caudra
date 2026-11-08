@@ -28,6 +28,7 @@ Caudra is the complete coding agent: steerable subagents, built-in token savings
 - No inline magic numbers or strings
 - In tests const error/status messages and assert against the shared constant
 - Add #[derive(Copy)] only on structs with 1 primitive field
+- Gate test hooks that other crates' tests call with `#[cfg(debug_assertions)]`, never with a feature that a dev-dependency turns on. Such a feature builds the crate and every crate above it twice
 - NO TRIVIAL COMMENTS
 
 ## Testing

@@ -797,7 +797,7 @@ impl QueueSender {
         self.queue.delivery()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn text_messages(&self) -> Vec<String> {
         self.pending_prompts()
             .into_iter()
@@ -971,7 +971,7 @@ impl QueueReceiver {
         self.paused.fetch_or(PAUSED_AFTER_FAILURE, Ordering::AcqRel);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn set_active_run(&self, run_id: u64) {
         *lock(&self.execution_mode) = AgentMode::Build;
         self.active_run_id.store(run_id, Ordering::Relaxed);

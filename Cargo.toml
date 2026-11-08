@@ -69,9 +69,6 @@ workspace-hack.workspace = true
 [dev-dependencies]
 portable-pty = { workspace = true }
 async-lock = { workspace = true }
-caudra-acp = { workspace = true, features = ["test-support"] }
-caudra-agent = { workspace = true, features = ["test-support"] }
-caudra-sandbox = { workspace = true, features = ["test-support"] }
 futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
 tokio = { workspace = true }

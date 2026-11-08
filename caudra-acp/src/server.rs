@@ -558,7 +558,7 @@ pub struct AcpHost {
     /// `None` once it stopped.
     served: Option<Task<(Option<Stop>, Vec<FailedRuntime>)>>,
     /// Runs as a claim resolves its worktree's path.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub(crate) resolving: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -598,7 +598,7 @@ impl AcpHost {
         )
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(debug_assertions)]
     pub fn without_discovery(params: AcpParams, storage: StateDir) -> Self {
         Self::start(
             params,
@@ -653,14 +653,14 @@ impl AcpHost {
             events,
             claimed: server.claims.published(),
             served: Some(smol::spawn(server.serve(inbox))),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(debug_assertions)]
             resolving: None,
         }
     }
 
     /// Runs `resolving` as each claim resolves its worktree's path, so a
     /// test can hold a claim there.
-    #[cfg(feature = "test-support")]
+    #[cfg(debug_assertions)]
     pub fn resolving_claims(&mut self, resolving: impl Fn() + Send + Sync + 'static) {
         self.resolving = Some(Arc::new(resolving));
     }
@@ -840,10 +840,10 @@ impl AcpHost {
     pub fn claim(&self, root: &Path) -> impl Future<Output = Option<WorktreeClaim>> + Send + use<> {
         let root = root.to_path_buf();
         let events = self.events.clone();
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         let resolving = self.resolving.clone();
         async move {
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(debug_assertions)]
             if let Some(resolving) = resolving {
                 resolving();
             }

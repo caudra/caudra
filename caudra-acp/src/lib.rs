@@ -60,7 +60,7 @@ use caudra_agent::{AgentConfig, PermissionsConfig};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use caudra_providers::provider::Provider;
 use caudra_providers::{ThinkingConfig, Timeouts};
 use caudra_storage::local_documents::LocalDocumentStore;
@@ -155,7 +155,7 @@ pub struct AcpRuntime {
     /// peer tools and peer wakes.
     pub peer_host: Option<Arc<PeerHost>>,
     /// Answers in place of the provider the session's model names.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub provider: Option<Arc<dyn Provider>>,
 }
 

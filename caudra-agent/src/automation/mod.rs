@@ -30,7 +30,7 @@ mod reminder;
 pub mod restore;
 pub mod skill;
 pub mod store;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub mod testing;
 mod work_finished;
 pub mod workflows;

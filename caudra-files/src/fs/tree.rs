@@ -380,7 +380,7 @@ impl Tree {
     }
 
     /// Expands every ancestor of `path` and lands the cursor on it.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn reveal(&mut self, path: &Path) {
         self.reveal_workbench_path(&WorkbenchPath::Local(path.to_path_buf()));
     }

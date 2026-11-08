@@ -100,7 +100,7 @@ impl ReleaseRequest {
 
     /// A request as a terminal hears it, asked by no process: the answer
     /// comes on the receiver, and dropping it abandons the request.
-    #[cfg(all(any(test, feature = "test-support"), unix))]
+    #[cfg(all(debug_assertions, unix))]
     pub fn asked(
         session: CaudraId,
         when: ReleaseWhen,
@@ -202,7 +202,7 @@ pub async fn release_session(
 }
 
 /// [`release_session`] for the hosts started in `directory`.
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(all(debug_assertions, unix))]
 pub async fn release_session_in(
     directory: std::path::PathBuf,
     session: CaudraId,

@@ -6,9 +6,6 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
-[features]
-test-support = []
-
 [dependencies]
 async-trait = { workspace = true }
 caudra-providers = { workspace = true }
@@ -75,5 +72,4 @@ tree-sitter-bash = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-caudra-terminal-host = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }

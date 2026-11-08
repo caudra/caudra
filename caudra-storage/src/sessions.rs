@@ -62,7 +62,7 @@ pub use database::{
     WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
     eager_load_limit, persistent_session_titles, set_eager_load_limit,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
 pub use lease::{
     HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, OpenSession, ServeLock,

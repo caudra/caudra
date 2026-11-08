@@ -55,9 +55,6 @@ windows-sys = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-caudra-agent = { workspace = true, features = ["test-support"] }
-caudra-storage = { workspace = true, features = ["test-support"] }
-caudra-terminal-host = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }

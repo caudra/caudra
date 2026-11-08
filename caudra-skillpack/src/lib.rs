@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "checks")]
+#[cfg(debug_assertions)]
 pub mod checks;
 
 use std::collections::{BTreeMap, HashSet};

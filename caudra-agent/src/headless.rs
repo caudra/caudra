@@ -50,7 +50,7 @@ use caudra_providers::{
 };
 #[cfg(test)]
 use caudra_providers::{ContentBlock, Role};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{
     AutopilotEnd, AutopilotStopper, StoredAutopilotDecision, StoredAutopilotEngagement,
@@ -125,7 +125,7 @@ use crate::restart::{
     self, HeldNotice, HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState,
     RestoredInterruption, RestoredWork, is_resume_nudge,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
 use crate::session::changes::{
     ChangeStores, ConversationMove, ReconcileReport, RestoreReport, RestoreStep, SessionChanges,
@@ -216,9 +216,9 @@ const STALE_WORKFLOW_CONTROL: &str =
 const PERSIST_FAILED: &str = "Failed to persist session";
 const RESTORE_FAILED: &str = "Failed to restore history";
 const TASK_NOT_RUNNING: &str = "No running task conversation";
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 const TEST_SUPPORT_MODEL: &str = "anthropic/claude-test";
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 const UNBOUND_PROVIDER: &str = "a test handle binds no provider";
 const PERSIST_UNAVAILABLE: &str = "Session persistence unavailable";
 const MILLIS_PER_SECOND: i64 = 1_000;
@@ -234,10 +234,10 @@ const RECOVERED_WAKES: &str =
     "resumed automatic wakes an earlier build held after losing task results";
 
 /// The provider a test handle's `/btw` prefix names, which no session bound.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 struct Unbound;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 impl Provider for Unbound {
     fn stream_message<'a>(
         &'a self,
@@ -2505,7 +2505,7 @@ pub struct TabRuntime {
     /// What only the front end knows of whether the session's peer may take messages and work.
     pub peer_hold: Option<PeerHold>,
     /// The hold a test arms to act between the session picking its next run and arming it.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub pick_hold: Option<Arc<PickHold>>,
 }
 
@@ -2946,11 +2946,11 @@ impl Drop for CloseAnswers {
 
 /// Holds the loop between picking the next run, prompted or not, and arming it, so a test acts
 /// inside that window.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 #[derive(Default)]
 pub struct PickHold(StdMutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>);
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 impl PickHold {
     /// Holds the next pick: the receiver hears it held, and the sender lets it go.
     pub fn arm(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
@@ -3603,7 +3603,7 @@ fn automatic_input(
 }
 
 /// A queue no session task claims from: the caller holds its receiver.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 fn detached_queue() -> (SessionQueue, QueueReceiver) {
     let (sender, receiver) = queue();
     (
@@ -4335,7 +4335,7 @@ pub struct SessionShares {
     /// Stopped by a model change, which leaves the warmed prefix behind.
     cache_warmer: WarmerRef,
     /// The session's side conversations, for a front end's tests to read.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub asides: Option<SessionAsides>,
 }
 
@@ -5047,7 +5047,7 @@ impl InteractiveHandle {
         });
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn for_test(
         state_dir: StateDir,
         session_lease: Arc<SessionLease>,
@@ -5186,7 +5186,7 @@ impl InteractiveHandle {
     }
 
     /// Gives the session a queue the caller claims from in place of its task.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn take_queue(&mut self) -> QueueReceiver {
         let (queue, receiver) = detached_queue();
         self.queue = queue;
@@ -6371,7 +6371,7 @@ impl PreparedInteractive {
 
     /// Replaces the provider the model resolved to, so a frontend's tests can
     /// script the model while the rest of the session runs for real.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
         self.provider = provider;
     }
@@ -6955,7 +6955,7 @@ async fn spawn_prepared_session(
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     let pick_hold = params.tab.pick_hold.clone().unwrap_or_default();
     #[cfg(test)]
     let host_pick_hold = Arc::clone(&pick_hold);
@@ -7243,7 +7243,7 @@ async fn spawn_prepared_session(
             if !features.enabled(Feature::Workflows) {
                 return None;
             }
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(debug_assertions)]
             if refused(Refusable::Workflows) {
                 return None;
             }
@@ -7506,7 +7506,7 @@ async fn spawn_prepared_session(
         peer: peer.clone(),
         settings,
         cache_warmer: sidecars.warmer_ref(),
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         asides: Some(aside.clone()),
     };
     let owed = OwedRuntimes {
@@ -8097,7 +8097,7 @@ async fn spawn_prepared_session(
                         match polled {
                             Poll::Ready(next) if next.starts_run() => {
                                 queue_rx.mark_picked_run_locked();
-                                #[cfg(any(test, feature = "test-support"))]
+                                #[cfg(debug_assertions)]
                                 pick_hold.hold();
                                 let armed = cancels
                                     .arm_as(reserved.load(Ordering::Relaxed), next.is_automatic());
@@ -8184,7 +8184,7 @@ async fn spawn_prepared_session(
                 // this one even before it is announced.
                 let armed = armed.or_else(|| {
                     next.starts_run().then(|| {
-                        #[cfg(any(test, feature = "test-support"))]
+                        #[cfg(debug_assertions)]
                         pick_hold.hold();
                         cancels.arm_as(run_id, next.is_automatic())
                     })
@@ -9699,21 +9699,21 @@ fn cancel_on_stop(
 }
 
 /// A runtime a session starts that a test can refuse it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 #[derive(Clone, Copy)]
 pub enum Refusable {
     Background,
     Workflows,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 static REFUSED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// Refuses its runtime to the next session that starts one, until dropped.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub struct Refuse(Refusable);
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 impl Refuse {
     pub fn next(runtime: Refusable) -> Self {
         REFUSED[runtime as usize].store(true, Ordering::SeqCst);
@@ -9721,14 +9721,14 @@ impl Refuse {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 impl Drop for Refuse {
     fn drop(&mut self) {
         REFUSED[self.0 as usize].store(false, Ordering::SeqCst);
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 fn refused(runtime: Refusable) -> bool {
     REFUSED[runtime as usize].swap(false, Ordering::SeqCst)
 }
@@ -9736,7 +9736,7 @@ fn refused(runtime: Refusable) -> bool {
 /// The session's background tasks, or none when they cannot start: the session then runs
 /// without them until a boundary starts them.
 async fn start_background(state_dir: StateDir, session_id: CaudraId) -> Option<BackgroundTasks> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     if refused(Refusable::Background) {
         return None;
     }

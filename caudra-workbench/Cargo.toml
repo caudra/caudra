@@ -26,5 +26,4 @@ unicode-width = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-caudra-files = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }

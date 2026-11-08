@@ -25,7 +25,6 @@ workcell-js-runtime = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-caudra-skillpack = { workspace = true, features = ["checks"] }
 caudra-automation = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }

@@ -14,7 +14,7 @@ use tracing::warn;
 use wait_timeout::ChildExt;
 
 pub use apart::{GroupHandle, MAX_IN_FLIGHT, OUTPUT_LIMIT, ProcessGroups, STDERR_TAIL, run_apart};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub use apart::{KillsIgnored, stderr_tail_of};
 
 #[derive(Debug, Error)]

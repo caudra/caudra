@@ -114,7 +114,7 @@ fn stored_tools(features: FeatureFlags) -> Result<Arc<ToolRegistry>> {
 
 #[allow(
     clippy::needless_update,
-    reason = "with caudra-acp's test-support, AcpRuntime has a scripted-model field this leaves unset"
+    reason = "in debug builds, AcpRuntime has a scripted-model field this leaves unset"
 )]
 fn runtime_resolver(
     storage: StateDir,

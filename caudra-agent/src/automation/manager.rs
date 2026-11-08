@@ -522,7 +522,7 @@ impl Manager {
 
     /// Arms what the runtime restored and launched, then serves.
     async fn boot(mut self, boot: Boot) {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         super::testing::held_boot(self.shared.session_id).await;
         self.rescan();
         self.restore(boot.restored, boot.launch).await;

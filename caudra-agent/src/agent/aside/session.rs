@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use caudra_providers::{Message, Role, project_messages};
 use flume::Sender;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use flume::WeakSender;
 use futures_lite::future;
 use tracing::warn;
@@ -18,20 +18,20 @@ use super::{
     AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideReply,
     AsideSource, AsideStep, AsideStepKind, AsideThread, ConversationMark,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use crate::agent::task_runner::WorkflowHostContext;
 use crate::cancel::{CancelToken, CancelTrigger};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use crate::context::MainPrefix;
 use crate::context::{ContextKey, ContextStore, RequestPrefix};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use crate::memory::compactor::Ledger;
 use crate::session::control::{
     AsideAdmission, AsidePrompt, AsideRefusal, AsideRequest, Controller,
 };
 use crate::types::AgentEvent;
 use crate::{DoneReason, EventSender, HistorySnapshot, SubagentHistoryStore};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use crate::{Envelope, SharedHistory};
 
 /// The run id a side question's own events carry, which nothing else reads.
@@ -251,7 +251,7 @@ impl SessionAsides {
 
     /// Side conversations over `conversation`, with no prefix bound yet,
     /// whose events go to `events`, for a front end's tests to ask on.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn for_tests(
         host: Arc<WorkflowHostContext>,
         conversation: SharedHistory,
@@ -264,14 +264,14 @@ impl SessionAsides {
         Self::new(source, tasks, kept)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn source(&self) -> &AsideSource {
         &self.source
     }
 
     /// The thread kept for `task_id`'s conversation, and what clients know
     /// it by.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn thread(&self, task_id: Option<&str>, clarifying: bool) -> Option<(u64, AsideThread)> {
         let key = ThreadKey {
             task_id: task_id.map(str::to_owned),

@@ -1504,13 +1504,13 @@ impl BackgroundTasks {
 
     /// Closes admission the way a stop does, without draining, so a test can
     /// rearm into a new generation while it holds the admission gate.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn close_for_test(&self) {
         self.lock().open = false;
     }
 
     /// Lists `record` as resident without saving it, as if this runtime had run it.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn insert_record_for_test(&self, record: TaskRecord) {
         self.lock()
             .records
@@ -1518,7 +1518,7 @@ impl BackgroundTasks {
     }
 
     /// Stops this runtime for good with `error`, as a failed save does.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn fail_for_test(&self, error: &str) {
         self.lock().failure = Some(error.into());
     }

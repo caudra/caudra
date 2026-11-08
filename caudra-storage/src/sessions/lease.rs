@@ -420,7 +420,7 @@ fn catalog_within(root: &Path, within: Duration, try_lock: TryLock) -> Result<Fi
 
 /// Holds the lock every lease acquire and probe takes until dropped, as a
 /// stalled process holding it would.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn hold_lease_catalog(state_dir: &StateDir) -> Result<File, StorageError> {
     exclusive_state_lock(
         &state_dir.path().join(ACTIVE_LEASE_CATALOG),

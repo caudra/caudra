@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use rusqlite::Connection;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
@@ -275,7 +275,7 @@ pub(crate) fn remove_relocated_workspace_tabs(
 
 /// A connection holding the state database alone until dropped, as one
 /// creating it does: every state read and write waits it out or times out.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn hold_alone(dir: &StateDir) -> Result<Connection, StorageError> {
     #[cfg(unix)]
     use std::fs::{self, Permissions};

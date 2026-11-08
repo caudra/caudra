@@ -8,9 +8,6 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[features]
-test-support = []
-
 [dependencies]
 base64 = { workspace = true }
 flume = { workspace = true }

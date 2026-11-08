@@ -4,14 +4,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::{AgentConfig, ModelPolicy, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, RequestOptions, ThinkingConfig};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use serde_json::Value;
@@ -35,7 +35,7 @@ use crate::memory::compactor::{Ledger, Pump};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile, TaskProfileBindings};
 use crate::template::{self, Vars};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use crate::test_gate::{Gates, Held};
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{ToolAudience, ToolContext, ToolDefinitions, ToolFilter, ToolRegistry};
@@ -46,15 +46,15 @@ use crate::{AgentMode, AnswerBroker, CancelToken, EventSender, History};
 const CWD_VAR: &str = "{cwd}";
 const TASK_CONTEXT_UNAVAILABLE: &str = "Remote project context unavailable for task continuation";
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 static CONTEXT_GATES: Gates = Gates::new();
 
 /// Holds the count of the context snapshot the session's next start publishes,
 /// until dropped. Other sessions count as usual.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub struct StartContextHold(Held);
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 impl StartContextHold {
     pub fn of(session_id: CaudraId) -> Self {
         Self(CONTEXT_GATES.hold(session_id))
@@ -350,10 +350,10 @@ impl SessionSidecars {
             return;
         };
         let prepared = prepared.into_owned();
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         let session_id = assembler.base().session_id.as_ref().map(SessionRef::id);
         smol::spawn(async move {
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(debug_assertions)]
             if let Some(session_id) = session_id {
                 CONTEXT_GATES.pass(session_id).await;
             }
@@ -590,7 +590,7 @@ impl ToolsPreviewSource {
     }
 
     /// A source over `registry` alone, under `config` and `profile`.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn detached(
         registry: Arc<ToolRegistry>,
         config: AgentConfig,

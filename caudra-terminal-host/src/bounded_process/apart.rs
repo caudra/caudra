@@ -136,7 +136,7 @@ struct Running {
     abandoned: usize,
     /// No command starts once [`ProcessGroups::stop_within`] ran.
     stopped: bool,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     ignores_kills: bool,
 }
 
@@ -186,7 +186,7 @@ impl Running {
     /// Kills the group, then the leader on its own should that have failed.
     /// The lock this is called under keeps the reaper from reaping it first.
     fn kill(&self, target: Target) {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         if self.ignores_kills {
             return;
         }
@@ -216,7 +216,7 @@ impl ProcessGroups {
     }
 
     /// Waits up to `within` for a group to run, and returns those running.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn running_within(&self, within: Duration) -> Vec<GroupHandle> {
         let (running, _) = self
             .shared
@@ -235,7 +235,7 @@ impl ProcessGroups {
     /// Groups whose kills do nothing, so a test can keep a leader running
     /// past its timeout and a stop, until the guard returned with them is
     /// dropped. Take the guard before running anything.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn ignoring_kills() -> (Self, KillsIgnored) {
         let groups = Self::default();
         groups.shared.running().ignores_kills = true;
@@ -328,13 +328,13 @@ impl Shared {
 /// Has the kills of [`ProcessGroups::ignoring_kills`] work again once
 /// dropped: it stops the groups, killing every command tracked, and so
 /// every command tracked later.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 #[must_use]
 pub struct KillsIgnored {
     shared: Arc<Shared>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 impl Drop for KillsIgnored {
     fn drop(&mut self) {
         let mut running = self.shared.running();
@@ -832,7 +832,7 @@ fn whitespace_kept<'a>(tail: &mut Vec<u8>, read: &'a [u8]) -> &'a [u8] {
 
 /// The tail [`run_apart`] keeps of standard error written as `reads`, one
 /// read each, for tests of what reads it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn stderr_tail_of(reads: &[&[u8]]) -> Vec<u8> {
     let mut tail = Vec::with_capacity(STDERR_TAIL);
     for read in reads {

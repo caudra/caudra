@@ -76,11 +76,11 @@ pub mod shell_eta;
 mod shell_slots;
 pub mod skill_pack;
 mod stored_session;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub use stored_session::testing as resume_testing;
 mod subagent_history;
 pub mod template;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 mod test_gate;
 mod tool_output;
 pub mod tracked;

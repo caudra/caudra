@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_io::Timer;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub use fake::FakeClock;
 
 pub type Wake = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -66,7 +66,7 @@ pub(super) fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 mod fake {
     use std::mem;
     use std::sync::{Arc, Mutex, MutexGuard};

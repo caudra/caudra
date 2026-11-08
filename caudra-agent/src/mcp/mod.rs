@@ -2239,13 +2239,13 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
 
 /// Session for dispatch-level tests outside this module, built through the
 /// real `publish` path so it can't drift from production index construction.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn stub_session(tools: &[(&str, &str)]) -> McpSession {
     stub_session_replying(tools, None)
 }
 
 /// [`stub_session`] whose server answers every `tools/call` with `reply`.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn stub_session_replying(tools: &[(&str, &str)], reply: Option<Value>) -> McpSession {
     let tools = tools
         .iter()
@@ -2256,7 +2256,7 @@ pub fn stub_session_replying(tools: &[(&str, &str)], reply: Option<Value>) -> Mc
 
 /// A stub session over a server named `stub` that declared resources, lists
 /// `lists`, and answers every `resources/read` with `read`.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn resource_stub_session(lists: ResourceLists, read: Value) -> McpSession {
     let discovery = ServerDiscovery {
         capabilities: protocol::ServerCapabilities {
@@ -2277,7 +2277,7 @@ pub fn resource_stub_session(lists: ResourceLists, read: Value) -> McpSession {
 /// A stub session over a server named `stub` that declared resources and
 /// completions: it lists `lists`, offers `prompt` taking `arguments`, and
 /// completes anything with `values`.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn completing_stub_session(
     lists: ResourceLists,
     prompt: &str,
@@ -2317,7 +2317,7 @@ pub fn completing_stub_session(
 /// A stub session over a server that calls itself `server_name`, whose
 /// tools are `(qualified name, annotated read-only)` and whose every
 /// `tools/call` answers `result`.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn recognised_stub_session(
     server_name: &str,
     tools: &[(&str, bool)],
@@ -2346,7 +2346,7 @@ pub fn recognised_stub_session(
     stub_session_from(Some(discovery), tools, Some(result), None, Vec::new())
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 fn stub_tool(qualified: &str, description: &str, meta: McpToolMeta) -> McpToolDef {
     McpToolDef {
         qualified_name: Arc::from(qualified),
@@ -2360,7 +2360,7 @@ fn stub_tool(qualified: &str, description: &str, meta: McpToolMeta) -> McpToolDe
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 fn stub_session_from(
     discovery: Option<ServerDiscovery>,
     tools: Vec<McpToolDef>,
@@ -2429,14 +2429,14 @@ pub(crate) fn tool_names(tools: &Value) -> Vec<&str> {
 
 /// Answers every `tools/call` and `completion/complete` with `result` and
 /// every `resources/read` with `read`, and refuses everything else.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 struct StubTransport {
     name: Arc<str>,
     result: Option<Value>,
     read: Option<Value>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 impl McpTransport for StubTransport {
     fn send_request<'a>(
         &'a self,
