@@ -1177,7 +1177,8 @@ impl TurnAssembler {
         .load()
         .await;
         if loaded.is_err() {
-            stop_session_work(self.base.background.as_ref(), self.base.workflow.as_ref()).await;
+            let _ =
+                stop_session_work(self.base.background.as_ref(), self.base.workflow.as_ref()).await;
         }
         loaded
     }

@@ -276,6 +276,20 @@ pub struct Recovered {
     pub noticed: bool,
 }
 
+/// What a session's deliveries and stops came to, for the tab that tells its user.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeliveryReport {
+    /// A save holding what runs delivered failed, so delivery backs off.
+    Retrying {
+        retry: ScheduledRetry,
+        error: String,
+    },
+    /// A save went through after failing.
+    Recovered(Recovered),
+    /// The session's work failed to stop, and why.
+    StopFailed(String),
+}
+
 fn retry_delay(attempt: u32) -> Duration {
     let factor = 1u32
         .checked_shl(attempt.saturating_sub(1))

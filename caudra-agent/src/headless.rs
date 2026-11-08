@@ -157,8 +157,8 @@ use crate::session::persist::{
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold, TurnHold};
 use crate::session::scheduler::{
-    AutomaticInput, DeliveryRetry, RunGate, SESSION_STOP, SessionFacts, StopLatch, Verdict,
-    WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
+    AutomaticInput, DeliveryReport, DeliveryRetry, RunGate, SESSION_STOP, SessionFacts, StopLatch,
+    Verdict, WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
     suppression_after_done,
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
@@ -2545,6 +2545,9 @@ pub struct TabRuntime {
     /// Where a runtime that writes the tab's record reports what reconciling it at start
     /// left, since such a tab reconciles nothing itself.
     pub reconcile_reports: Option<Sender<ReconcileReport>>,
+    /// Where the session reports a delivery save that failed or recovered and work that failed
+    /// to stop, which a tab tells its user.
+    pub delivery_reports: Option<Sender<DeliveryReport>>,
     /// The plan the session plans in as the client holds it, which a run nobody prompted names
     /// instead of the plan the record binds: the client names the plan in every input it
     /// sends, and sends none for such a run.
@@ -7682,6 +7685,7 @@ async fn spawn_prepared_session(
         let swap_ledger = Arc::clone(&shares.swaps.ledger);
         let work_stop = WorkStop {
             latch: Arc::clone(&shares.stop_latch),
+            reports: params.tab.delivery_reports.clone(),
         };
         async move {
             let _answers = CloseAnswers(Arc::clone(&answer_rx));
@@ -7981,14 +7985,15 @@ async fn spawn_prepared_session(
                     automations.observe(&title, &goal, settle_blockers(&automations.shared));
                 }
                 // Each resolves once the scheduler admits its input, earlier ones first.
+                // A prompt ends the backoff, so a save still owed after it retries at once.
                 let retry_save = async {
-                    match retry.retry_at().filter(|_| owed_save.is_some()) {
-                        Some(at) => {
-                            Timer::at(at).await;
-                            NextInput::RetrySave
-                        }
-                        None => futures_lite::future::pending().await,
+                    if owed_save.is_none() {
+                        return futures_lite::future::pending().await;
                     }
+                    if let Some(at) = retry.retry_at() {
+                        Timer::at(at).await;
+                    }
+                    NextInput::RetrySave
                 };
                 let background_wake = async {
                     match &background {
@@ -8361,6 +8366,7 @@ async fn spawn_prepared_session(
                             background.rearm();
                         }
                         held_wakes.clear();
+                        retry.clear();
                         input
                     }
                     NextInput::Adopt(_) if run_refusal().is_some() => {
@@ -8478,7 +8484,7 @@ async fn spawn_prepared_session(
                                 .await;
                             }
                             Err(error) => {
-                                owe_save(&mut retry, &error);
+                                owe_save(&mut retry, &error, work_stop.reports.as_ref());
                                 owed_save = Some((owed_run, owed_workflow));
                             }
                         }
@@ -9545,7 +9551,7 @@ async fn spawn_prepared_session(
                         let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                             message: format!("{PERSIST_FAILED}: {error}"),
                         });
-                        owe_save(&mut retry, &error.to_string());
+                        owe_save(&mut retry, &error.to_string(), work_stop.reports.as_ref());
                     }
                     saved = Some(stored.is_ok());
                 }
@@ -9957,26 +9963,36 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes
     }
 }
 
-/// Stops the session's work, and says whether it stopped.
+/// Stops the session's work, or says why it did not stop.
 pub(crate) async fn stop_session_work(
     background: Option<&BackgroundTasks>,
     workflow: Option<&WorkflowHandle>,
-) -> bool {
+) -> Result<(), String> {
     drain_work(background, workflow)
         .await
         .inspect_err(|error| warn!(%error, "session work stop failed"))
-        .is_ok()
 }
 
-/// Stops the session's work for its loop, latching its runs while a stop failed.
+/// Stops the session's work for its loop, latching its runs while a stop failed, and tells the
+/// session's tab what its deliveries and stops came to.
 struct WorkStop {
     latch: Arc<StopLatch>,
+    reports: Option<Sender<DeliveryReport>>,
 }
 
 impl WorkStop {
     async fn stop(&self, background: Option<&BackgroundTasks>, workflow: Option<&WorkflowHandle>) {
         let stopped = stop_session_work(background, workflow).await;
-        self.latch.settle(stopped);
+        self.latch.settle(stopped.is_ok());
+        if let Err(error) = stopped {
+            report_delivery(self.reports.as_ref(), DeliveryReport::StopFailed(error));
+        }
+    }
+}
+
+fn report_delivery(reports: Option<&Sender<DeliveryReport>>, report: DeliveryReport) {
+    if let Some(reports) = reports {
+        let _ = reports.send(report);
     }
 }
 
@@ -10023,6 +10039,10 @@ async fn settle_saved_delivery(
             attempts = recovered.attempts,
             "session save recovered; deliveries resume"
         );
+        report_delivery(
+            work_stop.reports.as_ref(),
+            DeliveryReport::Recovered(recovered),
+        );
     }
     if let Some(peer) = peer {
         peer.checkpoint(history.active_items());
@@ -10043,13 +10063,20 @@ async fn settle_saved_delivery(
 
 /// Backs delivery off after a failed save, leaving running work alone: what the save
 /// held stays claimed until a later one goes through.
-fn owe_save(retry: &mut DeliveryRetry, error: &str) {
+fn owe_save(retry: &mut DeliveryRetry, error: &str, reports: Option<&Sender<DeliveryReport>>) {
     let scheduled = retry.fail(Instant::now());
     warn!(
         attempt = scheduled.attempt,
         retry_in_ms = scheduled.delay.as_millis(),
         %error,
         "session save failed; delivery retrying"
+    );
+    report_delivery(
+        reports,
+        DeliveryReport::Retrying {
+            retry: scheduled,
+            error: error.to_owned(),
+        },
     );
 }
 
@@ -10261,7 +10288,9 @@ mod tests {
         TaskGuideState,
     };
     use crate::session::control::{Controller, RecoveredQueue, SessionSettings};
-    use crate::session::scheduler::{RunPass, STOP_FAILED_REFUSAL};
+    use crate::session::scheduler::{
+        DELIVERY_NOTICE_AFTER, Recovered, RunPass, STOP_FAILED_REFUSAL,
+    };
     use crate::session::transition::SwapRuntimes;
     use crate::session::turn::refreshed_environment;
     use crate::session_fork::last_prompt;
@@ -23791,6 +23820,14 @@ return { report: first.output };
         "a wake waits while a controller holds the next turn, and runs once it lets go";
     const AUTOMATIC_READINESS_IGNORED: &str = "a wake waits until its controller lets it go, then runs while that controller still holds the queued turn";
     const STOP_LATCH_IGNORED: &str = "after the session's work failed to stop, runs fail as session_stop until a stop goes through";
+    const RETRY_UNREPORTED: &str =
+        "each failed delivery save reports its attempt, and tells the user at the notice attempt";
+    const RECOVERY_UNREPORTED: &str =
+        "a save that goes through after failing reports what it recovered from";
+    const STOP_FAILURE_UNREPORTED: &str =
+        "a stop that fails reports why, and one that goes through reports nothing";
+    const REARM_KEPT_THE_BACKOFF: &str =
+        "a prompt ends the save backoff, so a save still owed retries at once";
     const RUN_STARTS_MISSED: &str =
         "every subscribed reader sees each run start, beside the one consumer of run_rx";
     const OPENING_RUN_MISSED: &str =
@@ -23905,6 +23942,7 @@ return { report: first.output };
             });
             let work_stop = WorkStop {
                 latch: Arc::default(),
+                reports: None,
             };
             work_stop.stop(None, Some(&workflow)).await;
             let failed = work_stop.latch.refusal();
@@ -23916,6 +23954,157 @@ return { report: first.output };
                 (Some(STOP_FAILED_REFUSAL), None),
                 "{STOP_LATCH_IGNORED}"
             );
+        });
+    }
+
+    #[test]
+    fn each_failed_save_reports_its_retry() {
+        let (reports, received) = flume::unbounded();
+        let mut retry = DeliveryRetry::default();
+        for _ in 0..DELIVERY_NOTICE_AFTER {
+            owe_save(&mut retry, EVENT_WRITE_FAILED, Some(&reports));
+        }
+
+        let reported: Vec<_> = received
+            .try_iter()
+            .map(|report| match report {
+                DeliveryReport::Retrying { retry, error } => (retry.attempt, retry.notice, error),
+                other => panic!("{RETRY_UNREPORTED}: {other:?}"),
+            })
+            .collect();
+        let expected: Vec<_> = (1..=DELIVERY_NOTICE_AFTER)
+            .map(|attempt| {
+                let notice = attempt == DELIVERY_NOTICE_AFTER;
+                (attempt, notice, EVENT_WRITE_FAILED.to_owned())
+            })
+            .collect();
+        assert_eq!(reported, expected, "{RETRY_UNREPORTED}");
+    }
+
+    #[test_case(0, None ; "a_save_that_never_failed_reports_nothing")]
+    #[test_case(1, Some(Recovered { attempts: 1, noticed: false }) ; "an_unnoticed_retry")]
+    #[test_case(
+        DELIVERY_NOTICE_AFTER,
+        Some(Recovered { attempts: DELIVERY_NOTICE_AFTER, noticed: true })
+        ; "a_noticed_retry"
+    )]
+    fn a_save_that_goes_through_reports_what_it_recovered_from(
+        failures: u32,
+        recovered: Option<Recovered>,
+    ) {
+        smol::block_on(async {
+            let (reports, received) = flume::unbounded();
+            let work_stop = WorkStop {
+                latch: Arc::default(),
+                reports: Some(reports),
+            };
+            let mut retry = DeliveryRetry::default();
+            for _ in 0..failures {
+                retry.fail(Instant::now());
+            }
+            let (events, _event_rx) = flume::unbounded();
+
+            settle_saved_delivery(
+                None,
+                None,
+                None,
+                &History::default(),
+                &[],
+                &mut retry,
+                &EventSender::new(events, 0),
+                &work_stop,
+            )
+            .await;
+
+            let reported: Vec<_> = received.try_iter().collect();
+            let expected: Vec<_> = recovered
+                .into_iter()
+                .map(DeliveryReport::Recovered)
+                .collect();
+            assert_eq!(reported, expected, "{RECOVERY_UNREPORTED}");
+        });
+    }
+
+    #[test]
+    fn a_stop_that_fails_reports_why() {
+        smol::block_on(async {
+            let fails = Arc::new(AtomicBool::new(true));
+            let answers = Arc::clone(&fails);
+            let workflow = WorkflowHandle::scripted(move |_| {
+                if answers.load(Ordering::Acquire) {
+                    Err(WorkflowError::Unavailable)
+                } else {
+                    Ok(WorkflowResponse::Runs(Vec::new()))
+                }
+            });
+            let (reports, received) = flume::unbounded();
+            let work_stop = WorkStop {
+                latch: Arc::default(),
+                reports: Some(reports),
+            };
+            work_stop.stop(None, Some(&workflow)).await;
+            fails.store(false, Ordering::Release);
+            work_stop.stop(None, Some(&workflow)).await;
+
+            let reported: Vec<_> = received.try_iter().collect();
+            assert_eq!(
+                reported,
+                [DeliveryReport::StopFailed(
+                    WorkflowError::Unavailable.to_string()
+                )],
+                "{STOP_FAILURE_UNREPORTED}"
+            );
+        });
+    }
+
+    /// A prompt whose run never gets to save, refused after a stop failed, still ends the
+    /// backoff of the save an earlier run owes, so that save goes through at once.
+    #[test]
+    fn a_prompt_ends_the_save_backoff() {
+        smol::block_on(async {
+            let (reports, received) = flume::unbounded();
+            let session = tab_session(TabRuntime {
+                delivery_reports: Some(reports),
+                ..TabRuntime::default()
+            });
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(true).await;
+            let writer = SessionWriter::shared(&session.state_dir);
+            let fail_next_save = || {
+                writer.fail_next_save_sync(
+                    StorageError::Io(io::Error::other(EVENT_WRITE_FAILED)).into(),
+                );
+            };
+            let next_report = || within(REARM_KEPT_THE_BACKOFF, received.recv_async());
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            fail_next_save();
+            responses.send(text_answer()).unwrap();
+            let owed = next_report().await.unwrap();
+            handle.runtimes().retire_workflow().await;
+            handle.cancel_tx.send(()).unwrap();
+            let stop_failed = next_report().await.unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            let refused = next_report().await.unwrap();
+            // The loop takes up the owed save before the next prompt it could pick.
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let refused_again = next_report().await.unwrap();
+            let saved = handle.saved_run.snapshot().1;
+            shutdown_interactive(handle).await;
+
+            let attempt = |report: &DeliveryReport| match report {
+                DeliveryReport::Retrying { retry, .. } => Some(retry.attempt),
+                _ => None,
+            };
+            assert_eq!(attempt(&owed), Some(1), "{RETRY_UNREPORTED}: {owed:?}");
+            assert!(
+                [&stop_failed, &refused, &refused_again]
+                    .iter()
+                    .all(|report| matches!(report, DeliveryReport::StopFailed(_))),
+                "{STOP_FAILURE_UNREPORTED}: {stop_failed:?} {refused:?} {refused_again:?}"
+            );
+            assert!(saved.is_some(), "{REARM_KEPT_THE_BACKOFF}");
         });
     }
 
