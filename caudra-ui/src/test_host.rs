@@ -48,6 +48,34 @@ const NO_ASIDES: &str = "the app must ask a test's runtime its side questions";
 /// Makes the guard each session a tab opens stops its runtime through.
 pub(crate) type StopGuards = Arc<dyn Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync>;
 
+/// A runtime whose stop waits until the test lifts the barrier, telling the test it got there.
+struct StopBarrier {
+    reached: Sender<()>,
+    lifted: Receiver<()>,
+}
+
+impl AcpRuntimeGuard for StopBarrier {
+    fn shutdown(&mut self) -> Result<(), String> {
+        let _ = self.reached.send(());
+        let _ = self.lifted.recv();
+        Ok(())
+    }
+}
+
+/// Guards whose stops each wait at one barrier until the returned sender drops, and where each
+/// stop says it reached the barrier.
+pub(crate) fn stop_barrier() -> (StopGuards, Receiver<()>, Sender<()>) {
+    let (reached_tx, reached) = flume::unbounded();
+    let (lift, lifted) = flume::bounded(0);
+    let guards: StopGuards = Arc::new(move || {
+        Box::new(StopBarrier {
+            reached: reached_tx.clone(),
+            lifted: lifted.clone(),
+        })
+    });
+    (guards, reached, lift)
+}
+
 /// Signs in to every model, `0` the one sessions open on by default.
 pub(crate) struct ModelAccounts(pub(crate) Model);
 

@@ -973,7 +973,7 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use caudra_acp::{AcpRuntimeGuard, still_stopping_notice};
+    use caudra_acp::still_stopping_notice;
     use caudra_agent::automation::manager::GOAL_ACTIVE;
     use caudra_agent::automation::store::AutomationStore;
     use caudra_agent::automation::testing::{AutomationFixture, BootHold};
@@ -1021,7 +1021,7 @@ mod tests {
     use crate::app::tests::test_app;
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
-    use crate::test_host::{Tab, app_session, attaching, lease};
+    use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
     use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -2877,35 +2877,15 @@ mod tests {
         assert!(start.elapsed() >= SHORT_TIMEOUT);
     }
 
-    /// A runtime whose stop waits until the test lifts the barrier, telling the test it got there.
-    struct StopBarrier {
-        reached: flume::Sender<()>,
-        lifted: flume::Receiver<()>,
-    }
-
-    impl AcpRuntimeGuard for StopBarrier {
-        fn shutdown(&mut self) -> Result<(), String> {
-            let _ = self.reached.send(());
-            let _ = self.lifted.recv();
-            Ok(())
-        }
-    }
-
     /// `app`'s session, saved, as exit hands it to the restart pass once its stop outlasted the
     /// UI's deadline, its host gone. The stop waits at a barrier until the returned sender drops.
     fn handed_mid_stop(app: &mut App) -> (SessionTab, flume::Sender<()>) {
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
             .unwrap();
-        let (reached_tx, reached) = flume::unbounded();
-        let (lift, lifted) = flume::bounded(0);
+        let (guards, reached, lift) = stop_barrier();
         let mut tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
-        tab.stop_guards = Some(Arc::new(move || {
-            Box::new(StopBarrier {
-                reached: reached_tx.clone(),
-                lifted: lifted.clone(),
-            })
-        }));
+        tab.stop_guards = Some(guards);
         let lease = lease(app);
         let handles = tab.attach(
             app_session(app),

@@ -40,7 +40,7 @@ use worktree_removal::{
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_acp::{
-    AcpRuntime, AcpRuntimeResolver, NativeAttachment, Open, SharedMcp, SharedMcpStart,
+    AcpRuntime, AcpRuntimeResolver, NativeAttachment, Open, STOP_WITHIN, SharedMcp, SharedMcpStart,
     TabAutomations, TabMcp, TabParams, TabWorkspace,
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
@@ -199,7 +199,10 @@ const PEER_MESSAGES_BLOCKER: &str = "Peer messages await approval";
 const FAST_SCROLL_FACTOR: u32 = 4;
 /// One row of finger travel moves the content one row.
 const TOUCH_SCROLL_LINES: u32 = 1;
+/// Ends before a tab's close may give up on its stop, so a close a relocating exit joined in time
+/// means a runtime that has stopped, and the tabs the exit hands on reopen beside none.
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const _: () = assert!(AGENT_SHUTDOWN_TIMEOUT.as_nanos() < STOP_WITHIN.as_nanos());
 /// Other processes sharing the database can hold its lock for seconds, a
 /// write waits up to five for it, and the writer runs its writes one after
 /// another. A move that gave up sooner would fail under ordinary contention.
@@ -6673,6 +6676,9 @@ mod tests {
     const BUILTIN_PROVIDER: &str = "anthropic";
     const OPENCODE_PROVIDER: &str = "opencode";
     const OPENCODE_GO_PROVIDER: &str = "opencode-go";
+    const STOP_NEVER_REACHED: &str = "the tab's stop never reached its runtime's guard";
+    const HANDED_ON_MID_STOP: &str =
+        "a worktree move handed on a tab whose runtime was still stopping";
 
     #[test_case(&[], true; "empty_config")]
     #[test_case(&[(CUSTOM_PROVIDER, Some(Protocol::Openai))], false; "custom_openai")]
@@ -9262,5 +9268,45 @@ mod tests {
 
         assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
         assert!(lease.is_ok(), "{LEASE_KEPT}");
+    }
+
+    /// The UI restarts around a worktree move, so a tab whose stop outlasts the UI's deadline
+    /// ends the move with the relocation error instead of reaching a new host beside the
+    /// runtime still stopping it.
+    #[test]
+    fn a_worktree_move_never_reopens_a_tab_beside_its_stopping_runtime() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (guards, reached, lift) = test_host::stop_barrier();
+        let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
+        tab.stop_guards = Some(guards);
+        runtime.handles.close();
+        runtime.handles = tab.attach(
+            test_host::app_session(&runtime.app),
+            Arc::clone(&runtime.lease),
+            &runtime.app,
+            ctx.config.clone(),
+        );
+        let cwd = PathBuf::from(&runtime.app.state.session.cwd);
+        let reload = config_reload::tests::tab_roots_only(&cwd);
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        event_loop.relocation = Some(PendingRelocation {
+            handoff: Handoff::Worktree(WorktreeRequest::Close(CloseRequest {
+                root: cwd.clone(),
+                main_root: cwd,
+                branch: None,
+            })),
+            _workflows: Vec::new(),
+        });
+
+        let handed = event_loop
+            .shutdown(PaneState::Idle)
+            .map(|report| report.tabs.len());
+        let stop_reached = reached.recv_timeout(OPEN_DEADLINE);
+        drop(lift);
+
+        assert_eq!(stop_reached, Ok(()), "{STOP_NEVER_REACHED}");
+        let error = handed.expect_err(HANDED_ON_MID_STOP).to_string();
+        assert!(error.starts_with(RELOCATION_SHUTDOWN_ERR), "{error}");
     }
 }
