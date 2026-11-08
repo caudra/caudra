@@ -28,7 +28,9 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::StoredSession;
-use crate::agent::change_recording::{ChangeRecorder, ChangeSource, RecordClient, cover_records};
+use crate::agent::change_recording::{
+    ChangeRecorder, ChangeSource, RecordClient, RecorderSlot, cover_records,
+};
 use crate::session::control::{RestoreMode, RestoreOutcome, RestoreRefusal};
 use crate::session_fork::before_prompt;
 
@@ -841,6 +843,12 @@ impl SessionChanges {
 
     pub fn has_preview(&self) -> bool {
         self.preview.is_some()
+    }
+
+    /// Takes up `slot`'s recorder, the one a front end hands each run of the session, so a
+    /// revert previewed here counts the runs that recorder counts.
+    pub fn share(&mut self, slot: &RecorderSlot) {
+        self.recorder = slot.load_full().as_deref().cloned();
     }
 
     /// What a revert or unrevert run off the caller's thread works with: the same store and

@@ -2,20 +2,24 @@
 //! engine and the same preview.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_agent::PromptAdmission;
 use caudra_agent::agent::change_recording::{ChangeRecorder, ChangeSource, RecordClient};
-use caudra_agent::session::changes::{NO_RECORDED_CHANGES, PREVIEW_OUTRUN, holder_of};
+use caudra_agent::headless::Duty;
+use caudra_agent::session::changes::{
+    ChangeStores, NO_RECORDED_CHANGES, PREVIEW_OUTRUN, holder_of,
+};
 use caudra_agent::session::control::{
-    QueueControl, QueueItem, QueuedMessage, RestoreMode, RestoreOutcome, RestoreRefusal,
-    SessionCommand, Transition,
+    ControlReply, QueueControl, QueueItem, QueuedMessage, RestoreMode, RestoreOutcome,
+    RestoreRefusal, SessionCommand, Transition,
 };
 use caudra_providers::{HistoryItem, Message};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
+use caudra_storage::projects::workspace_key;
 use caudra_storage::sessions::RecordCoverage;
 use caudra_workcell::WorkcellHost;
 use caudra_workspace::{
@@ -25,7 +29,8 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::SessionControls;
-use crate::event_loop::tests::idle_runtime_with_context;
+use crate::app::step::{Finish, Step};
+use crate::event_loop::tests::stored_runtime_prepared;
 use crate::event_loop::{SessionRuntime, SpawnCtx};
 
 const PROMPT: &str = "change the file";
@@ -33,12 +38,12 @@ const CHANGED: &str = "changed.txt";
 const BEFORE: &str = "before";
 const AFTER: &str = "after";
 const CALL_ID: &str = "call-1";
-const STORE: &str = "store";
 const WORKSPACE: &str = "workspace";
 const STATE: &str = "state";
 const QUEUED: &str = "and then the next thing";
 const RUN_DEADLINE: Duration = Duration::from_secs(30);
 const RUN_NOT_FINISHED: &str = "the queued run never finished";
+const NO_RUNTIME_RESTORE: &str = "the tab started no restore its runtime runs";
 const LIMITS: RecordLimits = RecordLimits {
     max_files: 1_000,
     max_file_bytes: 1024 * 1024,
@@ -58,7 +63,6 @@ struct Recorded {
 
 impl Recorded {
     fn new() -> Self {
-        let (mut runtime, ctx) = idle_runtime_with_context();
         let dir = TempDir::new().unwrap();
         let [workspace, state] = [WORKSPACE, STATE].map(|name| dir.path().join(name));
         for path in [&workspace, &state] {
@@ -70,28 +74,33 @@ impl Recorded {
             .unwrap()
             .change_service(&workspace, &StateDir::from_path(state));
         let items = crate::history_items(&[Message::user(PROMPT.into())]);
-        let request = RecordRequest {
-            scope: RecordScope::Paths([WorkspacePath::new(CHANGED).unwrap()].into()),
-            holder: holder_of(runtime.app.state.session.id).unwrap(),
-            client: serde_json::to_value(RecordClient {
-                call_id: CALL_ID.into(),
-                root_call_id: CALL_ID.into(),
-                at: CaudraId::generate(),
-            })
-            .unwrap(),
-            limits: LIMITS,
-        };
-        let ticket = smol::block_on(service.begin(&request)).unwrap();
-        fs::write(&file, AFTER).unwrap();
-        smol::block_on(service.finish(&ticket)).unwrap();
-        runtime.app.shared_history = None;
-        let session = runtime.app.state.session_mut();
-        session.replace_messages(items.clone());
-        session.meta.record_coverage = Some(RecordCoverage {
-            store: STORE.into(),
-            since: None,
+        let (runtime, ctx) = stored_runtime_prepared(|app, ctx| {
+            ctx.persistence = Duty::Runtime;
+            let request = RecordRequest {
+                scope: RecordScope::Paths([WorkspacePath::new(CHANGED).unwrap()].into()),
+                holder: holder_of(app.state.session.id).unwrap(),
+                client: serde_json::to_value(RecordClient {
+                    call_id: CALL_ID.into(),
+                    root_call_id: CALL_ID.into(),
+                    at: CaudraId::generate(),
+                })
+                .unwrap(),
+                limits: LIMITS,
+            };
+            let ticket = smol::block_on(service.begin(&request)).unwrap();
+            fs::write(&file, AFTER).unwrap();
+            smol::block_on(service.finish(&ticket)).unwrap();
+            let session = app.state.session_mut();
+            session.cwd = workspace.to_string_lossy().into_owned();
+            session.replace_messages(items.clone());
+            session.meta.record_coverage = Some(RecordCoverage {
+                store: workspace_key(&workspace).unwrap(),
+                since: None,
+            });
+            let service = Arc::clone(&service);
+            ctx.change_stores =
+                ChangeStores::new(Some(Arc::new(move |_: &Path| Some(Arc::clone(&service)))));
         });
-        runtime.app.changes.local = Some(Arc::clone(&service));
         Self {
             sessions: vec![runtime],
             ctx,
@@ -125,12 +134,19 @@ impl Recorded {
             .unwrap()
     }
 
-    /// The TUI asks for the file revert at the prompt.
+    /// The TUI asks the session's runtime for the file revert at the prompt, and hears how
+    /// it ended as a controller would.
     fn tui_reverts(&mut self) -> RestoreOutcome {
         let item_id = self.prompt();
         let app = &mut self.sessions[0].app;
         app.revert_to(item_id, RestoreMode::Files);
-        app.land_restore().0
+        let Some(Step::RuntimeRestore { finish, .. }) = &mut app.step else {
+            panic!("{NO_RUNTIME_RESTORE}");
+        };
+        let (reply, answer) = ControlReply::channel();
+        *finish = Finish::Controller(reply);
+        self.controls().finish_step(0).unwrap();
+        answer.try_recv().unwrap().unwrap()
     }
 
     fn file(&self) -> String {

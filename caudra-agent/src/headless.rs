@@ -8649,36 +8649,46 @@ async fn spawn_prepared_session(
                         }
                     }
                     NextInput::Transition(request) => {
-                        let moved_to = match &request {
-                            TransitionRequest::Swap(handed) => match &handed.swap {
-                                Swap::Local { cwd, .. } => Some(cwd.clone()),
-                                _ => None,
-                            },
+                        let handed = match &request {
+                            TransitionRequest::Swap(handed) => Some(match &handed.swap {
+                                Swap::Local { cwd, .. } => (true, Some(cwd.clone())),
+                                Swap::Profile(_) => (false, None),
+                                Swap::History { .. } | Swap::Remote(_) => (true, None),
+                            }),
                             _ => None,
                         };
-                        // A client that moved the session itself leaves its record to the runtime.
-                        if let Some(cwd) = moved_to {
-                            let moved = match &mut *store.lock().await {
-                                Some(store) => Some(
-                                    store
-                                        .move_local(&cwd, &params.change_stores, &params.snapshots)
-                                        .await,
-                                ),
-                                None => None,
-                            };
-                            match moved {
-                                Some(Ok(moved)) => {
-                                    changes.release_preview().await;
-                                    changes = moved;
+                        if let Some((moves_on, moved_to)) = handed {
+                            // A client's swap moves on from the conversation or the workspace a
+                            // revert was previewed in, as the runtime's own transitions do.
+                            if moves_on {
+                                changes.release_preview().await;
+                            }
+                            // A client that moved the session itself leaves its record to the
+                            // runtime.
+                            if let Some(cwd) = moved_to {
+                                let moved = match &mut *store.lock().await {
+                                    Some(store) => Some(
+                                        store
+                                            .move_local(
+                                                &cwd,
+                                                &params.change_stores,
+                                                &params.snapshots,
+                                            )
+                                            .await,
+                                    ),
+                                    None => None,
+                                };
+                                match moved {
+                                    Some(Ok(moved)) => changes = moved,
+                                    Some(Err(error)) => {
+                                        let _ = EventSender::new(agent_tx.clone(), run_id).send(
+                                            AgentEvent::Error {
+                                                message: format!("{PERSIST_FAILED}: {error}"),
+                                            },
+                                        );
+                                    }
+                                    None => {}
                                 }
-                                Some(Err(error)) => {
-                                    let _ = EventSender::new(agent_tx.clone(), run_id).send(
-                                        AgentEvent::Error {
-                                            message: format!("{PERSIST_FAILED}: {error}"),
-                                        },
-                                    );
-                                }
-                                None => {}
                             }
                         }
                         let owed_at = match &request {
@@ -9377,7 +9387,8 @@ async fn spawn_prepared_session(
 
                 sidecars.before_turn(&assembler, &turn).await;
                 if let Some(slot) = &params.tab.changes {
-                    assembler.base_mut().changes = slot.load_full().as_deref().cloned();
+                    changes.share(slot);
+                    assembler.base_mut().changes = changes.recorder.clone();
                 }
                 let mut agent = assembler.build_agent(&mut history, turn, wiring);
                 run_end.arm(run_id);
