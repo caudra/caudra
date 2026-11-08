@@ -17,12 +17,13 @@ use caudra_agent::session::control::{
     ControlError, ControlReply, Departed, Leave, Verdict, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::PeerNotice;
+use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_agent::worktree::counterpart;
 use caudra_config::{Feature, InboundPolicy};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{SessionDatabase, SessionError, SessionLease};
+use caudra_storage::sessions::{SessionDatabase, SessionLease};
 use flume::{Receiver, TryRecvError};
 use smol::Task;
 use tracing::{debug, warn};
@@ -1259,7 +1260,7 @@ enum Stage {
 /// meanwhile is saved too, and its result.
 struct ReleaseSave {
     saved: Arc<AppSession>,
-    done: Receiver<Result<(), SessionError>>,
+    done: SaveAcknowledgment,
 }
 
 /// The fresh session reserved for the only tab of a session letting go,
@@ -1813,7 +1814,7 @@ impl SessionRuntime {
         &mut self,
         cwd: PathBuf,
         ctx: &SpawnCtx,
-    ) -> Result<Receiver<Result<(), SessionError>>, ControlError> {
+    ) -> Result<SaveAcknowledgment, ControlError> {
         let permissions = ctx.permissions_in(&cwd);
         let reserved = self.reserve_own_rebind()?;
         self.apply_prepared_workspace_rebind(
@@ -2019,7 +2020,7 @@ pub(super) fn vacate_tabs(
 fn answer_moved_once_stored(
     session: CaudraId,
     cwd: PathBuf,
-    saved: Receiver<Result<(), SessionError>>,
+    saved: SaveAcknowledgment,
     gone: ControlReply<Departed>,
 ) {
     smol::spawn(async move {
@@ -2376,7 +2377,7 @@ mod tests {
         use caudra_storage::sessions::{SessionLease, hold_lease_catalog};
         use caudra_terminal_host::status::PaneState;
         use caudra_workbench::{Workbench, WorkbenchStyles};
-        use flume::{Receiver, Sender};
+        use flume::{Receiver, Sender, TryRecvError};
         use smol::Task;
         use tempfile::{Builder, TempDir};
         use test_case::test_case;
@@ -2521,7 +2522,7 @@ mod tests {
             let stored = saving.done.recv_timeout(WAIT).expect(NOT_SAVED);
             let (done, result) = flume::bounded(1);
             done.send(stored).unwrap();
-            saving.done = result;
+            saving.done = result.into();
         }
 
         /// Waits until the fresh session `release` reserves for the only tab
@@ -2665,7 +2666,10 @@ mod tests {
             let Stage::Saving(saving) = &release.stage else {
                 panic!("{STILL_SAVING}");
             };
-            assert!(saving.done.is_empty(), "{BLOCKED_ON_SAVE}");
+            assert!(
+                matches!(saving.done.try_recv(), Err(TryRecvError::Empty)),
+                "{BLOCKED_ON_SAVE}"
+            );
             other.app.update(Msg::Paste(SAID.into()));
             assert_eq!(other.app.active_input_text(), SAID);
             drop(answer);

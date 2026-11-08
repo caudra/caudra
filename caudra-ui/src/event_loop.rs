@@ -8937,7 +8937,7 @@ mod tests {
         assert!(stored.is_ok(), "{stored:?}");
         let (answer, answered) = flume::bounded(1);
         answer.send(stored).unwrap();
-        event_loop.sessions[0].restore_saving = Some(answered);
+        event_loop.sessions[0].restore_saving = Some(answered.into());
         event_loop.checkpoint_all();
 
         assert!(event_loop.sessions[0].restore_transitions.is_empty());

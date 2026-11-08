@@ -113,7 +113,7 @@ impl Step {
                 selector.recv(moved, move |answer| wake(Landed::moved(answer)))
             }
             Self::RemoteCdSaving { saved, .. } => {
-                selector.recv(saved, move |answer| wake(Landed::saved(answer)))
+                saved.select(selector, move |answer| wake(Landed::saved(answer)))
             }
             Self::Restore { restored, .. } => {
                 selector.recv(restored, move |answer| wake(Landed::Restored(answer.ok())))

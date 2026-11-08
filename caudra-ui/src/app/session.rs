@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -54,7 +53,6 @@ use caudra_providers::{
     AgentError, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model,
     TokenUsage, UserOrigin, active_history_items, project_messages,
 };
-use caudra_storage::StorageError;
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
@@ -82,7 +80,6 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 /// Below this many restored subagents a resume never pays for a thread.
 const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
-const SAVE_ACK_LOST: &str = "the session save ended without reporting its commit";
 pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
 const REWIND_UNAVAILABLE: &str = "Selected turn is no longer available";
@@ -119,18 +116,7 @@ impl ClientStateSink {
     fn save(&mut self, state: ClientState) -> SaveAcknowledgment {
         let (reply, saved) = ControlReply::channel();
         self.send(state, reply);
-        let (answer, answered) = flume::bounded(1);
-        smol::spawn(async move {
-            let stored = saved
-                .recv_async()
-                .await
-                .map_err(|_| SAVE_ACK_LOST.to_owned())
-                .and_then(|stored| stored.map_err(|error| error.to_string()));
-            let _ = answer
-                .send(stored.map_err(|error| StorageError::Io(io::Error::other(error)).into()));
-        })
-        .detach();
-        answered
+        saved.into()
     }
 
     fn send(&mut self, state: ClientState, reply: ControlReply<()>) {
@@ -828,7 +814,7 @@ impl App {
         let state = self.client_state();
         match &mut self.client_state_sink {
             Some(sink) => sink.save(state),
-            None => flume::bounded(1).1,
+            None => ControlReply::<()>::channel().1.into(),
         }
     }
 

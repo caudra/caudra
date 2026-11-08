@@ -45,6 +45,7 @@ use tracing::warn;
 
 use crate::StoredSession;
 use crate::peers::PeerSession;
+use crate::session::control::ControlError;
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
@@ -102,7 +103,6 @@ static SHARED_WRITERS: Mutex<Vec<(StateDir, Weak<SessionWriter>)>> = Mutex::new(
 
 type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
 type SaveCallback = flume::Sender<Result<(), SessionError>>;
-pub type SaveAcknowledgment = flume::Receiver<Result<(), SessionError>>;
 pub type PermissionMutationAcknowledgment =
     flume::Receiver<Result<PermissionCommitReceipt, PermissionMutationError>>;
 
@@ -616,10 +616,10 @@ impl SessionWriter {
             .take()
         {
             let _ = done_tx.send(Err(error));
-            return done_rx;
+            return done_rx.into();
         }
         self.enqueue(session.id, Entry::save(session, Some(done_tx)));
-        done_rx
+        done_rx.into()
     }
 
     pub fn save_sync_timeout(
@@ -688,7 +688,7 @@ impl SessionWriter {
                 let _ = done.send(Err(writer_gone()));
             }
         }
-        ack
+        ack.into()
     }
 
     pub fn submit_permission_mutation(
@@ -788,6 +788,89 @@ fn hold_at_gate(gate: &Gate) {
         let _ = entered.send(());
         let _ = released.recv();
     }
+}
+
+/// What a save reports once it is stored: a write of the session writer's own, or a save a
+/// session's runtime made of a client's state. The runtime's answer stays a [`ControlError`]
+/// until it is read, and one the runtime dropped unanswered reads as its session closing.
+#[derive(Debug)]
+pub struct SaveAcknowledgment(Answer);
+
+#[derive(Debug)]
+enum Answer {
+    Written(flume::Receiver<Result<(), SessionError>>),
+    Kept(flume::Receiver<Result<(), ControlError>>),
+}
+
+impl From<flume::Receiver<Result<(), SessionError>>> for SaveAcknowledgment {
+    fn from(written: flume::Receiver<Result<(), SessionError>>) -> Self {
+        Self(Answer::Written(written))
+    }
+}
+
+impl From<flume::Receiver<Result<(), ControlError>>> for SaveAcknowledgment {
+    fn from(kept: flume::Receiver<Result<(), ControlError>>) -> Self {
+        Self(Answer::Kept(kept))
+    }
+}
+
+impl SaveAcknowledgment {
+    pub fn recv(&self) -> Result<Result<(), SessionError>, flume::RecvError> {
+        match &self.0 {
+            Answer::Written(written) => written.recv(),
+            Answer::Kept(kept) => Ok(kept_answer(kept.recv().ok())),
+        }
+    }
+
+    pub async fn recv_async(&self) -> Result<Result<(), SessionError>, flume::RecvError> {
+        match &self.0 {
+            Answer::Written(written) => written.recv_async().await,
+            Answer::Kept(kept) => Ok(kept_answer(kept.recv_async().await.ok())),
+        }
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Result<(), SessionError>, flume::RecvTimeoutError> {
+        match &self.0 {
+            Answer::Written(written) => written.recv_timeout(timeout),
+            Answer::Kept(kept) => match kept.recv_timeout(timeout) {
+                Err(flume::RecvTimeoutError::Timeout) => Err(flume::RecvTimeoutError::Timeout),
+                answer => Ok(kept_answer(answer.ok())),
+            },
+        }
+    }
+
+    pub fn try_recv(&self) -> Result<Result<(), SessionError>, flume::TryRecvError> {
+        match &self.0 {
+            Answer::Written(written) => written.try_recv(),
+            Answer::Kept(kept) => match kept.try_recv() {
+                Err(flume::TryRecvError::Empty) => Err(flume::TryRecvError::Empty),
+                answer => Ok(kept_answer(answer.ok())),
+            },
+        }
+    }
+
+    /// Adds the answer to `selector`, which hands it to `answered`.
+    pub fn select<'a, T: 'a>(
+        &'a self,
+        selector: flume::Selector<'a, T>,
+        mut answered: impl FnMut(Result<Result<(), SessionError>, flume::RecvError>) -> T + 'a,
+    ) -> flume::Selector<'a, T> {
+        match &self.0 {
+            Answer::Written(written) => selector.recv(written, answered),
+            Answer::Kept(kept) => {
+                selector.recv(kept, move |answer| answered(Ok(kept_answer(answer.ok()))))
+            }
+        }
+    }
+}
+
+fn kept_answer(answer: Option<Result<(), ControlError>>) -> Result<(), SessionError> {
+    answer
+        .unwrap_or(Err(ControlError::Closed))
+        .map_err(|error| StorageError::Io(io::Error::other(error)).into())
 }
 
 /// Waits for what a save's commit reports without blocking the executor.
@@ -1677,6 +1760,7 @@ fn retryable(error: &SessionError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::control::ControlReply;
     use caudra_providers::{Message, expand_message};
     use caudra_storage::autopilot::AutopilotEnd;
     use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredDecisionOutcome};
@@ -1757,6 +1841,35 @@ mod tests {
     const ENGINE_MODE: &str = "advise";
     const ENGINE_SUMMARY: &str = "3 notes ranked";
     const ENGINE_TOOL_ID: &str = "toolu_1";
+    const CONTROL_ERROR_LOST: &str =
+        "a save the runtime answered must reach its reader as the runtime's control error";
+
+    #[test_case(Some(ControlError::Reentrant), ControlError::Reentrant ; "a_refusal_keeps_its_control_error")]
+    #[test_case(None, ControlError::Closed ; "a_reply_dropped_unanswered_reads_as_the_session_closing")]
+    fn a_save_the_runtime_answered_reads_as_its_control_error(
+        answer: Option<ControlError>,
+        expected: ControlError,
+    ) {
+        let (reply, kept) = ControlReply::<()>::channel();
+        let saved = SaveAcknowledgment::from(kept);
+        match answer {
+            Some(error) => reply.send(Err(error)),
+            None => drop(reply),
+        }
+
+        let Ok(Err(SessionError::Storage(StorageError::Io(error)))) = saved.recv() else {
+            panic!("{CONTROL_ERROR_LOST}");
+        };
+        let read = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<ControlError>());
+
+        assert_eq!(
+            read.map(ToString::to_string),
+            Some(expected.to_string()),
+            "{CONTROL_ERROR_LOST}"
+        );
+    }
 
     fn push_history_message(session: &mut StoredSession, message: Message) {
         for item in expand_message(&message, session.messages().last().map(|item| item.id)) {
