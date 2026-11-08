@@ -548,10 +548,11 @@ impl App {
         let Some(automations) = self.session_automations().cloned() else {
             return;
         };
-        let publishing = matches!(
-            self.conversation_permissions,
-            ConversationPermissions::Pending
-        );
+        let publishing = !self.runtime_records_events()
+            && matches!(
+                self.conversation_permissions,
+                ConversationPermissions::Pending
+            );
         if let Err(error) = self.publish_conversation_permissions() {
             self.flash(format!("{SAVE_FAILED}: {error}"));
             return;

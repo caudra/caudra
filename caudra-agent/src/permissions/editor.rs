@@ -627,6 +627,10 @@ impl PermissionManager {
             .unwrap_or_else(|| Arc::new(UnavailableAuthorityProvider)))
     }
 
+    pub fn is_published(&self) -> bool {
+        self.publication().is_some()
+    }
+
     pub(super) fn publication(&self) -> Option<Arc<dyn PermissionPublication>> {
         self.publication
             .read()

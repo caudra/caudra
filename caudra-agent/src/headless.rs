@@ -674,6 +674,13 @@ impl SessionStore {
             .map_err(|error| PermissionEditError::Storage(error.to_string()))?;
         self.save()
             .map_err(|error| PermissionEditError::Storage(error.to_string()))?;
+        self.stored_permission_publication()
+    }
+
+    /// [`Self::permission_publication`] for a session whose row is already stored.
+    fn stored_permission_publication(
+        &self,
+    ) -> Result<Arc<SessionPermissionPublication>, PermissionEditError> {
         let database = self
             .database
             .as_ref()
@@ -9275,10 +9282,14 @@ async fn spawn_prepared_session(
                     }
                     None => None,
                 };
-                if let Some(opened) = opened
-                    && let Err(error) = opened.acked().await
-                {
-                    warn!(%error, "open run not recorded");
+                if let Some(opened) = opened {
+                    match opened.acked().await {
+                        Err(error) => warn!(%error, "open run not recorded"),
+                        Ok(()) if persistence == Duty::Runtime && !permissions.is_published() => {
+                            publish_stored_permissions(&store, &permissions).await;
+                        }
+                        Ok(()) => {}
+                    }
                 }
                 let started_by = match claim {
                     Some(OutboxClaim {
@@ -9689,6 +9700,27 @@ fn cancel_session_run(
         peer.pause_for_cancel();
     }
     cancels.cancel(target)
+}
+
+/// A tab's session earns its row at its first run, which publishes the conversation's
+/// permissions on it. Nobody waits on the outcome, so a failure is logged.
+async fn publish_stored_permissions(
+    store: &Mutex<Option<SessionStore>>,
+    permissions: &PermissionManager,
+) {
+    let Some(publication) = store
+        .lock()
+        .await
+        .as_ref()
+        .map(SessionStore::stored_permission_publication)
+    else {
+        return;
+    };
+    if let Err(error) =
+        publication.and_then(|publication| permissions.attach_permission_publication(publication))
+    {
+        warn!(%error, "the session's conversation permissions were not published");
+    }
 }
 
 async fn session_title(store: &Mutex<Option<SessionStore>>) -> String {
@@ -21825,6 +21857,31 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert!(handed.is_engaged(), "{ONE_AUTOPILOT}");
+        });
+    }
+
+    /// A tab leaves a fresh session's permissions pending, and the runtime writing the session
+    /// publishes them on its row as the first run opens.
+    #[test]
+    fn a_tab_sessions_first_run_publishes_its_permissions() {
+        const PUBLISHED_AT_FIRST_RUN: &str =
+            "the runtime writing a tab's session publishes its permissions at its first run";
+        smol::block_on(async {
+            let permissions = Arc::new(permission_manager());
+            let session = tab_session(TabRuntime {
+                permissions: Some(Arc::clone(&permissions)),
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let before_run = permissions.is_published();
+
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let published = permissions.is_published();
+            shutdown_interactive(handle).await;
+
+            assert!(!before_run, "{PUBLISHED_AT_FIRST_RUN}");
+            assert!(published, "{PUBLISHED_AT_FIRST_RUN}");
         });
     }
 

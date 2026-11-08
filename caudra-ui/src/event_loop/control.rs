@@ -1556,6 +1556,8 @@ mod tests {
     const PREVIEW_KEPT: &str = "a runtime closed with a file revert previewed must let it go";
     const TAB_STORED_GRANT_ROW: &str =
         "a tab stored the row of a session its runtime writes to publish its permissions";
+    const PUBLISH_WAITED: &str =
+        "a tab waited on its thread to publish permissions its runtime publishes";
     const TAB_WROTE_AT_OPEN: &str =
         "a tab opened on a session its runtime writes wrote the session itself";
     const TAB_SAVED_AT_RETIRE: &str =
@@ -3106,20 +3108,39 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
+    /// The runtime writing the session publishes its permissions as it stores the first run,
+    /// so the tab's thread neither saves nor waits on a save, even one its writer holds.
     #[test]
-    fn a_first_run_publishes_permissions_on_the_row_the_runtime_writes() {
+    fn a_first_run_leaves_publishing_permissions_to_the_runtime_writing_it() {
         let (mut runtime, ctx) = idle_runtime_saved_by(Duty::Runtime);
         let stored = ctx.storage_writer.generation();
+        let (released, watchdog) = release_after(ctx.storage_writer.pause());
 
         let published = runtime.app.publish_conversation_permissions();
+        let _ = released.send(());
 
+        assert!(!watchdog.join().unwrap(), "{PUBLISH_WAITED}");
         assert_eq!(published, Ok(()));
-        assert!(runtime.app.conversation_permissions.is_published());
+        assert!(
+            !runtime.app.conversation_permissions.is_published(),
+            "{PUBLISH_WAITED}"
+        );
         assert_eq!(
             ctx.storage_writer.generation(),
             stored,
             "{TAB_STORED_GRANT_ROW}"
         );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_runtime_tab_without_client_state_admits_its_first_run() {
+        let (mut runtime, _ctx) = idle_runtime_saved_by(Duty::Runtime);
+        runtime.app.client_state_sink = None;
+
+        let admitted = runtime.app.admit_run();
+
+        assert_eq!(admitted, Ok(()));
         runtime.handles.cancel();
     }
 

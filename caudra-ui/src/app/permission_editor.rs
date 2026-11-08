@@ -16,7 +16,7 @@ use caudra_agent::permissions::{
     PermissionResourceAccess, PermissionResourceKind, PermissionRuleRecord,
     VerifiedLocalSourceLocator,
 };
-use caudra_agent::session::persist::{PermissionMutationWriter, SaveAcknowledgment, SessionWriter};
+use caudra_agent::session::persist::{PermissionMutationWriter, SessionWriter};
 use caudra_agent::tools::ToolFilter;
 use caudra_config::PermissionReviewCandidate;
 use caudra_providers::Model;
@@ -41,7 +41,6 @@ use crate::repaint::Dirty;
 use crate::{AppSession, PermissionAuthorityBinding, PermissionAuthoritySession};
 
 use super::App;
-use super::session::SAVE_ACK_LOST;
 use super::workbench_styles;
 
 const PERMISSION_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -151,8 +150,6 @@ impl ConversationPermissions {
 pub(crate) enum GrantRow {
     /// The tab's own writer saves the session.
     Tab,
-    /// A save the tab asked for, answered once the session is stored.
-    Saved(SaveAcknowledgment),
     /// The runtime that writes the session stores it. One it has not stored yet publishes at
     /// its first run, like a session with nothing to keep.
     Runtime,
@@ -174,12 +171,11 @@ pub(crate) fn attach_session_permissions(
     let Some((snapshot, save_ms, read_ms, attach_ms)) = smol::block_on(smol::unblock(move || {
         let saving = Instant::now();
         let runtime_stores = matches!(row, GrantRow::Runtime);
-        match row {
-            GrantRow::Tab => writer.save_sync(Arc::clone(&initial)),
-            GrantRow::Saved(saved) => saved.recv().map_err(|_| SAVE_ACK_LOST.to_owned())?,
-            GrantRow::Runtime => Ok(()),
+        if !runtime_stores {
+            writer
+                .save_sync(Arc::clone(&initial))
+                .map_err(|error| error.to_string())?;
         }
-        .map_err(|error| error.to_string())?;
         let save_ms = saving.elapsed().as_millis() as u64;
         let reading = Instant::now();
         let current = SessionDatabase::open_read_only(&storage)
@@ -448,18 +444,22 @@ impl App {
     /// The first run is where a session earns its row: until then there is
     /// nothing on disk for a conversation grant to be fenced against. Rules
     /// granted while the publication waits are already persisted through
-    /// `build_meta`, and the attach adopts them.
+    /// `build_meta`, and the attach adopts them. A runtime that writes the
+    /// session publishes them itself as it stores its first run, so its tab
+    /// stays pending.
     pub(crate) fn publish_conversation_permissions(&mut self) -> Result<(), String> {
-        if !matches!(
-            self.conversation_permissions,
-            ConversationPermissions::Pending
-        ) {
+        if self.runtime_records_events()
+            || !matches!(
+                self.conversation_permissions,
+                ConversationPermissions::Pending
+            )
+        {
             return Ok(());
         }
         let storage = self.storage.clone();
         let writer = Arc::clone(&self.storage_writer);
         let permissions = Arc::clone(&self.permissions);
-        let row = GrantRow::Saved(self.save_answered());
+        let row = GrantRow::Tab;
         self.conversation_permissions = attach_session_permissions(
             &storage,
             &writer,
