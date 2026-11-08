@@ -8,7 +8,7 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session::scheduler::{
-    DeliveryRetry, RunGate, RunPass, STOP_FAILED_REFUSAL, ScheduledRetry,
+    DeliveryReport, DeliveryRetry, RunGate, RunPass, STOP_FAILED_REFUSAL, ScheduledRetry,
 };
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{AgentEvent, Nudge};
@@ -34,6 +34,7 @@ pub(crate) const DELIVERY_HALTED_NOTICE: &str = "Background tasks stopped";
 pub(crate) const DELIVERY_HALTED_RECOVERY: &str = "Restart Caudra to recover.";
 const SAVE_ACK_LOST: &str = "the session save ended without reporting its commit";
 const HALTED_CLAIM_SITE: &str = "background_claim";
+const RUNTIME_SAVE_SITE: &str = "runtime_save";
 
 /// Why background results did not reach the session. A failed stop leaves
 /// work whose state is unknown, so it stays fail-closed until the user acts;
@@ -526,6 +527,19 @@ impl App {
         }
     }
 
+    /// Shows what the session's runtime reported of its deliveries as the tab's own show, on
+    /// the one backoff, so a save both fail on is told once.
+    pub(crate) fn delivery_reported(&mut self, report: DeliveryReport, now: Instant) {
+        match report {
+            DeliveryReport::Retrying { error, .. } => {
+                self.delivery_failed(RUNTIME_SAVE_SITE, DeliveryFailure::Save(error), now);
+            }
+            DeliveryReport::Recovered(_) => self.delivery_recovered(),
+            // The tab still stops its work itself, and reports that stop's failure.
+            DeliveryReport::StopFailed(_) => {}
+        }
+    }
+
     /// A run fails with the background runtime's failure when that runtime stopped for good
     /// before the run could take in its results, and delivery halts on it.
     pub(crate) fn observe_halted_claim(&mut self, event: &AgentEvent) {
@@ -633,7 +647,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_agent::session::control::QueueControl;
-    use caudra_agent::session::scheduler::{DELIVERY_NOTICE_AFTER, DELIVERY_RETRY_MAX};
+    use caudra_agent::session::scheduler::{
+        DELIVERY_NOTICE_AFTER, DELIVERY_RETRY_MAX, DeliveryReport, DeliveryRetry, Recovered,
+    };
     use caudra_agent::{AgentEvent, AgentMode, DoneReason, EventSender, PromptAdmission};
     use futures_lite::future::poll_once;
     use test_case::test_case;
@@ -1056,6 +1072,50 @@ mod tests {
         app.delivery_recovered();
         app.delivery_recovered();
         assert!(!app.background_delivery.retry_pending(now));
+        assert_eq!(
+            notices(&mut app, DELIVERY_RECOVERED_NOTICE),
+            usize::from(noticed)
+        );
+    }
+
+    /// The session's runtime and the tab's own delivery take turns failing to save, and the
+    /// user is told as though one of them failed each time.
+    #[test_case(DELIVERY_NOTICE_AFTER - 1, false; "notice_waits_for_repeated_failures")]
+    #[test_case(DELIVERY_NOTICE_AFTER, true; "notice_after_repeated_failures")]
+    #[test_case(DELIVERY_NOTICE_AFTER + 3, true; "notice_shown_once")]
+    fn runtime_save_reports_share_the_tabs_retry(failures: u32, noticed: bool) {
+        let mut app = test_app();
+        let now = Instant::now();
+        let mut runtime_retry = DeliveryRetry::default();
+        for failure in 0..failures {
+            if failure % 2 == 0 {
+                let report = DeliveryReport::Retrying {
+                    retry: runtime_retry.fail(now),
+                    error: SAVE_ERROR.into(),
+                };
+                app.delivery_reported(report, now);
+            } else {
+                app.delivery_failed(SAVE_SITE, DeliveryFailure::Save(SAVE_ERROR.into()), now);
+            }
+        }
+        assert!(!app.automatic_wakes_suppressed);
+        assert!(app.background_delivery.fence.dispatch_allowed());
+        assert!(app.background_delivery.retry_pending(now));
+        assert_eq!(
+            app.status_bar.flash_text(),
+            Some(format!("{DELIVERY_RETRY_FLASH}: {SAVE_ERROR}").as_str())
+        );
+        assert_eq!(
+            notices(&mut app, DELIVERY_RETRY_NOTICE),
+            usize::from(noticed)
+        );
+        let recovered = Recovered {
+            attempts: failures,
+            noticed,
+        };
+        app.delivery_reported(DeliveryReport::Recovered(recovered), now);
+        assert!(!app.background_delivery.retry_pending(now));
+        app.delivery_recovered();
         assert_eq!(
             notices(&mut app, DELIVERY_RECOVERED_NOTICE),
             usize::from(noticed)

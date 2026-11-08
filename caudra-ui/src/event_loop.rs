@@ -84,7 +84,7 @@ use caudra_agent::session::control::{
     QueueRequest, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
     Transition, WorkspaceRebindTarget,
 };
-use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
+use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::workflow::WorkflowTransition;
@@ -2445,6 +2445,7 @@ enum Wake {
     Background,
     RunFinished,
     Delivery(usize, Box<DeliveryReply>),
+    DeliveryReport(usize, Box<DeliveryReport>),
     Shell(usize, ShellEvent),
     Warn(String),
     Title(GeneratedTitle),
@@ -3239,6 +3240,10 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(&rt.app.background_delivery.replies, move |res| {
                 res.ok().map(|reply| Wake::Delivery(i, Box::new(reply)))
             });
+            sel = sel.recv(rt.handles.delivery_reports(), move |res| {
+                res.ok()
+                    .map(|report| Wake::DeliveryReport(i, Box::new(report)))
+            });
             if let Some(wake) = rt.handles.background_wake() {
                 sel = sel.recv(wake, |_| Some(Wake::Background));
             }
@@ -3287,6 +3292,11 @@ impl<'t> EventLoop<'t> {
                         Instant::now(),
                     );
                 }
+            }
+            Wake::DeliveryReport(index, report) => {
+                self.sessions[index]
+                    .app
+                    .delivery_reported(*report, Instant::now());
             }
             Wake::Shell(i, event) => self.handle_shell_event(i, event),
             Wake::Warn(warning) => {

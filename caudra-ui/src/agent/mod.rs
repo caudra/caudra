@@ -26,6 +26,7 @@ use caudra_agent::session::control::{
     TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::PeerSlot;
+use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::session_queue::SessionQueue;
 pub(crate) use caudra_agent::session::sidecars::task_context;
 use caudra_agent::session::transition::{BoundarySwap, Swap};
@@ -149,6 +150,8 @@ pub(crate) struct AgentHandles {
     restore_reports: flume::Receiver<RestoreReport>,
     /// What the session's runtime left reconciling the record at start, for the tab to take up.
     reconcile_reports: flume::Receiver<ReconcileReport>,
+    /// What the session's runtime reports of its delivery saves and its stops.
+    delivery_reports: flume::Receiver<DeliveryReport>,
     /// What the tab last put in force for the runs it prompts, once it did.
     committed_selection: Option<SessionModel>,
 }
@@ -243,6 +246,8 @@ impl AgentHandles {
         tab.runtime.restore_reports = Some(reports);
         let (reconciled, reconcile_reports) = flume::bounded(1);
         tab.runtime.reconcile_reports = Some(reconciled);
+        let (reported, delivery_reports) = flume::unbounded();
+        tab.runtime.delivery_reports = Some(reported);
         let NativeAttachment {
             control,
             events: agent_rx,
@@ -321,6 +326,7 @@ impl AgentHandles {
             closing: None,
             restore_reports,
             reconcile_reports,
+            delivery_reports,
             committed_selection: None,
         };
         handles.bound(&TAB_BACKLOG);
@@ -753,6 +759,10 @@ impl AgentHandles {
     /// What the last restore the session's runtime stored left, once it answered.
     pub(crate) fn take_restore_report(&self) -> Option<RestoreReport> {
         self.restore_reports.try_iter().last()
+    }
+
+    pub(crate) fn delivery_reports(&self) -> &flume::Receiver<DeliveryReport> {
+        &self.delivery_reports
     }
 
     /// The boundary the session's runtime last opened, which a restore it ran opens.
