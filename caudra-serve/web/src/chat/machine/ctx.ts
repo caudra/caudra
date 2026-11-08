@@ -1,0 +1,184 @@
+import { reduce } from "@/chat/reducer"
+import type { ChatEvent, ChatSession } from "@/chat/types"
+import type { Effect } from "@/chat/machine/effects"
+import type { Failure } from "@/chat/machine/messages"
+import { NO_NODE_CHAT, type ChatConnection, type ChatModel, type EventList, type NodeChat, type World } from "@/chat/machine/model"
+import { sessionFeatures } from "@/chat/machine/selectors"
+import { SELF_NODE } from "@/lib/node"
+import { instanceKey, sessionTarget, type InstanceTarget } from "@/nodes/routing"
+import type { TranscriptSaved } from "@/orchestration/model"
+
+/** One update in progress: `m` is a fresh shallow copy of the model, whose
+ * fields handlers replace, never change in place. */
+export interface Ctx {
+  m: ChatModel
+  world: World
+  fx: Effect[]
+}
+
+export function emit(ctx: Ctx, effect: Effect) {
+  ctx.fx.push(effect)
+}
+
+export function keyOf(target: InstanceTarget): string {
+  return instanceKey(target.node, target.instance)
+}
+
+export function sessionKey(m: Pick<ChatModel, "sessions">, sessionId: string): string {
+  return keyOf(sessionTarget(m, sessionId))
+}
+
+/** The open channel to `key`, or null while none is open. */
+export function openChannel(m: Pick<ChatModel, "links">, key: string): number | null {
+  const link = m.links[key]
+  return link?.open ? link.channel : null
+}
+
+/** Whether `channel` is still the open channel to `key`. */
+export function live(m: Pick<ChatModel, "links">, key: string, channel: number): boolean {
+  return openChannel(m, key) === channel
+}
+
+export function without<T>(record: Record<string, T>, key: string | number): Record<string, T> {
+  if (!Object.hasOwn(record, key)) return record
+  const next = { ...record }
+  delete next[key]
+  return next
+}
+
+export function eventArray(list: EventList): ChatEvent[] {
+  const events: ChatEvent[] = []
+  for (let node = list; node !== null; node = node.next) events.push(node.event)
+  return events.reverse()
+}
+
+export function patchSession(ctx: Ctx, sessionId: string, change: Partial<ChatSession>) {
+  const session = ctx.m.sessions[sessionId]
+  if (session) ctx.m.sessions = { ...ctx.m.sessions, [sessionId]: { ...session, ...change } }
+}
+
+export function changeNodeChat(ctx: Ctx, target: InstanceTarget, change: Partial<NodeChat>) {
+  const key = keyOf(target)
+  const nodeChats = ctx.m.nodeChats
+  ctx.m.nodeChats = { ...nodeChats, [key]: { ...(nodeChats[key] ?? NO_NODE_CHAT), ...change } }
+}
+
+export function connectionOf(m: ChatModel, target: InstanceTarget): ChatConnection {
+  return target.node === SELF_NODE ? m.chatConnection : (m.nodeChats[keyOf(target)] ?? NO_NODE_CHAT).connection
+}
+
+export function setConnection(ctx: Ctx, target: InstanceTarget, connection: ChatConnection) {
+  if (target.node === SELF_NODE) ctx.m.chatConnection = connection
+  else changeNodeChat(ctx, target, { connection })
+}
+
+export function endedFor(m: ChatModel, target: InstanceTarget): boolean {
+  return target.node !== SELF_NODE && (m.nodeChats[keyOf(target)]?.ended ?? null) !== null
+}
+
+/** What a chat failure shows: none once the browser is signed out, which the
+ * shell then finds, so the page shows only the sign-in. */
+export function shown(ctx: Ctx, error: Failure): string | null {
+  if (error.signedOut) {
+    emit(ctx, { type: "ShowSignIn" })
+    return null
+  }
+  return error.message
+}
+
+export function supports(ctx: Ctx, sessionId: string, feature: string): boolean {
+  const { serverFeatures, sessionControls } = ctx.world
+  return sessionFeatures({ serverFeatures, sessionControls, nodeChats: ctx.m.nodeChats, sessions: ctx.m.sessions }, sessionId).includes(feature)
+}
+
+export function enqueue(ctx: Ctx, sessionId: string, event: ChatEvent) {
+  if (event.type === "turn-ended") ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
+  ctx.m.queued = { sessionId, event, next: ctx.m.queued }
+}
+
+/** Holds `event` while the session's load is answered, else queues it. */
+export function deliverSession(ctx: Ctx, sessionId: string, event: ChatEvent) {
+  const held = ctx.m.held[sessionId]
+  if (held === undefined) {
+    enqueue(ctx, sessionId, event)
+    return
+  }
+  const count = held.count + 1
+  ctx.m.held = { ...ctx.m.held, [sessionId]: { ...held, events: { sessionId, event, next: held.events }, count } }
+  emit(ctx, { type: "Held", sessionId, count })
+}
+
+/** Delivers what a socket heard about a session, unless the session shows
+ * on another instance. */
+export function deliverFrom(ctx: Ctx, key: string, sessionId: string, event: ChatEvent) {
+  if (!ctx.m.sessions[sessionId] || sessionKey(ctx.m, sessionId) === key) deliverSession(ctx, sessionId, event)
+}
+
+/** Follows the server's word that `sessionId` works in `cwd`. */
+export function relocated(ctx: Ctx, sessionId: string, cwd: string) {
+  if (ctx.m.sessions[sessionId]?.cwd !== cwd) {
+    patchSession(ctx, sessionId, { cwd })
+    emit(ctx, { type: "RefreshSessions" })
+  }
+}
+
+function transcriptSave(event: ChatEvent): TranscriptSaved | null {
+  if (event.type !== "structured") return null
+  const saved = event.notification.event
+  return "type" in saved && saved.type === "task_transcript_saved" ? saved : null
+}
+
+/** Whether an event can change what the Tasks panel lists or shows. */
+function changesTasks(event: ChatEvent): boolean {
+  switch (event.type) {
+    case "subagent":
+    case "background-task":
+    case "turn-ended":
+      return true
+    case "structured":
+      return "type" in event.notification.event && event.notification.event.type === "task_guidance_queued"
+    case "update":
+      return event.update.sessionUpdate === "tool_call_update" && ["completed", "failed"].includes(event.update.status ?? "")
+    default:
+      return false
+  }
+}
+
+/** Applies what was queued, each session's events in one pass. */
+export function flush(ctx: Ctx) {
+  const queued = ctx.m.queued
+  if (queued === null) return
+  ctx.m.queued = null
+  const newestFirst = new Map<string, ChatEvent[]>()
+  for (let node: EventList = queued; node !== null; node = node.next) {
+    const events = newestFirst.get(node.sessionId)
+    if (events === undefined) newestFirst.set(node.sessionId, [node.event])
+    else events.push(node.event)
+  }
+  const sessions = { ...ctx.m.sessions }
+  const orchestrationRevision = { ...ctx.m.orchestrationRevision }
+  const taskTranscriptSaves = { ...ctx.m.taskTranscriptSaves }
+  for (const [sessionId, reversed] of newestFirst) {
+    const session = sessions[sessionId]
+    if (!session) continue
+    const events = reversed.reverse()
+    sessions[sessionId] = reduce(session, events)
+    for (const event of events) {
+      const saved = transcriptSave(event)
+      if (!saved) continue
+      const previous = taskTranscriptSaves[sessionId]?.[saved.taskId]
+      if (previous?.invocationId === saved.invocationId) {
+        if (previous.messages >= saved.messages) continue
+      } else {
+        orchestrationRevision[sessionId] = (orchestrationRevision[sessionId] ?? 0) + 1
+      }
+      taskTranscriptSaves[sessionId] = { ...taskTranscriptSaves[sessionId], [saved.taskId]: saved }
+    }
+    if (events.some(changesTasks)) {
+      orchestrationRevision[sessionId] = (orchestrationRevision[sessionId] ?? 0) + 1
+    }
+  }
+  ctx.m.sessions = sessions
+  ctx.m.orchestrationRevision = orchestrationRevision
+  ctx.m.taskTranscriptSaves = taskTranscriptSaves
+}

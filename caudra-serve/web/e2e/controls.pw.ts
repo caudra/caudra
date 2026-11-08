@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { loggedEffects } from "./actions"
 import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, CANCEL_PROMPT, CANCEL_STATUS, UNSCRIPTED_REPLY } from "./model"
 import {
   AUTOMATION_FEATURE,
@@ -73,6 +74,7 @@ async function stopRun(page: Page, answered: Answered[]): Promise<number> {
   const runId = cancel.params._meta?.caudra?.runId
   expect(runId).toEqual(expect.any(Number))
   expect(cancel.result?._meta?.caudra?.cancel).toEqual({ status: "cancelled", runId })
+  expect((await loggedEffects(page, "CancelRun")).at(-1)).toMatchObject({ runId })
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
   return runId!
 }

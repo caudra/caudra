@@ -1,0 +1,503 @@
+import { RequestError } from "@agentclientprotocol/sdk"
+import type { StoreApi } from "zustand/vanilla"
+
+import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
+import type { OpenSocket } from "@/acp/socket"
+import { TICKET_PATH } from "@/acp/wire"
+import type { ModelCatalog } from "@/composer/catalog"
+import { Refused } from "@/lib/api"
+import { ActionLog, actionLogEnabled, exposeActionLog } from "@/lib/action-log"
+import type { RequestId } from "@/chat/types"
+import { keyOf, sessionKey } from "@/chat/machine/ctx"
+import type { Effect } from "@/chat/machine/effects"
+import type { Failure, Msg } from "@/chat/machine/messages"
+import { changedView, initialModel, viewOf, type ChatModel, type World } from "@/chat/machine/model"
+import { update } from "@/chat/machine/update"
+import { scopedRequestId } from "@/chat/machine/asks"
+import type { InstanceTarget } from "@/nodes/routing"
+import { sessionsApi, type SessionsApi } from "@/sessions/api"
+import type { AppState } from "@/store"
+import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
+
+const NO_TICKET = "The Caudra server gave no chat ticket"
+export const CLOSE_UNANSWERED = "The chat lost the server before it let go of the session"
+const NOT_FOUND = 404
+
+/** Which session is open, kept across reloads and shared with other tabs. */
+export interface SessionRoute {
+  read: () => string | null
+  write: (sessionId: string) => void
+}
+
+export interface ChatDeps {
+  fetch: Fetch
+  storage: TokenStorage
+  openSocket: OpenSocket
+  route: SessionRoute
+  /** Runs `flush` once before the next paint, so a burst of frames costs one render. */
+  schedule: (flush: () => void) => void
+  newPromptId: () => string
+  /** Runs `run` after `ms`, unless the cancel it returns runs first. */
+  setTimeout: (run: () => void, ms: number) => () => void
+  /** Hears how many events a load of the session holds, as each arrives. */
+  held?: (sessionId: string, count: number) => void
+}
+
+/** The reason a server error carries beside its bare JSON-RPC message, as
+ * Caudra puts it: the whole `data`, or its `details`. */
+function reason(data: unknown): string | null {
+  if (typeof data === "string") return data
+  const details = typeof data === "object" && data !== null ? (data as { details?: unknown }).details : undefined
+  return typeof details === "string" ? details : null
+}
+
+export function message(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const why = error instanceof RequestError ? reason(error.data) : null
+  return why === null || why === error.message ? error.message : `${error.message}: ${why}`
+}
+
+/** `request`, failing with the server's reason in the error's message. */
+export async function explained<T>(request: Promise<T>): Promise<T> {
+  try {
+    return await request
+  } catch (error) {
+    throw new Error(message(error))
+  }
+}
+
+export function failure(error: unknown): Failure {
+  if (error instanceof SignedOut) return { message: error.message, signedOut: true }
+  return error instanceof RequestError ? { message: message(error), code: error.code } : { message: message(error) }
+}
+
+function thrown(error: Failure): Error {
+  return error.signedOut ? new SignedOut() : new Error(error.message)
+}
+
+export interface ChatRuntime {
+  dispatch: (msg: Msg) => void
+  /** Dispatches the message `build` makes for a fresh request id, done once
+   * the update says so. */
+  request: (build: (request: string) => Msg) => Promise<void>
+  /** The open channel to `key`, or null while there is none. */
+  channel: (key: string) => AcpChannel | null
+  /** The open channel to the instance `sessionId` shows on. */
+  channelFor: (sessionId: string) => AcpChannel | null
+  /** Whether `through` is still the open channel to its instance. */
+  live: (through: AcpChannel) => boolean
+  /** Runs `run` on the channel to `target`, which stays open while it runs. */
+  withChannel: <T>(target: InstanceTarget, run: (through: AcpChannel) => Promise<T>) => Promise<T>
+  /** Shows the models `through` listed, while it is still open. */
+  receiveModels: (through: AcpChannel, models: ModelCatalog) => void
+  /** What a failure shows: none once the browser is signed out. */
+  shown: (error: unknown) => string | null
+  api: (target: InstanceTarget) => SessionsApi
+}
+
+function worldOf(state: AppState): World {
+  return {
+    connection: state.connection,
+    nodeListing: state.nodeListing,
+    statuses: state.statuses,
+    sessionControls: state.sessionControls,
+    serverFeatures: state.serverFeatures,
+  }
+}
+
+/** Runs the chat's update: keeps the model, publishes what the page shows,
+ * and runs the effects each step returns, turning what they come back with
+ * into messages. Messages dispatched while a step runs wait their turn. */
+export function createChatRuntime(
+  deps: ChatDeps,
+  set: StoreApi<AppState>["setState"],
+  get: () => AppState,
+  api: Pick<StoreApi<AppState>, "subscribe">
+): ChatRuntime {
+  let model: ChatModel = initialModel()
+  const queue: Msg[] = []
+  let stepping = false
+  const channels = new Map<number, AcpChannel>()
+  const numbers = new WeakMap<AcpChannel, { key: string; channel: number }>()
+  const resolvers = new Map<RequestId, ((answer: AskAnswer) => void)[]>()
+  const timers = new Map<string, () => void>()
+  const asks = new Map<string, Set<AbortController>>()
+  const waiters = new Map<string, { resolve: () => void; reject: (error: Error) => void }>()
+  const leases = new Map<string, { resolve: (through: AcpChannel) => void; reject: (error: Error) => void }>()
+  const apis = new Map<string, SessionsApi>()
+  let requests = 0
+  const log = actionLogEnabled(deps.storage, import.meta.env?.DEV ?? false) ? new ActionLog() : null
+  if (log !== null) exposeActionLog(globalThis, log)
+
+  function current(): ChatModel {
+    return { ...model, ...viewOf(get()) }
+  }
+
+  function step(msg: Msg) {
+    const before = current()
+    const next = update(before, msg, worldOf(get()))
+    model = next.model
+    log?.record(msg, next.effects, Date.now())
+    const changed = changedView(before, next.model)
+    if (changed !== null) (set as (partial: Partial<AppState>, replace: false, action: string) => void)(changed, false, msg.type)
+    for (const effect of next.effects) run(effect)
+  }
+
+  function dispatch(msg: Msg) {
+    queue.push(msg)
+    if (stepping) return
+    stepping = true
+    try {
+      while (queue.length > 0) step(queue.shift()!)
+    } finally {
+      stepping = false
+    }
+  }
+
+  function sessions(target: InstanceTarget): SessionsApi {
+    const key = keyOf(target)
+    let found = apis.get(key)
+    if (found === undefined) {
+      found = sessionsApi(deps.fetch, deps.storage, target.node, target.instance)
+      apis.set(key, found)
+    }
+    return found
+  }
+
+  async function ticket(): Promise<string> {
+    const token = deps.storage.getItem(DEVICE_TOKEN)
+    const response = await deps.fetch(TICKET_PATH, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {} })
+    if (response.status === UNAUTHORIZED) throw new SignedOut()
+    if (!response.ok) throw new Error(`${NO_TICKET}: ${response.status}`)
+    return ((await response.json()) as { ticket: string }).ticket
+  }
+
+  /** What a channel to `key` hears, as messages tagged with its number. */
+  function eventsFor(key: string, channel: number, opening: { features: string[]; models: ModelCatalog | null; open: boolean }): AcpEvents {
+    const over = { key, channel }
+    return {
+      features: (features) => void (opening.features = features),
+      models: (models) => (opening.open ? dispatch({ type: "ModelsChanged", ...over, models }) : void (opening.models = models)),
+      rewound: (sessionId, messageId) => dispatch({ type: "Rewound", ...over, sessionId, messageId }),
+      sessionRenamed: ({ sessionId, title }) => get().sessionRenamed(sessionId, title),
+      structured: (notification) => dispatch({ type: "ReceivedStructured", ...over, notification }),
+      backgroundTask: (report) => dispatch({ type: "ReceivedTask", ...over, report }),
+      btwStarted: (started) => get().receiveBtw(started.sessionId, { type: "started", started }),
+      btwUpdate: (update) => get().receiveBtw(update.sessionId, { type: "update", update }),
+      btwEnded: (ended) => get().receiveBtw(ended.sessionId, { type: "ended", ended }),
+      update: ({ sessionId, update, _meta }) => dispatch({ type: "ReceivedUpdate", ...over, sessionId, update, meta: _meta }),
+      ask: (sessionId, ask, signal) =>
+        new Promise((resolve) => {
+          const requestId = scopedRequestId(key, ask.requestId)
+          resolvers.set(requestId, [...(resolvers.get(requestId) ?? []), resolve])
+          signal.addEventListener("abort", () => dispatch({ type: "AskAborted", ...over, requestId: ask.requestId }))
+          dispatch({ type: "AskArrived", ...over, sessionId, ask })
+        }),
+      turnStarted: ({ sessionId, promptId }) => dispatch({ type: "TurnStarted", ...over, sessionId, promptId }),
+      turnEnded: ({ sessionId, promptId, stopReason, error }) => dispatch({ type: "TurnEnded", ...over, sessionId, promptId, stopReason, error }),
+      resolved: (requestId) => dispatch({ type: "RequestResolved", ...over, requestId }),
+      refused: ({ sessionId, requestId, message }) => dispatch({ type: "RequestRefused", ...over, sessionId, requestId: requestId as RequestId, message }),
+      subagent: (report) => dispatch({ type: "ReceivedSubagent", ...over, report }),
+      sessionClosed: ({ sessionId, worktree }) => dispatch({ type: "SessionClosed", ...over, sessionId, worktree }),
+      unshown: (sessionId) => dispatch({ type: "Unshown", ...over, sessionId }),
+      interruptionEnded: (sessionId) => dispatch({ type: "InterruptionEnded", ...over, sessionId }),
+      runSeen: (sessionId, runId) => dispatch({ type: "RunSeen", ...over, sessionId, runId }),
+      runtime: (sessionId, event) => get().receiveRuntime(sessionId, event),
+      ownerQueue: (sessionId, queue) => get().receiveOwnerQueue(sessionId, queue),
+      questionResolved: (resolved) => dispatch({ type: "QuestionResolved", ...over, resolved }),
+      permissionResolved: (resolved) => dispatch({ type: "PermissionResolved", ...over, resolved }),
+      boundary: ({ sessionId, runId, cwd }) => dispatch({ type: "BoundaryCrossed", ...over, sessionId, runId: runId ?? null, ...(cwd === undefined ? {} : { cwd }) }),
+    }
+  }
+
+  async function openSocket(key: string, target: InstanceTarget, channel: number) {
+    const opening = { features: [] as string[], models: null as ModelCatalog | null, open: false }
+    try {
+      const socket = await deps.openSocket(await ticket(), target.node, target.instance)
+      const through = connectAcp(socket, eventsFor(key, channel, opening))
+      await through.initialize()
+      channels.set(channel, through)
+      numbers.set(through, { key, channel })
+      opening.open = true
+      void through.closed.then((code) => {
+        channels.delete(channel)
+        dispatch({ type: "SocketClosed", key, channel, code })
+      })
+      dispatch({ type: "SocketOpened", key, channel, features: opening.features, models: opening.models })
+    } catch (error) {
+      dispatch({ type: "SocketFailed", key, channel, error: failure(error) })
+    }
+  }
+
+  /** Runs `call` on channel `channel`, and dispatches what it came back with. */
+  function over<T>(channel: number, call: (through: AcpChannel) => Promise<T>, answered: (value: T) => Msg, failed: (error: Failure) => Msg) {
+    const through = channels.get(channel)
+    const sent = through === undefined ? Promise.reject(new Error(CLOSE_UNANSWERED)) : call(through)
+    sent.then(
+      (value) => dispatch(answered(value)),
+      (error: unknown) => dispatch(failed(failure(error)))
+    )
+  }
+
+  function askDirectory(target: InstanceTarget, sessionId: string, restoration: number) {
+    const key = keyOf(target)
+    const ask = new AbortController()
+    const open = asks.get(key) ?? new Set()
+    asks.set(key, open.add(ask))
+    sessions(target)
+      .directory(sessionId, ask.signal)
+      .then(
+        (directory) => dispatch({ type: "DirectoryAnswered", restoration, cwd: directory.remote ? null : directory.cwd }),
+        (error: unknown) =>
+          dispatch(
+            error instanceof Refused && error.status === NOT_FOUND
+              ? { type: "DirectoryAnswered", restoration, cwd: null }
+              : { type: "DirectoryFailed", restoration, error: failure(error) }
+          )
+      )
+      .finally(() => open.delete(ask))
+  }
+
+  function settleWaiter<T>(table: Map<string, T>, id: string): T | undefined {
+    const found = table.get(id)
+    table.delete(id)
+    return found
+  }
+
+  function run(effect: Effect) {
+    switch (effect.type) {
+      case "OpenSocket":
+        void openSocket(effect.key, effect.target, effect.channel)
+        return
+      case "CloseSocket":
+        channels.get(effect.channel)?.close()
+        return
+      case "StartTimer":
+        timers.get(effect.id)?.()
+        timers.set(
+          effect.id,
+          deps.setTimeout(() => {
+            timers.delete(effect.id)
+            dispatch(effect.then)
+          }, effect.ms)
+        )
+        return
+      case "CancelTimer":
+        settleWaiter(timers, effect.id)?.()
+        return
+      case "ScheduleFlush":
+        deps.schedule(() => dispatch({ type: "FlushDue" }))
+        return
+      case "ListPage":
+        over(
+          effect.channel,
+          (through) => through.listSessions(effect.cursor),
+          (listed) => ({
+            type: "Listed",
+            restoration: effect.restoration,
+            sessions: listed.sessions.map(({ sessionId, cwd, title }) => ({ sessionId, cwd, title })),
+            nextCursor: listed.nextCursor ?? null,
+          }),
+          (error) => ({ type: "ListFailed", restoration: effect.restoration, error })
+        )
+        return
+      case "AskDirectory":
+        askDirectory(effect.target, effect.sessionId, effect.restoration)
+        return
+      case "AbortDirectories":
+        for (const ask of asks.get(effect.key) ?? []) ask.abort()
+        asks.delete(effect.key)
+        return
+      case "Load":
+        over(
+          effect.channel,
+          (through) => through.loadSession(effect.sessionId, effect.cwd),
+          (loaded) => ({ type: "LoadAnswered", restoration: effect.restoration, configOptions: loaded.configOptions ?? [], meta: loaded._meta }),
+          (error) => ({ type: "LoadFailed", restoration: effect.restoration, error })
+        )
+        return
+      case "FetchHolder":
+        void sessions(effect.target)
+          .held()
+          .catch(() => [])
+          .then((held) => {
+            const found = held.find((session) => session.id === effect.sessionId)
+            dispatch({
+              type: "HolderFound",
+              restoration: effect.restoration,
+              holder: found === undefined ? null : { pid: found.pid ?? null, takeOver: found.takeOver ?? false },
+            })
+          })
+        return
+      case "AskWhereReopened":
+        sessions(effect.target)
+          .directory(effect.sessionId)
+          .then(
+            (directory) => dispatch({ type: "ReopenPlaced", sessionId: effect.sessionId, cwd: directory.remote ? null : directory.cwd }),
+            (error: unknown) => dispatch({ type: "ReopenFailed", sessionId: effect.sessionId, error: failure(error) })
+          )
+        return
+      case "Send": {
+        const tag = { key: effect.key, channel: effect.channel, sessionId: effect.sessionId, promptId: effect.promptId, steer: effect.steer, queued: effect.delivery !== undefined }
+        over(
+          effect.channel,
+          (through) => through.prompt(effect.sessionId, effect.promptId, effect.content, effect.steer, effect.messageId, effect.delivery),
+          (answered) => ({ type: "PromptAnswered", ...tag, stopReason: answered.stopReason }),
+          (error) => ({ type: "PromptFailed", ...tag, error })
+        )
+        return
+      }
+      case "CancelRun": {
+        const tag = { key: effect.key, channel: effect.channel, sessionId: effect.sessionId }
+        over(
+          effect.channel,
+          (through) => through.cancelRun(effect.sessionId, effect.runId),
+          (outcome) => ({ type: "CancelAnswered", ...tag, outcome }),
+          (error) => ({ type: "CancelFailed", ...tag, error })
+        )
+        return
+      }
+      case "CancelTurn":
+        void channels.get(effect.channel)?.cancel(effect.sessionId)
+        return
+      case "AnswerAsk": {
+        const asked = resolvers.get(effect.requestId) ?? []
+        resolvers.delete(effect.requestId)
+        for (const resolve of asked) resolve(effect.answer)
+        return
+      }
+      case "NewSession":
+        over(
+          effect.channel,
+          (through) => through.newSession(effect.cwd, effect.model),
+          (opened) => ({ type: "NewSessionAnswered", request: effect.request, sessionId: opened.sessionId, configOptions: opened.configOptions ?? [], meta: opened._meta }),
+          (error) => ({ type: "NewSessionFailed", request: effect.request, channel: effect.channel, error })
+        )
+        return
+      case "CloseSession":
+        over(
+          effect.channel,
+          (through) => {
+            const lost = through.closed.then(() => {
+              throw new Error(CLOSE_UNANSWERED)
+            })
+            return Promise.race([through.closeSession(effect.sessionId), lost])
+          },
+          () => ({ type: "CloseAnswered", request: effect.request, sessionId: effect.sessionId }),
+          (error) => ({ type: "CloseFailed", request: effect.request, error: error.message })
+        )
+        return
+      case "SetOption":
+        over(
+          effect.channel,
+          (through) => through.setConfigOption(effect.sessionId, effect.configId, effect.value),
+          (updated) => ({ type: "OptionAnswered", request: effect.request, sessionId: effect.sessionId, configOptions: updated.configOptions, meta: updated._meta }),
+          (error) => ({ type: "OptionFailed", request: effect.request, error })
+        )
+        return
+      case "LeaseReady":
+        settleWaiter(leases, effect.lease)?.resolve(channels.get(effect.channel)!)
+        return
+      case "LeaseFailed":
+        settleWaiter(leases, effect.lease)?.reject(thrown(effect.error))
+        return
+      case "Done": {
+        const waiter = settleWaiter(waiters, effect.request)
+        if (effect.error === undefined) waiter?.resolve()
+        else waiter?.reject(new Error(effect.error))
+        return
+      }
+      case "Held":
+        deps.held?.(effect.sessionId, effect.count)
+        return
+      case "ReceiveSessionMeta":
+        get().receiveSessionMeta(effect.sessionId, effect.meta)
+        return
+      case "SeeRun":
+        get().patchControls(effect.sessionId, { runId: effect.runId })
+        return
+      case "EndRun":
+        get().patchControls(effect.sessionId, ({ runtime }) => ({ runId: null, runtime: { ...runtime, retry: null } }))
+        return
+      case "RefreshQueue":
+        void get().refreshQueue(effect.sessionId)
+        return
+      case "RefreshSessions":
+        void get().refreshSessions()
+        return
+      case "RefreshProjects":
+        void (effect.cwd === undefined ? get().refreshProjects() : get().refreshProjectsFor(effect.cwd, effect.node))
+        return
+      case "WriteRoute":
+        deps.route.write(effect.sessionId)
+        return
+      case "Attribute":
+        get().attribute(effect.sessionId, effect.messageId, effect.label)
+        return
+      case "SetCommands":
+        set({ commands: { ...get().commands, [effect.sessionId]: effect.commands } })
+        return
+      case "SetServerFeatures":
+        set({ serverFeatures: effect.features })
+        return
+      case "SetModels":
+        set({ modelCatalog: effect.models })
+        return
+      case "ShowSignIn":
+        void get().refresh()
+        return
+    }
+  }
+
+  api.subscribe((state, previous) => {
+    if (state.nodeListing !== previous.nodeListing || state.statuses !== previous.statuses || state.connection !== previous.connection) {
+      dispatch({ type: "WorldChanged" })
+    }
+  })
+
+  function channel(key: string): AcpChannel | null {
+    const link = model.links[key]
+    return link?.open && link.channel !== null ? (channels.get(link.channel) ?? null) : null
+  }
+
+  function live(through: AcpChannel): boolean {
+    const known = numbers.get(through)
+    return known !== undefined && channel(known.key) === through
+  }
+
+  return {
+    dispatch,
+    request: (build) => {
+      const request = `request:${++requests}`
+      const done = new Promise<void>((resolve, reject) => waiters.set(request, { resolve, reject }))
+      dispatch(build(request))
+      return done
+    },
+    channel,
+    channelFor: (sessionId) => channel(sessionKey(get(), sessionId)),
+    live,
+    withChannel: async (target, call) => {
+      const lease = `lease:${++requests}`
+      const ready = new Promise<AcpChannel>((resolve, reject) => leases.set(lease, { resolve, reject }))
+      dispatch({ type: "TookLease", lease, target })
+      try {
+        return await call(await ready)
+      } finally {
+        leases.delete(lease)
+        dispatch({ type: "ReleasedLease", lease })
+      }
+    },
+    receiveModels: (through, models) => {
+      const known = numbers.get(through)
+      if (known !== undefined && live(through)) dispatch({ type: "ModelsChanged", ...known, models })
+    },
+    shown: (error) => {
+      if (error instanceof SignedOut) {
+        void get().refresh()
+        return null
+      }
+      return message(error)
+    },
+    api: sessions,
+  }
+}
