@@ -17887,6 +17887,29 @@ return { report: first.output };
         });
     }
 
+    /// A fork stores what the session queued first, so a save that fails fails the fork.
+    #[test]
+    fn a_fork_over_a_failed_save_of_its_session_fails() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let handle = session.spawn(false).await;
+            handle
+                .writer
+                .upgrade()
+                .unwrap()
+                .fail_next_save_sync(StorageError::Io(io::Error::other(EVENT_WRITE_FAILED)).into());
+
+            let forked = fork_now(&handle, None).await;
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(&forked, Err(ControlError::Failed(error)) if error.contains(EVENT_WRITE_FAILED)),
+                "{:?}",
+                forked.map(|fork| fork.session.id)
+            );
+        });
+    }
+
     #[test]
     fn a_restore_during_a_run_is_refused_as_busy() {
         smol::block_on(async {
