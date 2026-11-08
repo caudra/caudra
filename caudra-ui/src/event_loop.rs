@@ -6698,7 +6698,7 @@ fn remove_tab(
 mod tests {
     use super::*;
     use crate::app::tests::automation_runtime::LinkedAutomations;
-    use crate::app::tests::{plan_app, private_tempdir, test_app};
+    use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
     use crate::app::workflow::tests::run as workflow_run;
     use crate::app::{Mode, PlanState};
     use crate::components::changelog_modal::fixture as changelog_fixture;
@@ -8842,6 +8842,10 @@ mod tests {
     }
 
     fn start_a_queued_run(runtime: &SessionRuntime) {
+        runtime
+            .handles
+            .run_publisher
+            .publish(&queued_run(runtime.app.run_id));
         publish(
             runtime,
             AgentEvent::QueueItemConsumed {

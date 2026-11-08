@@ -781,6 +781,9 @@ pub struct App {
     /// A cancel or a boundary issued [`Self::run_id`] for the next run and no run took it yet,
     /// so the next run the app starts takes it as it is.
     run_id_issued: bool,
+    /// The run the app began itself last, whose start the session reports begins nothing a
+    /// second time.
+    own_run: Option<u64>,
     /// The last run the app heard from at the session's top level, and whether it is a
     /// compaction between runs.
     heard_run: Option<(u64, bool)>,
@@ -1191,6 +1194,7 @@ impl App {
             pending_input: PendingInput::None,
             run_id: 0,
             run_id_issued: false,
+            own_run: None,
             heard_run: None,
             cancelling_run: None,
             being_removed: false,

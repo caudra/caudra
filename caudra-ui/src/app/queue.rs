@@ -2018,9 +2018,8 @@ impl App {
         }
     }
 
-    /// Agent reached a deferred message: time to draw the bubble. Restored
-    /// queue items start runs without `start_run`, so this is where the app
-    /// learns the agent is busy. Immediate-dispatch items skip this event,
+    /// Agent reached a deferred message: time to draw the bubble. The run it starts already
+    /// began as the session reported starting it. Immediate-dispatch items skip this event,
     /// so no dedup needed.
     pub(super) fn on_queue_item_consumed(
         &mut self,
@@ -2028,38 +2027,24 @@ impl App {
         display: String,
         images: Arc<[ImageSource]>,
     ) {
-        if self.replacement_item == Some(id) {
-            self.replacement_item = None;
-            self.cancelling_run = None;
-            self.rearm_background();
-        }
-        self.automation_queue_consumed();
-        self.open_queued_run();
-        self.goal_deferred = false;
-        self.autopilot_checkin_due = false;
-        self.state.goal.end_wait();
+        self.settle_replacement(|replacement| replacement == id);
         self.queue.clamp_focus();
-        self.status = Status::Streaming;
         self.main_chat().show_user_prompt(display, images);
     }
 
     pub(super) fn on_queue_batch_consumed(&mut self, items: &[caudra_agent::QueueConsumedItem]) {
-        if self
-            .replacement_item
-            .is_some_and(|id| items.iter().any(|item| item.id == id))
-        {
+        self.settle_replacement(|replacement| items.iter().any(|item| item.id == replacement));
+        self.queue.clamp_focus();
+        self.main_chat().show_consumed_prompts(items);
+    }
+
+    /// Ends the cancel an interrupt started once its replacement is taken.
+    fn settle_replacement(&mut self, taken: impl Fn(QueueItemId) -> bool) {
+        if self.replacement_item.is_some_and(taken) {
             self.replacement_item = None;
             self.cancelling_run = None;
             self.rearm_background();
         }
-        self.automation_queue_consumed();
-        self.open_queued_run();
-        self.goal_deferred = false;
-        self.autopilot_checkin_due = false;
-        self.state.goal.end_wait();
-        self.queue.clamp_focus();
-        self.status = Status::Streaming;
-        self.main_chat().show_consumed_prompts(items);
     }
 
     /// Immediate path: kick off the agent and draw the bubble in the same
@@ -2202,6 +2187,7 @@ impl App {
         if !mem::take(&mut self.run_id_issued) {
             self.run_id += 1;
         }
+        self.own_run = Some(self.run_id);
         self.begin_run(
             started_by,
             !input.message.is_empty() || !input.images.is_empty() || input.resume,

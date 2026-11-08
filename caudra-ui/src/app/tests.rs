@@ -67,7 +67,7 @@ use caudra_agent::context::{
     ContextUsage, ContextWindow, RequestPrefix,
 };
 use caudra_agent::decisions::Decisions;
-use caudra_agent::headless::Submitting;
+use caudra_agent::headless::{InteractiveRun, Submitting};
 use caudra_agent::mcp::config::{McpConfigSource, McpReviewSummary};
 use caudra_agent::permissions::pattern_recognition::{
     CandidateEvidence, InvocationOutcome, ObservationProvenance, PatternCandidate, SupportCount,
@@ -699,6 +699,28 @@ pub(crate) fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Msg {
 
 pub(crate) fn agent_msg(event: AgentEvent) -> Msg {
     agent_msg_with_run_id(event, 1)
+}
+
+/// Reports `run_id` started on a queued prompt, as the session reports a run it starts before
+/// any event of it.
+pub(crate) fn start_queued_run(app: &mut App, run_id: u64) {
+    let (starts, run_starts) = flume::unbounded();
+    starts.send(queued_run(run_id)).unwrap();
+    app.run_starts = Some(run_starts);
+}
+
+/// The start of `run_id` on a queued prompt, as the session reports it.
+pub(crate) fn queued_run(run_id: u64) -> InteractiveRun {
+    InteractiveRun {
+        run_id,
+        started: Instant::now(),
+        automatic: false,
+        started_by: Some(StartedBy::User),
+        closes_interruption: false,
+        task_event_ids: Vec::new(),
+        workflow_events: Vec::new(),
+        automation_events: Vec::new(),
+    }
 }
 
 fn agent_msg_with_run_id(event: AgentEvent, run_id: u64) -> Msg {
@@ -3035,34 +3057,38 @@ mod background_runtime {
             assert!(matches!(outcome, SubmitOutcome::NeedsModeDecision(_)));
             app.handle_submit_outcome(outcome);
 
-            let (reply, answer) = ControlReply::channel();
-            app.session_runtime
-                .as_ref()
-                .unwrap()
-                .request(
-                    SessionCommand::Queue(QueueRequest::Submit {
-                        prompt: QueuePrompt::Draft(QueuedMessage {
-                            text: RUNTIME_GOAL.into(),
-                            images: Vec::new(),
-                            mentions: Vec::new(),
-                            commits: Vec::new(),
-                            paste_ranges: Vec::new(),
-                        }),
-                        admission: PromptAdmission::Queue,
-                        controller: None,
-                        reply,
-                    })
-                    .into(),
-                )
-                .unwrap();
-            let admitted = answer.recv_async().await.unwrap().unwrap();
+            let admitted = controller_prompt(&app, RUNTIME_GOAL).await;
 
             assert!(
-                matches!(admitted.outcome, QueueOutcome::Queued(_)),
-                "{QUEUED_BEHIND_THE_CHOICE}: {:?}",
-                admitted.outcome
+                matches!(admitted, QueueOutcome::Queued(_)),
+                "{QUEUED_BEHIND_THE_CHOICE}: {admitted:?}"
             );
         }));
+    }
+
+    /// Submits `text` to the tab's runtime as another controller does.
+    async fn controller_prompt(app: &App, text: &str) -> QueueOutcome {
+        let (reply, answer) = ControlReply::channel();
+        app.session_runtime
+            .as_ref()
+            .unwrap()
+            .request(
+                SessionCommand::Queue(QueueRequest::Submit {
+                    prompt: QueuePrompt::Draft(QueuedMessage {
+                        text: text.into(),
+                        images: Vec::new(),
+                        mentions: Vec::new(),
+                        commits: Vec::new(),
+                        paste_ranges: Vec::new(),
+                    }),
+                    admission: PromptAdmission::Queue,
+                    controller: None,
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        answer.recv_async().await.unwrap().unwrap().outcome
     }
 
     const ADOPTION_LEFT_PENDING: &str = "the adopted selection must leave nothing to adopt";
@@ -3269,6 +3295,8 @@ mod background_runtime {
     /// What the session tells its agent of a settled review run.
     const REVIEW_COMPLETION: &str = "finished with status";
     const TURN_START: &str = "TurnStart";
+    const PROMPTED_RUN_BEGUN: &str =
+        "a prompted run begins in the tab once, whether the tab or another controller prompted it";
     const SETTLED_AT: i64 = 0;
     const STEER_MISSED: &str = "a steer reaches the run it steers";
     const INTERRUPT_UNAWAITED: &str = "an interrupt waits for the end of the run it cancels";
@@ -3897,6 +3925,35 @@ mod background_runtime {
             );
             assert!(turn_started, "{HOST_RUN_UNBEGUN}");
             assert_eq!(started_by, Some(StartedBy::Mailbox), "{HOST_RUN_UNBEGUN}");
+        }));
+    }
+
+    #[test_case(false ; "the_tab")]
+    #[test_case(true ; "another_controller")]
+    fn a_prompted_run_begins_in_the_tab_once_whoever_prompts_it(by_controller: bool) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+            let (lua, probe) = caudra_lua::test_support::probed_event_handle();
+            app.lua_event_handle = lua;
+
+            if by_controller {
+                controller_prompt(&app, PARENT).await;
+            } else {
+                submit(&mut app, &handles, PARENT);
+            }
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            let begun = (
+                app.status.clone(),
+                app.state.session.meta.open_run.is_some(),
+            );
+            let turn_starts = iter::from_fn(|| probe.try_recv_autocmd())
+                .filter(|(event, _)| event == TURN_START)
+                .count();
+            finish(&mut app, &handles, prompted).await;
+
+            assert_eq!(begun, (Status::Streaming, true), "{PROMPTED_RUN_BEGUN}");
+            assert_eq!(turn_starts, 1, "{PROMPTED_RUN_BEGUN}");
         }));
     }
 
@@ -7436,6 +7493,8 @@ fn deleting_replacement_still_resumes_a_late_superseded_error() {
 fn queue_item_consumed_marks_agent_streaming() {
     let mut app = test_app();
     assert_eq!(app.status, Status::Idle);
+    let run_id = app.run_id;
+    start_queued_run(&mut app, run_id);
 
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
@@ -16011,6 +16070,7 @@ fn queue_title_mouse_toggle_switches_delivery_mode() {
 fn consumed_batch_renders_separate_grouped_user_bubbles() {
     let mut app = test_app();
     app.run_id = 1;
+    start_queued_run(&mut app, 1);
 
     app.update(agent_msg(AgentEvent::QueueBatchConsumed {
         items: vec![

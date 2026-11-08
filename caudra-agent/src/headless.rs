@@ -2769,7 +2769,7 @@ impl RunStarts {
         receiver
     }
 
-    fn publish(&self, run: &InteractiveRun) {
+    pub fn publish(&self, run: &InteractiveRun) {
         self.readers()
             .retain(|reader| reader.send(run.clone()).is_ok());
     }

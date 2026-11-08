@@ -596,17 +596,6 @@ impl App {
         }
     }
 
-    /// A queued prompt the agent picked up on its own starts a run when none is in flight, as
-    /// a restored queue or a follow-up after the last run does.
-    pub(super) fn automation_queue_consumed(&mut self) {
-        if self
-            .session_automations()
-            .is_some_and(|automations| !automations.running())
-        {
-            self.automation_run_started(StartedBy::User);
-        }
-    }
-
     pub(super) fn automation_injected(&mut self, origin: &AutomationEventOrigin) {
         if let Some(automations) = self.session_automations() {
             automations.injected(origin);

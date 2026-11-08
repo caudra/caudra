@@ -115,6 +115,9 @@ pub(crate) struct AgentHandles {
     pub(crate) cancels: Arc<RunCancels>,
     /// Every run the session starts from when the tab attached, whoever started it.
     run_starts: flume::Receiver<InteractiveRun>,
+    /// Reports a run start to the tab as the session's runtime does.
+    #[cfg(test)]
+    pub(crate) run_publisher: RunStarts,
     pub(crate) execution_mode: SharedMode,
     pub(crate) mcp_handle: Option<McpHandle>,
     pub(crate) mcp_config_errors: McpConfigErrors,
@@ -238,6 +241,8 @@ impl AgentHandles {
         let cut_at_ceiling = false;
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
+        #[cfg(test)]
+        let run_publisher = tab.runtime.run_starts.clone();
         let (reports, restore_reports) = flume::unbounded();
         tab.runtime.restore_reports = Some(reports);
         let (reconciled, reconcile_reports) = flume::bounded(1);
@@ -300,6 +305,8 @@ impl AgentHandles {
             effective_model_slot: Arc::clone(&shares.effective_model_slot),
             cancels,
             run_starts,
+            #[cfg(test)]
+            run_publisher,
             execution_mode: Arc::clone(&shares.execution_mode),
             mcp_handle,
             mcp_config_errors,

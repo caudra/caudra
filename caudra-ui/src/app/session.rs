@@ -49,7 +49,6 @@ use caudra_agent::session_fork::{
 };
 use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
-use caudra_automation::event::StartedBy;
 use caudra_config::Feature;
 use caudra_providers::{
     AgentError, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model,
@@ -511,9 +510,9 @@ impl App {
         self.settle_cancelled_compaction(envelope);
     }
 
-    /// Takes in the runs the session started, each before any event of it. A run no prompt
-    /// started begins here as the app begins the runs it starts. A start below the app's current
-    /// run is one the app already moved past.
+    /// Takes in the runs the session started, each before any event of it. A run the app did
+    /// not start itself begins here as the app begins the runs it starts, whoever prompted it. A
+    /// start below the app's current run is one the app already moved past.
     fn follow_run_starts(&mut self) {
         while let Some(run) = self
             .run_starts
@@ -524,7 +523,7 @@ impl App {
             if !(self.run_id..LEARNING_EVENT_RUN_ID).contains(&run.run_id) {
                 continue;
             }
-            if let Some(started_by) = run.started_by.filter(|by| *by != StartedBy::User) {
+            if let Some(started_by) = run.started_by.filter(|_| self.own_run != Some(run.run_id)) {
                 self.begin_session_run(run.run_id, started_by);
             }
         }
