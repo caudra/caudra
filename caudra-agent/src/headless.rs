@@ -139,7 +139,7 @@ use crate::session::control::{
     RestoreOutcome, RestoreRefusal, RunControl, SessionCommand, SessionControl, SessionModel,
     SessionRequest, SessionSettings, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
     TaskOperation, TaskSwitched, TaskTarget, Transition, TransitionReceipt, UnsupportedControl,
-    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    VacateHook, VacateRequest, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     EMPTY_PROMPT_ERR, GoalAdmission, PLAN_TARGET_ERR, QueueAdmission, QueueControl, QueueItem,
@@ -2471,6 +2471,10 @@ pub struct TabRuntime {
     /// refuses as busy while one of them works. A host running several sessions over one
     /// workspace supplies it.
     pub restore_guard: Option<Arc<dyn RestoreGuard>>,
+    /// Decides how the session leaves a worktree being removed, in place of the runtime's rule
+    /// that a session told to go closes: a tab moves in place, and only the front end knows
+    /// whether another tab stays open.
+    pub vacate_hook: Option<Arc<dyn VacateHook>>,
     /// Where each rewind, revert or unrevert the runtime stored reports what it left, before
     /// it answers: a tab follows the conversation there and shows the notice.
     pub restore_reports: Option<Sender<RestoreReport>>,
@@ -2633,6 +2637,8 @@ pub struct InteractiveHandle {
     run_gate: Option<Arc<dyn RunGate>>,
     /// See [`TabRuntime::restore_guard`].
     restore_guard: Option<Arc<dyn RestoreGuard>>,
+    /// See [`TabRuntime::vacate_hook`].
+    vacate_hook: Option<Arc<dyn VacateHook>>,
     /// See [`TabRuntime::submission_refusal`].
     submission_refusal: Option<SubmissionRefusal>,
     mode_route: Arc<InteractiveModeRoute>,
@@ -4754,7 +4760,22 @@ impl InteractiveHandle {
                 })
                 .detach();
             }
-            SessionCommand::Vacate { leave, reply, .. } => self.vacate(leave, reply),
+            SessionCommand::Vacate {
+                root,
+                destination,
+                deadline,
+                leave,
+                reply,
+            } => match &self.vacate_hook {
+                Some(hook) => hook.vacate(VacateRequest {
+                    root,
+                    destination,
+                    deadline,
+                    leave,
+                    reply,
+                }),
+                None => self.vacate(leave, reply),
+            },
             SessionCommand::Mcp { command, reply } => {
                 if let Some(mcp) = self.mcp.current() {
                     mcp.send(command);
@@ -5137,6 +5158,7 @@ impl InteractiveHandle {
             selection: Arc::default(),
             run_gate: None,
             restore_guard: None,
+            vacate_hook: None,
             submission_refusal: None,
             mode_route: Arc::default(),
             transition_tx,
@@ -9578,6 +9600,7 @@ async fn spawn_prepared_session(
         selection: host_selection,
         run_gate: host_run_gate,
         restore_guard: params.tab.restore_guard.clone(),
+        vacate_hook: params.tab.vacate_hook.clone(),
         submission_refusal: host_submission_refusal,
         mode_route,
         transition_tx,
@@ -10200,6 +10223,8 @@ mod tests {
     const OTHER_PLAN_FILE_NAME: &str = "other-plan.md";
     const VACATE_UNANSWERED: &str = "the session answers a removal once its writer stored";
     const VACATED_ROOT: &str = "/projects/removed";
+    const DESTINATION_ROOT: &str = "/projects/main";
+    const NOT_HANDED_TO_HOOK: &str = "a removal its host decides must reach the host's hook";
     const STALE_CHANGE_APPLIED: &str =
         "a change against a stale revision leaves the queue as it was";
     const CONTROL_RUN_ID: u64 = 42;
@@ -11224,6 +11249,45 @@ mod tests {
         );
         assert!(queue.claim_idle(0).is_empty());
         assert!(handle.goal.snapshot().is_none());
+    }
+
+    /// A host's hook that hands every removal's request back to the test.
+    struct HandsBack(flume::Sender<VacateRequest>);
+
+    impl VacateHook for HandsBack {
+        fn vacate(&self, request: VacateRequest) {
+            let _ = self.0.send(request);
+        }
+    }
+
+    /// A removal asking a session whose host decides how it leaves goes to the host as asked,
+    /// the runtime answering nothing itself.
+    #[test]
+    fn a_removal_its_host_decides_goes_to_the_hosts_hook() {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let (hook, handed) = flume::unbounded();
+        handle.vacate_hook = Some(Arc::new(HandsBack(hook)));
+        let (reply, answer) = ControlReply::channel();
+        let (_order, leave) = Leave::pair();
+        let destination = PathBuf::from(DESTINATION_ROOT);
+
+        handle
+            .request(
+                SessionCommand::Vacate {
+                    root: PathBuf::from(VACATED_ROOT),
+                    destination: Some(destination.clone()),
+                    deadline: Instant::now() + CLOSING_WITHIN,
+                    leave,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+
+        let request = handed.try_recv().expect(NOT_HANDED_TO_HOOK);
+        assert_eq!(request.root, PathBuf::from(VACATED_ROOT));
+        assert_eq!(request.destination, Some(destination));
+        assert!(answer.is_empty());
     }
 
     /// The texts of the prompts one claim hands a run, in order.

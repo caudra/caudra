@@ -409,6 +409,22 @@ pub enum Departed {
     Closed,
 }
 
+/// A removal's [`SessionCommand::Vacate`], handed to the session's [`VacateHook`].
+pub struct VacateRequest {
+    pub root: PathBuf,
+    pub destination: Option<PathBuf>,
+    pub deadline: Instant,
+    pub leave: Leave,
+    pub reply: ControlReply<()>,
+}
+
+/// Takes a removal's request that the session leave its worktree in place of the runtime's own
+/// rule, under which a session told to go closes. A front end whose sessions can move in place
+/// supplies it, and fences and saves the session through its runtime as it decides.
+pub trait VacateHook: Send + Sync {
+    fn vacate(&self, request: VacateRequest);
+}
+
 /// What a session waiting on its [`Leave`] has been told so far.
 pub enum Verdict {
     Undecided,
